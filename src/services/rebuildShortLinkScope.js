@@ -9,6 +9,9 @@ const { keyEnvelopeField, linkSnapshot, linkSnapshotBytes } = require('./rebuild
 const VERSION = 'rebuild-short-link-scope-v2';
 const COLLECTION = 'c3_rebuild_applied_profile_snapshots';
 const UNPROVED = 'REBUILD_SHORT_LINK_SCOPE_UNPROVED';
+const reserveIdentityUnpinned = 'REBUILD_RESERVE_IDENTITY_UNPINNED';
+const reserveSnapshotMissing = 'REBUILD_RESERVE_SNAPSHOT_MISSING';
+const reserveRefusals = new WeakMap();
 const PROFILES = ['main', 'bridge'];
 const MAX = 128;
 const TIMEOUT = 5000;
@@ -39,20 +42,36 @@ function index(rows, getKey) {
     return result;
 }
 
-function inventory(nodes, links) {
+function inspectCardIdentity(card) {
+    // An explicitly empty legacy field is also unpinned. Do not normalize a
+    // conflicting nonempty alternate, and never use this view as authority.
+    const blank = value => value == null || value === '';
+    const ssh = { ...card.ssh };
+    const inspected = { ...card, ssh };
+    if (blank(card.machineId) && blank(ssh.machineId)) inspected.machineId = ssh.machineId = null;
+    if (blank(card.sshHostKeySha256) && blank(ssh.hostKeySha256)) inspected.sshHostKeySha256 = ssh.hostKeySha256 = null;
+    return mainCardIdentity(inspected);
+}
+
+function inventory(nodes, links, inspectMissing = false) {
     const cards = index(nodes, rowId), edges = index(links, rowId);
     need(cards.size <= MAX && edges.size <= MAX);
-    const machines = new Set(), addresses = new Set();
+    const machines = new Set(), addresses = new Set(), unpinned = [];
     const nodePins = [...cards].sort(byId).map(([id, card]) => {
         need(hex(id, 24) && card.type === 'xray' && card.active === true && card.useCustomConfig !== true &&
             ['portal', 'relay', 'bridge'].includes(card.cascadeRole) && typeof card.ip === 'string' && card.ip.trim() === card.ip && card.ip);
-        const { machineId, sshHostKeySha256 } = mainCardIdentity(card);
+        const { machineId, sshHostKeySha256 } = inspectMissing ? inspectCardIdentity(card) : mainCardIdentity(card);
         const address = card.ip.toLowerCase().replace(/\.$/, '');
         // Card-level aliases would allow a purportedly skipped member to
         // share the changed host's writer. Host admission still checks live identity.
-        need(machineId && sshHostKeySha256 && !machines.has(machineId) && !addresses.has(address));
-        machines.add(machineId);
+        need(!machines.has(machineId) && !addresses.has(address));
         addresses.add(address);
+        if (machineId) machines.add(machineId);
+        if (!machineId || !sshHostKeySha256) {
+            need(inspectMissing);
+            unpinned.push(card);
+            return [id];
+        }
         return [id, fingerprint({ ip: card.ip, ipv6: card.ipv6, sshPort: card.ssh?.port ?? 22,
             sshUser: card.ssh?.username ?? 'root', machineId, sshHostKeySha256, role: card.role, cascadeRole: card.cascadeRole })];
     });
@@ -68,7 +87,45 @@ function inventory(nodes, links) {
     const connected = new Set([nodePins[0][0]]);
     for (const id of connected) for (const peer of peers.get(id)) connected.add(peer);
     need(connected.size === cards.size);
-    return { cards, edges, nodePins, scopeId: [...edges.keys()].sort()[0] };
+    return { cards, edges, nodePins, unpinned, scopeId: [...edges.keys()].sort()[0] };
+}
+
+// This projection is display only. Do not turn arbitrary stored text (or an
+// exception's message) into a label. The stock inventory already caps the list.
+function reserveNodeName(value) {
+    return typeof value === 'string' && value.length <= 80 && value.trim() === value &&
+        /[\p{L}\p{Extended_Pictographic}]/u.test(value) &&
+        /^(?:[\p{L}\p{M}\p{N}\p{Extended_Pictographic}\p{Emoji_Modifier} _().-]|\p{Regional_Indicator})+$/u.test(value) &&
+        !/[a-f0-9]{24,}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|\d{1,3}(?:\.\d{1,3}){3}/i.test(value) ? value : undefined;
+}
+
+async function checkReserveStock({ cards, edges }, proveStock) {
+    // Other unusable DB evidence is not proof that pinning or capture will help.
+    for (const row of edges.values()) {
+        need(confirmed.has(row.status) && (row.rebuildDesiredEdited === undefined || row.rebuildDesiredEdited === false));
+        applied(row);
+        options(row);
+    }
+    relayComposition(await proveStock(cards) ?? [], cards);
+}
+
+async function reserveRefusal(code, scope, proveStock) {
+    await checkReserveStock(scope, proveStock);
+    const error = Object.assign(new Error(code), { code });
+    reserveRefusals.set(error, { code, names: [...new Set(scope.unpinned.map(card => reserveNodeName(card.name)).filter(Boolean))] });
+    return error;
+}
+
+const reserveSnapshotRefusalFor = error => reserveRefusals.get(error);
+
+// Preview also has an earlier all-card machine gate. Diagnose that refusal
+// without looking up a snapshot for an unpinned component.
+async function reserveIdentityRefusal({ nodes, links }, proveStock) {
+    try {
+        const scope = inventory(nodes, links, true);
+        if (scope.unpinned.length) return await reserveRefusal(reserveIdentityUnpinned, scope, proveStock);
+    } catch { /* Corruption and other failed proof stay generic. */ }
+    return fail();
 }
 
 function applied(row, { editingPort = false } = {}) {
@@ -340,14 +397,34 @@ function createLinkScopeSnapshotStore({ Link }) {
     return Object.freeze({
         // Called with the whole component's DB snapshot while the component
         // lock is held. A missing row leaves legacy evidence unavailable.
-        async read({ nodes, links, session }) {
+        async read({ nodes, links, session, proveReserveStock }) {
+            let scope, record;
             try {
-                const { scopeId } = inventory(nodes, links);
+                scope = inventory(nodes, links, Boolean(proveReserveStock));
                 if (session) checkSession(session);
-                return await store().findOne({ _id: scopeId }, session ? { session, timeoutMS: TIMEOUT } : majority) ?? null;
+                if (!scope.unpinned.length) record = await store().findOne({ _id: scope.scopeId },
+                    session ? { session, timeoutMS: TIMEOUT } : majority);
             } catch {
                 throw fail();
             }
+            // A rejected lookup (or a result other than native Mongo's null)
+            // is never evidence of absence. Existing callers keep their shape.
+            let refusal;
+            try {
+                if (scope.unpinned.length) refusal = await reserveRefusal(reserveIdentityUnpinned, scope, proveReserveStock);
+                else if (record === null && proveReserveStock) refusal = await reserveRefusal(reserveSnapshotMissing, scope, proveReserveStock);
+            } catch { throw fail(); }
+            if (refusal) throw refusal;
+            return record ?? null;
+        },
+        // Advisory only: validate before the lookup and read just the exact
+        // key, never the stored snapshots or an alternate component's record.
+        async provesReserveSnapshotMissing({ nodes, links, proveReserveStock }) {
+            try {
+                const scope = inventory(nodes, links);
+                await checkReserveStock(scope, proveReserveStock);
+                return await store().findOne({ _id: scope.scopeId }, { ...majority, projection: { _id: 1 } }) === null;
+            } catch { return false; }
         },
         // The existing settlement owns verification, fencing and commit.
         // observed must be independent host or authorized archive readback.
@@ -370,4 +447,5 @@ function createLinkScopeSnapshotStore({ Link }) {
 }
 
 module.exports = { createAppliedLinkScopeSnapshot, createLinkScopeSnapshotStore, linkScopeCompositionHints,
-    priorLinkScopeComposition, planShortLinkScope, COLLECTION, UNPROVED };
+    priorLinkScopeComposition, planShortLinkScope, reserveIdentityRefusal, reserveSnapshotRefusalFor, reserveSnapshotMissing,
+    COLLECTION, UNPROVED };

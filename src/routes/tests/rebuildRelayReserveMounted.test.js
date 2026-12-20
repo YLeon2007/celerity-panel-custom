@@ -99,6 +99,17 @@ async function fixture(t, fault = {}) {
     const hasInstalledSibling = !dualPrimary || Boolean(fault.installedSibling);
     const store = dbModel(nodes, [...base,...owned], fault.commit ? 'commit' : undefined);
     const { db } = store.Link;
+    db.transaction = async (fn, options) => {
+        const session = store.session;
+        session.startTransaction(options);
+        try {
+            await fn(session);
+            assert.fail('a reserve prerequisite refusal must not commit');
+        } finally {
+            await session.abortTransaction();
+            await session.endSession();
+        }
+    };
     const query = cb => ({ select(){return this;}, read(mode){assert.equal(mode,'primary');return this;},
         readConcern(level){assert.equal(level,'majority');return this;}, maxTimeMS(){return this;},
         session(tx){assert.equal(tx,store.session); assert.ok(tx.active); this.tx=tx;return this;}, async lean(){return cb(this.tx);} });
@@ -119,6 +130,12 @@ async function fixture(t, fault = {}) {
     }), findOne: f=>query(tx=>table('nodes',f,tx)[0]) };
     const State = { db, find: f=>query(()=>hasInstalledSibling && matches(state,f)?[plainCopy(state)]:[]) };
     const snapshotStore = db.collection(COLLECTION);
+    const findSnapshot = snapshotStore.findOne.bind(snapshotStore);
+    snapshotStore.findOne = async (filter, options) => {
+        assert.ok(options.session === store.session || options.readPreference === 'primary' && options.readConcern.level === 'majority');
+        if (fault.snapshotDBFailure) throw Error('private database connection details');
+        return findSnapshot(filter, options);
+    };
     const insert = snapshotStore.insertOne.bind(snapshotStore);
     snapshotStore.insertOne = async (row,opts) => ({...await insert(row,opts),insertedId:row._id});
     const replace = snapshotStore.replaceOne.bind(snapshotStore);
@@ -362,8 +379,8 @@ async function fixture(t, fault = {}) {
     const session={authenticated:true,adminUsername:'fixture'};
     const headers={'x-csrf-token':issuePanelCsrfToken({session}),origin:'http://panel.fixture.invalid',
         'content-type':'application/json','content-length':'1'};
-    const send=async(path,body,operationId,{session:requestSession=session,sessionID='reserve-fixture-session',headers:extraHeaders}={})=>{
-        const method = body === undefined ? 'GET' : 'POST';
+    const send=async(path,body,operationId,{session:requestSession=session,sessionID='reserve-fixture-session',headers:extraHeaders,
+        method = body === undefined ? 'GET' : 'POST'}={})=>{
         const requestHeaders = {...headers, ...(operationId && {'x-rebuild-operation-id':operationId}), ...extraHeaders};
         const response=await request(app,`/api/cascade${path}`,{method,headers:requestHeaders,session:requestSession,sessionID,body});
         return {status:response.status, body:response.headers['content-type']?.includes('application/json')
@@ -398,6 +415,135 @@ const reserveEstate = f => ({
     nodes:[...f.store.current.nodes.values()].map(row=>BSON.serialize(row)),
     snapshots:[...f.store.current[COLLECTION].values()].map(row=>BSON.serialize(row)),
     profiles:structuredClone(f.runtime), controller:f.readController(),
+});
+
+const reserveDraftRequest = (f, options) => f.send(`/rebuild/relay-reserve/${ANCHOR}`, { nodeId:R }, undefined,
+    { ...options, method:'PUT' });
+const reserveDraftList = (f, options) => f.send(`/rebuild/relay-reserve/${M}`, undefined, undefined, options);
+function detachDraft(f) {
+    const rows = f.store.current.links;
+    const saved = [rows.get(INGRESS), rows.get(EGRESS)];
+    rows.delete(INGRESS);
+    rows.delete(EGRESS);
+    delete rows.get(ANCHOR).rebuildRelayReserve;
+    return () => {
+        for (const row of saved) rows.set(row._id, row);
+        rows.get(ANCHOR).rebuildRelayReserve = marker;
+    };
+}
+
+test('reserve diagnostic: Save and Preview identify only missing pinned stock cards in every locale', async t => {
+    const f = await fixture(t);
+    const restoreDraft = detachDraft(f);
+    const primary = f.store.current.nodes.get(M), gateway = f.store.current.nodes.get(G);
+    primary.name = 'Релей nic.ru';
+    gateway.name = '📃Польша📃';
+    delete primary.machineId;
+    delete gateway.sshHostKeySha256;
+    const locales = [['ru', /закрепите.+карточк/i], ['en', /pin.+node cards/i], ['zh-CN', /节点卡片.+固定/]];
+    const check = ({status, body}, instruction) => {
+        assert.equal(status,409);
+        assert.deepEqual(Object.keys(body),['error']);
+        assert.deepEqual(Object.keys(body.error).sort(),['code','message']);
+        assert.equal(body.error.code,'REBUILD_RESERVE_IDENTITY_UNPINNED');
+        assert.match(body.error.message,instruction);
+        for (const node of [primary,gateway]) assert.ok(body.error.message.includes(node.name));
+        assert.doesNotMatch(body.error.message, /[a-f0-9]{24,}|192\.0\.2/);
+    };
+    const beforeSave = reserveEstate(f);
+    await t.test('Save', async () => {
+        for (const [lang,instruction] of locales) check(await reserveDraftRequest(f,{headers:{'accept-language':lang}}),instruction);
+        primary.machineId = '';
+        gateway.sshHostKeySha256 = null;
+        try { check(await reserveDraftRequest(f,{headers:{'accept-language':'ru'}}),locales[0][1]); }
+        finally { delete primary.machineId; delete gateway.sshHostKeySha256; }
+    });
+    assert.deepEqual(reserveEstate(f),beforeSave);
+    restoreDraft();
+    const beforePreview = reserveEstate(f);
+    await t.test('Preview', async () => {
+        for (const [lang,instruction] of locales) check(await f.preview(ANCHOR,{headers:{'accept-language':lang}}),instruction);
+        primary.machineId = '';
+        gateway.sshHostKeySha256 = null;
+        try { check(await f.preview(ANCHOR,{headers:{'accept-language':'ru'}}),locales[0][1]); }
+        finally { delete primary.machineId; delete gateway.sshHostKeySha256; }
+    });
+    assert.deepEqual(reserveEstate(f),beforePreview);
+    assert.deepEqual([f.contacts,f.dispatches,f.publications],[[],[],[]]);
+});
+
+test('reserve diagnostic: absent exact snapshot differs from a DB failure or corrupt proof on Save and Preview', async t => {
+    const fault = {};
+    const f = await fixture(t,fault);
+    const restoreDraft = detachDraft(f);
+    const snapshots = f.store.current[COLLECTION];
+    snapshots.clear();
+    const cases = [
+        ['ru', /нет снимка применённых профилей.+создайте снимок/i],
+        ['en', /no applied-profile snapshot.+create a snapshot/i],
+        ['zh-CN', /缺少已应用配置的快照.+请先创建快照/],
+    ];
+    async function check(action) {
+        const before = reserveEstate(f);
+        for (const [lang, instruction] of cases) {
+            const { status, body } = await action({headers:{'accept-language':lang}});
+            assert.equal(status,409);
+            assert.equal(body.error.code,'REBUILD_RESERVE_SNAPSHOT_MISSING');
+            assert.match(body.error.message,instruction);
+            assert.deepEqual(Object.keys(body.error).sort(),['code','message']);
+        }
+        fault.snapshotDBFailure = true;
+        assert.deepEqual(await action(),{status:409,body:{error:{code:'REBUILD_SHORT_LINK_SCOPE_UNPROVED'}}});
+        fault.snapshotDBFailure = false;
+        assert.deepEqual(reserveEstate(f),before);
+        snapshots.set(ANCHOR,{_id:ANCHOR,version:'unknown'});
+        assert.deepEqual(await action(),{status:409,body:{error:{code:'REBUILD_SHORT_LINK_SCOPE_UNPROVED'}}});
+        snapshots.clear();
+    }
+    await t.test('Save', () => check(options => reserveDraftRequest(f,options)));
+    restoreDraft();
+    await t.test('Preview', () => check(options => f.preview(ANCHOR,options)));
+    assert.deepEqual([f.contacts,f.dispatches,f.publications],[[],[],[]]);
+});
+
+test('reserve diagnostic: GET advertises the snapshot action only on a pinned exact stock opening with no record', async t => {
+    const fault = {};
+    const f = await fixture(t,fault);
+    const restoreDraft = detachDraft(f);
+    const snapshots = f.store.current[COLLECTION];
+    const get = async options => {
+        const {status,body} = await reserveDraftList(f,options);
+        assert.equal(status,200);
+        assert.deepEqual(body.chains.map(row=>row.linkId),[ANCHOR]);
+        return body.chains[0];
+    };
+    const original = await get();
+    assert.equal(Object.hasOwn(original,'snapshotMissing'),false);
+    snapshots.set(ANCHOR,{_id:ANCHOR,version:'unknown'});
+    assert.deepEqual(await get(),original);
+    snapshots.clear();
+    assert.deepEqual(await get(),{...original,snapshotMissing:true});
+    fault.snapshotDBFailure = true;
+    assert.deepEqual(await get(),original);
+    fault.snapshotDBFailure = false;
+    const gateway = f.store.current.nodes.get(G), hostKey = gateway.sshHostKeySha256;
+    delete gateway.sshHostKeySha256;
+    assert.deepEqual(await get(),original);
+    gateway.sshHostKeySha256 = ['invalid pin'];
+    assert.deepEqual(await get(),original);
+    gateway.sshHostKeySha256 = hostKey;
+    const exit = f.store.current.links.get(EXIT);
+    const epoch = exit.rebuildApplyEpoch;
+    delete exit.rebuildApplyEpoch;
+    assert.deepEqual(await get(),original);
+    exit.rebuildApplyEpoch = epoch;
+    exit.rebuildDesiredEdited = true;
+    assert.deepEqual(await get(),original);
+    delete exit.rebuildDesiredEdited;
+    assert.equal((await reserveDraftList(f,{session:{}})).status,401);
+    restoreDraft();
+    assert.equal(Object.hasOwn(await get(),'snapshotMissing'),false);
+    assert.deepEqual([f.contacts,f.dispatches,f.publications,f.store.commits],[[],[],[],[]]);
 });
 
 async function legacyRemoval(t, extra) {

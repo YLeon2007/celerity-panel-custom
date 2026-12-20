@@ -78,6 +78,12 @@ test('simple fork draft and dedicated reserve save/read/withdraw use native Mong
         geoRouting: { enabled: true, domains: ['full:second.invalid', 'geo-category'] } } }, write);
     const stock = await rows();
     const stockGeo = stock.find(row => text(row._id) === geoId).geoRouting;
+    // Verify the actual Mongo null result and the real private-field query
+    // projection before any snapshot record is seeded.
+    assert.equal((await readRelayReserveDraft(models, R1)).chains[0].snapshotMissing, true);
+    await assert.rejects(saveRelayReserveDraft(models, linkId, { nodeId: R2 }), { code: 'REBUILD_RESERVE_SNAPSHOT_MISSING' });
+    assert.deepEqual(await rows(), stock);
+    assert.equal(await Link.db.db.collection(COLLECTION).findOne({}, read), null);
     const installed = cards.filter(row => text(row._id) !== R2);
     const snapshot = createAppliedLinkScopeSnapshot({ nodes: installed, links: stock, observed: installed.flatMap(card =>
         ['main', 'bridge'].map(profile => ({ nodeId: text(card._id), profile, sha256: 'e'.repeat(64) }))) });

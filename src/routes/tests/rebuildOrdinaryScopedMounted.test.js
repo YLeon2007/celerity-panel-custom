@@ -1563,6 +1563,90 @@ for (const entrance of ['pinned extra', 'unpinned extra', 'ordinary']) test(`mou
     assert.equal(prepared.status, 200, prepared.body.error?.code);
     assert.deepEqual(prepared.body, { status: 'prepared' });
     assert.equal(mounted.store.current[COLLECTION].size, 1);
+    if (ordinary) await t.test('snapshot POST: opt-in Preview journal stays running until checked readback', async () => {
+        const { app, journal, store } = mounted;
+        const [[scopeId, unobservedRow]] = [...store.current[COLLECTION]];
+        assert.equal(journal.rows.size,0);
+        store.current[COLLECTION].clear();
+        const path = base + '/rebuild/applied-profile-snapshot';
+        const id = randomUUID();
+        const send = (options = {}) => app.send(path,{method:'POST',id,body:{linkId},...options}).result;
+        assert.equal((await send({csrf:'bad'})).status,403);
+        assert.equal((await send({body:{linkId, nodeId:portal._id}})).status,400);
+        assert.equal(store.current[COLLECTION].size,0);
+        assert.equal(journal.rows.size,0);
+        const collection = store.Link.db.collection(COLLECTION);
+        const find = collection.findOne;
+        const reached = Promise.withResolvers(), release = Promise.withResolvers();
+        let heldReads = 0;
+        collection.findOne = async (filter, options) => {
+            if (!options.session) {
+                heldReads++;
+                assert.equal(filter._id,scopeId);
+                assert.deepEqual(options.readConcern,{level:'majority'});
+                assert.equal(options.readPreference,'primary');
+                reached.resolve();
+                await release.promise;
+            }
+            return find(filter,options);
+        };
+        const wait = async verdict => {
+            const deadline = performance.now()+1500;
+            do {
+                const result = await app.poll(id);
+                if (result.status===200 && result.body.status===verdict) return result.body;
+                await new Promise(resolve=>setTimeout(resolve,10));
+            } while (performance.now()<deadline);
+            assert.fail(`missing ${verdict} snapshot journal`);
+        };
+        const post = send();
+        try {
+            const first = await Promise.race([post,reached.promise]);
+            assert.equal(first,undefined,'POST must wait for exact readback');
+            const running = await wait('running');
+            assert.equal(running.operationId,id);
+            assert.equal(running.kind,'preview');
+            assert.equal(running.current.step,'verify');
+            assert.ok(running.percent>0 && running.percent<100);
+            // The modeled recovery fallback can be unavailable on a journal
+            // miss, but the other session must not receive this exact receipt.
+            assert.ok([404,503].includes((await app.poll(id,'other')).status));
+        } finally {
+            release.resolve();
+            await post;
+            collection.findOne = find;
+        }
+        const observed = await post;
+        assert.deepEqual([observed.status,observed.body],[prepared.status,prepared.body]);
+        assert.equal(heldReads,1);
+        assert.deepEqual(store.current[COLLECTION].get(scopeId),unobservedRow);
+        const finished = await wait('succeeded');
+        assert.equal(finished.percent,100);
+        assert.deepEqual(finished.events.filter(row=>row.result==='started').map(row=>row.step),
+            ['snapshot','servers','profiles','settle','verify','finish']);
+
+        // A persisted snapshot whose final proof cannot be read is not a
+        // successful terminal observation (nor a reason to resubmit capture).
+        const unconfirmedId = randomUUID();
+        collection.findOne = async (filter, options) => {
+            if (!options.session) throw Error('private snapshot read failure');
+            return find(filter,options);
+        };
+        try {
+            const offId = randomUUID();
+            const off = await send({id:offId,journal:false});
+            const on = await send({id:unconfirmedId});
+            assert.equal(off.status,409);
+            assert.deepEqual(off.body,{error:{code:'REBUILD_SHORT_LINK_SCOPE_UNPROVED'}});
+            assert.deepEqual([on.status,on.body],[off.status,off.body]);
+            assert.equal(journal.rows.has(offId),false);
+            assert.deepEqual(store.current[COLLECTION].get(scopeId),unobservedRow);
+            const unknown = await app.poll(unconfirmedId);
+            assert.equal(unknown.status,200);
+            assert.equal(unknown.body.status,'unknown');
+            assert.equal(unknown.body.current.step,'verify');
+        } finally { collection.findOne = find; }
+    });
     assert.deepEqual([...mounted.bySlot.values()].map(row => [row.sha256, ...row.native]), baseline);
     assert.equal(mounted.owner, undefined);
     mounted.store.current.links.set(linkId, initialDraft);

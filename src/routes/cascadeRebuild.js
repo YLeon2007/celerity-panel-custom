@@ -17,6 +17,7 @@ const {projectAgentHealthReason}=require('../services/rebuildAgentHealth');
 const {neighborRefusalForError,componentSshUnavailable}=require('../services/rebuildNeighborRefusal');
 const {operationRefusalForError}=require('../services/rebuildKcpAdmission');
 const {operationSshFailureForError,publicOperationErrorCode,operationErrorMessage}=require('../services/rebuildOperationErrors');
+const {reserveSnapshotRefusalFor,reserveSnapshotMissing}=require('../services/rebuildShortLinkScope');
 const {detectLanguage,t}=require('../middleware/i18n');
 const {sessionBinding,resolveSteps,unit}=require('../services/rebuildOperationProgress');
 const {createRebuildOperationStore}=require('../services/rebuildOperationStore');
@@ -399,9 +400,16 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         const code=rawCode===INVALID_KCP_LINK_SETTINGS?rawCode:typeof rawCode==='string'&&rawCode!=='REBUILD_RETIRE_NEIGHBOR_REFUSED'&&/^(?:REBUILD_|L2TP_FOLLOW_RELAY_)[A-Z0-9_]+(?![\s\S])/.test(rawCode)?rawCode:'REBUILD_FAILED';
         const accountKey=[GEO_CHAIN_UNSUPPORTED,PLAIN_CHAIN_UNVERIFIED].includes(code)?accountExitReason(code):null;
         const lang=res.locals.lang||detectLanguage(req);
+        const prerequisite=(outcome.reserveDraft||outcome.preview&&!outcome.removal&&req.path==='/rebuild/preview')
+            ?reserveSnapshotRefusalFor(e):undefined;
         // The coordinator reserves this code for a refusal before reserve activation.
         const restartRefusal=outcome.portalRestartApply&&code===portalRestartRequired;
-        const refusal=(restartRefusal?{code,outcome:'not-dispatched',message:operationErrorMessage(code,lang)}:undefined)
+        const refusal=(prerequisite?{code:prerequisite.code,message:prerequisite.code===reserveSnapshotMissing
+            ?t('network.relayReserve.snapshotRequired',lang)
+            :prerequisite.names.length ? t('network.relayReserve.identityRequiredNamed',lang)
+                .replace('{nodes}',()=>prerequisite.names.join(lang==='zh-CN'?'、':', '))
+            :t('network.relayReserve.identityRequired',lang)}:undefined)
+            ??(restartRefusal?{code,outcome:'not-dispatched',message:operationErrorMessage(code,lang)}:undefined)
             ??(code===portalCoreUnsupported&&outcome.preview&&!outcome.removal&&req.path==='/rebuild/preview'
                 ?formatPortalCoreRefusal(e,lang):undefined)
             ??(code===ACCOUNT_EXIT_LAYOUT_LEGACY?{code,retryAllowed:false,
@@ -452,7 +460,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         const disposition=outcome.rolledBack?'rolled-back':outcome.preview||restartRefusal||outcome.applyRow?.status==='not-dispatched'||outcome.noDispatchConfirmed===true||deleteRefused?'refused':'unknown';
         const transitRefusal=outcome.activationRefusal??projectNativeTransitRefusal(preview?.transitRefusal)
             ??projectOperationTransitRefusal(scopedUnknownRefusalForError(e),disposition);
-        record(outcome,disposition,transitRefusal);
+        record(outcome,outcome.snapshotWrite?'unknown':disposition,transitRefusal);
         const status=code==='REBUILD_APPLY_STATUS_FULL'?429:code==='REBUILD_PREVIEW_REQUIRED'?428:
             code==='REBUILD_LINK_NOT_FOUND'||outcome.chainDraft&&code===chainDraftCodes.notFound?404:
             outcome.chainDraft&&[chainDraftCodes.unavailable,chainDraftCodes.unknown].includes(code)?503:
@@ -548,6 +556,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     router.get(path,lockNoStore,read,draftOrigin,wrap(req=>readRelayReserveDraft(models,selected(req))));
     router.put(path,lockNoStore,...write,draftOrigin,wrap(async(req,outcome)=>{
         if(!req.is('application/json'))throw fail('REBUILD_INVALID_REQUEST');
+        outcome.reserveDraft=true;
         const progress=observe(req,outcome,'reserve-draft','draft-save');
         progress?.plan?.(['draft-save','finish']);
         return done(outcome,await saveRelayReserveDraft({service,...models},selected(req),req.body));
@@ -759,7 +768,17 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     if (!req.is('application/json') || !body || Object.getPrototypeOf(body) !== Object.prototype ||
         Object.keys(body).length !== 1 || !objectId(body.linkId)) throw fail('REBUILD_INVALID_REQUEST');
     if (typeof service.prepareAppliedProfileSnapshot !== 'function') throw fail('REBUILD_SHORT_LINK_SCOPE_UNPROVED');
-    return service.prepareAppliedProfileSnapshot(body.linkId);
+    const journal = observe(req, outcome, 'preview');
+    journal?.plan?.(['snapshot', 'servers', 'profiles', 'settle', 'verify', 'finish']);
+    const progress = journal && { ...journal, advance(step, ...args) {
+        // Same HTTP contract; an interrupted write/readback must not be
+        // reported as a verified success or a pre-write refusal in the journal.
+        if (step === 'settle') outcome.snapshotWrite = true;
+        journal.advance(step, ...args);
+    } };
+    const result = await timed(outcome, () => progress
+        ? service.prepareAppliedProfileSnapshot(body.linkId, progress) : service.prepareAppliedProfileSnapshot(body.linkId));
+    return done(outcome, result, result?.status === 'prepared' ? 'succeeded' : 'unknown');
  }));
  router.post('/rebuild/preview',...write,wrap(async(req,outcome)=>{
     outcome.preview=true;

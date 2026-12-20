@@ -11,7 +11,7 @@ const { componentFor } = require('./rebuildCoordinator');
 const { mainCardIdentity } = require('./rebuildMainAuthority');
 const { appliedLink } = require('./rebuildAppliedLink');
 const { createAppliedLinkScopeSnapshot, createLinkScopeSnapshotStore, linkScopeCompositionHints } = require('./rebuildShortLinkScope');
-const { reserveSnapshotPins, isSimpleForkDirectState } = require('./rebuildRelayReserveScope');
+const { proveDetachedReserveStock, reserveSnapshotPins, isSimpleForkDirectState } = require('./rebuildRelayReserveScope');
 const { linkSnapshotBytes } = require('./rebuildLinkSnapshot');
 const { sanitizeSubscriptionLabel } = require('../utils/cascadePublish');
 
@@ -26,6 +26,7 @@ const nodeFields = '_id name type role cascadeRole active useCustomConfig ip ipv
     + 'ssh.port ssh.username ssh.machineId ssh.hostKeySha256 xray.apiPort xray.agentPort xray.extraInbounds +rebuildExtraInboundRelayExitPins';
 const linkFields = '_id portalNode bridgeNode source target active rebuildDelete lifecycle mode tunnelProtocol tunnelTransport '
     + 'status autoDeploy priority geoRouting rebuildExit ipVersion dualStack returnDelaySec pathGroup routeId tunnelPort tunnelUuid rebuildRelayReserve rebuildRelayReserveFor rebuildRelayPrimaryProbe '
+    + 'tunnelSecurity realityDest realitySni realityShortIds realityFingerprint +rebuildDesiredEdited '
     + '+rebuildAppliedRelayReserve +rebuildApplied +rebuildAppliedExit +rebuildAppliedPathGroup '
     + '+rebuildApplyEpoch +rebuildAppliedMainSha256 +rebuildKcpApplied';
 const id = value => {
@@ -188,8 +189,18 @@ function response(store, chain, state = readOwned(store, chain)) {
 
 async function readRelayReserveDraft(models, relayId) {
     const store = await inventory(models);
-    return { chains: store.links.filter(row => same(row.bridgeNode, relayId)).sort(byId)
-        .map(row => primary(store, row, models.allowSimpleFork)).filter(Boolean).map(chain => response(store, chain)) };
+    const snapshots = createLinkScopeSnapshotStore({ Link: models.Link });
+    const chains = [];
+    for (const row of store.links.filter(row => same(row.bridgeNode, relayId)).sort(byId)) {
+        const chain = primary(store, row, models.allowSimpleFork);
+        if (!chain) continue;
+        const state = readOwned(store, chain);
+        const result = response(store, chain, state);
+        if (!state.desired && !state.applied && await snapshots.provesReserveSnapshotMissing(stockSnapshotInput(store, chain)))
+            result.snapshotMissing = true;
+        chains.push(result);
+    }
+    return { chains };
 }
 
 // Strip only this feature's explicit empty markers when validating an earlier
@@ -200,16 +211,28 @@ function withoutEmptyReserve(row) {
     return next;
 }
 
-async function proveStockSnapshot(Link, store, chain, session) {
-    if (chain.geoExit) need([chain.anchor, chain.exit, chain.geoExit].every(row =>
-        confirmedStatuses.has(row.status) && equal(row.rebuildApplied, appliedLink(row))));
+function stockSnapshotInput(store, chain) {
     const ids = new Set(componentFor(store.links, [chain.portalId]));
     const links = store.links.filter(row => live(row) && (ids.has(id(row.portalNode)) || ids.has(id(row.bridgeNode))));
     const nodes = store.nodes.filter(node => ids.has(id(node._id)));
-    const snapshot = await createLinkScopeSnapshotStore({ Link }).read({ nodes, links, session });
+    const followRelayStates = store.states.filter(row => ids.has(id(row.node)) && !absentState(row));
+    const proveReserveStock = () => {
+        need(forkInventory(store.links, [...ids]).every(row => links.includes(row)) &&
+            followRelayStates.every(row => row.rebuildAppliedAccountMap === undefined && row.routeGroup == null && !row.activePathKey));
+        proveDetachedReserveStock({ nodes, links: links.map(withoutEmptyReserve), linkId: chain.linkId,
+            primaryExitId: id(chain.exit._id), geoExitId: id(chain.geoExit?._id) });
+        return followRelayStates;
+    };
+    return { nodes, links, followRelayStates, proveReserveStock };
+}
+
+async function proveStockSnapshot(Link, store, chain, session) {
+    if (chain.geoExit) need([chain.anchor, chain.exit, chain.geoExit].every(row =>
+        confirmedStatuses.has(row.status) && equal(row.rebuildApplied, appliedLink(row))));
+    const { nodes, links, followRelayStates, proveReserveStock } = stockSnapshotInput(store, chain);
+    const snapshot = await createLinkScopeSnapshotStore({ Link }).read({ nodes, links, session, proveReserveStock });
     need(snapshot);
     const { dialerVersions, bridgesWithClientInbound } = linkScopeCompositionHints(snapshot);
-    const followRelayStates = store.states.filter(row => ids.has(id(row.node)) && !absentState(row));
     need(followRelayStates.every(row => row.rebuildAppliedAccountMap === undefined && row.routeGroup == null && !row.activePathKey));
     const composition = { dialerVersions, bridgesWithClientInbound, followRelayStates };
     // A stock follow-relay receipt can carry both the observed installed MAIN

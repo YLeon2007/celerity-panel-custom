@@ -741,10 +741,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         }));
     }
     const execute=(req,alreadyHeld)=>runGraph(req,alreadyHeld);
-    const prepareAppliedProfileSnapshot = linkId => {
+    const prepareAppliedProfileSnapshot = (linkId, progress) => {
         if (typeof linkId !== 'string' || !/^[a-f0-9]{24}$/i.test(linkId) || linkId.length !== 24)
             throw fail('REBUILD_INVALID_REQUEST');
-        return runGraph({ linkId: linkId.toLowerCase(), preview: true, captureAppliedProfileScope: true });
+        return runGraph({ linkId: linkId.toLowerCase(), preview: true, captureAppliedProfileScope: true, ...(progress && { progress }) });
     };
     const targetBridges=new WeakMap();
     const emptyBridge={inbounds:[]};
@@ -1015,7 +1015,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const { requireReserveAddress } = require('./rebuildRelayReserveTopology');
                 const { readReserveProfilePins, prepareRelayReserveActivation } = require('./rebuildRelayReserveActivation');
                 const { settleRelayReserve, sameReserveLinkRows } = require('./rebuildRelayReserveSettlement');
-                const { linkScopeCompositionHints, UNPROVED } = require('./rebuildShortLinkScope');
+                const { linkScopeCompositionHints, reserveIdentityRefusal, UNPROVED } = require('./rebuildShortLinkScope');
                 const { withoutNodeTelemetry } = require('./rebuildMainPublicationEvidence');
                 const { mainCardIdentity } = require('./rebuildMainAuthority');
                 const requireProof = (condition, code = UNPROVED) => { if (!condition) throw fail(code); };
@@ -1047,10 +1047,28 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const opening = relayReserveOpening(input);
                 const liveIds = [...opening.roles.keys()];
                 const liveCards = nodes.filter(row => opening.roles.has(String(row._id)));
+                const snapshotInput = { nodes: opening.snapshotNodes, links: opening.snapshotLinks };
                 const machineId = card => {
                     try { return mainCardIdentity(card).machineId; } catch { return null; }
                 };
                 const machineIds = nodes.map(machineId);
+                // A withdrawal consumes an applied reserve receipt, not a
+                // detached stock snapshot the operator can prepare here.
+                const diagnoseStock = req.preview && opening.needsIdlePins;
+                const proveReserveStock = async cards => {
+                    const knownMachines = machineIds.filter(Boolean);
+                    requireProof(new Set(knownMachines).size === knownMachines.length && new Set(nodes.map(card =>
+                        card.ip.toLowerCase().replace(/\.$/, ''))).size === nodes.length);
+                    for (const card of nodes) {
+                        if (cards.has(String(card._id))) continue; // The snapshot inventory classified this card.
+                        const pin = mainCardIdentity(card);
+                        requireProof(pin.machineId && pin.sshHostKeySha256);
+                    }
+                    checkStockOpening();
+                    const { activeStates } = await checkStockStates();
+                    return [...activeStates.values()].filter(row => cards.has(String(row.node)));
+                };
+                if (diagnoseStock && !machineIds.every(Boolean)) throw await reserveIdentityRefusal(snapshotInput, proveReserveStock);
                 requireProof(machineIds.every(Boolean) && new Set(machineIds).size === nodes.length);
                 const uniquePhysicalHosts = async session => {
                     // Text filters cannot find DNS aliases or all spellings of an IP address.
@@ -1062,42 +1080,52 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     requireProof(false);
                 };
                 await uniquePhysicalHosts();
-                const snapshot = await linkSnapshots.read({nodes:opening.snapshotNodes,links:opening.snapshotLinks});
+                const snapshot = await linkSnapshots.read({ ...snapshotInput, ...(diagnoseStock && { proveReserveStock }) });
                 requireProof(snapshot);
                 const hints = linkScopeCompositionHints(snapshot);
-                const draft = rows.find(row=>String(row._id)===req.linkId);
-                const marker = draft.rebuildRelayReserve ?? draft.rebuildAppliedRelayReserve;
-                const ownedIds = new Set([marker.inboundLinkId,marker.outboundLinkId,marker.geoOutboundLinkId].filter(Boolean).map(String));
-                const owned = rows.filter(row=>ownedIds.has(String(row._id)));
-                const changingEdges = rows.filter(row => row===draft || owned.includes(row) ||
-                    String(row.portalNode)===String(draft.bridgeNode));
-                requireProof(changingEdges.length === (opening.simple ? 6 : 4) && owned.length === (opening.simple ? 3 : 2) &&
-                    changingEdges.every(row => !isKcp(row)));
-                const primary = changingEdges.filter(row => !owned.includes(row));
-                requireProof(primary.every(row => ['none', 'tls', 'reality'].includes(row.tunnelSecurity ?? 'none')) &&
-                    owned.every(row => (row.tunnelSecurity ?? 'none') === 'none'));
-                if (opening.needsIdlePins) for (const row of owned) {
-                    requireReserveAddress(row.ipVersion ?? 4, ...[row.portalNode, row.bridgeNode]
-                        .map(id => liveCards.find(card => String(card._id) === String(id))));
+                const owned = checkStockOpening();
+                function checkStockOpening() {
+                    const draft = rows.find(row=>String(row._id)===req.linkId);
+                    const marker = draft.rebuildRelayReserve ?? draft.rebuildAppliedRelayReserve;
+                    const ownedIds = new Set([marker.inboundLinkId,marker.outboundLinkId,marker.geoOutboundLinkId].filter(Boolean).map(String));
+                    const owned = rows.filter(row=>ownedIds.has(String(row._id)));
+                    const changingEdges = rows.filter(row => row===draft || owned.includes(row) ||
+                        String(row.portalNode)===String(draft.bridgeNode));
+                    requireProof(changingEdges.length === (opening.simple ? 6 : 4) && owned.length === (opening.simple ? 3 : 2) &&
+                        changingEdges.every(row => !isKcp(row)));
+                    const primary = changingEdges.filter(row => !owned.includes(row));
+                    requireProof(primary.every(row => ['none', 'tls', 'reality'].includes(row.tunnelSecurity ?? 'none')) &&
+                        owned.every(row => (row.tunnelSecurity ?? 'none') === 'none'));
+                    if (opening.needsIdlePins) for (const row of owned) {
+                        requireReserveAddress(row.ipVersion ?? 4, ...[row.portalNode, row.bridgeNode]
+                            .map(id => liveCards.find(card => String(card._id) === String(id))));
+                    }
+                    requireProof(!captureCascadePublication(nodes,rows) && nodes.every(row=>!inconsistentPublishedKey(row)));
+                    return owned;
                 }
-                requireProof(!captureCascadePublication(nodes,rows) && nodes.every(row=>!inconsistentPublishedKey(row)));
-                const readStates = async session => (await primaryRead(State.find({node:{$in:ids}},null,{schemaLevelProjections:false}),session))
-                    .sort((a,b)=>String(a.node).localeCompare(String(b.node)));
-                const rawStates = await readStates();
-                const activeStates = await installedStates(ids, {});
-                const rawR2 = rawStates.find(row=>String(row.node)===opening.reserveId);
-                const directState = opening.simple && isSimpleForkDirectState(rawR2) ? activeStates.get(opening.reserveId) : undefined;
-                requireProof(rawStates.length === new Set(rawStates.map(row=>String(row.node))).size && rawStates.every(row=>
-                    row.status==='not_installed' && row.desiredState==='absent' && !row.operationId && !row.routeGroup &&
-                    !row.installedAt && !row.backupId && !row.activePathKey && row.rebuildInstallToken===undefined &&
-                    row.rebuildMachineId===undefined && row[accountMapField]===undefined ||
-                    row===rawR2 && directState && isSimpleForkDirectState(directState) &&
-                    Object.keys(directState).every(field=>isDeepStrictEqual(directState[field],rawR2[field])) &&
-                    directState.rebuildMachineId===machineId(liveCards.find(card=>String(card._id)===opening.reserveId)) ||
-                    !opening.roles.has(String(row.node)) && row.status==='installed' && row.desiredState==='installed' &&
-                    row.routingMode==='follow-relay' && row.routingVersion===1 && row.routeGroup==null && row.activePathKey==null &&
-                    row[accountMapField]===undefined));
-                requireProof(!await hasStoredAccountExit(L2tpUser,activeStates,verifyOwner));
+                async function readStates(session) {
+                    return (await primaryRead(State.find({node:{$in:ids}},null,{schemaLevelProjections:false}),session))
+                        .sort((a,b)=>String(a.node).localeCompare(String(b.node)));
+                }
+                async function checkStockStates() {
+                    const rawStates = await readStates();
+                    const activeStates = await installedStates(ids, {});
+                    const rawR2 = rawStates.find(row=>String(row.node)===opening.reserveId);
+                    const directState = opening.simple && isSimpleForkDirectState(rawR2) ? activeStates.get(opening.reserveId) : undefined;
+                    requireProof(rawStates.length === new Set(rawStates.map(row=>String(row.node))).size && rawStates.every(row=>
+                        row.status==='not_installed' && row.desiredState==='absent' && !row.operationId && !row.routeGroup &&
+                        !row.installedAt && !row.backupId && !row.activePathKey && row.rebuildInstallToken===undefined &&
+                        row.rebuildMachineId===undefined && row[accountMapField]===undefined ||
+                        row===rawR2 && directState && isSimpleForkDirectState(directState) &&
+                        Object.keys(directState).every(field=>isDeepStrictEqual(directState[field],rawR2[field])) &&
+                        directState.rebuildMachineId===machineId(liveCards.find(card=>String(card._id)===opening.reserveId)) ||
+                        !opening.roles.has(String(row.node)) && row.status==='installed' && row.desiredState==='installed' &&
+                        row.routingMode==='follow-relay' && row.routingVersion===1 && row.routeGroup==null && row.activePathKey==null &&
+                        row[accountMapField]===undefined));
+                    requireProof(!await hasStoredAccountExit(L2tpUser,activeStates,verifyOwner));
+                    return { rawStates, activeStates, directState };
+                }
+                const { rawStates, activeStates, directState } = await checkStockStates();
                 const compositionInput = {nodes, links:rows, ids, states:activeStates, endpointVersions:hints.dialerVersions,
                     appliedBridgeClients:hints.bridgesWithClientInbound};
                 const composition = await prepareComposition(compositionInput);
@@ -1644,6 +1672,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         const scopeError = () => fail('REBUILD_SHORT_LINK_SCOPE_UNPROVED');
                         await check();
                         await assertNoRelayAccountIntent();
+                        req.progress?.advance?.('profiles');
                         const observe = async () => {
                             const observed = [];
                             for (const nodeId of ids) {
@@ -1667,12 +1696,15 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                             await checkLinksSettled(links, session);
                             await checkClientAuthority(true, { membershipWindow: true, session });
                             // The full DB component is still fenced. Use only independently read pins.
+                            req.progress?.advance?.('settle');
                             preparedSnapshot = await linkSnapshots.stage({ nodes, links, observed, composition, candidates, session });
                             await verifyLock({ session });
                         });
+                        req.progress?.advance?.('verify');
                         await verifyApply();
                         await check();
                         if (!isDeepStrictEqual(preparedSnapshot, await linkSnapshots.read({ nodes, links }))) throw scopeError();
+                        req.progress?.advance?.('finish');
                         return { status: 'prepared' };
                     };
                 }

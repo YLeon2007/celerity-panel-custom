@@ -2020,9 +2020,18 @@
                 options.set(option.nodeId, option.name);
             }
             chains.set(row.linkId, { ...row, gatewayName: oneLine(row.gatewayName),
+                snapshotMissing: Object.hasOwn(row, 'snapshotMissing') && row.snapshotMissing === true,
                 ...(hasGeo && { geoGatewayName: oneLine(row.geoGatewayName) }), options });
         }
         return chains;
+    }
+
+    // Only the reserve Save and its link-selected Preview trust these two public messages.
+    function reserveRefusalText(status, error) {
+        if (status !== 409 || !['REBUILD_RESERVE_IDENTITY_UNPINNED', 'REBUILD_RESERVE_SNAPSHOT_MISSING'].includes(error?.code)) return '';
+        const { message } = error;
+        return typeof message === 'string' && message.length <= 512 && message.trim() &&
+            !/[\p{Cc}\p{Bidi_Control}]/u.test(message) ? message : '';
     }
 
     let openChainRelayReserve;
@@ -2040,6 +2049,8 @@
         const close = dialog.querySelector('[data-reserve-close]');
         const setStatus = message => { status.textContent = message; };
         const path = id => `/rebuild/relay-reserve/${id}`;
+        // A stale list or a lost reply cannot authorize repeating the POST in this page.
+        const snapshotAttempts = new Map();
         let busy = false;
         let active = false;
         close.onclick = () => { if (!busy) dialog.close(); };
@@ -2085,6 +2096,8 @@
                 row.select.disabled = !!intent || busy || !readable;
                 row.save.setAttribute('aria-disabled', String(!canEdit() || !changed || !!intent && chainReserveSaves.has(intent)));
                 row.preview.setAttribute('aria-disabled', String(!canEdit() || changed || !pending));
+                row.snapshot.hidden = !row.chain.snapshotMissing;
+                row.snapshot.disabled = row.snapshot.hidden || !canEdit() || snapshotAttempts.has(row.chain.linkId);
             }
             async function duringAction(action) {
                 const focused = document.activeElement;
@@ -2114,9 +2127,10 @@
                         const form = template.content.firstElementChild.cloneNode(true);
                         form.dataset.reserveChain = id;
                         const control = { form, select: form.elements.nodeId, save: form.querySelector('[data-reserve-save]'),
-                            preview: form.querySelector('[data-reserve-preview]') };
+                            preview: form.querySelector('[data-reserve-preview]'), snapshot: form.querySelector('[data-reserve-snapshot]') };
                         form.onsubmit = event => { event.preventDefault(); void save(control); };
                         control.preview.onclick = () => preview(control);
+                        control.snapshot.onclick = () => createSnapshot(control);
                         control.select.onchange = () => sync(control);
                         row = control;
                         rows.set(id, row);
@@ -2144,6 +2158,51 @@
                 }
             }
 
+            async function createSnapshot(row) {
+                const { linkId, snapshotMissing } = row.chain;
+                if (!canEdit() || !snapshotMissing || rows.get(linkId) !== row || snapshotAttempts.has(linkId)) return;
+                snapshotAttempts.set(linkId, false);
+                await duringAction(async () => {
+                    setStatus(copy.loading);
+                    // A modal is in the top layer; the shared progress meter must be inside it.
+                    const meter = document.getElementById('rebuildOperationProgress');
+                    const parent = meter?.parentNode, next = meter?.nextSibling;
+                    if (parent) {
+                        dialog.append(meter);
+                        meter.setAttribute('data-in-confirmation', '');
+                    }
+                    let prepared = false;
+                    try {
+                        const acknowledged = ({ status, data }) => status === 200 && data?.status === 'prepared' && !Object.hasOwn(data, 'error');
+                        const result = await observeRequest('preview', progressHeaders =>
+                            cascadeJson('/rebuild/applied-profile-snapshot', { method: 'POST', csrf, body: { linkId },
+                                timeout: previewTimeoutMs, progressHeaders }), acknowledged);
+                        prepared = acknowledged(result);
+                        snapshotAttempts.set(linkId, prepared);
+                    } catch (_) {
+                        // The original request may have succeeded. Only refresh the reserve list.
+                    } finally {
+                        if (parent) {
+                            parent.insertBefore(meter, next);
+                            meter.removeAttribute('data-in-confirmation');
+                        }
+                    }
+                    if (!current()) return;
+                    if (!sameSession()) return setStatus(labels.clientChanges.sessionChanged);
+                    const message = prepared ? copy.snapshotPrepared : copy.snapshotUnconfirmed;
+                    try {
+                        const chains = await read();
+                        if (!current()) return;
+                        render(chains);
+                        setStatus(message);
+                    } catch (_) {
+                        if (!current()) return;
+                        readable = false;
+                        setStatus(prepared ? `${message} ${copy.refreshUnavailable}` : message);
+                    }
+                });
+            }
+
             async function save(row) {
                 const { linkId, options, reserveNodeId } = row.chain;
                 const nodeId = choice(row);
@@ -2153,7 +2212,7 @@
                 await duringAction(async () => {
                     setStatus(copy.loading);
                     let acknowledged = false;
-                    let refused;
+                    let refused, prerequisite;
                     const savedReply = ({ status, data }) => status === 204 ||
                         status === 200 && !!data && !Object.hasOwn(data, 'error') && data.success !== false;
                     try {
@@ -2161,23 +2220,26 @@
                             cascadeJson(path(linkId), { method: 'PUT', csrf, body: { nodeId }, allowNoContent: true, progressHeaders }), savedReply);
                         const { status, data } = result;
                         if (csrfRejected(status, data)) return setStatus(labels.clientChanges.sessionChanged);
+                        prerequisite = reserveRefusalText(status, data?.error);
+                        // Only the typed pre-save refusal lets the handoff accept a later explicit Save.
+                        if (prerequisite && intent) chainReserveSaves.delete(intent);
                         if ([400, 404, 422, 429].includes(status)) return setStatus(operationErrorText(data?.error) || copy.saveRefused);
-                        if (status === 409) refused = operationErrorText(data?.error) || copy.saveRefused;
+                        if (status === 409 && !prerequisite) refused = operationErrorText(data?.error) || copy.saveRefused;
                         acknowledged = savedReply(result);
                     } catch (_) { /* An interrupted response is reconciled by a read. */ }
                     try {
                         const chains = await read();
                         if (!current()) return;
                         const saved = chains.get(linkId)?.reserveNodeId === nodeId;
-                        render(chains, saved ? linkId : undefined);
-                        setStatus(saved ? copy.saved : refused || copy.saveUnconfirmed);
-                        if (intent && !acknowledged && !saved) readable = false;
+                        render(chains, saved && !prerequisite ? linkId : undefined);
+                        setStatus(prerequisite || (saved ? copy.saved : refused || copy.saveUnconfirmed));
+                        if (intent && !prerequisite && !acknowledged && !saved) readable = false;
                     } catch (_) {
                         if (!current()) return;
                         readable = false;
-                        setStatus(acknowledged ? copy.refreshUnavailable : copy.saveUnconfirmed);
+                        setStatus(prerequisite || (acknowledged ? copy.refreshUnavailable : copy.saveUnconfirmed));
                     }
-                    void refreshRemovedLink(linkId);
+                    if (!prerequisite) void refreshRemovedLink(linkId);
                 });
             }
 
@@ -2205,8 +2267,10 @@
                 if (!current()) return;
                 render(chains);
                 const retained = intent && chains.get(intent.linkId);
-                setStatus(chains.size ? (retained && chainReserveSaves.has(intent) && retained.reserveNodeId !== intent.reserveId
-                    ? copy.saveUnconfirmed : '') : intent?.unavailable || copy.noChains);
+                const snapshotUnconfirmed = [...chains.values()].some(row => row.snapshotMissing && snapshotAttempts.get(row.linkId) === false);
+                setStatus(!chains.size ? intent?.unavailable || copy.noChains
+                    : retained && chainReserveSaves.has(intent) && retained.reserveNodeId !== intent.reserveId ? copy.saveUnconfirmed
+                    : snapshotUnconfirmed ? copy.snapshotUnconfirmed : '');
             } catch (_) { if (current()) setStatus(copy.unavailable); }
             return true;
         }
@@ -2278,6 +2342,8 @@
                 const { status, data: report } = await requestPreview(selector, csrf);
                 if (!sameSession() || csrfRejected(status, report)) return setStatus(copy.sessionChanged);
                 if (status !== 200 || !matchesTarget(report) || !isPreviewId(report.previewId) || (!linkId && report.previewId.length !== 128)) {
+                    const prerequisite = reserve && reserveRefusalText(status, report?.error);
+                    if (prerequisite) return await showRefusal(prerequisite, labels.operationErrorTitle);
                     const failure = describeOperationFailure(status, report?.error, lookupNode);
                     const publicationError = publicationCodes.has(report?.error?.code) && operationErrorText(report.error);
                     await showRefusal(failure?.message || publicationError || unavailable, failure?.title || (linkId ? undefined : copy.title));

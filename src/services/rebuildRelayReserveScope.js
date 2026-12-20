@@ -63,16 +63,18 @@ function stockSibling(graph, topology) {
     const { anchor, primaryExit, reserveIngress, reserveExit, portalId, primaryRelayId, reserveRelayId, gatewayId } = topology;
     const selected = new Set([anchor, primaryExit, reserveIngress, reserveExit]);
     const other = [...graph.byLinkId.values()].filter(edge => !selected.has(edge));
+    const attached = reserveRelayId !== undefined;
     if (!other.length) {
-        need(graph.byNodeId.size === 4);
+        need(graph.byNodeId.size === (attached ? 4 : 3));
         return;
     }
     // One ordinary two-hop sibling rooted at P with distinct downstream hosts.
-    need(primaryExit.link.dualStack === true && other.length === 2 && graph.byNodeId.size === 6);
+    need(primaryExit.link.dualStack === true && other.length === 2 && graph.byNodeId.size === (attached ? 6 : 5));
     const ingress = other.find(edge => edge.source === portalId);
     const exit = other.find(edge => edge !== ingress);
     need(ingress && exit?.source === ingress.target &&
-        new Set([portalId, primaryRelayId, reserveRelayId, gatewayId, ingress.target, exit.target]).size === 6);
+        new Set([portalId, primaryRelayId, ...(attached ? [reserveRelayId] : []), gatewayId, ingress.target, exit.target]).size
+            === (attached ? 6 : 5));
     for (const [nodeId, role] of [[ingress.target, 'relay'], [exit.target, 'bridge']]) {
         const entry = graph.byNodeId.get(nodeId);
         need(entry?.role === role && entry.node.active === true && entry.node.type === 'xray' &&
@@ -88,6 +90,29 @@ function stockSibling(graph, topology) {
     const portal = graph.byNodeId.get(portalId);
     need(portal.defaultLink === anchor || portal.defaultLink === ingress && hasPinnedPrimaryPath(portal, anchor, primaryExit));
     return ingress;
+}
+
+// Read-only classification before a reserve draft exists. This is not Save
+// admission; branch and existing snapshot proof remain mandatory.
+function proveDetachedReserveStock({ nodes, links, linkId, primaryExitId, geoExitId }) {
+    need(links.every(row => row[desiredField] == null && row[appliedField] == null && row[ownerField] === undefined &&
+        ['none', 'tls', 'reality'].includes(row.tunnelSecurity ?? 'none')) &&
+        new Set(links.map(row => rowId(row).slice(-8))).size === links.length);
+    const graph = compileRebuildGraph({ nodes, links, refuseAmbiguousDefault: true });
+    const anchor = graph.byLinkId.get(linkId), primaryExit = graph.byLinkId.get(primaryExitId);
+    need(anchor && primaryExit && graph.byLinkId.size === links.length && graph.byNodeId.size === nodes.length);
+    const { source: portalId, target: primaryRelayId } = anchor;
+    const { target: gatewayId } = primaryExit;
+    const portal = graph.byNodeId.get(portalId), relay = graph.byNodeId.get(primaryRelayId);
+    need(relay.defaultLink === primaryExit);
+    if (geoExitId !== undefined) {
+        need(nodes.length === 4 && links.length === 3 && portal.defaultLink === anchor && graph.byLinkId.has(geoExitId) &&
+            nodes.every(node => !(node.rebuildExtraInboundRelayExitPins ?? []).length &&
+                !(node.xray?.extraInbounds ?? []).some(extra => extra?.exitLinkId != null || extra?.relayExitNodeId != null)));
+    } else {
+        const sibling = stockSibling(graph, { anchor, primaryExit, portalId, primaryRelayId, gatewayId });
+        need(portal.defaultLink === anchor || sibling && portal.defaultLink === sibling && hasPinnedPrimaryPath(portal, anchor, primaryExit));
+    }
 }
 
 function stockGraphs({ nodes, links, linkId }) {
@@ -660,4 +685,4 @@ function planRelayReserveScope(input) {
     }
 }
 
-module.exports = { relayReserveOpening, planRelayReserveScope, reserveSnapshotPins, isSimpleForkDirectState };
+module.exports = { relayReserveOpening, proveDetachedReserveStock, planRelayReserveScope, reserveSnapshotPins, isSimpleForkDirectState };

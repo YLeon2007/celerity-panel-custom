@@ -7,18 +7,21 @@
 - Общий виджет показывает стадии проверки и установки обновлений. С совместимым апдейтером та же вкладка после F5 и пересоздания панели продолжает чтение по ID исходного запуска без повторной отправки.
 - Видны стадии создания, загрузки и восстановления резервных копий. Статус восстановления хранится вне заменяемой базы.
 - Миграция Marzban, мастер первого запуска и массовые операции показывают ход работы. Процент опирается на завершённую работу с известным объёмом. При ошибке или откате шкала не доходит до 100%.
+- Сохранение и предпросмотр резерва объясняют, у каких узлов не закреплена идентичность или почему нужен снимок применённых профилей. Если идентичности закреплены, а снимка нет, его можно создать из окна резерва и видеть ход операции.
 
 ### EN
 
 - The shared widget shows update check and installation stages. With a compatible updater, the same tab resumes the original run by ID after reload and backend recreation without resubmitting it.
 - Backups, uploads and restores show their current stage. Restore status is kept outside the database being replaced.
 - Marzban migration, first-run setup and bulk actions show progress. Percentages use completed work with a known total. Failures and rollbacks never show 100%.
+- Reserve Save and Preview identify nodes with missing identity pins and distinguish a missing applied-profile snapshot. If the identities are pinned and the snapshot is absent, the reserve dialog offers to create it with progress.
 
 ### zh-CN
 
 - 共用组件显示更新检查和安装阶段。刷新页面或重建后端后，原标签页会通过兼容的更新服务按原任务 ID 继续查询，不会重新提交。
 - 显示备份、上传和恢复阶段。恢复状态保存在被替换的数据库之外。
 - 显示 Marzban 迁移、首次设置和批量操作的进度。仅在已知工作总量时显示已完成百分比，失败或回滚不会达到 100%。
+- 保存和预览备用中继时，会指出尚未固定身份的节点，或提示缺少已应用配置快照。身份均已固定且缺少快照时，可以在备用中继窗口创建快照并查看进度。
 
 ## v1.6.80 · Ход операций панели / Panel operation progress
 
