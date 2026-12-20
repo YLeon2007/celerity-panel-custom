@@ -1126,17 +1126,25 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     for(const card of liveCards)if(String(card._id)!==opening.reserveId)
                         requireProof(!captureRelayEffect(env,relayGrantStore,evidence,String(card._id),card,{optional:true}),'REBUILD_PREVIEW_CHANGED');
                 };
+                const readCore = async id => {
+                    const core = await transports.get(id).requireSupportedCoreIdentity();
+                    requireProof(typeof core?.version==='string' && /^\d{1,4}\.\d{1,4}\.\d{1,4}(?![\s\S])/.test(core.version) &&
+                        typeof core.buildDigest==='string' && /^[a-f0-9]{64}(?![\s\S])/.test(core.buildDigest));
+                    return [id,core.version,core.buildDigest];
+                };
                 const readCores = async () => {
                     const observed = [];
-                    for(const id of liveIds){
-                        const core = await transports.get(id).requireSupportedCoreIdentity();
-                        requireProof(typeof core?.version==='string' && /^[a-f0-9]{64}$/.test(core?.buildDigest??'') &&
-                            (!hints.dialerVersions.has(id)||hints.dialerVersions.get(id)===core.version));
-                        observed.push([id,core.version,core.buildDigest]);
-                    }
+                    for (const id of liveIds) observed.push(await readCore(id));
                     return observed;
                 };
                 const cores = await readCores();
+                let refreshedPortalVersion;
+                for (const [id,version] of cores) {
+                    if (!hints.dialerVersions.has(id) || hints.dialerVersions.get(id)===version) continue;
+                    requireProof(!opening.simple && !opening.needsIdlePins && opening.roles.get(id)==='portal');
+                    refreshedPortalVersion = version;
+                }
+                const checkCores = async () => requireProof(isDeepStrictEqual(await readCores(),cores),'REBUILD_PREVIEW_CHANGED');
                 const pins = await readReserveProfilePins(transports,opening.roles,{needsIdlePins:opening.needsIdlePins,preview:req.preview});
                 const idlePins = opening.needsIdlePins ? pins.filter(pin=>pin.nodeId===opening.reserveId) : undefined;
                 const readDirect = async () => {
@@ -1167,7 +1175,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     } catch { throw fail('REBUILD_SIMPLE_FORK_PROBE_UNPROVED'); }
                 };
                 const direct = await readDirect();
-                const planInput = {...input,snapshot,idlePins,direct,probeTargets:readProbeTargets(),
+                const planInput = {...input,snapshot,idlePins,direct,probeTargets:readProbeTargets(),refreshedPortalVersion,
                     controlPlaneWithoutReserve:controlPlaneFor(nodes.filter(row=>String(row._id)!==opening.reserveId))};
                 const plan = planRelayReserveScope({...planInput,composition});
                 requireProof(pins.every(pin=>plan.profiles.some(row=>row.nodeId===pin.nodeId && row.profile===pin.profile &&
@@ -1193,15 +1201,22 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     const freshDirect = await readDirect();
                     requireProof(freshDirect?.authority===direct?.authority &&
                         planRelayReserveScope({...planInput,direct:freshDirect,probeTargets:readProbeTargets(),composition:next}).binding===plan.binding &&
-                        isDeepStrictEqual(await readCores(),cores) && !await hasStoredAccountExit(L2tpUser,activeStates,verifyOwner),
+                        !await hasStoredAccountExit(L2tpUser,activeStates,verifyOwner),
                     'REBUILD_PREVIEW_CHANGED');
+                    await checkCores();
                 };
-                const portalVersion = cores.find(([id]) => id === plan.controller.nodeId)?.[1];
+                const portalCore = cores.find(([id]) => id === plan.controller.nodeId);
+                const portalVersion = portalCore?.[1];
                 const lane = await prepareRelayReserveActivation({plan,pins,roles:opening.roles,transports,portalVersion,verify:verifyOwner,
                     directAuthority:direct?.authority, preview:req.preview,retain:retainApply,recheck,progress:req.progress,async settle(observed,beforeCommit,checkBeforeCommit){
                         await settleRelayReserve({Link,Node,plan,snapshot,rows,observed,verify:verifyOwner,readScope:checkedRows,
-                            beforeCommit,checkBeforeCommit:directBinding
-                                ? async()=>{await recheckReserveBindings();await checkBeforeCommit?.();} : checkBeforeCommit});
+                            beforeCommit,checkBeforeCommit:directBinding || refreshedPortalVersion!==undefined ? async()=>{
+                                if (directBinding) await recheckReserveBindings();
+                                // Leave the fresh carrier check as the last remote witness before commit.
+                                if (refreshedPortalVersion!==undefined) requireProof(
+                                    isDeepStrictEqual(await readCore(plan.controller.nodeId),portalCore),'REBUILD_PREVIEW_CHANGED');
+                                await checkBeforeCommit?.();
+                            } : checkBeforeCommit});
                     }});
                 await recheck();
                 const reserveRestart = plan.simple ? { nodes:plan.startup.filter(row=>row.nodeId!==plan.controller.nodeId||lane.portalRestart)

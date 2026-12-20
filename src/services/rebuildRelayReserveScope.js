@@ -480,8 +480,10 @@ function planSimpleForkScope(input, shape) {
 // stock physical artifacts with the subscriber route pinned in both graphs.
 function planRelayReserveScope(input) {
     try {
-        const { nodes, links, linkId, snapshot } = input;
+        const { nodes, links, linkId, snapshot, refreshedPortalVersion } = input;
         const shape = opening(input);
+        const refresh = refreshedPortalVersion !== undefined;
+        if (refresh) need(!shape.simple && !shape.adding);
         if (shape.simple) return planSimpleForkScope(input, shape);
         need(!input.direct && !Object.hasOwn(snapshot, 'simpleForkDirect'));
         const { snapshotNodes, snapshotLinks, adding, topology, ownedLinkIds, primaryDual, sibling } = shape;
@@ -591,6 +593,7 @@ function planRelayReserveScope(input) {
         // agent and traffic samples cannot invalidate a confirmed Preview.
         const cards = nodes.map(row => [rowId(row), fingerprint(withoutNodeTelemetry(row))]).sort();
         const binding = fingerprint({ version: VERSION, direction, linkId, snapshot, idlePins, business, cards, profiles, startup, primaryCarriers,
+            ...(refresh && { refreshedPortalVersion }),
             ...(siblingCarrier && { siblingCarrier }), ...(openingPrimaryRegistration && { openingPrimaryRegistration }) });
         const plan = { direction, linkId, primaryExitLinkId: primaryExit.id, snapshotId: snapshot._id, binding,
             ownedLinkIds: Object.freeze(ownedLinkIds),
@@ -599,7 +602,7 @@ function planRelayReserveScope(input) {
             startup: Object.freeze(startup), rollback: Object.freeze(rollback) };
         // Keep credential-bearing expected bytes out of the serializable plan.
         // Activation must independently read and match its live preimage.
-        const desired = adding ? attached : detached;
+        let desired = adding ? attached : detached;
         const desiredProfiles = adding ? attachedProfiles : detachedProfiles;
         const detachedControllers = controllerConfigs(detachedProfiles, detached.links);
         const attachedControllers = controllerConfigs(attachedProfiles, attached.links);
@@ -611,6 +614,16 @@ function planRelayReserveScope(input) {
             attachedController.groups[0].groupId === linkId);
         for (const nodeId of new Set([...detachedControllers.keys(), ...attachedControllers.keys()])) {
             if (nodeId !== portalId) need(equal(detachedControllers.get(nodeId), attachedControllers.get(nodeId)));
+        }
+        if (refresh) {
+            // Keep the historical composition and snapshot as the preimage proof.
+            // A fresh portal version must pass REALITY in both graphs and cannot
+            // change any ordered profile image, the write set or controller inputs.
+            need(attached.dialerVersions?.has(portalId) && attached.dialerVersions.get(portalId) !== refreshedPortalVersion);
+            const dialerVersions = new Map(attached.dialerVersions).set(portalId, refreshedPortalVersion);
+            exactComposition(oldIndex, composeRebuildProfiles({ ...attached, dialerVersions }), nodes);
+            desired = { ...detached, dialerVersions };
+            exactComposition(newIndex, composeRebuildProfiles(desired), nodes);
         }
         Object.defineProperties(plan, { changedProfileBytes: { value(nodeId, profile) {
             const key = slot({ nodeId, profile });
@@ -641,7 +654,8 @@ function planRelayReserveScope(input) {
         } } });
         return Object.freeze(plan);
     } catch (cause) {
-        if (cause?.code === 'REBUILD_SIMPLE_FORK_PROBE_UNPROVED') throw cause;
+        if (cause?.code === 'REBUILD_SIMPLE_FORK_PROBE_UNPROVED' ||
+            input.refreshedPortalVersion !== undefined && cause?.code === 'REBUILD_REALITY_FINGERPRINT_UNSUPPORTED') throw cause;
         throw refusal();
     }
 }

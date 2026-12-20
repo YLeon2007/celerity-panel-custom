@@ -27,7 +27,7 @@ CONFIG = {'version': 1, 'apiPort': 9010, 'groups': [{
               {'pathId': 'v4', 'family': 4, 'tag': 'original', 'priority': 1, 'probePort': 30004}],
 }]}
 GROUP = CONFIG['groups'][0]
-PANEL_RELEASE = '1.6.78'
+PANEL_RELEASE = '1.6.79'
 COMPAT = runtime.decode((Path(runtime.__file__).parent / 'rebuildPathControllerCompat' / 'releases.json').read_bytes())
 
 
@@ -559,7 +559,8 @@ class HostTests(unittest.TestCase):
                      main_owned_bindings=lambda config, group: [[11, 12], [11, 13]],
                      unit_paths=lambda: {self.system, self.vendor}, guard_binary=lambda: None,
                      LEGACY_RELEASES=COMPAT['legacy']['releases'],
-                     GROUPED_PROBE_RELEASES=['1.6.77', PANEL_RELEASE],
+                     GROUPED_PROBE_RELEASES=[PANEL_RELEASE, *(release for entry in COMPAT.values()
+                         if entry.get('groupedProbes') is True for release in entry['releases'])],
                      SHIPPED_ARTIFACTS={**{release: pairs[name] for name, entry in COMPAT.items()
                                            for release in entry['releases']}, PANEL_RELEASE: self.current_pair})
         patcher = patch.multiple(host, create=True, **edits)
@@ -750,17 +751,23 @@ class HostTests(unittest.TestCase):
         self.assertEqual(tuple(path.read_bytes() for path in old_paths), old_bytes)
 
     def test_grouped_1677_controller_can_be_read_updated_and_restored(self):
+        self.check_grouped_predecessor('1.6.77')
+
+    def test_grouped_1678_controller_can_be_read_updated_and_restored(self):
+        self.check_grouped_predecessor('1.6.78')
+
+    def check_grouped_predecessor(self, release):
         grouped = grouped_relay_config()
-        owner = self.seed_predecessor('1.6.77', grouped, pair=self.grouped_pair)
+        owner = self.seed_predecessor(release, grouped, pair=self.grouped_pair)
         before = self.request()
-        self.assertEqual((before['release'], before['config']), ('1.6.77', grouped))
+        self.assertEqual((before['release'], before['config']), (release, grouped))
         group = grouped['groups'][0]
         self.assertEqual(self.request('status', groupId=GROUP_ID), runtime.status_for(group, 'running'))
         self.assertEqual(self.calls, [])
         self.assertEqual(host.MANIFEST.read_bytes(), runtime.encode(owner))
         changed = self.change(before, '2', grouped)
         self.assertEqual(changed['release'], PANEL_RELEASE)
-        restored = self.change(changed, '3', grouped, release='1.6.77')
+        restored = self.change(changed, '3', grouped, release=release)
         self.assertEqual(restored, dict(before, generation='3' * 32))
         self.assertEqual(restored, self.request())
         self.assertEqual((host.PROGRAM.read_bytes(), self.unit.read_bytes()), self.grouped_pair)

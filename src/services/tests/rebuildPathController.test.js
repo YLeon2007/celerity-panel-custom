@@ -9,7 +9,7 @@ const { join } = require('node:path');
 const { inflateSync } = require('node:zlib');
 const { CONTROLLER_RELEASE, createPathController, planPathController } = require('../rebuildPathController');
 const { pathControllerReady, prepareRelayReserveControllers } = require('../rebuildPathCutover');
-const panelRelease = '1.6.78';
+const panelRelease = '1.6.79';
 const machineId = 'a'.repeat(32);
 const groupId = 'b'.repeat(24);
 const bootId = '12345678-1234-4321-abcd-123456789abc';
@@ -385,7 +385,7 @@ test('status distinguishes primary and reserve in either family', async () => {
     }
 });
 
-test('the packaged receiver resolves the exact artifacts installed by v1.6.60 through v1.6.77', async t => {
+test('the packaged receiver resolves the exact artifacts installed by v1.6.60 through v1.6.78', async t => {
     // SHA-256 of the runtime and unit blobs from each published Git tag.
     // Keep this roster independent of releases.json so missing aliases fail.
     const oldUnit = '33cbfd9d2abd9962bca9c9a9c0df84738439594dcac416a74cfd65003c6ba048';
@@ -394,7 +394,7 @@ test('the packaged receiver resolves the exact artifacts installed by v1.6.60 th
         [60, 63, '37647cc744a45bf8f9242609462c44e28480eaa4cc1812bc32c03c25df937f8f', oldUnit],
         [64, 65, '603f8c3be52489860231ee2935fbedd0477e489dd8bfcd1e6b73fc686acb1248', newUnit],
         [66, 76, '074fc10c15053562fcda338bb43bf88a030d96bc6b17a2fef5e94b4416ef07c7', newUnit],
-        [77, 77, 'c27fa23866aa4add1a666389c66088c04ffe3d742723bd7157f3efa6ded42222', newUnit],
+        [77, 78, 'c27fa23866aa4add1a666389c66088c04ffe3d742723bd7157f3efa6ded42222', newUnit],
     ];
     const expected = Object.fromEntries(pairs.flatMap(([first, last, runtime, unit]) =>
         Array.from({ length: last - first + 1 }, (_, i) => [`1.6.${first + i}`, [runtime, unit]])));

@@ -30,7 +30,7 @@ const stockTransport = require('../../services/rebuildTransport');
 test.after(() => require('../../services/sshPoolService').closeAll());
 const id = n => n.toString(16).padStart(24, '0');
 const [P, M, R, G, S, T, Q] = [1,2,3,4,5,6,7].map(id);
-const [INGRESS, EGRESS, ANCHOR, EXIT, SIBLING, SIBLING_EXIT] = [7,8,9,10,11,12].map(id);
+const [INGRESS, EGRESS, ANCHOR, EXIT, SIBLING, SIBLING_EXIT] = [0x9ab,0x9ac,0x9ad,0x9ae,0x9af,0x9b0].map(id);
 const marker = { nodeId:R, inboundLinkId:INGRESS, outboundLinkId:EGRESS };
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const slot = (nodeId, profile) => `${nodeId}:${profile}`;
@@ -71,6 +71,18 @@ async function fixture(t, fault = {}) {
         });
     }
     const dialerVersions = primarySecurity === 'reality' ? new Map([P,M,G].map(id => [id, '26.5.9'])) : undefined;
+    if (fault.legacyCoreVersions) {
+        base[0].priority = 100;
+        base[2].priority = 50;
+        nodes[0].rebuildExtraInboundRelayExitPins = [ANCHOR, EXIT];
+        delete base[2].geoRouting;
+        for (const row of base.slice(2)) {
+            row.tunnelSecurity = 'reality';
+            for (const field of ['realityDest','realitySni','realityPrivateKey','realityPublicKey','realityShortIds']) row[field] = base[0][field];
+        }
+        for (const [nodeId, version] of fault.legacyCoreVersions) dialerVersions.set(nodeId, version);
+        if (fault.siblingFingerprint) base[2].realityFingerprint = fault.siblingFingerprint;
+    }
     const panelTls = primarySecurity === 'tls' ? {
         domain: 'panel.example.test', serverName: 'panel.example.test',
         certificate: ['fixture-cert'], key: ['fixture-key'],
@@ -177,7 +189,12 @@ async function fixture(t, fault = {}) {
             async verifyMainConnection(){await verifyCard();return true;},
             async requireSupportedCoreIdentity(){
                 assertOwner();
-                return {version:key===P ? fault.portalVersion ?? '26.5.9' : '26.5.9',buildDigest:'b'.repeat(64)};
+                if (key===P && store.session.active) {
+                    if (fault.portalBuildDigestAtSettlement) fault.portalBuildDigest = fault.portalBuildDigestAtSettlement;
+                    if (fault.primaryDropsOnCoreCheck) fault.carrierLateFailure = 'listener';
+                }
+                return { version: (key===P ? fault.portalVersion : undefined) ?? fault.legacyCoreVersions?.get(key) ?? '26.5.9',
+                    buildDigest: (key===P ? fault.portalBuildDigest : undefined) ?? 'b'.repeat(64) };
             },
             async checkReservePrimaryCarrier({waitForReady = true, ...operand}) {
                 assertOwner();
@@ -381,6 +398,147 @@ const reserveEstate = f => ({
     nodes:[...f.store.current.nodes.values()].map(row=>BSON.serialize(row)),
     snapshots:[...f.store.current[COLLECTION].values()].map(row=>BSON.serialize(row)),
     profiles:structuredClone(f.runtime), controller:f.readController(),
+});
+
+async function legacyRemoval(t, extra) {
+    const old = '26.3.27', fresh = '26.11.9';
+    const fault = { dualPrimary:true, primarySecurity:'reality', installedSibling:'ordinary',
+        legacyCoreVersions:new Map([[P,old],[M,fresh],[G,fresh],[S,extra?.siblingFingerprint?old:fresh],[T,fresh]]), ...extra };
+    const f = await fixture(t,fault);
+    const add = allowed(await f.preview());
+    assert.equal(allowed(await f.applyTopology(add)),add);
+    f.clear();
+    assert.deepEqual(f.store.current.links.get(ANCHOR).rebuildAppliedRelayReserve,marker);
+    assert.equal(new Map(f.getSnapshot().versions).get(P),old);
+    f.contacts.length=f.dispatches.length=f.effects.length=f.businessWrites.length=0;
+    return { f, fault, old, fresh };
+}
+
+test('legacy portal Xray refresh: Preview is read-only and Apply removes just the owned pair', async t => {
+    const { f, fault, old, fresh } = await legacyRemoval(t);
+    const before = reserveEstate(f), snapshot = f.getSnapshot();
+    const matching = await f.preview();
+    allowed(matching);
+    fault.portalVersion = fresh;
+    const refreshed = await f.preview();
+    const token = allowed(refreshed);
+    assert.notEqual(token,matching.body.previewId);
+    assert.deepEqual(refreshed.body.nodes,matching.body.nodes);
+    assert.deepEqual(reserveEstate(f),before);
+    assert.deepEqual([f.effects,f.dispatches,f.businessWrites],[[],[],[]]);
+
+    // A new build with the same version must not consume the old confirmation.
+    fault.portalBuildDigest = 'c'.repeat(64);
+    const denied = await f.applyTopology(token);
+    assert.equal(denied.status,409);
+    assert.equal(denied.body.error.code,'REBUILD_PREVIEW_CHANGED');
+    assert.deepEqual(reserveEstate(f),before);
+    assert.deepEqual([f.effects,f.dispatches,f.businessWrites],[[],[],[]]);
+
+    const current = allowed(await f.preview());
+    assert.notEqual(current,token);
+    assert.equal(allowed(await f.applyTopology(current)),current);
+    assert.deepEqual([...f.store.current.links.keys()].sort(),[ANCHOR,EXIT,SIBLING,SIBLING_EXIT].sort());
+    assert.deepEqual([SIBLING,SIBLING_EXIT,EXIT].map(key=>plainCopy(f.store.current.links.get(key))),f.sibling);
+    assert.equal(f.store.current.links.get(ANCHOR).rebuildAppliedRelayReserve,null);
+    assert.deepEqual(reserveEstate(f).nodes,before.nodes);
+    const writes = [slot(P,'main'),slot(R,'main'),slot(G,'bridge')];
+    assert.deepEqual(f.dispatches,[...writes,'controller']);
+    assert.equal(f.readController().config,null);
+    const successor = f.getSnapshot();
+    for (const [key, row] of f.runtime) {
+        if (!writes.includes(key)) assert.deepEqual(structuredClone(row),before.profiles.get(key));
+        else if (key===slot(R,'main')) assert.deepEqual(row.bytes,f.original.get(key));
+        else assert.equal(sha(row.bytes),successor.profiles.find(pin=>slot(pin.nodeId,pin.profile)===key).sha256);
+    }
+    assert.deepEqual(new Set(f.contacts),new Set([P,R,G]));
+    assert.deepEqual(f.getSnapshot().versions,snapshot.versions.map(([id,version])=>[id,id===P?fresh:version]));
+    assert.equal(new Map(snapshot.versions).get(P),old);
+    assert.equal(f.store.current[COLLECTION].size,1);
+});
+
+test('ordinary Rebuild and snapshot preparation do not refresh a settled legacy reserve', async t => {
+    const { f, fault, fresh } = await legacyRemoval(t);
+    f.store.current.links.get(ANCHOR).rebuildRelayReserve = marker;
+    fault.portalVersion = fresh;
+    const before = reserveEstate(f);
+    for (const result of [await f.preview(),await f.send('/rebuild/applied-profile-snapshot',{linkId:ANCHOR})]) {
+        assert.equal(result.status,409);
+        assert.equal(result.body.error.code,'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+    }
+    assert.deepEqual(reserveEstate(f),before);
+    assert.deepEqual([f.contacts,f.effects,f.dispatches,f.businessWrites],[[],[],[],[]]);
+});
+
+test('legacy portal Xray refresh: build drift before commit rolls back without replacing the snapshot', async t => {
+    const { f, fault, fresh } = await legacyRemoval(t);
+    fault.portalVersion = fresh;
+    const token = allowed(await f.preview());
+    const before = reserveEstate(f);
+    fault.portalBuildDigestAtSettlement = 'c'.repeat(64);
+    const result = await f.applyTopology(token);
+    assert.equal(result.status,409);
+    assert.equal(result.body.error.code,'REBUILD_MAIN_CUTOVER_ROLLED_BACK');
+    assert.equal(fault.portalBuildDigest,fault.portalBuildDigestAtSettlement);
+    const after = reserveEstate(f);
+    assert.deepEqual([after.links,after.nodes,after.snapshots],[before.links,before.nodes,before.snapshots]);
+    for (const [key, row] of after.profiles) assert.deepEqual(row.bytes,before.profiles.get(key).bytes);
+    assert.deepEqual({...after.controller,generation:before.controller.generation},before.controller);
+    assert.equal(f.store.commits.length,1);
+    assert.equal(f.store.owner,undefined);
+});
+
+test('legacy portal Xray refresh: the final carrier check follows the settlement core check', async t => {
+    const { f, fault, fresh } = await legacyRemoval(t);
+    fault.portalVersion = fresh;
+    const token = allowed(await f.preview());
+    const before = reserveEstate(f);
+    fault.primaryDropsOnCoreCheck = true;
+    const result = await f.applyTopology(token);
+    assert.equal(fault.carrierLateFailure,'listener');
+    assert.equal(result.status,409);
+    assert.equal(result.body.error.code,'REBUILD_MAIN_CUTOVER_ROLLED_BACK');
+    const after = reserveEstate(f);
+    assert.deepEqual([after.links,after.nodes,after.snapshots],[before.links,before.nodes,before.snapshots]);
+    for (const [key, row] of after.profiles) assert.deepEqual(row.bytes,before.profiles.get(key).bytes);
+    assert.equal(f.store.commits.length,1);
+});
+
+test('legacy portal Xray refresh: a stale gateway version does not use the portal exception', async t => {
+    const { f, fault, fresh } = await legacyRemoval(t);
+    fault.portalVersion = fresh;
+    fault.legacyCoreVersions.set(G,'26.11.10');
+    const before = reserveEstate(f);
+    const denied = await f.preview();
+    assert.equal(denied.status,409);
+    assert.equal(denied.body.error.code,'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+    assert.deepEqual(reserveEstate(f),before);
+    assert.deepEqual([f.effects,f.dispatches,f.businessWrites],[[],[],[]]);
+});
+
+test('legacy portal Xray refresh: a changed live profile still refuses', async t => {
+    const { f, fault, fresh } = await legacyRemoval(t);
+    fault.portalVersion = fresh;
+    const main = f.runtime.get(slot(P,'main'));
+    main.bytes = Buffer.concat([main.bytes,Buffer.from('\n')]);
+    const before = reserveEstate(f);
+    const denied = await f.preview();
+    assert.equal(denied.status,409);
+    assert.equal(denied.body.error.code,'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+    assert.deepEqual(reserveEstate(f),before);
+    assert.deepEqual([f.effects,f.dispatches,f.businessWrites],[[],[],[]]);
+});
+
+test('legacy portal Xray refresh: REALITY must still be supported on the shared portal', async t => {
+    const { f, fault, fresh } = await legacyRemoval(t,{ siblingFingerprint:'random' });
+    allowed(await f.preview()); // The same fingerprint was supported on both old endpoints.
+    fault.portalVersion = fresh;
+    const before = reserveEstate(f);
+    const denied = await f.preview();
+    assert.equal(denied.status,409);
+    assert.equal(denied.body.error.code,'REBUILD_REALITY_FINGERPRINT_UNSUPPORTED');
+    assert.deepEqual(reserveEstate(f),before);
+    assert.deepEqual([f.effects,f.dispatches,f.businessWrites],[[],[],[]]);
 });
 
 for (const [installedSibling,siblingKnowsReserve] of [['direct',false],['ordinary',false],['direct',true]]) {

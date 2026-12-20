@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.6.79 · Снятие резерва после обновления Xray / Reserve removal after an Xray update
+
+### RU
+
+- Старый резерв можно снять после обновления Xray портала, если пересборка даёт те же байты профилей и настройки REALITY совместимы с новой версией.
+
+### EN
+
+- Legacy reserves can be removed after a portal Xray update if recomposition produces identical profile bytes and the REALITY settings are compatible with the new version.
+
 ## v1.6.78 · Совместимость контроллера путей / Path controller compatibility
 
 ### RU
