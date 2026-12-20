@@ -17,6 +17,11 @@ import vm_guest as guest
 from vm_timing import scaled
 
 
+# nrb88mfa seq 74->75: 6.327 s from Add Preview intent through its
+# journal check and the pre-Apply refusal. Twice that is below the 30 s floor.
+RESERVE_LIMITS = scenario.Limits(cut=24, recover=30, read=8, apply_wire=60, preview_wire=30)
+
+
 class Hold(RuntimeError):
     pass
 
@@ -131,7 +136,7 @@ def run(session, context):
         host_boot=context.host_boot,relay_archive_sha256=archive,deadline=deadline(155),record=record,retain=context.retain)
     lac = ppp.prepare_lac(context.substrate, host_boot=context.host_boot,archive_sha256=archive,
         gate=gate,deadline=deadline(145),record=record)
-    limits = scenario.Limits(add=90,remove=90,cut=24,recover=30,read=8,apply_wire=60).scaled()
+    limits = RESERVE_LIMITS.scaled()
     with traffic.provision(context.roles,gate=gate,retain=context.retain,controller_source=controller,
                            timeout=min(scaled(760),gate()-scaled(15))) as fixture:
         clients = []

@@ -5,7 +5,7 @@ client, and connects two independent read/control adapters. This module does
 not enroll cards, start guests, manufacture observations, or accept a fixture
 file. Neither adapter receives the panel session, cookie or CSRF token.
 """
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass
 import re
 import time
@@ -61,20 +61,32 @@ class Target:
 
 @dataclass(frozen=True, slots=True)
 class Limits:
-    # Entire phase budgets, not timeouts for individual HTTP requests.
-    add: int = 55
-    remove: int = 55
     cut: int = 22
     recover: int = 24
     read: int = 6
     apply_wire: int = 28  # tune from the actual scoped service budget before dispatch
+    preview_wire: int = 30
 
     def scaled(self):
-        return Limits(*(scaled(x) for x in (self.add, self.remove, self.cut, self.recover, self.read, self.apply_wire)))
+        return Limits(*(scaled(x) for x in (self.cut, self.recover, self.read, self.apply_wire, self.preview_wire)))
+
+    @property
+    def draft_budget(self):
+        return 3 * self.read  # preimage GET, draft PUT, independent postimage GET
+
+    @property
+    def apply_reserve(self):
+        return self.apply_wire + 3 * self.read  # status, journal, selector readback
+
+    @property
+    def change_phase(self):
+        # One absolute deadline in both directions; allow the Preview journal
+        # its own read, and one read-sized margin for local/PPP checkpoints.
+        return self.draft_budget + self.preview_wire + self.read + self.apply_reserve + self.read
 
     @property
     def remaining_after_baseline(self):
-        return self.add + self.remove + 3 * (self.cut + self.recover) + 6 * self.read
+        return 2 * self.change_phase + 3 * (self.cut + self.recover) + 6 * self.read
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,9 +212,9 @@ def validate(plan, witness, faults, ppp):
              hexstr(t.tls_sha256, 64) for t in targets) and targets[0].host != targets[1].host, 'TARGETS')
     limits = plan.limits
     need(isinstance(limits, Limits) and all(integer(v) for v in
-         (limits.add, limits.remove, limits.cut, limits.recover, limits.read, limits.apply_wire, plan.dwell_seconds)) and
+          (limits.cut, limits.recover, limits.read, limits.apply_wire, limits.preview_wire, plan.dwell_seconds)) and
          type(plan.portal_restart) is bool and 3 <= plan.dwell_seconds <= 300 and 1 <= limits.read <= scaled(20) and
-         1 <= limits.apply_wire <= scaled(180) and limits.apply_wire + 3 * limits.read < min(limits.add, limits.remove) and
+          1 <= limits.apply_wire <= scaled(180) and 1 <= limits.preview_wire <= scaled(180) and
          3 <= limits.cut <= MAX_CUT_SECONDS and limits.recover > plan.dwell_seconds + 2 and
          limits.remaining_after_baseline <= scaled(vm_panel.MAX_EXERCISE_SECONDS), 'BUDGET')
     need(isinstance(ppp.substrate, dict) and type(ppp.source) is bytes and hexstr(ppp.digest, 64), 'PPP_INPUT')
@@ -238,6 +250,25 @@ class _Book:
         self.operations.add(operation)
         self.record({'kind': 'intent', 'phase': label, 'operationId': operation})
         return operation
+
+    @contextmanager
+    def timed_change(self, phase, budget, operation=None):
+        started = self.clock.monotonic_ns()
+        def emit(completed):
+            row = {'kind': 'reserve-change-timing', 'phase': phase, 'budgetMs': budget * 1000,
+                   'elapsedMs': (self.clock.monotonic_ns() - started) // 1_000_000, 'completed': completed}
+            if operation is not None:
+                row['operationId'] = operation
+            self.record(row)
+        try:
+            yield started
+        except Exception:
+            # Preserve the original refusal if the receipt channel also failed.
+            with suppress(Exception):
+                emit(False)
+            raise
+        else:
+            emit(True)
 
     def selector(self, desired, applied, row=None):
         p = self.plan
@@ -278,7 +309,10 @@ class _Book:
         # Remove uses explicit remove:false, not deletion of the primary anchor.
         # Keep all three intent bodies distinct without changing the replay guard.
         body = {'domainLinkId': p.anchor} if adding else {'linkId': p.anchor, 'remove': False}
-        reply = self.request('POST', PREVIEW, body=body, operation=operation, cap=180)
+        label = 'add-preview' if adding else 'remove-preview'
+        with self.timed_change(label, p.limits.preview_wire, operation) as started:
+            reply = self.request('POST', PREVIEW, body=body, operation=operation, cap=p.limits.preview_wire)
+            need(self.clock.monotonic_ns() - started < p.limits.preview_wire * NS, 'PREVIEW_WIRE_TIMEOUT')
         need(type(reply) is dict and reply.get('allowed') is True and 'error' not in reply and
              hexstr(reply.get('previewId'), 128) and 'portalRestart' not in reply and
              'acceptClientChanges' not in reply and 'acceptPortalRestart' not in reply, 'PREVIEW')
@@ -307,15 +341,16 @@ class _Book:
     def change(self, adding, ppp):
         p = self.plan
         label = 'add' if adding else 'remove'
-        self.phase(p.limits.add if adding else p.limits.remove)
+        self.phase(p.limits.change_phase)
         ppp.checkpoint('before-' + label)
-        self.selector(None if adding else p.reserve, None if adding else p.reserve)
-        self.record({'kind': 'intent', 'phase': label + '-draft'})
-        desired, applied = (p.reserve, None) if adding else (None, p.reserve)
-        draft = self.request('PUT', RESERVE + p.anchor, body={'nodeId': desired})
-        need(type(draft) is dict, 'DRAFT_ACK')
-        self.selector(desired, applied, draft)
-        self.selector(desired, applied)
+        with self.timed_change(label + '-draft', p.limits.draft_budget):
+            self.selector(None if adding else p.reserve, None if adding else p.reserve)
+            self.record({'kind': 'intent', 'phase': label + '-draft'})
+            desired, applied = (p.reserve, None) if adding else (None, p.reserve)
+            draft = self.request('PUT', RESERVE + p.anchor, body={'nodeId': desired})
+            need(type(draft) is dict, 'DRAFT_ACK')
+            self.selector(desired, applied, draft)
+            self.selector(desired, applied)
         preview = self.operation(label + '-preview')
         preview_id, self.consent = self.preview(adding, preview)
         need(self.left() >= p.limits.apply_wire + 3 * p.limits.read, 'APPLY_BUDGET')

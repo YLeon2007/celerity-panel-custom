@@ -565,6 +565,15 @@ TIMING_LIMITS = {'elapsedMs', 'sampleGapMs', 'budgetMs', 'dwellMs', 'switchAfter
 
 
 def timing_fields(row):
+    if row.get('kind') == 'reserve-change-timing':
+        phase = row.get('phase')
+        fields = {k: row.get(k) for k in ('elapsedMs', 'budgetMs', 'completed')}
+        need(phase in ('add-draft', 'add-preview', 'remove-draft', 'remove-preview') and
+             (literal(BOOT_ID, row.get('operationId')) if phase.endswith('-preview') else 'operationId' not in row) and
+             type(fields['elapsedMs']) is int and 0 <= fields['elapsedMs'] <= 10800000 and
+             type(fields['budgetMs']) is int and 0 < fields['budgetMs'] <= 10800000 and
+             type(fields['completed']) is bool, 'PANEL_RESERVE_CHANGE_TIMING')
+        return fields
     if row.get('kind') not in {'switch-timing', 'r1-stock-timing'}:
         return {}
     fields = {k: row[k] for k in TIMING_LIMITS & row.keys()}
@@ -616,8 +625,7 @@ class ActivationContext:
         need(len(raw) <= 65536, 'PANEL_ACTIVATION_EVENT_BOUND')
         self._record_count += 1
         public = {k: row[k] for k in ('kind', 'phase') if literal(r'[a-z][a-z0-9-]{0,62}', row.get(k))}
-        if timing_fields(row):
-            public.update(timing_fields(row))
+        public.update(timing_fields(row))
         public.update(r1_baseline_fields(row))
         if literal(BOOT_ID, row.get('operationId')):
             public['operationId'] = row['operationId']

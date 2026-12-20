@@ -46,9 +46,10 @@ class Lab:
         self.t, self.fault, self.clock = testcase, fault, Clock()
         self.plan = sf.Plan(obj(1), obj(2), obj(3), obj(4), obj(5), obj(6), sf.Target('geo.test', '1' * 64),
                             sf.Target('default.test', '2' * 64), 3,
-                            sf.Limits(add=10, remove=10, cut=8, recover=8, read=2, apply_wire=3))
+                            sf.Limits(cut=8, recover=8, read=2, apply_wire=3, preview_wire=3))
         self.desired = self.applied = None
         self.events, self.wire, self.notes, self.journals, self.journal_reads = [], [], [], {}, set()
+        self.change_timeouts = []
         self.labels = ['opening']
         self.active_cut, self.restored_ns, self.reserve_switched = None, None, None
         self.switch_ns = self.clock.time_ns() - sf.NS
@@ -90,8 +91,9 @@ class Lab:
             row = self.draft()
         elif method == 'POST' and path == sf.PREVIEW:
             adding = self.desired is not None
-            if self.fault == 'apply-budget':
-                self.clock.sleep(2)
+            self.change_timeouts.append(('preview', adding, timeout))
+            if self.fault in ('slow-preview', 'late-preview'):
+                self.clock.sleep(14 if self.fault == 'slow-preview' else 31)
             self.events.append(('preview', adding))
             t.assertEqual(body, {'domainLinkId': p.anchor} if adding else {'linkId': p.anchor, 'remove': False})
             order = p.add_order if adding else p.add_order[::-1]
@@ -106,6 +108,7 @@ class Lab:
             self.journals[op] = 'preview'
         elif method == 'POST' and path == sf.DEPLOY:
             adding = self.desired is not None
+            self.change_timeouts.append(('apply', adding, timeout))
             self.events.append(('apply', adding))
             t.assertEqual(body, {'linkId': p.anchor, 'expectedPreview': ('d' if adding else 'e') * 128,
                                  'acceptPortalRestart': ('b' if adding else 'c') * 64})
@@ -217,6 +220,8 @@ class Lab:
     def checkpoint(self, label):
         self.labels.append(label)
         self.events.append(('ppp', label))
+        if self.fault == 'apply-budget' and label == 'before-add':
+            self.clock.sleep(self.plan.limits.change_phase - self.plan.limits.apply_reserve)
         if self.fault == 'ppp-lost' and label == 'r1-a-reserve':
             raise RuntimeError('modeled PPP loss')
 
@@ -328,6 +333,40 @@ class BookTests(unittest.TestCase):
             lab.run()
         self.assertFalse(any(e[0] == 'cut' for e in lab.events))
         self.assertFalse(lab.joined)
+
+    def test_add_and_remove_keep_full_apply_reserve_after_slow_preview(self):
+        import vm_fork_entry as entry
+        lab = Lab(self, 'slow-preview')
+        lab.plan = replace(lab.plan, limits=entry.RESERVE_LIMITS)
+        lab.panel = vm_panel.PanelSession(lambda: 600, 'fixture-cookie', 'fixture-csrf')
+        limits = lab.plan.limits
+        self.assertEqual(limits.apply_reserve, 60 + 3 * 8)
+        self.assertEqual(limits.change_phase, 3 * 8 + 30 + 8 + limits.apply_reserve + 8)
+        with patch.dict(os.environ, TCG_SLOWDOWN='8'):
+            enlarged = limits.scaled()
+        self.assertEqual(enlarged.preview_wire, 8 * limits.preview_wire)
+        self.assertEqual(enlarged.change_phase, 8 * limits.change_phase)
+        result = lab.run()
+        self.assertEqual(lab.change_timeouts, [('preview', True, 30), ('apply', True, 60),
+                                               ('preview', False, 30), ('apply', False, 60)])
+        timings = [row for row in result['events'] if row['kind'] == 'reserve-change-timing']
+        self.assertEqual([(r['phase'], r['elapsedMs'], r['completed']) for r in timings],
+                         [('add-draft', 30, True), ('add-preview', 14010, True),
+                          ('remove-draft', 30, True), ('remove-preview', 14010, True)])
+        self.assertEqual([r['operationId'] for r in timings if r['phase'].endswith('-preview')],
+                         [op for method, path, _, op in lab.wire if method == 'POST' and path == sf.PREVIEW])
+
+    def test_late_preview_never_spends_apply_and_still_records_wire_time(self):
+        import vm_fork_entry as entry
+        lab = Lab(self, 'late-preview')
+        lab.plan = replace(lab.plan, limits=entry.RESERVE_LIMITS)
+        lab.panel = vm_panel.PanelSession(lambda: 600, 'fixture-cookie', 'fixture-csrf')
+        with self.assertRaisesRegex(sf.Hold, '^SIMPLE_FORK_PREVIEW_WIRE_TIMEOUT$'):
+            lab.run()
+        self.assertEqual(lab.change_timeouts, [('preview', True, 30)])
+        timing = lab.notes[-1]
+        self.assertEqual((timing['kind'], timing['phase'], timing['elapsedMs'], timing['completed']),
+                         ('reserve-change-timing', 'add-preview', 31010, False))
 
     def test_insufficient_settlement_budget_does_not_spend_apply(self):
         lab = Lab(self, 'apply-budget')
