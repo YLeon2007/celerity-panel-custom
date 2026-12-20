@@ -11,7 +11,9 @@ import launcher as l
 import vm_panel as panel
 
 DONOR = Path('/home/leon/c3-1658-qualification-mMFqCXsB/lab/panel/redis/usr')
-DEPS = l.SCRATCH/'1677-consolidation-xqh1n56y/ignored/c3-1677-trust-joined-direct/node_modules'
+# Stable host input for the staged controller; build() still checks the exact
+# lockfile and dependency-content pin inside the read-only mount.
+DEPS = Path('/home/leon/c3-1677-fork-simple/node_modules')
 INPUTS = {
     'node_modules': DEPS,
     'bin/node': Path('/home/leon/.hermes/node/bin/node'),  # canonical target of ~/.local/bin/node

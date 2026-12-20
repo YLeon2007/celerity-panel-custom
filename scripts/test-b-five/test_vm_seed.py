@@ -26,6 +26,10 @@ DONOR_SHA = 'c90dff96c30f692d6aa939569071ff7092642b9bbaeecc7d80a8a58a28646a7d'
 
 
 class VMSeedTests(unittest.TestCase):
+    def test_panel_dependency_donor_is_outside_prunable_scratch(self):
+        source = vm.PANEL_INPUTS['/panel-input/node_modules']
+        self.assertFalse(source.is_relative_to(l.SCRATCH))
+
     @unittest.skipUnless(DONOR.is_file(), 'pinned stock SSH donor absent')
     def test_native_ssh_argv_matches_pinned_stock_on_exact_role_addresses(self):
         l.verify(DONOR, DONOR_SHA)
