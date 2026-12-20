@@ -347,9 +347,11 @@ def scope_run(work, owner, cg):
                runtime['atNs'] < opening['atNs'] < intent['atNs'] < joined['atNs'] <= panel['atNs'], 'VM_ACTIVATION_EPOCH')
         l.need(joined['reason'] is None and joined['case'] is not None and panel['status'] == panel_runtime.READY,
                joined['reason'] or (panel.get('reason') if panel['status'] != panel_runtime.READY else None) or 'VM_NATIVE_CASE_MISSING')
-        check_case(joined['case'], ledger, output/'native-evidence')
+        check_case(joined['case'], ledger, output/'native-evidence', r2=runtime['ssh']['R2'])
         l.save(work/'vm-joined.json', {'status': 'NATIVE_CASE_JOINED', 'accel': accel, 'nonce': owner['nonce'], 'archiveSha256': source['archiveSha256'],
-                                      'caseSha256': joined['case']['caseSha256'], 'originalWaitsSha256': l.digest(output/'waits.json')})
+                                      'caseSha256': joined['case']['caseSha256'],
+                                      'r2PreparationSha256': joined['case']['r2PreparationSha256'],
+                                      'originalWaitsSha256': l.digest(output/'waits.json')})
         return
     raise l.Hold(admission['reason'])
 
@@ -762,18 +764,23 @@ def check_listener_evidence(carrier, root):
         raise l.Hold('VM_FAULT_LISTENER_EVIDENCE') from None
 
 
-def check_case(case, ledger, evidence_root):
+def check_case(case, ledger, evidence_root, *, r2):
     from simple_fork_scenario import FAULT_LABELS, PPP_LABELS, _Book
     from simple_fork_baseline import STOCK_DWELL_SECONDS
     from types import SimpleNamespace
     l.need(type(case) is dict and case.keys() == {'schema', 'addOperationId', 'removeOperationId', 'faults',
-           'caseSha256','pppSha256','pppCheckpoints','traffic','settled','restores'} and
+           'caseSha256','pppSha256','pppCheckpoints','traffic','settled','restores','r2PreparationSha256'} and
            case['schema'] == 'c3-test-b-simple-fork/v1' and case['faults'] == list(FAULT_LABELS) and
            case['pppCheckpoints'] == ['opening', *PPP_LABELS, 'closing'] and
            all(type(case[k]) is str and re.fullmatch(r'[a-f0-9]{64}', case[k]) for k in ('caseSha256','pppSha256')) and
            all(type(case[k]) is str and re.fullmatch(panel_runtime.OPERATION_ID, case[k]) for k in ('addOperationId','removeOperationId')) and
            case['addOperationId'] != case['removeOperationId'] and
            case['settled'] == {'add': case['addOperationId'], 'remove': case['removeOperationId']}, 'VM_NATIVE_CASE')
+    reserve = read_evidence(evidence_root, case['r2PreparationSha256'], 'r2-card-preparation')
+    l.need(len({case['addOperationId'],case['removeOperationId'],reserve['previewOperationId'],
+                reserve['operationId']}) == 4 and all(
+                (reserve[stage]['boot'], reserve[stage]['dmi']) == (r2['boot'], r2['dmi'])
+                for stage in ('before','after')), 'VM_RESERVE_CARD_PREPARATION')
     phases = {'baseline', 'added', 'removed', *(f'{leg}-{phase}' for leg in FAULT_LABELS for phase in ('cut','returned'))}
     traffic = case['traffic']
     l.need(type(traffic) is dict and traffic.keys() == phases and

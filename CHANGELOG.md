@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.6.77 · Подготовка резервного релея / Reserve relay preparation
+
+### RU
+
+- В карточке релея без связей и состояния L2TP можно подготовить BRIDGE для резерва без флага `C3_REBUILD_REMOVE_UNREACHABLE`. Служба `xray-bridge` не запускается.
+
+### EN
+
+- Apply on the card of an unlinked relay without L2TP state can prepare BRIDGE for reserve use without `C3_REBUILD_REMOVE_UNREACHABLE`. It does not start `xray-bridge`.
+
 ## v1.6.76 — Компактная страница L2TP / Compact L2TP page
 
 ### RU

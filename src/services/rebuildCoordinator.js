@@ -89,6 +89,10 @@ const id = obj => String(obj?._id ?? obj);
 const ends = row => [id(row.portalNode), id(row.bridgeNode)];
 const incidentTo = (row, nodeId) => [...ends(row), ...[row.source,row.target,row.rebuildApplied?.listener]
     .filter(value=>value!=null).map(id)].includes(nodeId);
+const mentionsRelay = (row, nodeId) => incidentTo(row,nodeId) || [row.rebuildRelayReserve?.nodeId,
+    row.rebuildAppliedRelayReserve?.nodeId,row.rebuildExit?.nodeId,row.rebuildAppliedExit?.nodeId].some(value=>value!=null&&id(value)===nodeId);
+const idleBridge = {log:{loglevel:'warning',access:'none'},inbounds:[],outbounds:[{tag:'block',protocol:'blackhole'}],
+    routing:{domainStrategy:'IPIfNonMatch',rules:[]}};
 const unappliedDraft = row => row.rebuildApplied===null && !row.lifecycle && !row.rebuildDelete &&
     !row.rebuildApplyEpoch && !row.rebuildAppliedMainSha256 && !row.rebuildKcpApplied && !row.rebuildAppliedExit;
 function fingerprintLinks(links) {
@@ -327,6 +331,7 @@ async function runGraph(d, req, retire = false) {
         const observation=req.ordinaryObservation;
         if(observation&&!equal(nodes,observation.nodes))return false;
         return d.withNodes(lockedNodes,async()=>{
+            let idleRelayProof, idleMain;
             const scope=new Set(nodes), scopedRows=rows=>rows.filter(row=>ends(row).every(n=>scope.has(n))&&
                 (!nodeSelected||row.active!==false||row.rebuildDelete));
             const inputs=rows=>singleton?rows.filter(row=>incidentTo(row,req.nodeId)):scopedRows(rows);
@@ -367,10 +372,12 @@ async function runGraph(d, req, retire = false) {
             if(needsIpv6&&!req.preview&&!confirmedLinks)throw beforeDeleteDispatch(fail('REBUILD_PREVIEW_REQUIRED'));
             progress?.success();
             progress?.start('servers');
+            const isolatedRelaySelection=req.clientConfirmationOnly&&nodeSelected&&!accepts&&!singleton&&
+                !observation&&nodes.length===1&&nodes[0]===req.nodeId&&!inventory.some(row=>mentionsRelay(row,req.nodeId));
             const {candidates,coreIdentities,kcpVersions,transit,extraRelayScoped:relayGuard,extraRelayPaths,accountNetwork,accountMaps,clientAuthority,extraClientRoster,extraNamingChanges,subscriberFingerprints,
                 ordinaryMain,ordinaryMembership,mayPreserveScopedMembership,relayMembership,lifecycleCard,scopedInputRefusal,survivingExits,removal,
                 ipv6Admission,ipv6Refusal,cascadePublication,shortLinkScope}=
-                await checkDefaultBeforeDispatch(()=>d.build(nodes,desired,retirement,singleton,explicitAnchor,removalPlan,removed));
+                await checkDefaultBeforeDispatch(()=>d.build(nodes,desired,retirement,singleton,explicitAnchor,removalPlan,removed,isolatedRelaySelection));
             const publicationChanges=cascadePublication?.changes??[];
             const publicationChanged=publicationChanges.length>0;
             if (req.captureAppliedProfileScope) {
@@ -706,7 +713,21 @@ async function runGraph(d, req, retire = false) {
                 !scoped&&!accountScope&&!profileClientsChanged&&extra?.routingOnlyNodes.has(req.nodeId)&&
                 preimages.every(({nodeId,profile,config})=>nodeId===req.nodeId&&profile==='main'||
                     equal(config,pairs.get(nodeId).find(p=>p.profile===profile).config));
-            const nodeSelectionDisabled=req.clientConfirmationOnly&&!protectedChanged&&!scoped&&!scopedConfirmation&&!accountScope&&!nodeRoutingOnly;
+            if(isolatedRelaySelection&&!protectedChanged&&!scoped&&!scopedConfirmation&&!accountScope&&!memberships.length&&
+                !clientPatch.length&&!routingNodes.size&&safeClients&&!fingerprintBlocked&&d.nodeRole?.(req.nodeId)==='relay'){
+                const main=preimages.find(row=>row.profile==='main').config;
+                const bridge=preimages.find(row=>row.profile==='bridge').config;
+                const after=pairs.get(req.nodeId).find(row=>row.profile==='main').config;
+                if(main&&bridge===null&&equal(main.inbounds,after.inbounds)&&equal(main.api,after.api)&&
+                    equal(pairs.get(req.nodeId).find(row=>row.profile==='bridge').config,idleBridge)){
+                    await verify();
+                    idleMain={before:main,after};
+                    idleRelayProof=await d.observeIdleRelayPreparation?.(req.nodeId,idleMain);
+                    if(idleRelayProof&&!equal(main,after)&&idleRelayProof.normalizeMain!==true)idleRelayProof=undefined;
+                    if(idleRelayProof)fingerprint.update(linkSnapshotBytes({idleRelayPreparation:idleRelayProof}));
+                }
+            }
+            const nodeSelectionDisabled=req.clientConfirmationOnly&&!protectedChanged&&!scoped&&!scopedConfirmation&&!accountScope&&!nodeRoutingOnly&&!idleRelayProof;
             if(extra?.changes.length)fingerprint.update(JSON.stringify(['rebuild-extra-inbound-exits-v1',extra.changes]));
             if(extraRelayPaths?.length)fingerprint.update(JSON.stringify(['rebuild-extra-inbound-relay-paths-v1',extraRelayPaths]));
             if(clientPatch.length&&clientAuthority!==undefined)fingerprint.update(linkSnapshotBytes({clientAuthority}));
@@ -777,6 +798,7 @@ async function runGraph(d, req, retire = false) {
             async function checkSnapshot(scopedRead=false,session){
                 if(!exactRemoval&&!scopedRead&&!nodeSelected&&!kcpVersions?.length&&!clientAccepted)return;
                 const fresh=await d.links(session,needsIpv6);
+                if(idleRelayProof&&fresh.some(row=>mentionsRelay(row,req.nodeId)))throw fail('REBUILD_LINK_CHANGED');
                 checkInactive(fresh);
                 const freshRetirement=retire?retirementScope(fresh,req.nodeId):null;
                 const singletonNow=await singletonFor(fresh);
@@ -798,6 +820,14 @@ async function runGraph(d, req, retire = false) {
                 await checkSnapshot(true);
                 await verify();
             }
+            async function checkIdleRelayPreparation(){
+                if(!idleRelayProof)return;
+                await verify();
+                await checkSnapshot();
+                if(!equal(idleRelayProof,await d.observeIdleRelayPreparation(req.nodeId,idleMain)))
+                    throw fail('REBUILD_PREVIEW_CHANGED');
+                await verify();
+            }
             if(req.preview){
                 if(nodeSelectionDisabled)throw fail('REBUILD_NODE_SELECTION_DISABLED');
                 await checkSnapshot(publicationChanged);
@@ -806,6 +836,7 @@ async function runGraph(d, req, retire = false) {
                     ...(accountExitPreviewOnly&&{accountExitPreviewOnly:true})});}
                 await checkSnapshot(publicationChanged);
                 await checkIpv6Fresh();
+                await checkIdleRelayPreparation();
                 if(scopedNoOp)await verify();
                 return result;
             }
@@ -994,6 +1025,7 @@ async function runGraph(d, req, retire = false) {
             if(publicationChanged)await cascadePublication.preflight(session=>checkSnapshot(true,session));
             await checkConfirmedPreimages();
             await checkIpv6Fresh();
+            await checkIdleRelayPreparation();
             if(publicationChanged){
                 await checkSnapshot();
                 await verify();
@@ -1022,11 +1054,13 @@ async function runGraph(d, req, retire = false) {
             progress?.success();
             // A connection loss is reported as failure even if only a restart
             // was missed. Never skip an unchanged profile pair on a retry.
-            const observePublish=!retire&&!req.remove&&!accepts&&!scoped&&!accountScope&&!removed.length&&publishObservers.get(req);
+            // The ordinary recovery observation does not attest BRIDGE inactivity.
+            const observePublish=!idleRelayProof&&!retire&&!req.remove&&!accepts&&!scoped&&!accountScope&&!removed.length&&publishObservers.get(req);
             index=0;
             for(const [nodeId,pair] of pairs) {
                 progress?.start('publish',progressNodeName?.(nodeId),++index,pairs.size);
                 await verify();
+                await checkIdleRelayPreparation();
                 if(index===1&&observePublish&&nodes.length<=128){
                     // Optional recovery provenance must not veto the admitted writer.
                     try{
@@ -1044,6 +1078,7 @@ async function runGraph(d, req, retire = false) {
                     progress?.readbackMismatch();
                     throw fail('REBUILD_READBACK_MISMATCH');
                 }
+                if(idleRelayProof)await d.checkIdleRelayBridgeInactive(nodeId);
                 progress?.success();
             }
             progress?.start('finish');

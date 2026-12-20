@@ -11,7 +11,7 @@ const {createOrdinaryScopedReadBatch}=require('./rebuildOrdinaryScopedReadBatch'
 const {checkNeighborRefusal,componentPreviewSshRefusal}=require('./rebuildNeighborRefusal');
 const {operationSshFailureForError,markIncidentLink}=require('./rebuildOperationErrors');
 const {withNodes,makeLocks,cutoverOwner,membershipOwner,nodeLockVerifier,persistUnreachableIntent,applyWriterVerifier}=require('./rebuildLocks');
-const {composeRebuildProfiles,composeRebuildProfilesWithAccountExits,EXTRA_INBOUND_RULE_PREFIX,egressTag}=require('../modules/relay-l2tp/services/rebuildTopologyComposer');
+const {composeRebuildProfiles,composeRebuildProfilesWithAccountExits,EXTRA_INBOUND_RULE_PREFIX,REBUILD_POLICY_RULE_PREFIX,egressTag}=require('../modules/relay-l2tp/services/rebuildTopologyComposer');
 const {resolveAccountExit}=require('../modules/relay-l2tp/domain/rebuildAccountExit');
 const {readRelayAccountExits,hasStoredAccountExit,RELAY_ACCOUNT_EXIT_STATE_FIELDS}=require('./rebuildRelayAccountInventory');
 const {renderNetworkCandidate}=require('./rebuildRelayNetworkPreview');
@@ -60,6 +60,32 @@ const scopedDigest=bytes=>createHash('sha256').update(bytes).digest('hex');
 const scopedPreviewRouteLimit=64;
 
 const pythonStdlibProbe="exec /usr/bin/timeout -k 1s 5s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -IB -c 'import lzma,hashlib,json,select'";
+
+// The stock pair writer does not install a service for an empty BRIDGE.
+const idleBridgeUnit='exec /usr/bin/timeout -k 1s 5s /usr/bin/systemctl show --all '
+    +'-p Id -p LoadState -p ActiveState -p SubState -p MainPID -p Job -p FragmentPath -p DropInPaths -- xray-bridge.service';
+async function idleRelayBridgeInactive(transport){
+    if(await transport.verifyMainConnection()!==true)return false;
+    const reply=await transport.observeMain(idleBridgeUnit);
+    if(reply?.code!==0||reply.stderr!==''||typeof reply.stdout!=='string'||reply.stdout.length>1024)return false;
+    const rows=reply.stdout.trimEnd().split('\n').map(row=>row.split('='));
+    const unit=Object.fromEntries(rows);
+    return rows.length===8&&Object.keys(unit).length===8&&rows.every(row=>row.length===2)&&
+        unit.Id==='xray-bridge.service'&&unit.LoadState==='not-found'&&unit.ActiveState==='inactive'&&unit.SubState==='dead'&&
+        unit.MainPID==='0'&&(unit.Job===''||unit.Job==='0')&&unit.FragmentPath===''&&unit.DropInPaths==='';
+}
+
+// Admit only the exact stock Setup -> detached Rebuild transition, not an
+// arbitrary routing replacement. The latter image defaults to blackhole.
+function idleRelayMainNormalization(card,users,panelTls,before,after){
+    if(card.aclRules?.length||card.outbounds?.length)return false;
+    const expected=JSON.parse(require('./configGenerator').generateXrayConfigWithApi(card,users,{panelTls}));
+    if(!isDeepStrictEqual(before,expected))return false;
+    const tags=expected.inbounds.filter(row=>row.tag!=='API_INBOUND').map(row=>row.tag);
+    expected.outbounds=expected.outbounds.filter(row=>row.tag==='block');
+    expected.routing.rules.push({type:'field',ruleTag:`${REBUILD_POLICY_RULE_PREFIX}default`,inboundTag:tags,outboundTag:'block'});
+    return isDeepStrictEqual(after,expected);
+}
 
 // The publication intentionally has no selector. Infer a predecessor from
 // the single changed composer rule, then require the stock builder to prove
@@ -823,6 +849,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         // The separate ordinary lifecycle hook gets only a proved anchor.
         const serialEligible=env.C3_REBUILD_CHAIN_APPLY==='1'&&(!!serial||stockSerialAvailable)&&!retire&&!nodeSelected&&!req.remove&&(req.preview===true||req.expectedPreview?.length===128);
         let stockInputs, accountPorts, accountExits, checkClientAuthority, selectedMainComposition, ordinaryMainComposition, ordinaryMainAdmission;
+        let observeIdleRelayPreparation;
         let ipv6Admission;
         let scopedInputs, scopedInputRefusal, shortScope, priorProfiles, snapshotInput;
         const canStoreLinkSnapshot=typeof Link.db?.getClient==='function'&&typeof Link.db?.collection==='function';
@@ -1251,14 +1278,17 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     if(isDefaultExitRefusal(error))throw error;
                 }
             },
-            async build(ids,links,retirement,singleton,anchor,removalPlan,removed){
+            async build(ids,links,retirement,singleton,anchor,removalPlan,removed,isolatedRelaySelection){
                 const needsIpv6=links.some(row=>row.dualStack===true||isIpv6Link(row));
                 const readNodes=(majority,session)=>{
                     const query=Node.find({_id:{$in:ids}}).select(`+xray.manualKey ${PRIVATE_KEY_SELECT} +${extraRelayPinField} +${cascadePublicationField}${exactRemoval||!retire&&!req.remove?` +${publicationField}`:''}${nodeSelected&&!retire&&!req.remove?` +${subscriberFingerprintDraft}`:''}`);
                     return (session?query.session(session):majority?query.read('primary').readConcern('majority'):query).lean();
                 };
-                const nodes=ids.length?await readNodes(scopedRead||exactRemoval||publicationConfirmed||needsIpv6):[];
+                const nodes=ids.length?await readNodes(scopedRead||exactRemoval||publicationConfirmed||needsIpv6||isolatedRelaySelection):[];
                 if(nodes.length!==ids.length||nodes.some(n=>n.type!=='xray'||!n.active||n.useCustomConfig))throw fail('REBUILD_NODE_UNSUPPORTED');
+                const idleCard=isolatedRelaySelection&&!links.length&&!removed.length&&!settledRelay&&alreadyHeld===undefined&&
+                    connect===createTransport&&compose===composeRebuildProfiles&&nodes.length===1&&nodes[0].cascadeRole==='relay'&&
+                    (nodes[0].role??'relay')==='relay' ? nodes[0] : undefined;
                 if (captureAppliedProfileScope) {
                     if (removed.length || !links.length || links.some(isKcp))
                         throw fail('REBUILD_SHORT_LINK_SCOPE_UNPROVED');
@@ -1428,7 +1458,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 }
                 if(retire&&!req.preview&&states.has(req.nodeId))throw fail('REBUILD_L2TP_STATE_TRANSITION');
                 verifyBinding=await openTransports(liveCards,liveStates,transports,bindings,verifyLock,preflight,
-                    captureAppliedProfileScope||stockMain||scopedMain||pathScope&&connect===createTransport,admission,
+                    captureAppliedProfileScope||stockMain||scopedMain||pathScope&&connect===createTransport||!!idleCard&&!states.size,admission,
                     captureAppliedProfileScope||scopedMain);
                 if(shortScope&&bindings.size)throw fail('REBUILD_L2TP_STATE_TRANSITION');
                 const accountExitsByRelay=await readRelayAccountExits(L2tpUser,{states:liveStates,bindings,verifyLock});
@@ -1555,6 +1585,29 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         const credentials=rows=>rows.map(u=>[u.userId,u.xrayUuid]).sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)));
                         if(!isDeepStrictEqual(credentials(users),credentials(usersByNode.get(String(node._id)))))throw fail('REBUILD_PREVIEW_CHANGED');
                     }
+                };
+                if(idleCard&&!states.size&&!bindings.size)observeIdleRelayPreparation=async(id,{before,after})=>{
+                    const transport=transports.get(id);
+                    const normalizeMain=!isDeepStrictEqual(before,after);
+                    if(id!==String(idleCard._id)||normalizeMain&&
+                        !idleRelayMainNormalization(idleCard,usersByNode.get(id),panelTls,before,after))return null;
+                    await verifyApply();
+                    // A stale or not_installed row is outside this lane too.
+                    const stored=await State.findOne({node:id}).select('_id').read('primary').readConcern('majority').lean();
+                    if(stored||captureRelayEffect(env,relayGrantStore,await readRelayAuthority(env,relayGrantStore),id,idleCard,{optional:true}))return null;
+                    const {observeMainPreimage,observeSelectedProfilePins}=require('./rebuildOrdinaryLifecycle');
+                    const pin=await observeMainPreimage(transport);
+                    if(!isDeepStrictEqual(await transport.readExact('main',pin.sha256),before))return null;
+                    try {
+                        await observeSelectedProfilePins(transport,['main','bridge']);
+                        return null; // BRIDGE is present.
+                    } catch(error) {
+                        if(error.code!=='REBUILD_MAIN_AUTHORITY_UNPROVED'||error.detail!=='STEP:profile-pins-bridge-missing')throw error;
+                    }
+                    if(!await idleRelayBridgeInactive(transport)||!isDeepStrictEqual(await observeMainPreimage(transport),pin))return null;
+                    await checkClientAuthority(true);
+                    await verifyApply();
+                    return {mainSha256:pin.sha256,mainGeneration:pin.generation,normalizeMain};
                 };
                 const clientAuthority=[...states.values()].every(state=>hasDirectLifecycle(state)&&state.routeGroup==null&&
                     state.routingMode==='follow-relay'&&state.routingVersion===1) && (!singleton||states.size===1)
@@ -2400,6 +2453,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             },
             nodeRole:id=>roles.get(id),
             nodeName:id=>plainName(inventoryNames.get(id)),
+            observeIdleRelayPreparation:(id,main)=>observeIdleRelayPreparation?.(id,main),
+            async checkIdleRelayBridgeInactive(id){
+                if(!await idleRelayBridgeInactive(transports.get(id)))throw fail('REBUILD_READBACK_MISMATCH');
+            },
             progressNodeName:id=>inventoryNames.get(id),
             async read(id,p,before,expected){
                 if(shortScope&&!shortScope.changedProfiles.some(row=>row.nodeId===id&&row.profile===p)){

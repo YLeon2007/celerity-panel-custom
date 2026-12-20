@@ -54,6 +54,7 @@ EVIDENCE_KEYS = {
     'fork-ppp-ppp': {'kind','reason','sides'},
     'fork-ppp-fabric': {'kind','reason','boot','tables'},
     'fork-ppp-failure': {'kind','primary','cleanup'},
+    'r2-card-preparation': {'kind','nodeId','previewOperationId','operationId','before','after'},
 }
 BOOT_ID = r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}'
 NONCE = r'[a-f0-9]{32}'
@@ -176,12 +177,28 @@ def check_lac_failure(proof):
             need(item['code'] == LOG_PROBE and valid_log_probe(item['logProbe']), 'PANEL_LOG_PROBE_TRACE')
 
 
+def valid_r2_profile_sample(row, stage):
+    return (type(row) is dict and row.keys() == {'role','boot','dmi','mainSha256','bridgeSha256',
+            'mainChange','bridgeInactive'} and row['role'] == 'R2' and literal(BOOT_ID,row['boot']) and
+            literal(BOOT_ID,row['dmi']) and literal(SHA,row['mainSha256']) and row['bridgeInactive'] is True and
+            (row['bridgeSha256'] is None and row['mainChange'] is None if stage == 'before' else
+             literal(SHA,row['bridgeSha256']) and row['mainChange'] in ('unchanged','replace')))
+
+
 def check_evidence(pin, raw):
     need(literal(SHA, pin) and type(raw) is bytes and 0 < len(raw) <= EVIDENCE_MAX and
          hashlib.sha256(raw).hexdigest() == pin, 'PANEL_ACTIVATION_EVIDENCE_PIN')
     proof = json.loads(raw)
     need(type(proof) is dict and type(proof.get('kind')) is str and proof.get('kind') in EVIDENCE_KEYS and
          proof.keys() == EVIDENCE_KEYS[proof['kind']], 'PANEL_ACTIVATION_EVIDENCE_SHAPE')
+    if proof['kind'] == 'r2-card-preparation':
+        before, after = proof['before'], proof['after']
+        need(literal(r'[a-f0-9]{24}',proof['nodeId']) and
+             all(literal(BOOT_ID,proof[k]) for k in ('operationId','previewOperationId')) and
+             proof['operationId'] != proof['previewOperationId'] and
+             valid_r2_profile_sample(before, 'before') and valid_r2_profile_sample(after, 'after') and
+             (before['boot'],before['dmi']) == (after['boot'],after['dmi']), 'PANEL_RESERVE_CARD_PREPARATION')
+        return proof['kind']
     if proof['kind'] == 'route':
         need(literal(SHA, proof['nativeRpcSha256']), 'PANEL_ACTIVATION_NATIVE_RPC_PIN')
     if proof['kind'] == 'fork-ppp-failure':
@@ -734,8 +751,10 @@ def case_summary(receipt, context):
          [row['label'] for row in ppp['checkpoints']] == ['opening', *PPP_LABELS, 'closing'], 'PANEL_ACTIVATION_CASE')
     def sha(value):
         return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    reserve = [pin for pin, kind in context._evidence.items() if kind == 'r2-card-preparation']
+    need(len(reserve) == 1, 'PANEL_RESERVE_CARD_PREPARATION')
     return {k: receipt[k] for k in ('schema', 'addOperationId', 'removeOperationId', 'faults')} | {
-        'caseSha256': sha(receipt), 'pppSha256': sha(ppp),
+        'caseSha256': sha(receipt), 'pppSha256': sha(ppp), 'r2PreparationSha256': reserve[0],
         'pppCheckpoints': [row['label'] for row in ppp['checkpoints']],
         'traffic': {row['phase']: [flow['evidenceSha256'] for flow in row['flows']] for row in events if row.get('kind') == 'traffic'},
         'settled': {row['phase']: row['operationId'] for row in events if row.get('kind') == 'settled'},

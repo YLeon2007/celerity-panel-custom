@@ -1,16 +1,19 @@
 """Stock baseline coordinator tests (no external service or guest dispatch)."""
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 import json
 import os
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import simple_fork_baseline as baseline
 import simple_fork_scenario as scenario
 import vm_panel
 import vm_panel_seed
+import vm_guest
 
 
 class Shape(unittest.TestCase):
@@ -65,6 +68,145 @@ def identities(challenge, _timeout):
     return tuple(baseline.Identity(role, challenge, baseline.ADDRESSES[role], f'{n:032x}', f'{n:064x}',
                   f'12345678-1234-4234-8234-{n:012x}', f'22345678-1234-4234-8234-{n:012x}')
                  for n, role in enumerate(baseline.ROLES, 1))
+
+
+def reserve_book(record, cards=None):
+    enrolled = {i.role: i for i in identities('1'*32, 0)}
+    cards = cards or {role: f'{n:024x}' for n, role in enumerate(baseline.ROLES, 2)}
+    view = dict(links=[], locks=0, profileSnapshots=[], cards=[
+        dict(id=cards[role], name=role, address=i.address, kind=baseline.KINDS[role], active=True,
+             machineId=i.machine_id, pin=i.host_key_sha256, port=22, username='root') for role,i in enrolled.items()])
+    panel = vm_panel.PanelSession(lambda: 240, 'fixture-cookie', 'fixture-csrf')
+    book = baseline._Book(panel, 90, lambda _: view, record)
+    book.cards = cards
+    return book, enrolled, view
+
+
+def reserve_sample(identity, stage):
+    return {'role': 'R2', 'boot': identity.boot_id, 'dmi': identity.dmi,
+            'mainSha256': ('1' if stage == 'before' else '2')*64,
+            'bridgeSha256': None if stage == 'before' else '3'*64,
+            'bridgeInactive': True, 'mainChange': None if stage == 'before' else 'replace'}
+
+
+class ReservePreparation(unittest.TestCase):
+    def exercise(self, fault=None):
+        events, stored, calls = [], [], []
+        book, ids, view = reserve_book(events.append)
+        node, token = book.cards['R2'], 'a'*128
+        main = dict(profile='main', change='replace', sections=['outbounds', 'routing'], protectedChanged=False)
+        bridge = dict(profile='bridge', change='create', sections=['inbounds','log','outbounds','routing'], protectedChanged=False)
+        report = dict(allowed=True, previewId=token, nodes=[dict(nodeId=node, profiles=[main, bridge])])
+        operations = {}
+        if fault == 'linked':
+            view['links'] = [{'source': node}]
+        elif fault == 'scope':
+            report['nodes'].append(dict(nodeId=book.cards['R1'], profiles=[main, bridge]))
+        elif fault == 'no-create':
+            bridge['change'] = 'replace'
+        elif fault == 'wrong-main':
+            main['sections'] = ['log']
+        elif fault == 'consent':
+            report['acceptClientChanges'] = 'b'*64
+
+        def http(method, path, _, headers, raw):
+            calls.append((method, path))
+            op = headers.get('X-Rebuild-Operation-Id')
+            if method == 'POST':
+                self.assertEqual(headers['X-Rebuild-Operation-Journal'], '1')
+                self.assertEqual(headers['X-CSRF-Token'], 'fixture-csrf')
+                self.assertNotIn(op, operations)
+                self.assertEqual(json.loads(raw), {'nodeId': node} if path == scenario.PREVIEW
+                                 else {'nodeId': node, 'expectedPreview': token})
+                if path == scenario.PREVIEW:
+                    operations[op] = 'preview'
+                    row = report
+                else:
+                    self.assertEqual(path, scenario.DEPLOY)
+                    operations[op] = 'apply'
+                    if fault == 'lost-apply':
+                        raise OSError('modeled lost Apply reply')
+                    row = {**report, 'operationId': op, 'executionMode': 'rebuild', 'status': 'succeeded'}
+            else:
+                op, _, suffix = path.removeprefix(scenario.OPERATIONS).partition('/')
+                row = {'operationId': op, 'status': 'succeeded'}
+                if suffix == 'journal':
+                    row['kind'] = operations[op]
+                    if fault == 'wrong-journal' and row['kind'] == 'apply':
+                        row['operationId'] = 'unrelated'
+            return 200, [], json.dumps(row).encode()
+
+        def observe(stage, _):
+            calls.append(('native', stage))
+            row = reserve_sample(ids['R2'], stage)
+            if fault == 'active-bridge' and stage == 'after':
+                row['bridgeInactive'] = False
+            if fault == 'stock-delta-mismatch' and stage == 'after':
+                row['mainChange'] = 'unchanged'
+            return row
+
+        def retain(pin, raw):
+            self.assertEqual(vm_guest.check_evidence(pin, raw), 'r2-card-preparation')
+            stored.append((pin, json.loads(raw)))
+
+        with patch.object(vm_panel, '_http_request', http):
+            call = lambda: book.prepare_reserve(ids, observe, retain)
+            if fault:
+                with self.assertRaises((baseline.Hold, vm_panel._ExerciseRefusal)):
+                    call()
+                self.assertEqual(stored, [])
+                spent = len(calls)
+                with self.assertRaises((baseline.Hold, vm_panel._ExerciseRefusal)):
+                    call()
+                self.assertEqual(len(calls), spent, 'failed preparation cannot replay even the first observation')
+            else:
+                call()
+        return calls, stored, operations, events, book.session._unknown
+
+    def test_card_apply_signed_then_bound_terminal_and_independent_r2_readback(self):
+        calls, [(pin, proof)], operations, events, unknown = self.exercise()
+        preview, apply = operations
+        self.assertEqual(calls, [('native', 'before'), ('POST', scenario.PREVIEW),
+            ('GET', scenario.OPERATIONS+preview+'/journal'), ('POST', scenario.DEPLOY),
+            ('GET', scenario.OPERATIONS+apply), ('GET', scenario.OPERATIONS+apply+'/journal'), ('native', 'after')])
+        self.assertEqual((proof['previewOperationId'], proof['operationId']), (preview, apply))
+        self.assertEqual(events[-1]['phase'], 'r2-card-prepared')
+        self.assertEqual(events[-1]['evidenceSha256'], pin)
+        self.assertNotIn('a'*128, json.dumps([events, proof]))
+        self.assertFalse(unknown)
+
+    def test_card_http_refusal_keeps_operation_bound_check_and_redacted_message(self):
+        events, errors = [], []
+        book, identities, _ = reserve_book(events.append)
+        reply = SimpleNamespace(status=409, headers=Mock(), read=lambda _: json.dumps({'error': {
+            'code':'REBUILD_FIXTURE_REFUSAL', 'check':'HOST_PREFLIGHT',
+            'message':'fixture-cookie refused the fixture'}, 'raw':'not retained'}).encode())
+        connection = Mock()
+        connection.getresponse.return_value = nullcontext(reply)
+        capture = vm_panel.HTTP_ERRORS.set((errors.append, ['fixture-cookie']))
+        try:
+            with patch.object(vm_panel.http.client, 'HTTPConnection', return_value=connection):
+                with self.assertRaisesRegex(baseline.Hold,'RESERVE_CARD_PREVIEW_WIRE'):
+                    book.prepare_reserve(identities, lambda stage, _: reserve_sample(identities['R2'], stage), self.fail)
+                self.assertTrue(book.session._unknown)
+                connection.request.assert_called_once()
+        finally:
+            vm_panel.HTTP_ERRORS.reset(capture)
+        [receipt] = map(json.loads,errors)
+        self.assertEqual(receipt, {'method':'POST','path':scenario.PREVIEW,'status':409,
+            'operationId':events[0]['operationId'],'error':{'code':'REBUILD_FIXTURE_REFUSAL','check':'HOST_PREFLIGHT'},
+            'message':'[redacted] refused the fixture','truncated':False})
+
+    def test_card_refusal_or_lost_apply_never_advances_or_replays(self):
+        for fault in ('linked', 'scope', 'no-create', 'wrong-main', 'consent', 'lost-apply',
+                      'wrong-journal', 'active-bridge', 'stock-delta-mismatch'):
+            with self.subTest(fault=fault):
+                calls, _, operations, _, unknown = self.exercise(fault)
+                expected = (0 if fault == 'linked' else 1 if fault in
+                            ('scope', 'no-create', 'wrong-main', 'consent') else 2)
+                self.assertEqual(len(operations), expected)
+                self.assertEqual(sum(method == 'POST' for method, _ in calls), expected)
+                self.assertTrue(unknown)
 
 
 class MountedStock(unittest.TestCase):
@@ -129,7 +271,8 @@ def stock_child(parent):
         try:
             baseline.prepare(session, identities, '-----BEGIN OPENSSH PRIVATE KEY-----\n' + 'fixture-not-a-key'*3
                 + '\n-----END OPENSSH PRIVATE KEY-----\n', observer, geo_target=scenario.Target('geo.testb.invalid','a'*64),
-                default_target=scenario.Target('else.testb.invalid','b'*64), timeout=65, record=records.append)
+                default_target=scenario.Target('else.testb.invalid','b'*64), timeout=65, record=records.append,
+                reserve_observe=lambda *_: None, retain=lambda *_: None)
         except baseline.Hold as exc:
             records.append({'hold': str(exc)})
             assert str(exc) == 'SIMPLE_FORK_BASELINE_IDENTITY_PROBE_P_HTTP_503', (str(exc), records)

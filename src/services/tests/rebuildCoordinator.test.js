@@ -8,6 +8,90 @@ function fixture(){const trace=[], store=new Map(),configs=new Map();let locked=
  for(const id of ['p','r','b','c','x','y']) {configs.set(id,pair(id));store.set(id,pair(id).map(p=>({...p,config:{...p.config,outbounds:[{tag:'old',protocol:'blackhole'}]}})));}
  return { trace,store,configs, d:{global:async(fn)=>{assert.equal(locked,false);locked=true;try{return await fn()}finally{locked=false}},withNodes:async(ids,fn)=>{assert.ok(locked);return fn()},links:async()=>links,build:async(ids,desired)=>{trace.push('build:'+desired.map(l=>l._id));return {candidates:ids.flatMap(id=>configs.get(id))}},read:async(id,profile)=>structuredClone(store.get(id).find(p=>p.profile===profile).config),putPair:async(id,pair)=>{trace.push('put:'+id);store.set(id,structuredClone(pair))},finish:async()=>trace.push('finish')}};
 }
+test('node card can prepare only an unlinked idle relay with a bound Preview and fresh proof', async t => {
+    const req={nodeId:'r',nodeSelection:true,clientConfirmationOnly:true};
+    const setup=()=>{
+        const f=fixture(), {d,store,configs}=f;
+        const main=configs.get('r')[0];
+        const bridge={nodeId:'r',profile:'bridge',config:{log:{loglevel:'warning',access:'none'},inbounds:[],
+            outbounds:[{tag:'block',protocol:'blackhole'}],routing:{domainStrategy:'IPIfNonMatch',rules:[]}}};
+        configs.set('r',[main,bridge]);
+        store.set('r',[structuredClone(main),{...bridge,config:null}]);
+        d.links=async()=>[];
+        d.nodeRole=()=>'relay';
+        const state={eligible:true,generation:'17',checks:0};
+        d.observeIdleRelayPreparation=async()=>{
+            state.checks++;
+            return state.eligible?{mainSha256:'a'.repeat(64),mainGeneration:state.generation}:null;
+        };
+        d.checkIdleRelayBridgeInactive=async id=>{assert.equal(id,'r');assert.ok(store.get(id)[1].config);};
+        d.stagePair=async id=>f.trace.push('stage:'+id);
+        return {...f,state};
+    };
+    const effects=trace=>trace.filter(row=>!row.startsWith('build:'));
+    await t.test('admitted Preview and matching Apply write the only pair', async()=>{
+        const {d,trace,store,state}=setup();
+        const main=structuredClone(store.get('r')[0]);
+        const see=await runRebuild(d,{...req,preview:true});
+        assert.equal(see.allowed,true);
+        assert.deepEqual(see.nodes.map(n=>[n.nodeId,n.profiles.map(({profile,change})=>[profile,change])]),
+            [['r',[['main','unchanged'],['bridge','create']]]]);
+        assert.deepEqual(effects(trace),[]);
+        await assert.rejects(runRebuild(d,req),{code:'REBUILD_PREVIEW_REQUIRED'});
+        state.generation='18';
+        await assert.rejects(runRebuild(d,{...req,expectedPreview:see.previewId}),{code:'REBUILD_PREVIEW_CHANGED'});
+        state.generation='17';
+        const before=state.checks;
+        assert.deepEqual(await runRebuild(d,{...req,expectedPreview:see.previewId}),see);
+        assert.ok(state.checks>before+1);
+        assert.deepEqual(effects(trace),['stage:r','put:r','finish']);
+        assert.deepEqual(store.get('r')[0],main);
+    });
+    for (const [name,edit] of [
+        ['linked relay', ({d})=>{d.links=async()=>[{...links[0],active:true}];}],
+        ['unapplied incident draft', ({d})=>{d.links=async()=>[{...links[0],active:false,rebuildApplied:null}];}],
+        ['portal', ({d})=>{d.nodeRole=()=>'portal';}],
+        ['BRIDGE already installed', ({store,configs})=>{store.get('r')[1]=structuredClone(configs.get('r')[1]);}],
+        ['L2TP record or unproved BRIDGE absence', ({state})=>{state.eligible=false;}],
+        ['nonempty BRIDGE', ({configs})=>{configs.get('r')[1].config.inbounds.push({tag:'unexpected',protocol:'dokodemo-door'});}],
+        ['non-client MAIN drift', ({configs})=>{configs.get('r')[0].config.outbounds[0].tag='drift';}],
+    ]) await t.test(name,async()=>{
+        const f=setup(); edit(f);
+        await assert.rejects(runRebuild(f.d,{...req,preview:true}),{code:'REBUILD_NODE_SELECTION_DISABLED'});
+        assert.deepEqual(effects(f.trace),[]);
+    });
+    await t.test('changed client inbound retains existing consent veto',async()=>{
+        const {d,trace,configs}=setup();
+        configs.get('r')[0].config.inbounds[0].port++;
+        const see=await runRebuild(d,{...req,preview:true});
+        assert.equal(see.allowed,false);
+        await assert.rejects(runRebuild(d,{...req,expectedPreview:see.previewId}),{code:'REBUILD_CLIENT_CHANGE'});
+        assert.deepEqual(effects(trace),[]);
+    });
+    await t.test('drift under the owner vetoes before stage',async()=>{
+        const {d,trace,state}=setup();
+        const see=await runRebuild(d,{...req,preview:true});
+        d.checkActivation=async()=>{state.eligible=false;};
+        await assert.rejects(runRebuild(d,{...req,expectedPreview:see.previewId}),{code:'REBUILD_PREVIEW_CHANGED'});
+        assert.deepEqual(effects(trace),[]);
+    });
+    await t.test('incident draft inserted during staging vetoes publication',async()=>{
+        const {d,trace}=setup();
+        const see=await runRebuild(d,{...req,preview:true});
+        const stage=d.stagePair;
+        d.stagePair=async id=>{await stage(id);d.links=async()=>[{...links[0],active:false,rebuildApplied:null}];};
+        await assert.rejects(runRebuild(d,{...req,expectedPreview:see.previewId}),{code:'REBUILD_LINK_CHANGED'});
+        assert.deepEqual(effects(trace),['stage:r']);
+    });
+    await t.test('postimage with unproved service inactivity does not settle',async()=>{
+        const {d,trace}=setup();
+        const see=await runRebuild(d,{...req,preview:true});
+        d.checkIdleRelayBridgeInactive=async()=>{throw Object.assign(new Error('active'),{code:'REBUILD_READBACK_MISMATCH'});};
+        await assert.rejects(runRebuild(d,{...req,expectedPreview:see.previewId}),{code:'REBUILD_READBACK_MISMATCH'});
+        assert.deepEqual(effects(trace),['stage:r','put:r']);
+    });
+});
+
 test('DELETE scope includes both old components, never a neighbour; restarted Apply replays both halves including already written nodes',async()=>{const {d,trace}=fixture();let fail=true;const put=d.putPair;d.putPair=async(id,p)=>{if(id==='r'&&fail){fail=false;throw Error('transport interruption')}await put(id,p)};
  assert.deepEqual(componentFor(links,['p']),['b','c','p','r']);const request={linkId:'m',remove:true};await assert.rejects(runRebuild(d,request));assert.ok(!trace.includes('finish'));trace.length=0;const {nodes}=await runRebuild(d,request);assert.deepEqual(nodes.map(n=>n.nodeId),['b','c','p','r']);assert.ok(trace.includes('build:l,n'));assert.deepEqual(trace.slice(1),['put:b','put:c','put:p','put:r','finish']);});
 test('one changed or removed portal credential vetoes ALL writes before dispatch, returned preview never contains its value',async()=>{const {d,configs,trace}=fixture();configs.get('r')[0].config.inbounds[0].streamSettings.realitySettings.privateKey+='changed';const res=await runRebuild(d,{linkId:'m',preview:true});assert.equal(res.allowed,false);assert.equal(JSON.stringify(res).includes('private-config-text'),false);await assert.rejects(runRebuild(d,{linkId:'m'}),{code:'REBUILD_CLIENT_CHANGE'});assert.equal(trace.some(z=>z.startsWith('put')),false);

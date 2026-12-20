@@ -385,7 +385,39 @@ class BookTests(unittest.TestCase):
                     _, stderr = worker.communicate(timeout=4)
                     self.fail(f'stock HTTP fixture startup: {address!r}; {stderr}')
                 with patch.dict(vm_panel.PORTS, panel=int(address)):
-                    opened = baseline._Book(lab.panel, 90, self.fail, lab.notes.append)
+                    import test_simple_fork_baseline as card
+                    import vm_fork_traffic as native
+                    import vm_guest
+                    p = lab.plan
+                    opened, identities, _ = card.reserve_book(lab.notes.append,
+                        dict(zip(baseline.ROLES, (p.portal, p.primary, p.reserve, p.geo, p.default))))
+                    opened.session = lab.panel
+                    pinned = []
+
+                    def observe_card(stage, timeout):
+                        # Separate read of the modeled writer; only unit state
+                        # and native boot IDs are supplied by the offline model.
+                        status, _, raw = vm_panel._http_request('GET', '/fixture/r2', timeout, {'Cookie':'fixture-cookie'})
+                        self.assertEqual(status, 200)
+                        row = json.loads(raw)
+                        self.assertEqual(row['bridgeSha256'], None if stage == 'before' else native.digest(native.EMPTY_BRIDGE))
+                        return {**card.reserve_sample(identities['R2'], stage), **row}
+
+                    def retain(pin, raw):
+                        self.assertEqual(vm_guest.check_evidence(pin, raw), 'r2-card-preparation')
+                        pinned.append(json.loads(raw))
+
+                    errors = []
+                    capture = vm_panel.HTTP_ERRORS.set((errors.append, ['fixture-cookie', 'fixture-csrf']))
+                    try:
+                        opened.prepare_reserve(identities, observe_card, retain)
+                    except (baseline.Hold, vm_panel._ExerciseRefusal) as exc:
+                        self.fail(f'{exc}: {[json.loads(row) for row in errors]}')
+                    finally:
+                        vm_panel.HTTP_ERRORS.reset(capture)
+                    self.assertEqual(errors, [])
+                    [prepared] = pinned
+                    self.assertNotEqual(prepared['before']['mainSha256'], prepared['after']['mainSha256'])
                     body = {'linkId': lab.plan.anchor}
                     op = str(uuid4())
                     self.assertEqual(opened._wire('preview', 'POST', sf.PREVIEW, body=body, operation=op),
@@ -394,7 +426,7 @@ class BookTests(unittest.TestCase):
                     receipt = sf._run(lab.panel, lab.plan, lab, lab, lab.ppp, lab.notes.append, clock=lab.clock)
                 stdout, stderr = worker.communicate(timeout=8)
                 self.assertEqual(worker.returncode, 0, stderr)
-                self.assertEqual(stdout.strip(), 'stock preview/apply/status routes: baseline Preview and two confirmed changes')
+                self.assertEqual(stdout.strip(), 'stock preview/apply/status routes: R2 card preparation, baseline Preview and two confirmed changes')
                 self.assertNotEqual(receipt['addOperationId'], receipt['removeOperationId'])
             finally:
                 if worker.poll() is None:

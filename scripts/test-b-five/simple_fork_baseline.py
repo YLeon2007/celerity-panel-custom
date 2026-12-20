@@ -17,6 +17,7 @@ from uuid import uuid4
 
 from launcher import ROLES as ADDRESSES
 import simple_fork_scenario as scenario
+import vm_guest
 import vm_panel
 from vm_timing import environment as timing_env, scaled
 
@@ -296,6 +297,81 @@ class _Book:
              (read.get('status') == 'offline' if not start else read.get('agentVersion') == '1.5.1'), 'SETUP_READ_'+role)
         self.note('setup-verified', role=role, nodeId=self.cards[role])
 
+    def prepare_reserve(self, identities, observe, retain):
+        """Spend the ordinary node-card Apply before creating any cascade rows."""
+        panel = self.session
+        need(not getattr(panel, '_simple_fork_reserve_spent', False) and not panel._unknown,
+             'RESERVE_CARD_ALREADY_SPENT')
+        panel._simple_fork_reserve_spent = True
+        node, identity = self.cards['R2'], identities['R2']
+
+        def read(stage):
+            try:
+                row = observe(stage, self.left(scaled(10)))
+                self.left(scaled(10))
+            except Exception:
+                raise Hold('SIMPLE_FORK_BASELINE_RESERVE_CARD_NATIVE_'+stage.upper()) from None
+            need(vm_guest.valid_r2_profile_sample(row, stage) and
+                 (row['boot'], row['dmi']) == (identity.boot_id, identity.dmi), 'RESERVE_CARD_NATIVE_'+stage.upper())
+            return row
+
+        def post(phase, path, body, operation):
+            self.note(phase+'-intent', operationId=operation)
+            try:
+                return panel.request('POST', path, expect=200, json_body=body, operation_id=operation,
+                                     timeout=self.left(scaled(180)))
+            except vm_panel._ExerciseRefusal as exc:
+                # The connector already saved the bounded public error, if any.
+                step = phase.removeprefix('r2-').upper().replace('-', '_')
+                raise Hold('SIMPLE_FORK_BASELINE_RESERVE_'+step+'_WIRE') from exc
+
+        try:
+            opening = self.snapshot()
+            self._cards(opening, identities)
+            need(not opening['links'] and not opening['profileSnapshots'], 'RESERVE_CARD_UNLINKED')
+            before = read('before')
+            preview_id = str(uuid4())
+            selector = {'nodeId': node}
+            preview = post('r2-card-preview', scenario.PREVIEW, selector, preview_id)
+            need(type(preview) is dict and preview.keys() == {'allowed', 'nodes', 'previewId'} and
+                 preview['allowed'] is True and scenario.hexstr(preview['previewId'], 128), 'RESERVE_CARD_PREVIEW')
+            nodes = preview['nodes']
+            need(type(nodes) is list and len(nodes) == 1 and type(nodes[0]) is dict and
+                 nodes[0].keys() == {'nodeId', 'profiles'} and nodes[0]['nodeId'] == node, 'RESERVE_CARD_SCOPE')
+            profiles = nodes[0]['profiles']
+            need(type(profiles) is list and len(profiles) == 2 and all(type(row) is dict for row in profiles),
+                 'RESERVE_CARD_SCOPE')
+            main, bridge = profiles
+            change = main.get('change')
+            need(change in ('unchanged', 'replace') and main == {
+                     'profile': 'main', 'change': change, 'protectedChanged': False,
+                     'sections': [] if change == 'unchanged' else ['outbounds', 'routing']} and bridge == {
+                     'profile': 'bridge', 'change': 'create', 'protectedChanged': False,
+                     'sections': ['inbounds', 'log', 'outbounds', 'routing']} and
+                 main['protectedChanged'] is False and bridge['protectedChanged'] is False, 'RESERVE_CARD_PROFILE_DELTA')
+            self.journal(preview_id, 'preview')
+            self.note('r2-card-preview-verified', operationId=preview_id)
+            need(self.left(scaled(180)) >= scaled(20), 'RESERVE_CARD_APPLY_BUDGET')
+            apply_id = str(uuid4())
+            ack = post('r2-card-apply', scenario.DEPLOY, {**selector, 'expectedPreview': preview['previewId']}, apply_id)
+            need(ack == {**preview, 'operationId': apply_id, 'status': 'succeeded', 'executionMode': 'rebuild'} and
+                 ack['allowed'] is True, 'RESERVE_CARD_APPLY_ACK')
+            self.note('r2-card-apply-ack', operationId=apply_id)
+            need(self._wire('r2-card-status', 'GET', scenario.OPERATIONS+apply_id)
+                 == {'operationId': apply_id, 'status': 'succeeded'}, 'RESERVE_CARD_APPLY_STATUS')
+            self.journal(apply_id, 'apply')
+            after = read('after')
+            need(after['mainChange'] == change and self.snapshot() == opening, 'RESERVE_CARD_READBACK')
+            proof = {'kind': 'r2-card-preparation', 'nodeId': node, 'previewOperationId': preview_id,
+                     'operationId': apply_id, 'before': before, 'after': after}
+            raw = json.dumps(proof, sort_keys=True, separators=(',', ':')).encode()
+            pin = hashlib.sha256(raw).hexdigest()
+            retain(pin, raw)
+            self.note('r2-card-prepared', operationId=apply_id, evidenceSha256=pin)
+        except Exception:
+            panel._unknown = True
+            raise
+
     def _links(self, snapshot, draft, ids, applied):
         by_id = {r.get('id'): r for r in snapshot['links'] if type(r) is dict}
         need(len(by_id) == len(snapshot['links']) == len(ids) and set(by_id) == set(ids), 'LINK_SCOPE')
@@ -412,7 +488,7 @@ class _Book:
 
 def prepare(session, identify, private_key, readback, *, geo_target, default_target, dwell_seconds=10,
             portal_restart=True, limits=scenario.Limits(), timeout=240, record=lambda _: None,
-            before_setup=None, access_logs=False):
+            reserve_observe, retain, before_setup=None, access_logs=False):
     """Prepare once inside vm_panel.probe(exercise=...). Return Baseline, not a live claim.
 
     identify(challenge, timeout) returns tuple[Identity,...] in ROLES order from
@@ -423,6 +499,8 @@ def prepare(session, identify, private_key, readback, *, geo_target, default_tar
     Optional owner hook before_setup(portal_id, timeout) admits the fixture's
     subscriber before stock P Setup freezes the protected starting MAIN;
     the baseline hands it neither credentials nor the HTTP session.
+    reserve_observe reads the paired profiles and unit independently on the
+    original R2 pipe; retain saves only its closed, operation-bound projection.
     """
     targets = (geo_target, default_target)
     host = r'(?:[a-z0-9][a-z0-9-]{0,62}\.)+[a-z][a-z0-9-]{0,62}'
@@ -430,7 +508,8 @@ def prepare(session, identify, private_key, readback, *, geo_target, default_tar
              scenario.hexstr(t.tls_sha256, 64) for t in targets) and geo_target.host != default_target.host
          and type(portal_restart) is bool and type(dwell_seconds) is int and dwell_seconds == STOCK_DWELL_SECONDS
          and type(limits) is scenario.Limits and type(timeout) in (int,float) and 1 <= timeout <= scaled(vm_panel.MAX_PANEL_SECONDS)
-         and callable(identify) and (before_setup is None or callable(before_setup)) and type(access_logs) is bool
+         and callable(identify) and callable(reserve_observe) and callable(retain)
+         and (before_setup is None or callable(before_setup)) and type(access_logs) is bool
          and type(private_key) is str and 64 <= len(private_key) <= 16384
          and private_key.startswith('-----BEGIN OPENSSH PRIVATE KEY-----\n') and
          private_key.endswith('-----END OPENSSH PRIVATE KEY-----\n'), 'INPUTS')
@@ -466,6 +545,7 @@ def prepare(session, identify, private_key, readback, *, geo_target, default_tar
                 raise Hold('SIMPLE_FORK_BASELINE_BEFORE_SETUP') from None
         for role in ROLES:
             book.setup(role)
+        book.prepare_reserve(inputs, reserve_observe, retain)
         outcome = book.deploy(inputs, dwell_seconds, targets, limits, portal_restart)
         session._simple_fork_baseline_ack = outcome
         return outcome

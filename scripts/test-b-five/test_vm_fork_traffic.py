@@ -28,6 +28,78 @@ HERE=Path(__file__).resolve().parent
 class Contracts(unittest.TestCase):
     installed = {'clientCidr':'10.255.193.0/24','fwmark':115,'routeTable':144}
 
+    def test_r2_card_profile_reads_exact_stock_pair_without_exposing_bytes(self):
+        initial = {'inbounds':[{'tag':'fixture-only','settings':{'marker':'fixture-private'}},{'tag':'API_INBOUND'}],
+                   'outbounds':[{'tag':'direct','protocol':'freedom'},{'tag':'block','protocol':'blackhole'}],
+                   'routing':{'rules':[]}}
+        normalized = {**initial, 'outbounds':initial['outbounds'][1:], 'routing':{'rules':[
+            {'type':'field','ruleTag':'rebuild-policy-default','inboundTag':['fixture-only'],'outboundTag':'block'}]}}
+        unit = (b'Id=xray-bridge.service\nLoadState=not-found\nActiveState=inactive\nSubState=dead\n'
+                b'MainPID=0\nJob=0\nFragmentPath=\nDropInPaths=\n')
+        row = {'role':'R2','boot':'12345678-1234-4234-8234-123456789abc',
+               'dmi':'22345678-1234-4234-8234-123456789abc'}
+        with tempfile.TemporaryDirectory(prefix='reserve-profile-') as scratch:
+            main = Path(scratch)/'main.json'
+            bridge = Path(scratch)/'new-unit'/'config.json'
+            main.write_text(json.dumps(initial,indent=2))
+            end = time.monotonic()+5
+            with patch.object(v,'RESERVE_MAIN',main), patch.object(v,'RESERVE_BRIDGE',bridge), \
+                 patch.object(v,'run',return_value=SimpleNamespace(stdout=unit)) as command:
+                before, observed = v.reserve_profile_sample(row,'before',end)
+                self.assertIsNone(observed['bridgeSha256'])
+                self.assertFalse(bridge.exists())
+                self.assertNotIn('fixture-private', json.dumps(observed))
+                bridge.parent.mkdir()
+                bridge.write_bytes(v.EMPTY_BRIDGE)
+                for data, change in ((initial,'unchanged'), (normalized,'replace')):
+                    main.write_bytes(v.encode(data))
+                    _, post = v.reserve_profile_sample(row,'after',end,before)
+                    self.assertEqual(post['mainChange'],change)
+                    self.assertEqual(post['mainSha256'],v.digest(main.read_bytes()))
+                    self.assertEqual(post['bridgeSha256'],v.digest(bridge.read_bytes()))
+                    self.assertTrue(post['bridgeInactive'])
+                    self.assertNotIn('fixture-private', json.dumps(post))
+                self.assertTrue(all(call.args[0][:3] == ['/usr/bin/systemctl','show','--all'] and
+                                    call.args[0][-1] == 'xray-bridge.service' for call in command.call_args_list))
+                with self.assertRaisesRegex(v.Refused,'RESERVE_BRIDGE_ALREADY_PRESENT'):
+                    v.reserve_profile_sample(row,'before',end)
+                # A change of any protected leaf cannot masquerade as normal routing.
+                main.write_bytes(v.encode({**normalized, 'api':{'changed':True}}))
+                with self.assertRaisesRegex(v.Refused,'RESERVE_MAIN_NOT_STOCK_NORMALIZATION'):
+                    v.reserve_profile_sample(row,'after',end,before)
+                main.write_bytes(v.encode(normalized))
+                bridge.write_bytes(v.EMPTY_BRIDGE[:-2]+b'xx')
+                with self.assertRaisesRegex(v.Refused,'RESERVE_BRIDGE_NOT_STOCK_EMPTY'):
+                    v.reserve_profile_sample(row,'after',end,before)
+                bridge.unlink()
+                bridge.symlink_to(main)
+                with self.assertRaises(OSError):
+                    v.reserve_profile_sample(row,'after',end,before)
+                command.return_value = SimpleNamespace(stdout=unit.replace(b'ActiveState=inactive',b'ActiveState=active'))
+                with self.assertRaisesRegex(v.Refused,'RESERVE_BRIDGE_UNIT'):
+                    v.reserve_profile_sample(row,'after',end,before)
+
+    def test_r2_profile_requests_are_single_use_only_on_the_original_r2_pipe(self):
+        before = {'op':'reserve-profile','ms':10,'stage':'before'}
+        after = {**before,'stage':'after'}
+        for role, requests, calls in (('R2',[before,after,after],2), ('R2',[after],0), ('R1',[before],0)):
+            with self.subTest(role=role, requests=requests):
+                guest = {'role':role,'boot':'a','dmi':'b'}
+                frame = {'boot':guest,'nonce':'a'*32,'lease':30,'materials':None}
+                stdin = SimpleNamespace(buffer=BytesIO(b''.join(v.encode(r) for r in requests)))
+                with patch.object(v.sys,'stdin',stdin), patch.object(v.os,'umask'), \
+                     patch.object(v.signal,'signal'), patch.object(v.signal,'alarm'), patch.object(v,'guest'), \
+                     patch.object(v,'emit') as emit, \
+                     patch.object(v,'reserve_profile_sample',return_value=(b'guest-local',{'safe':True})) as sample:
+                    with self.assertRaises(SystemExit):
+                        v.remote(frame)
+                    self.assertEqual(sample.call_count,calls)
+                    self.assertEqual([call.args[0] for call in emit.call_args_list[1:-1]], [{'result':{'safe':True}}]*calls)
+                    self.assertEqual(emit.call_args.args[0], {'refused':'SIMPLE_FORK_TRAFFIC_'+
+                                    ('RESERVE_PROFILE_SEQUENCE' if role == 'R2' else 'REMOTE_OPCODE')})
+                    if calls:
+                        self.assertEqual(sample.call_args_list[1].args[-1],b'guest-local')
+
     def test_private_route_matches_the_current_install_not_the_observed_source(self):
         route = {'type':'2','dst':'default','dev':'lo','scope':'254','table':'144'}
         rule = {'priority':10077,'src':'10.255.193.0','srclen':24,'fwmark':'0x73','table':'144'}

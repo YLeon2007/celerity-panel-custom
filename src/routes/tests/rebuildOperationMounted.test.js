@@ -319,6 +319,122 @@ function ordinary() {
     return { service, calls, hooks, d, fixtureUuid };
 }
 
+test('mounted relay card prepares BRIDGE without the removal flag, only after a matching Preview', async t => {
+    const f=ordinary();
+    const main={inbounds:[],outbounds:[{tag:'block',protocol:'blackhole'}],routing:{rules:[]}};
+    const bridge={log:{loglevel:'warning',access:'none'},inbounds:[],outbounds:[{tag:'block',protocol:'blackhole'}],
+        routing:{domainStrategy:'IPIfNonMatch',rules:[]}};
+    let installed=null;
+    f.d.links=async()=>[];
+    f.d.nodeRole=id=>id===relay?'relay':'portal';
+    f.d.build=async ids=>({candidates:ids.flatMap(nodeId=>[{nodeId,profile:'main',config:main},{nodeId,profile:'bridge',config:bridge}])});
+    f.d.read=async(id,profile)=>structuredClone(profile==='main'?main:installed);
+    f.d.observeIdleRelayPreparation=async()=>installed===null?{mainSha256:'a'.repeat(64),mainGeneration:'17'}:null;
+    f.d.checkIdleRelayBridgeInactive=async id=>{assert.equal(id,relay);assert.deepEqual(installed,bridge);};
+    const put=f.d.putPair;
+    f.d.putPair=async (id,pair)=>{await put(id,pair);installed=pair.find(p=>p.profile==='bridge').config;};
+    const app=await mount(t,f.service,persistence().operations,{},{C3_REBUILD_ENABLED:'true'});
+    const preview=nodeId=>app.send(base+'/rebuild/preview',{method:'POST',body:{nodeId}}).result;
+    const apply=body=>app.send(deploy,{method:'POST',id:randomUUID(),body:{nodeId:relay,...body}}).result;
+    const seen=await preview(relay);
+    assert.equal(seen.status,200,JSON.stringify(seen.body));
+    assert.equal(seen.body.allowed,true);
+    assert.deepEqual(seen.body.nodes.map(n=>[n.nodeId,n.profiles.map(({profile,change})=>[profile,change])]),
+        [[relay,[['main','unchanged'],['bridge','create']]]]);
+    assert.equal((await preview(portal)).body.error.code,'REBUILD_NODE_SELECTION_DISABLED');
+    assert.equal((await apply({})).body.error.code,'REBUILD_PREVIEW_REQUIRED');
+    const stale=await apply({expectedPreview:seen.body.previewId.slice(0,-1)+(seen.body.previewId.endsWith('0')?'1':'0')});
+    assert.equal(stale.body.error.code,'REBUILD_PREVIEW_CHANGED');
+    assert.deepEqual(f.calls,[]);
+    const applied=await apply({expectedPreview:seen.body.previewId});
+    assert.equal(applied.status,200,JSON.stringify(applied.body));
+    assert.equal(applied.body.executionMode,'rebuild');
+    assert.deepEqual(f.calls,[['stage',relay],['prepared'],['keys'],['put',relay],['finish']]);
+    assert.deepEqual(installed,bridge);
+    assert.equal((await preview(relay)).body.error.code,'REBUILD_NODE_SELECTION_DISABLED');
+});
+
+test('mounted card joins stock service, Setup MAIN, transport and inactive BRIDGE readback', async t => {
+    const {createHash}=require('node:crypto');
+    const NodeSSH=require('../../services/nodeSSH');
+    const {createRebuildService}=require('../../services/rebuildService');
+    const {generateXrayConfigWithApi}=require('../../services/configGenerator');
+    const {MAIN,BRIDGE}=require('../../services/classicAppliedConfig');
+    const card={_id:relay,name:'R2',type:'xray',active:true,cascadeRole:'relay',ip:'192.0.2.22',port:443,
+        ssh:{username:'root',port:22},xray:{transport:'tcp',security:'none',flow:'',inboundTag:'vless-in',apiPort:61000,
+            accessLogs:{enabled:true}}};
+    const setup=generateXrayConfigWithApi(card,[]);
+    const slot={main:setup,bridge:null}, staged={}, writes=[];
+    const hash=value=>createHash('sha256').update(value).digest('hex');
+    const ok=(stdout='')=>({code:0,stdout,stderr:''});
+    let owner=false, stored=null, serviceActive=false, pinReads=0;
+    const noNetwork=()=>assert.fail('unexpected transport');
+    t.mock.method(NodeSSH.prototype,'connect',noNetwork);
+    t.mock.method(NodeSSH.prototype,'disconnect',()=>{});
+    t.mock.method(NodeSSH.prototype,'connectApplyOnce',async()=>{
+        assert(owner);
+        const exec=async(command,options)=>{
+            assert(owner);
+            const profile=command.includes(BRIDGE)?'bridge':'main';
+            if(command.includes(' -I -B -c ')&&command.includes('profile-pins-metadata')){
+                pinReads++;
+                if(command.endsWith(`${MAIN} ${BRIDGE}`)) {
+                    if(slot.bridge===null)return {code:70,stdout:'STEP:profile-pins-bridge-missing\n',stderr:''};
+                    return ok(JSON.stringify([[hash(slot.main),['1','2','3']],[hash(slot.bridge),['1','4','5']]]));
+                }
+                assert.ok(command.endsWith(` --metadata ${MAIN}`));
+                return ok(JSON.stringify([[hash(slot.main),['1','2','3'],[0o640,0,0]]]));
+            }
+            if(command.includes(' -p DropInPaths -- xray-bridge.service'))return ok('MainPID='+(serviceActive?'123':'0')+
+                '\nId=xray-bridge.service\nLoadState=not-found\nActiveState='+(serviceActive?'active':'inactive')+
+                '\nSubState=dead\nFragmentPath=\nDropInPaths=\nJob=\n');
+            if(command.startsWith('if test -f '))return ok(slot[profile]??'C3_CLASSIC_PROFILE_ABSENT');
+            if(command==='/usr/local/bin/xray version')return ok('Xray 26.11.9 fixture');
+            if(command.startsWith('systemctl show -p LoadState --value '))return ok(command.includes('xray-bridge')?'not-found':'loaded');
+            if(command==='systemctl show -p ExecStart --value xray.service')return ok(`{ path=/usr/local/bin/xray ; argv[]=/usr/local/bin/xray run -config ${MAIN} ; }`);
+            if(command.includes('/usr/local/bin/xray run -test -config ')){
+                staged[profile]=options.stdin;writes.push('stage:'+profile);return ok();
+            }
+            if(command.includes('mv -fT ')){
+                assert.equal(typeof staged[profile],'string');
+                slot[profile]=staged[profile];writes.push('publish:'+profile);return ok();
+            }
+            if(command==='systemctl enable xray.service && systemctl restart xray.service && systemctl is-active --quiet xray.service'){
+                writes.push('main:restart');return ok();
+            }
+            if(command.startsWith('rm -f -- '))return ok();
+            assert.fail('unmodeled stock command');
+        };
+        exec.verifyConnection=()=>owner;
+        return exec;
+    });
+    const query=value=>({select(){return this;},read(){return this;},readConcern(){return this;},lean:async()=>structuredClone(value)});
+    const env={C3_REBUILD_ENABLED:'true',C3_REBUILD_RELAY_RESERVE:'1',PANEL_DOMAIN:'panel.fixture.invalid'};
+    const service=createRebuildService({env,Node:{find:()=>query([card]),findOne:()=>query(card)},
+        Link:{find:()=>query([]),db:{transaction:fn=>fn({})}},State:{find:()=>query(stored?[stored]:[]),findOne:()=>query(stored)},
+        assertNoRelayAccountIntent:async()=>{},sync:{_getUsersForNode:async()=>[]},cache:{invalidateAllSubscriptions:async()=>{}},
+        locks:{async run(fn){assert(!owner);owner=true;try{return await fn(async()=>owner);}finally{owner=false;}}}});
+    const app=await mount(t,service,persistence().operations,{},env);
+    const preview=()=>app.send(base+'/rebuild/preview',{method:'POST',body:{nodeId:relay}}).result;
+    stored={node:relay,status:'not_installed',desiredState:'not_installed'};
+    assert.equal((await preview()).body.error.code,'REBUILD_NODE_SELECTION_DISABLED');
+    stored=null;
+    serviceActive=true;
+    assert.equal((await preview()).body.error.code,'REBUILD_NODE_SELECTION_DISABLED');
+    serviceActive=false;
+    const seen=await preview();
+    assert.equal(seen.status,200,JSON.stringify(seen.body));
+    assert.deepEqual(seen.body.nodes[0].profiles.map(row=>[row.profile,row.change]),[['main','replace'],['bridge','create']]);
+    assert.deepEqual(writes,[]);
+    const applied=await app.send(deploy,{method:'POST',id:randomUUID(),body:{nodeId:relay,expectedPreview:seen.body.previewId}}).result;
+    assert.equal(applied.status,200,JSON.stringify(applied.body));
+    assert.equal(applied.body.status,'succeeded');
+    assert.deepEqual(writes,['stage:main','stage:bridge','publish:bridge','publish:main','main:restart']);
+    assert.ok(pinReads>=9);
+    assert.deepEqual(JSON.parse(slot.main).inbounds,JSON.parse(setup).inbounds);
+    assert.deepEqual(JSON.parse(slot.bridge).inbounds,[]);
+});
+
 test('mounted lost reply: real runGraph continues, poll sees distinct node phases, duplicate never reenters', async t => {
     const f = ordinary(), store = persistence(), id = randomUUID();
     const app = await mount(t, f.service, store.operations);

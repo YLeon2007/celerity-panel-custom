@@ -407,6 +407,79 @@ def service(unit, end):
     return result
 
 
+# Fixed stock paths and exact compact serialization of blackholeProfile().
+RESERVE_MAIN = Path('/usr/local/etc/xray/config.json')
+RESERVE_BRIDGE = Path('/usr/local/etc/xray-bridge/config.json')
+EMPTY_BRIDGE = (b'{"log":{"loglevel":"warning","access":"none"},"inbounds":[],'
+                b'"outbounds":[{"tag":"block","protocol":"blackhole"}],'
+                b'"routing":{"domainStrategy":"IPIfNonMatch","rules":[]}}')
+
+
+def reserve_bridge_inactive(end):
+    # Mirror the stock idle guard with a separate guest observer and no writer.
+    fields = {'Id':'xray-bridge.service', 'LoadState':'not-found', 'ActiveState':'inactive',
+              'SubState':'dead', 'MainPID':'0', 'FragmentPath':'', 'DropInPaths':''}
+    reply = run(['/usr/bin/systemctl', 'show', '--all', *('-p'+k for k in (*fields, 'Job')),
+                 '--', 'xray-bridge.service'], end).stdout
+    need(len(reply) <= 1024, 'RESERVE_BRIDGE_UNIT')
+    lines = [line.split('=', 1) for line in reply.decode('ascii').splitlines()]
+    found = dict(lines)
+    need(len(lines) == len(fields)+1 and found.pop('Job', None) in ('','0') and found == fields,
+         'RESERVE_BRIDGE_UNIT')
+
+
+def reserve_bridge_absent():
+    try:
+        RESERVE_BRIDGE.lstat()
+    except FileNotFoundError:
+        return
+    need(False, 'RESERVE_BRIDGE_ALREADY_PRESENT')
+
+
+def reserve_profile_sample(row, stage, end, before=None):
+    need(row['role'] == 'R2' and stage in ('before', 'after') and (stage == 'before') == (before is None),
+         'RESERVE_PROFILE_SEQUENCE')
+    reserve_bridge_inactive(end)
+    main, main_stat = readfile(RESERVE_MAIN, 4*1024*1024)
+    parsed = decode(main)
+    need(type(parsed) is dict and all(type(parsed.get(k)) is list for k in ('inbounds','outbounds')) and
+         type(parsed.get('routing')) is dict and type(parsed['routing'].get('rules')) is list, 'RESERVE_MAIN')
+    try:
+        bridge_dir = RESERVE_BRIDGE.parent.lstat()
+    except FileNotFoundError:
+        bridge_dir = None
+    need(bridge_dir is None or stat.S_ISDIR(bridge_dir.st_mode), 'RESERVE_BRIDGE_LAYOUT')
+    bridge_stat = None
+    if stage == 'before':
+        reserve_bridge_absent()
+        bridge_sha = change = None
+    else:
+        bridge, bridge_stat = readfile(RESERVE_BRIDGE, len(EMPTY_BRIDGE))
+        need(bridge_dir is not None and bridge == EMPTY_BRIDGE, 'RESERVE_BRIDGE_NOT_STOCK_EMPTY')
+        bridge_sha = digest(bridge)
+        opening = decode(before)
+        if encode(opening) == encode(parsed):
+            change = 'unchanged'
+        else:
+            # Same normalization as stock idle relay MAIN: keep all inbounds,
+            # API and other leaves, remove direct egress, append its block rule.
+            tags = [item['tag'] for item in opening['inbounds'] if item['tag'] != 'API_INBOUND']
+            opening['outbounds'] = [item for item in opening['outbounds'] if item['tag'] == 'block']
+            opening['routing']['rules'].append(dict(type='field', ruleTag='rebuild-policy-default',
+                                                    inboundTag=tags, outboundTag='block'))
+            need(encode(opening) == encode(parsed), 'RESERVE_MAIN_NOT_STOCK_NORMALIZATION')
+            change = 'replace'
+    reserve_bridge_inactive(end)
+    _verify_read(RESERVE_MAIN, main_stat, main, 4*1024*1024)
+    if bridge_stat is not None:
+        need(_version(RESERVE_BRIDGE.parent.lstat()) == _version(bridge_dir), 'RESERVE_BRIDGE_LAYOUT')
+        _verify_read(RESERVE_BRIDGE, bridge_stat, bridge, len(EMPTY_BRIDGE))
+    else:
+        reserve_bridge_absent()
+    return main, {'role':'R2', 'boot':row['boot'], 'dmi':row['dmi'], 'mainSha256':digest(main),
+                  'bridgeSha256':bridge_sha, 'mainChange':change, 'bridgeInactive':True}
+
+
 def proc_epoch(pid):
     row = Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()
     need(row[0] != 'Z' and row[19].isdigit(), 'PROCESS_EPOCH')
@@ -893,7 +966,8 @@ def remote(frame):
             origin = (stack.enter_context(exit_fixture(role,materials,min(lease_end,time.monotonic()+scaled(15))))
                       if role in EXIT_ROLES else None)
             emit({'ready':nonce,'role':role,'boot':row['boot'],'dmi':row['dmi']})
-            opening = tproxy = None
+            opening = tproxy = reserve_main = None
+            reserve_phase = 'before'
             while True:
                 data = sys.stdin.buffer.readline(4097)
                 if not data:
@@ -912,7 +986,13 @@ def remote(frame):
                          request.keys() == {'op','ms','tproxy'}, 'TPROXY_WIRE')
                     tproxy = TproxyPolicy.from_wire(request.pop('tproxy'))
                 guest(row,end,tproxy=tproxy)
-                if op == 'mark' and request.keys()=={'op','ms'}:
+                if role == 'R2' and op == 'reserve-profile' and request.keys() == {'op','ms','stage'}:
+                    stage = request['stage']
+                    need(reserve_phase == stage and stage in ('before','after') and opening is None,
+                         'RESERVE_PROFILE_SEQUENCE')
+                    profile, result = reserve_profile_sample(row, stage, end, reserve_main)
+                    reserve_main, reserve_phase = (profile, 'after') if stage == 'before' else (None, 'done')
+                elif op == 'mark' and request.keys()=={'op','ms'}:
                     opening = snapshot(role,end); result = opening
                 elif op == 'window' and request.keys()=={'op','ms'} and opening is not None:
                     result = snapshot(role,end,opening['offset'])
@@ -1343,6 +1423,16 @@ class Fixture:
             self.saved.add(pin)
         self.gate(); left(end)
         return pin
+
+    @clean
+    def reserve_profile(self, stage, timeout):
+        need(not self.bound and stage in ('before','after'), 'RESERVE_PROFILE_INPUT')
+        end = self.deadline(timeout)
+        wire = self.wires['R2']
+        wire.send({'op':'reserve-profile', 'stage':stage, 'ms':max(1, int(left(end)*1000))}, end)
+        row = wire.receive(end)
+        need(type(row) is dict and row.keys() == {'result'}, 'SSH_RESULT')
+        return row['result']
 
     def bind(self,baseline,login,*,tproxy):
         from simple_fork_baseline import Baseline, STOCK_DWELL_SECONDS
