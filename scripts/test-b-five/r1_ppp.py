@@ -16,6 +16,7 @@ import struct
 import subprocess as sp
 import sys
 import time
+import traceback
 
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C', 'HOME': '/root'}
 PROC = Path('/proc')
@@ -35,6 +36,52 @@ MAX_FRAME = 4096
 
 class Hold(RuntimeError):
     """All messages must be fixed, sanitized reason codes."""
+
+
+class ObserverHold(Hold):
+    def __init__(self, reason, observer):
+        super().__init__(reason)
+        self.observer = observer
+
+
+_DIAGNOSTIC_FIELDS = frozenset(('ifname','ifindex','addr_info','prefixlen','scope','local','peer','address','flags',
+                               'link_type','family','role','mac','files','MainPID','InvocationID','ControlGroup',
+                               'ActiveState','SubState','boot','dmi','l2tp','pppd','xl2tpd','ids'))
+_DIAGNOSTIC_TYPES = frozenset(('ValueError','JSONDecodeError','UnicodeDecodeError','TypeError','KeyError','IndexError',
+                               'AttributeError','SubprocessError','TimeoutExpired','CalledProcessError','error'))
+_SAFE_DIAGNOSTIC = (
+    r'(?:not enough|too many) values to unpack \(expected \d{1,6}(?:, got \d{1,6})?\)',
+    r'(?:list|tuple|string) index out of range',
+    r'(?:Expecting value|Extra data|Expecting property name enclosed in double quotes|Invalid control character at|'
+    r"Expecting '[,:]' delimiter): line \d{1,9} column \d{1,9} \(char \d{1,9}\)",
+    r'(?:unpack requires a buffer of \d{1,8} bytes|'
+    r'unpack_from requires a buffer of at least \d{1,8} bytes for unpacking \d{1,8} bytes at offset \d{1,8} '
+    r'\(actual buffer size is \d{1,8}\))',
+)
+
+
+def safe_observer_message(message):
+    return (message == '[redacted]' or any(message == repr(key) for key in _DIAGNOSTIC_FIELDS) or
+            any(re.fullmatch(pattern,message) for pattern in _SAFE_DIAGNOSTIC))
+
+
+def observer_error(exc):
+    tail = traceback.extract_tb(exc.__traceback__, limit=-1)[0]
+    tip = {'file':Path(tail.filename).name,'function':tail.name,'line':tail.lineno}
+    message = str(exc)[:200]
+    return {'exc_type':type(exc).__name__, 'message':message if safe_observer_message(message) else '[redacted]',
+            'frame':tip}
+
+
+def valid_observer_error(detail):
+    if type(detail) is not dict or detail.keys() != {'exc_type','message','frame'}:
+        return False
+    name, message, frame = (detail[k] for k in ('exc_type','message','frame'))
+    return (type(name) is str and name in _DIAGNOSTIC_TYPES and type(message) is str and len(message) <= 200 and
+            safe_observer_message(message) and type(frame) is dict and frame.keys() == {'file','function','line'} and
+            type(frame['file']) is str and re.fullmatch(r'[A-Za-z0-9_.<>-]{1,90}',frame['file']) is not None and
+            type(frame['function']) is str and re.fullmatch(r'[A-Za-z0-9_<>-]{1,80}',frame['function']) is not None and
+            type(frame['line']) is int and 1 <= frame['line'] <= 20000)
 
 
 def need(ok, reason):
@@ -346,8 +393,8 @@ def main(argv):
         emit({'kind': 'hold', 'nonce': nonce, 'reason': str(exc)})
     except OSError as exc:
         emit({'kind': 'hold', 'nonce': nonce, 'reason': 'PPP_OBSERVATION_' + errno.errorcode.get(exc.errno, 'UNKNOWN')})
-    except (ValueError, TypeError, KeyError, IndexError, AttributeError, sp.SubprocessError):
-        emit({'kind': 'hold', 'nonce': nonce, 'reason': 'PPP_OBSERVATION_INVALID'})
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError, sp.SubprocessError, struct.error) as exc:
+        emit({'kind':'hold','nonce':nonce,'reason':'PPP_OBSERVATION_INVALID', **observer_error(exc)})
     return 78
 
 

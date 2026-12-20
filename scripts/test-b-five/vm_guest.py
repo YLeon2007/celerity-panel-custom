@@ -65,8 +65,9 @@ LAC_DIAG_COMMANDS = ('show','kernelDenied','journalUnit','journalStock','ipLink'
 IKE_SNAPSHOT_COMMANDS = {'statusall':1500, 'journal':2800, 'nft':2200, 'xfrmState':1300, 'xfrmPolicy':1400,
                          'ssUdp':1100, 'kernelDenied':1300}
 PPP_SNAPSHOT_COMMANDS = {'journal':2800, 'pppdJournal':2100, 'pppLinks':1000, 'ipAddr':1600, 'control':700,
-                         'ssUdp':1000, 'xfrmState':2000, 'kernelJournal':1800}
-LAC_STOP_KEYS = ('LoadState','ActiveState','SubState','Result','MainPID','Job','InvocationID','ControlGroup')
+                         'ssUdp':1000, 'xfrmState':2000, 'kernelJournal':1800, 'l2tpSessions':640, 'pppol2tp':768}
+LAC_STOP_KEYS = ('LoadState','ActiveState','SubState','Result','MainPID','Job','InvocationID','ControlGroup',
+                 'ExecMainCode','ExecMainStatus')
 FABRIC_TABLES = ('addr','routes4','routes6','rules4','rules6')
 R1_UNIT_LABELS = ('LoadState', 'ActiveState', 'SubState', 'UnitFileState', 'MainPID', 'NeedDaemonReload',
                   'User', 'Group', 'PrivateNetwork', 'KillMode', 'FragmentPath', 'SourcePath')
@@ -139,15 +140,34 @@ def literal(pattern, value):
 def check_lac_failure(proof):
     cleanup = proof['cleanup']
     need(type(cleanup) is list and len(cleanup) <= 6, 'PANEL_LAC_FAILURE')
+    def valid_state(state):
+        return (type(state) is dict and state.keys() <= set(LAC_STOP_KEYS) and
+                all(literal(r'[A-Za-z0-9_.,/@: -]{0,170}',v) for v in state.values()))
     for item in [proof['primary'], *cleanup]:
-        need(type(item) is dict and item.keys() == {'code','frame','unit','state'} and
+        need(type(item) is dict and {'code','frame','unit','state'} <= item.keys() <=
+             {'code','frame','unit','state','observer','stop'} and
              literal(r'[A-Z0-9_]{1,80}',item['code']) and item['unit'] in (None,*LAC_DIAG_UNITS), 'PANEL_LAC_FAILURE')
         frame, state = item['frame'], item['state']
         need(type(frame) is dict and frame.keys() == {'file','function','line'} and
              literal(r'[A-Za-z0-9_.<>-]{1,90}',frame['file']) and literal(r'[A-Za-z0-9_<>-]{1,80}',frame['function']) and
              type(frame['line']) is int and 0 <= frame['line'] <= 20000, 'PANEL_LAC_FAILURE_FRAME')
-        need(state is None or (item['unit'] is not None and type(state) is dict and state.keys() <= set(LAC_STOP_KEYS) and
-             all(literal(r'[A-Za-z0-9_.,/@: -]{0,170}',v) for v in state.values())), 'PANEL_LAC_STOP_STATE')
+        need(state is None or (item['unit'] is not None and valid_state(state)), 'PANEL_LAC_STOP_STATE')
+        if 'stop' in item:
+            stop = item['stop']
+            need(item['unit'] is not None and type(stop) is dict and stop.keys() == {'before','exit'} and
+                 (stop['before'] is None or valid_state(stop['before'])) and
+                 (stop['exit'] is None or (type(stop['exit']) is int and -255 <= stop['exit'] <= 255)),
+                 'PANEL_LAC_STOP_TRACE')
+        if 'observer' in item:
+            info = item['observer']
+            need(item['code'] == 'FORK_PPP_OBSERVATION_INVALID' and type(info) is dict and
+                 info.keys() == {'phase','exc_type','message','frame'} and literal(r'[a-z][a-z0-9-]{0,47}',info['phase']) and
+                 literal(r'[A-Za-z][A-Za-z0-9_]{0,47}',info['exc_type']) and
+                 literal(r"[A-Za-z0-9_ :,.'()\[\]-]{0,200}",info['message']) and type(info['frame']) is dict and
+                 info['frame'].keys() == {'file','function','line'} and
+                 literal(r'[A-Za-z0-9_.<>-]{1,90}',info['frame']['file']) and
+                 literal(r'[A-Za-z0-9_<>-]{1,80}',info['frame']['function']) and
+                 type(info['frame']['line']) is int and 1 <= info['frame']['line'] <= 20000, 'PANEL_LAC_OBSERVER_TRACE')
 
 
 def check_evidence(pin, raw):

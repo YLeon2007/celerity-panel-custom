@@ -7,6 +7,7 @@ import sys
 from threading import Thread
 import time
 import unittest
+from unittest.mock import patch
 
 import r1_ppp as ppp
 import r1_ppp_runner as runner
@@ -85,6 +86,34 @@ with s.Popen(['/usr/bin/sleep','10']) as child:
 
 
 class RunnerTests(unittest.TestCase):
+    def test_kernel_session_keyerror_emits_safe_last_frame_and_opening_stage(self):
+        def exercise(key):
+            def kernel_session(*_):
+                raise KeyError(key)
+
+            def observe(*_):
+                kernel_session()
+
+            with patch.object(ppp,'observe',observe), patch.object(ppp,'emit') as emit:
+                self.assertEqual(ppp.main([NONCE,BOOT,DMI,'ppp0','8']),78)
+            row, = emit.call_args.args
+            with patch.object(runner.Checkpoints,'_line',return_value=json.dumps(row).encode()):
+                session = runner.Checkpoints(None,lambda:None,NONCE,BOOT,DMI,'ppp0',time.monotonic()+8,(),None)
+                with self.assertRaisesRegex(ppp.ObserverHold,'^PPP_OBSERVATION_INVALID$') as got:
+                    session._checkpoint('opening')
+            return row, got.exception.observer
+
+        row, diagnostic = exercise('ifindex')
+        self.assertEqual(row['exc_type'],'KeyError')
+        self.assertEqual(row['message'],"'ifindex'")
+        self.assertEqual(row['frame']['file'],'test_r1_ppp.py')
+        self.assertEqual(row['frame']['function'],'kernel_session')
+        self.assertGreater(row['frame']['line'],0)
+        self.assertEqual(diagnostic['phase'],'opening')
+        self.assertEqual(diagnostic['frame'],row['frame'])
+        raw, _ = exercise('unguessable_payload_key_4ad823c1')
+        self.assertEqual(raw['message'],'[redacted]')
+
     def test_pinned_r1_argv_and_source(self):
         import hashlib
         src = (HERE/'r1_ppp.py').read_bytes()

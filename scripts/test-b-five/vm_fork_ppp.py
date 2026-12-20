@@ -70,7 +70,7 @@ LAC_PINS = {
 
 
 class Hold(RuntimeError):
-    pass
+    stop_trace: dict | None = None
 
 
 def need(ok, phase):
@@ -174,7 +174,7 @@ def _remaining(deadline, cap):
     return left
 
 
-def _native(deadline, cap, *argv, ok=(0,), env=stock.ENV, data=None):
+def _native(deadline, cap, *argv, ok=(0,), env=stock.ENV, data=None, observe_exit=None):
     """Fixed argv; never return stderr, exception operands, or command output to receipts."""
     try:
         input_args = {'stdin': sp.DEVNULL} if data is None else {'input': data}
@@ -182,6 +182,8 @@ def _native(deadline, cap, *argv, ok=(0,), env=stock.ENV, data=None):
                      timeout=_remaining(deadline, cap))
     except (sp.SubprocessError, OSError):
         raise Hold('FORK_PPP_NATIVE_WAIT') from None
+    if observe_exit is not None:
+        observe_exit(out.returncode)
     need(out.returncode in ok and len(out.stdout) <= 65536, 'NATIVE_STATUS')
     return out.stdout
 
@@ -628,7 +630,12 @@ def _lac_failure_item(exc, unit=None, state=None):
     f = next((f for f in reversed(frames) if f.name != 'need'), None)
     frame = {'file':Path(f.filename).name,'function':f.name,'line':f.lineno} if f else {
         'file':'vm_fork_ppp.py','function':'_lac_unwind','line':0}
-    return {'code':code,'frame':frame,'unit':unit,'state':state}
+    item = {'code':code,'frame':frame,'unit':unit,'state':state}
+    if isinstance(exc, observer.ObserverHold):
+        item['observer'] = exc.observer
+    if unit is not None and isinstance(exc, Hold) and exc.stop_trace is not None:
+        item['stop'] = exc.stop_trace
+    return item
 
 
 @contextmanager
@@ -672,8 +679,8 @@ def _lac_unwind(stop, snapshot, stop_state, retain):
         raise cause.with_traceback(cause.__traceback__)
 
 
-def _lac_stop_state(unit):
-    raw = _native(time.monotonic()+scaled(3), 3, SYSTEMCTL, 'show','--no-pager','--all',
+def _lac_stop_state(unit, deadline=None):
+    raw = _native(deadline if deadline is not None else time.monotonic()+scaled(3), 3, SYSTEMCTL, 'show','--no-pager','--all',
                   '-p',','.join(vm_guest.LAC_STOP_KEYS),unit)
     rows = dict(line.split('=',1) for line in raw.decode('ascii').splitlines() if '=' in line)
     return {k:v for k,v in rows.items() if k in vm_guest.LAC_STOP_KEYS and re.fullmatch(r'[A-Za-z0-9_.,/@: -]{0,170}',v)}
@@ -700,10 +707,20 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None)
     in_ppp = False
     def stop(unit, identity):
         cutoff = time.monotonic()+scaled(9)
-        row = _service(cutoff, unit)
-        need(row['InvocationID'] == identity[0] and row['ControlGroup'] == identity[2], 'UNIT_OWNER_LOST')
-        _native(cutoff, 6, SYSTEMCTL, '--no-ask-password', 'stop', unit)
-        need(_inactive(cutoff, unit), 'UNIT_STOP_UNVERIFIED')
+        trace = {'before':None,'exit':None}
+        try:
+            try:
+                trace['before'] = _lac_stop_state(unit, cutoff)
+            except (Hold,OSError,ValueError):
+                pass  # original ownership check and stop still apply
+            row = _service(cutoff, unit)
+            need(row['InvocationID'] == identity[0] and row['ControlGroup'] == identity[2], 'UNIT_OWNER_LOST')
+            _native(cutoff, 6, SYSTEMCTL, '--no-ask-password', 'stop', unit,
+                    observe_exit=lambda rc: trace.update(exit=rc))
+            need(_inactive(cutoff, unit), 'UNIT_STOP_UNVERIFIED')
+        except Hold as exc:
+            exc.stop_trace = trace
+            raise
 
     def primary_snapshot(item):
         if in_ppp and retain is not None:
@@ -978,7 +995,8 @@ if options.get('ppp') is True:
                  ipAddr=('/usr/sbin/ip','addr'), control=('/usr/bin/stat','-c','%n %F mode=%a uid=%u gid=%g','--',*control),
                  ssUdp=('/usr/bin/ss','-uanp','( sport = :1701 or dport = :1701 )'),
                  xfrmState=('/usr/sbin/ip','-s','xfrm','state','list','nokeys'),
-                 kernelJournal=(*j,'-k','--grep=DENIED|ppp|l2tp'))
+                 kernelJournal=(*j,'-k','--grep=DENIED|ppp|l2tp'), l2tpSessions=('/usr/sbin/ip','l2tp','show','session'),
+                 pppol2tp=('/usr/bin/cat','/proc/net/pppol2tp'))
 
 def sanitize(raw, cap):
     text = raw.decode('utf-8','replace')

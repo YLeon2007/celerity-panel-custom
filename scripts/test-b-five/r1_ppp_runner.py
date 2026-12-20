@@ -31,7 +31,8 @@ from vm_guest import ENV, ssh_argv
 def ssh_command(source, pin, nonce, boot, dmi, iface, seconds):
     ppp.inputs(nonce, boot, dmi, iface, seconds)
     ppp.need(0 < len(source) <= 32768 and hashlib.sha256(source).hexdigest() == pin, 'PPP_SOURCE_PIN')
-    payload = shlex.join(['/usr/bin/env', f'TCG_SLOWDOWN={scaled(1)}', '/usr/bin/python3', '-IBu', '-c', embed(source).decode('utf-8'),
+    guest = embed(f'exec(compile({source!r}, "r1_ppp.py", "exec"))'.encode()).decode('utf-8')
+    payload = shlex.join(['/usr/bin/env', f'TCG_SLOWDOWN={scaled(1)}', '/usr/bin/python3', '-IBu', '-c', guest,
                           nonce, boot, dmi, iface, str(seconds)])
     return [*ssh_argv('R1'), 'exec ' + payload]
 
@@ -89,6 +90,11 @@ class Checkpoints:
         if row.get('kind') == 'hold':
             reason = row.get('reason')
             ppp.need(type(reason) is str and re.fullmatch(r'PPP_[A-Z0-9_]{1,70}', reason), 'PPP_SSH_FRAME')
+            projection = {k:v for k,v in row.items() if k not in ('kind','nonce','reason')}
+            if reason == 'PPP_OBSERVATION_INVALID':
+                ppp.need(ppp.valid_observer_error(projection), 'PPP_SSH_FRAME')
+                raise ppp.ObserverHold(reason, {'phase':label, **projection})
+            ppp.need(not projection, 'PPP_SSH_FRAME')
             raise ppp.Hold(reason)
         ppp.need(set(row) == set(self._guest) | {'kind', 'label', 'guestNs', 'identity'} and
                  row['kind'] == 'checkpoint' and row['label'] == label and

@@ -221,9 +221,12 @@ wire.write(serial_frame('PANEL', dict(nonce=nonce, boot=boot, payloadSha256=payl
     keep({'kind':'fork-ppp-fabric','reason':'FORK_PPP_FABRIC_CHANGED','boot':context.roles['P']['boot'],
           'tables':{'routes6':{'removed':[],'added':[{'dev':'test0','dst':'2001:db8::/64'}],'order':None}}})
     frame = {'file':'vm_fork_ppp.py','function':'fifo','line':7}
-    keep({'kind':'fork-ppp-failure','primary':{'code':'FORK_PPP_CONTROL_FIFO','frame':frame,'unit':None,'state':None},
+    keep({'kind':'fork-ppp-failure','primary':{'code':'FORK_PPP_OBSERVATION_INVALID','frame':frame,'unit':None,'state':None,
+          'observer':{'phase':'opening','exc_type':'KeyError','message':repr('ifindex'),
+                      'frame':{'file':'r1_ppp.py','function':'kernel_session','line':99}}},
           'cleanup':[{'code':'FORK_PPP_UNIT_STOP_UNVERIFIED','frame':dict(frame,function='stop'),
-                      'unit':'c3-testb-lac-xl2tpd.service','state':{'ActiveState':'failed','Job':''}}]})
+                      'unit':'c3-testb-lac-xl2tpd.service','state':{'ActiveState':'failed','Job':''},
+                      'stop':{'before':{'ActiveState':'active','MainPID':'42'},'exit':0}}]})
     raise RuntimeError('SIMPLE_FORK_BASELINE_TEST_WITHOUT_NATIVE')
 '''
         child_source = '''import json, os, pathlib, sys, types
@@ -300,8 +303,11 @@ emit(g.serial_frame('PANEL',{'nonce':nonce,'boot':data['roles']['P']['boot'],
                     (caller/'vm').mkdir(parents=True)
                     (caller/'vm'/'fork-ppp-failure.json').write_bytes((root/'fork-ppp-failure.json').read_bytes())
                     joined_failure = vm.failure_receipt(caller,'FORK_PPP_UNIT_STOP_UNVERIFIED',[])
-                    self.assertEqual(joined_failure['error'], 'FORK_PPP_CONTROL_FIFO')
+                    self.assertEqual(joined_failure['error'], 'FORK_PPP_OBSERVATION_INVALID')
+                    self.assertEqual(joined_failure['primary']['observer']['frame']['function'], 'kernel_session')
                     self.assertEqual([err['code'] for err in joined_failure['cleanup']], ['FORK_PPP_UNIT_STOP_UNVERIFIED'])
+                    self.assertEqual(joined_failure['cleanup'][0]['stop'],
+                                     {'before':{'ActiveState':'active','MainPID':'42'},'exit':0})
                     with self.assertRaisesRegex(l.Hold, 'VM_FAULT_LISTENER_EVIDENCE'):
                         vm.check_listener_evidence({**bridge.spent[0], 'listenerProofSha256':bridge.spent[1]['listenerProofSha256']},
                                                    root/'native-evidence')
