@@ -208,8 +208,14 @@ wire.write(serial_frame('PANEL', dict(nonce=nonce, boot=boot, payloadSha256=payl
              'ExecMainCode':'0','ExecMainStatus':'0'}
     stopped = dict(state, LoadState='not-found', ActiveState='inactive', SubState='dead',
                    MainPID='0', InvocationID='', ControlGroup='')
-    keep({'kind':'fork-ppp-lac-stop','role':'P','unit':unit,'before':state,'after':stopped,'stopExit':0,
-          'signal':15,'requestedUs':200,'sigtermUs':210,'stoppedUs':220,'observedUs':230})
+    # Force the real chunked serial path rather than a small evidence frame.
+    journal = chr(10).join(f'[200.0000{i:02d}] systemd[1]: {unit}: Killing process 43 (pppd) with signal SIGTERM.'
+                           for i in range(36))
+    snap = {'atUs':205,'cgroup':'missing','processes':[],'truncated':False,
+            'xl2tpd':{'exit':0,'text':journal,'truncated':False},'pppd':{'exit':0,'text':'','truncated':False}}
+    keep({'kind':'fork-ppp-lac-stop','role':'P','unit':unit,'invocationId':'d'*32,'before':state,'after':stopped,'stopExit':0,
+          'signal':15,'requestedUs':200,'sigtermUs':210,'stoppedUs':220,'observedUs':230,
+          'failure':None,'snapshots':{'afterStop':snap,'atFailure':None}})
     context.record({'kind':'hold','phase':'no-native-case','private':'not exported'})
     context.record({'kind':'reserve-change-timing','phase':'add-preview',
                     'operationId':'12345678-1234-4234-8234-123456789abc',
@@ -296,10 +302,11 @@ emit(g.serial_frame('PANEL',{'nonce':nonce,'boot':data['roles']['P']['boot'],
                     self.assertEqual(len(bridge.receipts), 3)
                     self.assertIsNone(fabric._cut)
                     evidence = list((root/'native-evidence').iterdir())
-                    self.assertEqual(len(evidence), 5)
-                    lac, = (p for p in evidence if l.load(p)['kind'] == 'fork-ppp-lac-stop')
-                    self.assertEqual(lac.stem, l.digest(lac))
+                    self.assertEqual(len(evidence), 4)
+                    lac = root/'fork-ppp-lac-stop.json'
+                    self.assertGreater(lac.stat().st_size, guest.SERIAL_LIMIT)
                     self.assertEqual(lac.stat().st_mode & 0o777, 0o600)
+                    self.assertEqual(l.load(root/'fork-ppp-lac-stop.sha256.json')['sha256'], l.digest(lac))
                     self.assertEqual(l.load(lac)['after']['Result'], 'success')
                     failure_receipt = root/'fork-ppp-start-unit.json'
                     self.assertEqual(l.load(failure_receipt)['unit'], 'c3-testb-lac-ipsec.service')

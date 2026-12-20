@@ -158,6 +158,8 @@ noresolvconf
 noipv6
 noproxyarp
 nopersist
+lcp-max-terminate 1
+lcp-restart 1
 nodetach
 net-init-script /bin/true
 net-pre-up-script /bin/true
@@ -746,9 +748,191 @@ def _observe_xl_stop(cutoff, identity, requested):
         time.sleep(.05)
 
 
-def _stop_lac_unit(unit, identity, retain):
+_STOP_JOURNALS = {'xl2tpd': (60,4000), 'pppd': (40,2400)}
+_STOP_COMM = r'[A-Za-z0-9_.+-]{1,15}'
+_STOP_CLOCK = r'([0-9]{1,10})\.([0-9]{6})'
+_STOP_SENDER = r'(xl2tpd|pppd|systemd)\[([0-9]{1,10})\]: '
+_STOP_MESSAGES = {
+    'systemd': (rf'(?:{re.escape(XL_UNIT)}: )?(?:Killing process [0-9]{{1,10}} (?:\((?:xl2tpd|pppd|n/a)\) )?'
+                r'with signal SIG(?:TERM|KILL)\.|State \'stop-sigterm\' timed out\. (?:Killing|Aborting|Skipping SIGKILL)\.|'
+                r'(?:Main|Control) process exited, code=(?:exited|killed), status=[0-9]{1,3}(?:/(?:KILL|TERM|FAILURE|SUCCESS))?\.?|'
+                r'Failed with result \'(?:timeout|exit-code|signal)\'\.|Deactivated successfully\.)'
+                rf'|(?:Stopping|Stopped) {re.escape(XL_UNIT)}(?: - {re.escape(XL_UNIT)})?\.?'),
+    'xl2tpd': (r'(?:xl2tpd\[[0-9]{1,10}\]: )?(?:death_handler: Fatal signal [0-9]{1,3} received|'
+               r'Terminating pppd: sending (?:TERM|KILL) signal to pid [0-9]{1,10}|'
+               r'child_handler : pppd terminated for call [0-9]{1,5} by signal [0-9]{1,3})'),
+    'pppd': (r'Terminating on signal [0-9]{1,3}\.?|Hangup \(SIGHUP\)|Modem hangup|Connection terminated\.|Exit\.|'
+             r'Connect time [0-9]{1,10}\.[0-9]{1,3} minutes\.|Sent [0-9]{1,16} bytes, received [0-9]{1,16} bytes\.|'
+             r'LCP terminated by peer|No response to [0-9]{1,4} echo-requests'),
+}
+_STOP_NATIVE_ROW = re.compile(r'\[\s*'+_STOP_CLOCK+r'\]\s+\S+\s+'+_STOP_SENDER+r'(.*)')
+_STOP_TYPED_ROW = re.compile(r'\['+_STOP_CLOCK+r'\] '+_STOP_SENDER+r'(.*)')
+
+
+def _stop_processes(cgroup, cgroups=Path('/sys/fs/cgroup'), proc=Path('/proc')):
+    if cgroup != '/system.slice/'+XL_UNIT:
+        return 'unavailable', [], False
+    try:
+        with (cgroups / cgroup.lstrip('/') / 'cgroup.procs').open('rb') as f:
+            raw = f.read(513)
+    except FileNotFoundError:
+        return 'missing', [], False
+    except OSError:
+        return 'unavailable', [], False
+    pids = sorted({int(row) for row in raw[:512].split(b'\n')[:-1] if re.fullmatch(rb'[1-9][0-9]{0,9}',row)})
+    result = []
+    for pid in pids[:32]:
+        comm = None
+        try:
+            with (proc / str(pid) / 'comm').open('rb') as f:
+                name = f.read(17).removesuffix(b'\n').decode('ascii')
+            with (proc / str(pid) / 'cgroup').open('rb') as f:
+                owned = b'0::'+cgroup.encode('ascii') in f.read(512).splitlines()
+            if owned and re.fullmatch(_STOP_COMM,name):
+                comm = name
+        except (OSError, UnicodeError):
+            pass
+        result.append([pid,comm])
+    return 'read', result, len(raw) > 512 or len(pids) > 32
+
+
+def _stop_log(raw, private, lines, cap):
+    # Only stock lifecycle lines with numeric operands, never free-form log data.
+    rows = raw.decode('utf-8','replace').split('\n')
+    kept = []
+    for line in rows[-(lines+1):]:
+        m = _STOP_NATIVE_ROW.fullmatch(line)
+        if not m or not re.fullmatch(_STOP_MESSAGES[m[3]],m[5]) or any(x and x in line for x in private):
+            continue
+        kept.append(f'[{m[1]}.{m[2]}] {m[3]}[{m[4]}]: {m[5]}')
+    text = '\n'.join(kept[-lines:])
+    if len(text) > cap:
+        # Keep complete recent rows, never a suffix whose log prefix was removed.
+        text = text[-cap:].partition('\n')[2]
+        return text, True
+    return text, len(rows) > lines+1
+
+
+def _lac_stop_snapshot(identity):
+    at = _monotonic_us()
+    status,processes,truncated = _stop_processes(identity[2])
+    return {'atUs':at,'cgroup':status,'processes':processes,'truncated':truncated}
+
+
+def _lac_stop_logs(identity, private, deadline):
+    invocation = identity[0]
+    result = {}
+    common = ('/usr/bin/journalctl','-b','--no-pager','-q','--truncate-newline','-o','short-monotonic')
+    for name, filters in (('xl2tpd',('-u',XL_UNIT,'--invocation='+invocation)), ('pppd',('-t','pppd'))):
+        lines,cap = _STOP_JOURNALS[name]
+        row = {'exit':None,'text':'','truncated':False}
+        try:
+            out = sp.run((*common,'-n',str(lines),*filters), env=stock.ENV, stdin=sp.DEVNULL,
+                         stdout=sp.PIPE, stderr=sp.DEVNULL, timeout=_remaining(deadline,.45))
+            text,trimmed = _stop_log(out.stdout,private,lines,cap) if out.returncode == 0 else ('',False)
+            row = {'exit':out.returncode,'text':text,'truncated':trimmed}
+        except (Hold, OSError, sp.SubprocessError):
+            pass
+        result[name] = row
+    return result
+
+
+def _stop_saw_sigkill(snapshot, requested):
+    for line in snapshot['xl2tpd']['text'].splitlines():
+        row = _STOP_TYPED_ROW.fullmatch(line)
+        if row and int(row[1])*1_000_000+int(row[2]) >= requested and (
+                (row[3] == 'systemd' and row[4] == '1' and ('with signal SIGKILL.' in row[5] or
+                                                         'code=killed, status=9/KILL' in row[5])) or
+                (row[3] == 'xl2tpd' and ('sending KILL signal' in row[5] or row[5].endswith('by signal 9')))):
+            return True
+    return False
+
+
+def check_lac_stop(proof):
+    fail, before, after = (proof[k] for k in ('failure','before','after'))
+    snapshots = proof['snapshots']
+    unit = XL_UNIT
+    valid_time = lambda n: type(n) is int and 0 < n < 1<<63
+    valid_exit = lambda n: n is None or type(n) is int and -255 <= n <= 255
+    times = [proof[k] for k in ('requestedUs','sigtermUs','stoppedUs','observedUs')]
+    ok = lambda condition: vm_guest.need(condition, 'PANEL_LAC_STOP')
+    def valid_state(state):
+        return state is None or type(state) is dict and state.keys() <= set(vm_guest.LAC_STOP_KEYS) and all(
+            stock.literal(r'[A-Za-z0-9_.,/@: -]{0,170}',v) for v in state.values())
+    ok(proof['role'] == 'P' and proof['unit'] == unit and valid_exit(proof['stopExit']) and
+       stock.literal(vm_guest.NONCE,proof['invocationId']) and valid_state(before) and valid_state(after) and
+       type(snapshots) is dict and snapshots.keys() == {'afterStop','atFailure'})
+    if times[0] is not None:
+        ok(valid_time(times[0]) and type(before) is dict and before.keys() == set(vm_guest.LAC_STOP_KEYS) and
+           tuple(before[k] for k in ('LoadState','ActiveState','SubState','Result','Job','ControlGroup',
+                                     'InvocationID','ExecMainCode','ExecMainStatus')) ==
+           ('loaded','active','running','success','','/system.slice/'+unit,proof['invocationId'],'0','0') and
+           stock.literal(r'[1-9][0-9]{0,9}',before['MainPID']) and int(before['MainPID']) > 1)
+        rows = [snapshots['afterStop']]
+    else:
+        ok(fail is not None and proof['stopExit'] is None and snapshots['afterStop'] is None and after is None)
+        rows = []
+    if fail is None:
+        ok(type(proof['signal']) is int and proof['signal'] == 15 and proof['stopExit'] == 0 and
+           vm_guest.lac_xl_stopped(after,before['InvocationID']) and snapshots['atFailure'] is None and
+           all(map(valid_time,times)) and times[0] <= min(times[1:3]) <= max(times[1:3]) <= times[3])
+    else:
+        ok(stock.literal(r'FORK_PPP_[A-Z0-9_]{1,65}',fail) and proof['signal'] is None and times[1:] == [None]*3)
+        rows.append(snapshots['atFailure'])
+    previous = times[0] or 0
+    for row in rows:
+        ok(type(row) is dict and row.keys() == {'atUs','cgroup','processes','truncated',*_STOP_JOURNALS} and
+           valid_time(row['atUs']) and row['atUs'] >= previous and type(row['truncated']) is bool and
+           row['cgroup'] in ('read','missing','unavailable') and type(row['processes']) is list and
+           len(row['processes']) <= 32 and (row['cgroup'] == 'read' or not row['processes']))
+        previous = row['atUs']
+        last = 0
+        for process in row['processes']:
+            ok(type(process) is list and len(process) == 2 and type(process[0]) is int and last < process[0] < 10**10 and
+               (process[1] is None or stock.literal(_STOP_COMM,process[1])))
+            last = process[0]
+        for name,(lines,cap) in _STOP_JOURNALS.items():
+            log = row[name]
+            ok(type(log) is dict and log.keys() == {'exit','text','truncated'} and valid_exit(log['exit']) and
+               type(log['truncated']) is bool and stock.literal(fr'[\x20-\x7e\n]{{0,{cap}}}',log['text']) and
+               (log['exit'] == 0 or not log['text']) and
+               len(log['text'].splitlines()) <= lines)
+            for line in log['text'].splitlines():
+                m = _STOP_TYPED_ROW.fullmatch(line)
+                ok(m and re.fullmatch(_STOP_MESSAGES[m[3]],m[5]))
+    if fail is None:
+        ok(not _stop_saw_sigkill(snapshots['afterStop'],times[0]))
+
+
+def _stop_lac_unit(unit, identity, retain, private=()):
+    if unit == XL_UNIT and retain is not None:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            return _stop_lac_unit_impl(unit,identity,retain,private,pool)
+    return _stop_lac_unit_impl(unit,identity,retain,private,None)
+
+
+def _stop_lac_unit_impl(unit, identity, retain, private, pool):
     cutoff = time.monotonic()+scaled(9)
     trace = {'before':None,'exit':None}
+    requested = after = post = None
+
+    def sample():
+        cgroup = _lac_stop_snapshot(identity)
+        return cgroup, pool.submit(_lac_stop_logs,identity,private,time.monotonic()+scaled(1))
+
+    def finish(pair):
+        cgroup, logs = pair
+        return {**cgroup, **logs.result()}
+
+    def publish(fail, after_stop, failure_snapshot=None, *, sigterm=None, stopped=None, observed=None):
+        proof = {'kind':'fork-ppp-lac-stop','role':'P','unit':unit,'invocationId':identity[0],
+                 'before':trace['before'],'after':after,
+                 'stopExit':trace['exit'],'signal':15 if fail is None else None,'requestedUs':requested,
+                 'sigtermUs':sigterm,'stoppedUs':stopped,'observedUs':observed,'failure':fail,
+                 'snapshots':{'afterStop':after_stop,'atFailure':failure_snapshot}}
+        raw = json.dumps(proof,sort_keys=True,separators=(',',':')).encode()
+        retain(stock.sha(raw),raw)
+
     try:
         try:
             trace['before'] = _lac_stop_state(unit, cutoff)
@@ -766,23 +950,34 @@ def _stop_lac_unit(unit, identity, retain):
             row = _service(cutoff, unit)
             need(row['InvocationID'] == identity[0] and row['ControlGroup'] == identity[2], 'UNIT_OWNER_LOST')
         requested = _monotonic_us()
-        _native(cutoff, 6, SYSTEMCTL, '--no-ask-password', 'stop', unit,
-                observe_exit=lambda rc: trace.update(exit=rc))
+        try:
+            _native(cutoff, 6, SYSTEMCTL, '--no-ask-password', 'stop', unit,
+                    observe_exit=lambda rc: trace.update(exit=rc))
+        finally:
+            if pool is not None:
+                post = sample()
         if unit != XL_UNIT:
             need(_inactive(cutoff, unit), 'UNIT_STOP_UNVERIFIED')
             return
         after = _lac_stop_state(unit, cutoff)
         need(trace['exit'] == 0 and vm_guest.lac_xl_stopped(after, identity[0]), 'UNIT_STOP_UNVERIFIED')
         sigterm,stopped,observed = _observe_xl_stop(cutoff, identity, requested)
-        if retain is not None:
-            proof = {'kind':'fork-ppp-lac-stop','role':'P','unit':unit,'before':before,'after':after,
-                     'stopExit':trace['exit'],'signal':15,'requestedUs':requested,'sigtermUs':sigterm,
-                     'stoppedUs':stopped,'observedUs':observed}
-            raw = json.dumps(proof,sort_keys=True,separators=(',',':')).encode()
-            retain(stock.sha(raw),raw)
-    except Hold as exc:
-        exc.stop_trace = trace
+        if post is not None:
+            after_stop = finish(post)
+            need(not _stop_saw_sigkill(after_stop,requested), 'UNIT_STOP_SIGKILL')
+    except (Hold,OSError,ValueError) as exc:
+        if isinstance(exc,Hold):
+            exc.stop_trace = trace
+        if pool is not None:
+            try:
+                failed = sample()
+                publish(str(exc) if isinstance(exc,Hold) else 'FORK_PPP_LOCAL_OR_OBSERVATION',
+                        finish(post) if post is not None else None,finish(failed))
+            except (RuntimeError,OSError,ValueError,sp.SubprocessError):
+                pass  # diagnostic transport cannot replace or clear the original HOLD
         raise
+    if retain is not None:
+        publish(None,after_stop,sigterm=sigterm,stopped=stopped,observed=observed)
 
 
 @contextmanager
@@ -805,7 +1000,7 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None)
     ipsec_files = {}
     in_ppp = False
     def stop(unit, identity):
-        _stop_lac_unit(unit, identity, retain)
+        _stop_lac_unit(unit, identity, retain, private)
 
     def primary_snapshot(item):
         if in_ppp and retain is not None:

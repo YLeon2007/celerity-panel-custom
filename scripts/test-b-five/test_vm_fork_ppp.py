@@ -35,6 +35,8 @@ class CompileTest(unittest.TestCase):
         self.assertIn(b'noresolvconf\n', plan.ppp)
         self.assertNotIn(b'usepeerdns', plan.ppp)
         self.assertIn(b'nopersist\n', plan.ppp)
+        self.assertEqual([row for row in plan.ppp.splitlines() if row.startswith(b'lcp-')],
+                         [b'lcp-max-terminate 1', b'lcp-restart 1'])
         self.assertNotIn('a'*32, repr(plan))
         self.assertNotIn('b'*32, repr(plan))
 
@@ -215,11 +217,27 @@ class NativeBoundaryTest(unittest.TestCase):
     def _journal(*rows):
         return b'\n'.join(json.dumps(row).encode() for row in rows)
 
+    @staticmethod
+    def _stop_sample(at):
+        return {'atUs':at, 'cgroup':'read', 'processes':[], 'truncated':False}
+
+    @staticmethod
+    def _stop_logs(xl2tpd=''):
+        return {'xl2tpd':{'exit':0,'text':xl2tpd,'truncated':False}, 'pppd':{'exit':0,'text':'','truncated':False}}
+
     def test_lac_stop_rejects_preexisting_exit_without_dispatch(self):
+        receipts = []
         with (patch.object(ppp,'_lac_stop_state',return_value=self.xl_dead),
+              patch.object(ppp,'_lac_stop_snapshot',return_value=self._stop_sample(205)),
+              patch.object(ppp,'_lac_stop_logs',return_value=self._stop_logs()),
               patch.object(ppp,'_native') as native, self.assertRaisesRegex(ppp.Hold,'UNIT_STOP_PREIMAGE')):
-            ppp._stop_lac_unit(ppp.XL_UNIT,self.xl_identity,self.fail)
+            ppp._stop_lac_unit(ppp.XL_UNIT,self.xl_identity,lambda pin,raw: receipts.append((pin,raw)))
         native.assert_not_called()
+        (pin, raw), = receipts
+        self.assertEqual(vm_guest.check_evidence(pin,raw),'fork-ppp-lac-stop')
+        row = json.loads(raw)
+        self.assertIsNone(row['snapshots']['afterStop'])
+        self.assertIsNotNone(row['snapshots']['atFailure'])
 
     def test_lac_stop_requires_live_pid_and_publishes_joined_sigterm_only_after_stop(self):
         traces = []
@@ -228,6 +246,8 @@ class NativeBoundaryTest(unittest.TestCase):
             with (patch.object(ppp,'_lac_stop_state',side_effect=[self.xl_before,state]),
                   patch.object(ppp,'_native',return_value=b'') as native,
                   patch.object(ppp,'_monotonic_us',return_value=200),
+                  patch.object(ppp,'_lac_stop_snapshot',return_value=self._stop_sample(205)),
+                  patch.object(ppp,'_lac_stop_logs',return_value=self._stop_logs()),
                   patch.object(ppp,'_observe_xl_stop',return_value=(210,220,230)) as journal):
                 def stop(*args, observe_exit):
                     self.assertEqual(args[2:], (ppp.SYSTEMCTL,'--no-ask-password','stop',ppp.XL_UNIT))
@@ -242,10 +262,86 @@ class NativeBoundaryTest(unittest.TestCase):
             self.assertEqual(vm_guest.check_evidence(pin,raw),'fork-ppp-lac-stop')
             item=json.loads(raw)
             self.assertEqual((item['signal'],item['sigtermUs'],item['stoppedUs']), (15,210,220))
+            self.assertIsNone(item['failure'])
+            self.assertIsNotNone(item['snapshots']['afterStop'])
+            self.assertIsNone(item['snapshots']['atFailure'])
+            poisoned = copy.deepcopy(item)
+            poisoned['snapshots']['afterStop']['xl2tpd']['text'] = '[0.000208] systemd[1]: Killing process 43 (pppd) with signal SIGKILL.'
+            with self.assertRaisesRegex(RuntimeError,'PANEL_LAC_STOP'):
+                ppp.check_lac_stop(poisoned)
             item['after']['Result']='exit-code'
             invalid=json.dumps(item).encode()
             with self.assertRaisesRegex(RuntimeError,'PANEL_LAC_STOP'):
                 vm_guest.check_evidence(hashlib.sha256(invalid).hexdigest(),invalid)
+
+    def test_lac_timeout_snapshots_and_exports_before_sibling_teardown(self):
+        actions, receipts = [], []
+        state = dict(self.xl_dead, LoadState='loaded', ActiveState='failed', SubState='failed',
+                     Result='timeout', InvocationID=self.xl_identity[0], ExecMainCode='1', ExecMainStatus='1')
+        def native(*args, observe_exit):
+            actions.append('systemctl stop')
+            observe_exit(0)
+        def sample(identity):
+            actions.append('snapshot')
+            self.assertEqual(identity,self.xl_identity)
+            return dict(self._stop_sample(210+actions.count('snapshot')), processes=[[43,'pppd']])
+        def retain(pin, raw):
+            kind = vm_guest.check_evidence(pin,raw)
+            actions.append(kind)
+            receipts.append(json.loads(raw))
+        def stop(unit, identity):
+            if unit == ppp.XL_UNIT:
+                ppp._stop_lac_unit(unit, identity, retain, ('e'*32,'f'*32))
+            else:
+                actions.append('stop sibling')
+        with (patch.object(ppp,'_lac_stop_state',side_effect=[self.xl_before,state]),
+              patch.object(ppp,'_native',side_effect=native), patch.object(ppp,'_monotonic_us',return_value=200),
+              patch.object(ppp,'_lac_stop_snapshot',side_effect=sample),
+              patch.object(ppp,'_lac_stop_logs',return_value=self._stop_logs()) as logs,
+              self.assertRaisesRegex(ppp.Hold,'^FORK_PPP_UNIT_STOP_UNVERIFIED$')):
+            with ppp._lac_unwind(stop,self.fail,lambda _: state,retain) as own:
+                own(ppp.IPSEC_UNIT,('b'*32,41,'/system.slice/'+ppp.IPSEC_UNIT))
+                own(ppp.XL_UNIT,self.xl_identity)
+        self.assertEqual(actions, ['systemctl stop','snapshot','snapshot','fork-ppp-lac-stop','stop sibling','fork-ppp-failure'])
+        self.assertEqual(receipts[0]['after']['Result'],'timeout')
+        self.assertEqual([x.args[:2] for x in logs.call_args_list], [(self.xl_identity,('e'*32,'f'*32))]*2)
+        self.assertEqual(receipts[0]['snapshots']['atFailure']['processes'],[[43,'pppd']])
+        self.assertIsNone(receipts[0]['signal'])
+        self.assertEqual(receipts[1]['primary']['code'],'FORK_PPP_UNIT_STOP_UNVERIFIED')
+
+    def test_lac_snapshot_reads_bound_procfs_and_redacts_invocation_journals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cg, proc = Path(tmp)/'cgroup', Path(tmp)/'proc'
+            group = self.xl_identity[2]
+            unit = cg/group.lstrip('/')
+            unit.mkdir(parents=True)
+            (unit/'cgroup.procs').write_bytes(b'44\n43\n42\n')
+            for pid,comm,path in ((43,'pppd',group),(44,'foreign','/other.scope')):
+                child = proc/str(pid)
+                child.mkdir(parents=True)
+                (child/'comm').write_text(comm+'\n')
+                (child/'cgroup').write_text('0::'+path+'\n')
+            self.assertEqual(ppp._stop_processes(group,cg,proc), ('read',[[42,None],[43,'pppd'],[44,None]],False))
+            (unit/'cgroup.procs').unlink()
+            self.assertEqual(ppp._stop_processes(group,cg,proc), ('missing',[],False))
+        raw = (b'[   14.921000] portal systemd[1]: Killing process 43 (pppd) with signal SIGKILL.\n'
+               b'[   14.910000] portal pppd[43]: password unsafe\n'
+               b'[   14.912000] portal xl2tpd[42]: '+b'e'*32+b'\n'
+               b'[   14.913000] portal pppd[43]: Terminating on signal 15\n'
+               b'[   14.914000] portal unrelated[45]: never copy\n'
+               b'continuation never copy\n')
+        with patch.object(ppp.sp,'run',return_value=SimpleNamespace(returncode=0,stdout=raw)) as native:
+            sample = ppp._lac_stop_logs(self.xl_identity,('e'*32,),time.monotonic()+1)
+        calls = [x.args[0] for x in native.call_args_list]
+        self.assertEqual(calls[0][-5:], ('-n','60','-u',ppp.XL_UNIT,'--invocation='+self.xl_identity[0]))
+        self.assertEqual(calls[1][-4:], ('-n','40','-t','pppd'))
+        for key in ('xl2tpd','pppd'):
+            text = sample[key]['text']
+            self.assertIn('SIGKILL',text)
+            self.assertIn('Terminating on signal 15',text)
+            for private in ('e'*32,'unsafe','never copy'):
+                self.assertNotIn(private,text)
+        self.assertEqual(ppp._stop_log(raw,('e'*32,),60,8), ('',True))
 
     def test_lac_stop_journal_requires_exact_invocation_and_successful_stop_job(self):
         parse=lambda *r: ppp._xl_stop_journal(self._journal(*r),self.xl_identity,200,230)

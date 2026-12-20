@@ -598,7 +598,8 @@ def receive_panel_log(first, nonce, next_line, *, http_seq=None):
     tag = 'PANEL_LOG' if http_seq is None else 'PANEL_HTTP_ERROR'
     name, count, sha = (first.get(k) for k in ('name', 'count', 'sha256'))
     limit = panel_runtime.LOG_LIMIT if http_seq is None else panel_runtime.HTTP_ERROR_LIMIT
-    l.need((name in ('panel', 'bootstrap', 'health-ps', 'fork-ppp-ike', 'fork-ppp-ppp', 'fork-ppp-fabric') if http_seq is None else name == str(http_seq)) and
+    l.need((name in ('panel', 'bootstrap', 'health-ps', 'fork-ppp-ike', 'fork-ppp-ppp', 'fork-ppp-fabric',
+                     'fork-ppp-lac-stop') if http_seq is None else name == str(http_seq)) and
            type(count) is int and 1 <= count <= (limit + LOG_CHUNK - 1) // LOG_CHUNK and
            type(sha) is str and re.fullmatch(r'[a-f0-9]{64}', sha), 'VM_PANEL_LOG_HEADER')
     raw = bytearray()
@@ -892,19 +893,24 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
                     l.need(activation is not None and progress['phase'] == 'EXERCISE' and
                            check_evidence(hashlib.sha256(raw).hexdigest(), raw) == name and
                            json.loads(raw)['boot'] == rows['P']['boot'], 'VM_FABRIC_DIFF')
+                elif name == 'fork-ppp-lac-stop':
+                    l.need(activation is not None and progress['phase'] == 'EXERCISE' and
+                           check_evidence(hashlib.sha256(raw).hexdigest(), raw) == name, 'VM_LAC_STOP')
                 elif progress['phase'] == 'EXERCISE':
                     l.need(activation is not None and name == 'panel' and
                            all(row.startswith(panel_runtime.TRACE_MARKERS) for row in raw.splitlines()), 'VM_PANEL_TRACE_LOG')
                     exercise_log = True
                 exported_logs.add(name)
                 filename = {'fork-ppp-ike':'fork-ppp-ike.json','fork-ppp-ppp':'fork-ppp-unit.json',
-                            'fork-ppp-fabric':'fork-ppp-fabric.json'}.get(name,name+'.log')
+                            'fork-ppp-fabric':'fork-ppp-fabric.json','fork-ppp-lac-stop':'fork-ppp-lac-stop.json'}.get(name,name+'.log')
                 fd = os.open(filename,
                              os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
                 with os.fdopen(fd, 'wb') as out:
                     out.write(raw)
                     out.flush()
                     os.fsync(out.fileno())
+                if name == 'fork-ppp-lac-stop':
+                    l.save(WORK/'fork-ppp-lac-stop.sha256.json', {'sha256':hashlib.sha256(raw).hexdigest()})
                 os.fsync(directory)
                 continue
             l.need(activation is not None and progress['phase'] == 'EXERCISE' and
@@ -924,7 +930,7 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
                     raw, kind = evidence_bytes(row['sha256'], row['body'])
                 except Exception:
                     raise l.Hold('VM_NATIVE_EVIDENCE_REFUSED') from None
-                l.need(kind == row['kind'], 'VM_NATIVE_EVIDENCE_KIND')
+                l.need(kind == row['kind'] and kind != 'fork-ppp-lac-stop', 'VM_NATIVE_EVIDENCE_KIND')
                 fixed = {'fork-ppp-unit':'fork-ppp-start-unit.json','fork-ppp-failure':'fork-ppp-failure.json'}.get(kind)
                 target = WORK/fixed if fixed else evidence_root/(row['sha256']+'.json')
                 with open(target, 'xb', opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW, 0o600)) as out:

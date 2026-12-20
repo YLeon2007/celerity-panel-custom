@@ -54,8 +54,8 @@ EVIDENCE_KEYS = {
     'fork-ppp-ppp': {'kind','reason','sides'},
     'fork-ppp-fabric': {'kind','reason','boot','tables'},
     'fork-ppp-failure': {'kind','primary','cleanup'},
-    'fork-ppp-lac-stop': {'kind','role','unit','before','after','stopExit','signal',
-                          'requestedUs','sigtermUs','stoppedUs','observedUs'},
+    'fork-ppp-lac-stop': {'kind','role','unit','invocationId','before','after','stopExit','signal',
+                          'requestedUs','sigtermUs','stoppedUs','observedUs','failure','snapshots'},
     'r2-card-preparation': {'kind','nodeId','previewOperationId','operationId','before','after'},
 }
 BOOT_ID = r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}'
@@ -152,22 +152,6 @@ def lac_xl_stopped(state, invocation):
             (state['LoadState'] == 'not-found' and terminal == ('0','0','')))
 
 
-def check_lac_stop(proof):
-    before, after = proof['before'], proof['after']
-    unit = LAC_DIAG_UNITS[1]
-    times = [proof[k] for k in ('requestedUs','sigtermUs','stoppedUs','observedUs')]
-    need(proof['role'] == 'P' and proof['unit'] == unit and type(proof['signal']) is int and proof['signal'] == 15 and
-         type(proof['stopExit']) is int and proof['stopExit'] == 0 and
-         type(before) is dict and before.keys() == set(LAC_STOP_KEYS) and
-         tuple(before[k] for k in ('LoadState','ActiveState','SubState','Result','Job','ControlGroup',
-                                  'ExecMainCode','ExecMainStatus')) ==
-         ('loaded','active','running','success','','/system.slice/'+unit,'0','0') and
-         literal(NONCE,before['InvocationID']) and literal(r'[1-9][0-9]{0,9}',before['MainPID']) and
-         int(before['MainPID']) > 1 and lac_xl_stopped(after,before['InvocationID']) and
-         all(type(n) is int and 0 < n < 1<<63 for n in times) and
-         times[0] <= min(times[1:3]) <= max(times[1:3]) <= times[3], 'PANEL_LAC_STOP')
-
-
 def check_lac_failure(proof):
     cleanup = proof['cleanup']
     need(type(cleanup) is list and len(cleanup) <= 6, 'PANEL_LAC_FAILURE')
@@ -239,6 +223,7 @@ def check_evidence(pin, raw):
         check_lac_failure(proof)
         return proof['kind']
     if proof['kind'] == 'fork-ppp-lac-stop':
+        from vm_fork_ppp import check_lac_stop
         check_lac_stop(proof)
         return proof['kind']
     if proof['kind'] == 'fork-ppp-fabric':
@@ -672,7 +657,7 @@ class ActivationContext:
     def retain(self, pin, raw):
         self.remaining()
         kind = check_evidence(pin, raw)
-        if kind in ('fork-ppp-ike','fork-ppp-ppp','fork-ppp-fabric'):
+        if kind in ('fork-ppp-ike','fork-ppp-ppp','fork-ppp-fabric','fork-ppp-lac-stop'):
             need(kind not in self._peer_snapshots, 'PANEL_IKE_SNAPSHOT_REPLAY')
             self._peer_snapshots.add(kind)
             for frame in panel_log_frames(self.nonce, kind, raw):
