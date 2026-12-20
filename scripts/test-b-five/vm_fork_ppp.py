@@ -399,7 +399,10 @@ def _systemd_argv(unit, seconds, paths):
         return (*common, '--service-type=notify', '-p', 'NotifyAccess=main', '-p', f'TimeoutStartSec={scaled(15)}s',
                 '--setenv=STRONGSWAN_CONF=/etc/strongswan.conf', '/usr/bin/python3', '-IBu', '-c',
                 _LAC_IPSEC_SUPERVISOR, str(scaled(12)))
-    return (*common, '--service-type=exec', '/usr/sbin/xl2tpd', '-D', '-c', paths['xl2tp'],
+    # -c selects the request FIFO only. The stock control helper creates its
+    # per-command reply FIFO under /var/run/xl2tpd regardless of that option.
+    return (*common, '--service-type=exec', '-p', 'RuntimeDirectory=xl2tpd', '-p', 'RuntimeDirectoryMode=0700',
+            '/usr/sbin/xl2tpd', '-D', '-c', paths['xl2tp'],
             '-p', str(WORK/'pid'), '-C', str(WORK/'control'))
 
 
@@ -716,7 +719,14 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None)
                 return True
             _wait(link_end, gate, fifo, bool)
             need(_ipsec_ready(link_end), 'IPSEC_NOT_READY')
-            _native(link_end, 4, '/usr/sbin/xl2tpd-control', '-c', str(WORK/'control'), 'connect-lac', LOGIN)
+            record({'kind':'fork-ppp-lac-connect-intent'})
+            try:
+                _native(link_end, 4, '/usr/sbin/xl2tpd-control', '-c', str(WORK/'control'), 'connect-lac', LOGIN)
+            except Hold as fault:
+                if str(fault) == 'FORK_PPP_NATIVE_STATUS':
+                    raise Hold('FORK_PPP_LAC_CONNECT_REFUSED') from fault
+                raise
+            record({'kind':'fork-ppp-lac-connect-ack'})
             link = _wait(link_end, gate, _read_p_link, lambda v: v is not None)
             need(link[1] == (local, peer), 'IPCP_PEER')
             xp = owned[XL_UNIT]

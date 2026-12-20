@@ -63,6 +63,9 @@ class CompileTest(unittest.TestCase):
             self.assertIn(b'secrets_file = /etc/ipsec.d/c3-testb-lac.secrets', configs[0].strongswan)
             self.assertNotIn(b'include /etc/strongswan.conf', configs[0].strongswan)
             self.assertEqual(xl[-8:], ('/usr/sbin/xl2tpd','-D','-c',paths['xl2tp'],'-p',str(ppp.WORK/'pid'),'-C',str(ppp.WORK/'control')))
+            self.assertIn('RuntimeDirectory=xl2tpd', xl)
+            self.assertIn('RuntimeDirectoryMode=0700', xl)
+            self.assertNotIn('RuntimeDirectory=xl2tpd', ike)
             for argv in (ike, xl):
                 self.assertIn('KillMode=control-group', argv)
                 self.assertIn('RuntimeMaxSec=30s', argv)
