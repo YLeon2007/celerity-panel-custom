@@ -145,7 +145,7 @@ def check_lac_failure(proof):
                 all(literal(r'[A-Za-z0-9_.,/@: -]{0,170}',v) for v in state.values()))
     for item in [proof['primary'], *cleanup]:
         need(type(item) is dict and {'code','frame','unit','state'} <= item.keys() <=
-             {'code','frame','unit','state','observer','stop'} and
+             {'code','frame','unit','state','observer','stop','privateRoute'} and
              literal(r'[A-Z0-9_]{1,80}',item['code']) and item['unit'] in (None,*LAC_DIAG_UNITS), 'PANEL_LAC_FAILURE')
         frame, state = item['frame'], item['state']
         need(type(frame) is dict and frame.keys() == {'file','function','line'} and
@@ -168,6 +168,9 @@ def check_lac_failure(proof):
                  literal(r'[A-Za-z0-9_.<>-]{1,90}',info['frame']['file']) and
                  literal(r'[A-Za-z0-9_<>-]{1,80}',info['frame']['function']) and
                  type(info['frame']['line']) is int and 1 <= info['frame']['line'] <= 20000, 'PANEL_LAC_OBSERVER_TRACE')
+        if 'privateRoute' in item:
+            from vm_fork_traffic import PRIVATE_ROUTE, valid_private_route
+            need(item['code'] == PRIVATE_ROUTE and valid_private_route(item['privateRoute']), 'PANEL_PRIVATE_ROUTE_TRACE')
 
 
 def check_evidence(pin, raw):

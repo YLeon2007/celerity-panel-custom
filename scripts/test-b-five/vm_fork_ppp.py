@@ -35,6 +35,7 @@ from uuid import uuid4
 import r1_ppp as observer
 import r1_ppp_provision as stock
 import r1_ppp_runner as runner
+from vm_fork_traffic import PrivateRouteHold
 import vm_guest
 from vm_timing import embed, environment as timing_env, scaled
 
@@ -633,6 +634,8 @@ def _lac_failure_item(exc, unit=None, state=None):
     item = {'code':code,'frame':frame,'unit':unit,'state':state}
     if isinstance(exc, observer.ObserverHold):
         item['observer'] = exc.observer
+    if isinstance(exc, PrivateRouteHold):
+        item['privateRoute'] = exc.detail
     if unit is not None and isinstance(exc, Hold) and exc.stop_trace is not None:
         item['stop'] = exc.stop_trace
     return item

@@ -14,6 +14,7 @@ import unittest
 from uuid import uuid4
 import zipfile
 
+
 import vm_fork_traffic as v
 import subscriber_flow as sf
 import test_subscriber_native as donor
@@ -22,6 +23,38 @@ HERE=Path(__file__).resolve().parent
 
 
 class Contracts(unittest.TestCase):
+    def test_private_route_hold_preserves_exact_rows_and_remote_role(self):
+        import vm_fork_ppp as ppp
+        import vm_guest
+        rows = [{'dst':'10.77.57.0/24','dev':'test0','protocol':'kernel'},
+                {'type':'local','dst':'default','dev':'lo','table':'177','protocol':'boot','scope':'host'},
+                {'dst':'192.0.2.0/24','dev':'test0','gateway':'10.77.57.2','protocol':'dhcp'},
+                {'dst':'198.51.100.0/24','nexthops':[{'gateway':'10.77.57.2'}]}]
+        rules = [{'priority':10077,'src':'all','fwmark':'0x4d','table':'177'}]
+        with self.assertRaisesRegex(v.Refused,'^SIMPLE_FORK_TRAFFIC_PRIVATE_ROUTE$') as refused:
+            v.check_private_routes('R1','-4',rows,lambda:rules)
+        frame = v.refusal_frame(refused.exception)
+        detail = frame['privateRoute']
+        self.assertEqual((detail['role'],detail['family'],detail['count']),('R1','ipv4',3))
+        self.assertEqual(detail['rows'][0],{'dst':'default','dev':'lo','table':'177','type':'local',
+                         'gateway':None,'protocol':'boot','scope':'host','blockedBy':['default']})
+        self.assertEqual(detail['rows'][1]['gateway'],'10.77.57.2')
+        self.assertEqual(detail['rows'][2]['blockedBy'],['nexthops'])
+        self.assertEqual(detail['rules'],rules)
+        with tempfile.TemporaryFile() as pipe:
+            wire = object.__new__(v.Wire)
+            wire.role,wire.buf,wire.output = 'R1',bytearray(v.encode(frame)),pipe
+            with self.assertRaisesRegex(v.PrivateRouteHold,'^SIMPLE_FORK_TRAFFIC_PRIVATE_ROUTE$') as from_wire:
+                wire.receive(time.monotonic()+2)
+            primary = ppp._lac_failure_item(from_wire.exception)
+            self.assertEqual(primary['privateRoute'],detail)
+            raw = v.encode({'kind':'fork-ppp-failure','primary':primary,'cleanup':[]})
+            self.assertEqual(vm_guest.check_evidence(v.digest(raw),raw),'fork-ppp-failure')
+            wire.role,wire.buf = 'R2',bytearray(v.encode(frame))
+            with self.assertRaisesRegex(v.Refused,'^SIMPLE_FORK_TRAFFIC_PRIVATE_ROUTE_FRAME$'):
+                wire.receive(time.monotonic()+2)
+        v.check_private_routes('R1','-6',[{'dst':'2001:db8::/64','dev':'test0'}],self.fail)
+
     def test_targets_are_fixed_and_distinct_on_both_exits(self):
         self.assertEqual(v.ADDRESSES['P'], '10.77.57.2')
         self.assertEqual(set(v.EXIT_ROLES), {'A', 'B'})

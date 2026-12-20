@@ -69,6 +69,81 @@ class Refused(RuntimeError):
     pass
 
 
+PRIVATE_ROUTE = 'SIMPLE_FORK_TRAFFIC_PRIVATE_ROUTE'
+PRIVATE_ROUTE_CAP = 12
+ROUTE_FIELDS = ('dst','dev','table','gateway','protocol','type','scope')
+RULE_FIELDS = ('table','priority','src','dst','fwmark','fwmask','iif','oif','uidrange','not')
+ROUTE_FORBIDDEN = frozenset(('gateway','via','nhid','nexthops','encap','newdst'))
+ROUTE_DEFAULTS = ('default','0.0.0.0/0','::/0')
+
+
+class PrivateRouteHold(Refused):
+    def __init__(self, detail):
+        super().__init__(PRIVATE_ROUTE)
+        self.detail = detail
+
+
+def route_token(value):
+    return (type(value) is bool or type(value) is int and 0 <= value <= 0xffffffff or
+            matches(r'[A-Za-z0-9_.:/@%+-]{1,64}',value))
+
+
+def valid_private_route(detail):
+    if (type(detail) is not dict or detail.keys() != {'role','family','rows','count','rules'} or
+            type(detail['role']) is not str or detail['role'] not in ADDRESSES or
+            detail['family'] not in ('ipv4','ipv6')):
+        return False
+    rows, count, rules = detail['rows'], detail['count'], detail['rules']
+    return (type(count) is int and count > 0 and type(rows) is list and len(rows) == min(count,PRIVATE_ROUTE_CAP) and
+            all(type(r) is dict and r.keys() == {*ROUTE_FIELDS,'blockedBy'} and
+                all(r[k] is None or route_token(r[k]) for k in ROUTE_FIELDS) and
+                type(r['blockedBy']) is list and 0 < len(r['blockedBy']) <= 1+len(ROUTE_FORBIDDEN) and
+                all(type(k) is str and k in ROUTE_FORBIDDEN | {'default'} for k in r['blockedBy']) for r in rows) and
+            (rules is None or (type(rules) is list and len(rules) <= PRIVATE_ROUTE_CAP and
+             all(type(r) is dict and 'table' in r and r.keys() <= set(RULE_FIELDS) and
+                 all(route_token(x) for x in r.values()) for r in rules))))
+
+
+def route_table_id(value):
+    aliases = {'local':'255','main':'254','default':'253'}
+    return aliases.get(str(value),str(value))
+
+
+def check_private_routes(role, family, routes, read_rules):
+    bad, count = [], 0
+    for row in routes:
+        blocked = ROUTE_FORBIDDEN.intersection(row)
+        if row.get('dst') in ROUTE_DEFAULTS:
+            blocked |= {'default'}
+        if blocked:
+            count += 1
+            if count <= PRIVATE_ROUTE_CAP:
+                bad.append({**{k:row[k] if k in row and route_token(row[k]) else None for k in ROUTE_FIELDS},
+                            'blockedBy':sorted(blocked)})
+    if not bad:
+        return
+    # Additional context is best-effort; the already detected route still HOLDs.
+    matched = None
+    known = {route_table_id(r['table'] if r['table'] is not None else 'main') for r in bad}
+    try:
+        rules = read_rules()
+        if type(rules) is list and all(type(r) is dict for r in rules):
+            selected = (r for r in rules if 'table' in r and route_token(r['table']) and route_table_id(r['table']) in known)
+            matched = [{k:r[k] for k in RULE_FIELDS if k in r and route_token(r[k])} for r in selected][:PRIVATE_ROUTE_CAP]
+    except (Refused,OSError,ValueError,TypeError,sp.SubprocessError):
+        pass
+    raise PrivateRouteHold({'role':role,'family':'ipv4' if family=='-4' else 'ipv6',
+                            'rows':bad,'count':count,'rules':matched})
+
+
+def refusal_frame(exc):
+    reason = str(exc) if isinstance(exc,Refused) else ''
+    frame = {'refused':reason if matches(r'SIMPLE_FORK_TRAFFIC_[A-Z_]{1,38}',reason) else 'SIMPLE_FORK_TRAFFIC_REMOTE_IO'}
+    if isinstance(exc,PrivateRouteHold):
+        frame['privateRoute'] = exc.detail
+    return frame
+
+
 @dataclass(frozen=True, slots=True)
 class Destination:
     target: 'TargetLike'
@@ -184,8 +259,8 @@ def guest(row, end):
          [('inet',ADDRESSES[role],24)], 'PRIVATE_FABRIC')
     for family in ('-4', '-6'):
         routes = decode(run(['/usr/sbin/ip', '-j', family, 'route', 'show', 'table', 'all'], end).stdout)
-        need(all(r.get('dst') not in ('default', '0.0.0.0/0', '::/0') and
-                 not r.keys() & {'gateway','via','nhid','nexthops','encap','newdst'} for r in routes), 'PRIVATE_ROUTE')
+        check_private_routes(role,family,routes,
+                             lambda:decode(run(['/usr/sbin/ip','-j',family,'rule','show'],end).stdout))
 
 
 def service(unit, end):
@@ -644,8 +719,7 @@ def remote(frame):
                 emit({'result':result})
         emit({'closed':nonce})
     except Exception as exc:
-        reason = str(exc) if isinstance(exc,Refused) else ''
-        emit({'refused':reason if matches(r'SIMPLE_FORK_TRAFFIC_[A-Z_]{1,38}',reason) else 'SIMPLE_FORK_TRAFFIC_REMOTE_IO'})
+        emit(refusal_frame(exc))
         raise SystemExit(1) from None
     finally:
         signal.alarm(0)
@@ -684,6 +758,11 @@ class Wire:
             need(len(self.buf)<=MAX_FRAME,'FRAME_LIMIT')
         line, _, rest = self.buf.partition(b'\n');self.buf=rest
         result=decode(line)
+        if type(result) is dict and result.get('refused') == PRIVATE_ROUTE:
+            detail = result.get('privateRoute')
+            need(result.keys() == {'refused','privateRoute'} and valid_private_route(detail) and
+                 detail['role'] == self.role,'PRIVATE_ROUTE_FRAME')
+            raise PrivateRouteHold(detail)
         if type(result) is dict and result.keys()=={'refused'} and matches(r'SIMPLE_FORK_TRAFFIC_[A-Z_]{1,38}',result['refused']):
             raise Refused(result['refused'])
         return result
