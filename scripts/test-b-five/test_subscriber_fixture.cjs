@@ -17,7 +17,8 @@ const nodes = [node(1, 'portal'), node(2, 'relay'), node(3, 'relay'), node(4, 'b
 nodes[0].domain = 'portal.fixture.invalid';
 Object.assign(nodes[0].xray, { security: 'tls', tlsSource: 'manual', manualCert: cert, manualKey: key });
 const edge = (_id, portalNode, bridgeNode, extra) => ({ _id, portalNode, bridgeNode, active: true, mode: 'reverse',
-    tunnelPort: 25000 + Number.parseInt(_id, 16), tunnelUuid: randomUUID(), tunnelSecurity: 'none',
+    tunnelPort: [second, rB, rA].includes(_id) ? 10086 + [second, rB, rA].indexOf(_id) : 25000 + Number.parseInt(_id, 16),
+    tunnelUuid: randomUUID(), tunnelSecurity: 'none',
     tunnelEncryption: 'none', tunnelTransport: 'tcp', priority: 10, ...extra });
 const geoRouting = { enabled: true, domains: ['full:probe-a.fixture.invalid', 'full:geo.fixture.invalid'],
     geoip: ['198.51.100.42/32', '198.51.100.52/32'] };
@@ -36,7 +37,10 @@ const [group] = controllerConfigs.get(P).groups;
 const serving = selected(profiles);
 assert.equal(serving.P.inbounds.find(i => i.tag === 'client-1').settings.clients[0].flow, 'xtls-rprx-vision');
 assert.equal(JSON.stringify(selected(previousProfiles).R1), JSON.stringify(serving.R1));
-process.stdout.write(JSON.stringify({ serving, probePorts: probes.map(p => p.probePort), balancer: group.balancerTag,
+const roles = new Map([[P,'P'], [R1,'R1'], [R2,'R2'], [A,'A'], [B,'B']]);
+const wireRoster = [...links, ...reserveLinks].map(row => [roles.get(row.portalNode), roles.get(row.bridgeNode),
+    row.tunnelPort, row._id.slice(-8)]);
+process.stdout.write(JSON.stringify({ serving, wireRoster, probePorts: probes.map(p => p.probePort), balancer: group.balancerTag,
     hops: { subscriber: 'client-1', portal_egress: map([first, second], egressTag), relay_ingress: map([first, second], ingressTag),
         relay_egress: [[pA, pB], [rA, rB]].map(x => map(x, egressTag)),
         bridge_ingress: [[pA, pB], [rA, rB]].map(x => map(x, ingressTag)) } }));

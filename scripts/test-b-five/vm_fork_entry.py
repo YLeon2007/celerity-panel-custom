@@ -114,12 +114,51 @@ class EnrolledWitness:
         return self.native.flow(request,timeout)
 
 
+def settled_wires(captured, phase, rows):
+    """Project only the six exact applied fork edges from this P's Mongo."""
+    p = captured.plan
+    need(phase in ('added','removed'), 'WIRE_PHASE')
+    added = phase == 'added'
+    need(type(rows) is list and len(rows) == (6 if added else 3) and
+         all(type(row) is dict and baseline.oid(row.get('id')) for row in rows), 'WIRE_ROWS')
+    by_id = {row['id']:row for row in rows}
+    need(len(by_id) == len(rows), 'WIRE_ROWS')
+    nodes = dict(zip(('P','R1','R2','A','B'), (p.portal,p.primary,p.reserve,p.geo,p.default)))
+    selection = by_id.get(p.anchor,{}).get('selection')
+    edges = [(listener,dialer,link_id,port) for dialer,listener,port,link_id,_ in captured.links]
+    if added:
+        roles = {'inboundLinkId':('P','R2'),'outboundLinkId':('R2','B'),'geoOutboundLinkId':('R2','A')}
+        need(type(selection) is dict and selection.keys() == roles.keys() | {'nodeId'} and
+             selection['nodeId'] == p.reserve and all(baseline.oid(selection[key]) for key in roles), 'WIRE_SELECTION')
+        edges.extend((*pair,selection[key],None) for key,pair in roles.items())
+    else:
+        need(selection is None, 'WIRE_SELECTION')
+    need(len({link_id for _,_,link_id,_ in edges}) == len(edges) and
+         {link_id for _,_,link_id,_ in edges} == by_id.keys(), 'WIRE_IDS')
+    wires = []
+    for i,(listener,dialer,link_id,original_port) in enumerate(edges):
+        row = by_id[link_id]
+        port = row.get('port')
+        need(row.get('source') == nodes[listener] and row.get('target') == nodes[dialer] and
+             row.get('active') is True and row.get('mode') == 'reverse' and row.get('protocol') == 'vless' and
+             row.get('transport') == 'tcp' and row.get('ipVersion',4) == 4 and row.get('dualStack',False) is False and
+             row.get('owner') == (p.anchor if i >= len(captured.links) else None) and
+             (link_id == p.anchor or row.get('selection') is None) and traffic.valid_port(port) and
+             (original_port is None or original_port == port) and
+             row.get('applied') == {'port':port,'listener':nodes[listener],'mode':'reverse','protocol':'vless'} and
+             type(row['applied']['port']) is int, 'WIRE_LINK')
+        wires.append([listener,dialer,port,link_id[-8:]])
+    need(traffic.valid_wires(wires), 'WIRE_ROSTER')
+    return wires
+
+
 def run(session, context):
     """A missing native prerequisite stops before reserve Apply, without replay."""
     need(set(context.roles) == set(baseline.ROLES), 'ROSTER')
     gate, record = context.remaining, context.record
     need(gate() >= scaled(700), 'BUDGET')
     readback = session.bind_observer(baseline.majority_reader)
+    read_wires = session.bind_observer(baseline.majority_reader,wires_only=True)
     actor, actor_sha = context.source('r1_ppp_provision.py')
     observer, observer_sha = context.source('r1_ppp.py')
     controller, _ = context.source('vm_fork_controller.py')
@@ -153,6 +192,7 @@ def run(session, context):
         with ppp.active(session,settled,lac,r1,readback=relay_readback,r1_source=observer,
                         r1_source_sha256=observer_sha,deadline=deadline(650),record=record,retain=context.retain) as (link,tproxy):
             captured = baseline.capture_snapshot(session,settled,readback,timeout=min(scaled(110),gate()-scaled(15)),record=record)
-            witness = EnrolledWitness(fixture.bind(captured,clients[0],tproxy=tproxy),context,link)
+            witness = EnrolledWitness(fixture.bind(captured,clients[0],tproxy=tproxy,
+                read_wires=lambda phase,timeout: settled_wires(captured,phase,read_wires(timeout))),context,link)
             return scenario.run(session,captured.plan,witness=witness,faults=context.faults,
                                 ppp=scenario.PppInput(substrate=context.substrate,source=observer,digest=observer_sha),record=record)

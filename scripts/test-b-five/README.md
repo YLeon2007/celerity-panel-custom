@@ -50,6 +50,8 @@ The `fork-ppp-r1-baseline-main` event joins the confirmed Apply ID, both panel-p
 
 ## Offline regression
 
+The reverse observer uses the baseline Mongo links, then reads the same TEST primary after settled Add and Remove. It joins `tunnelPort` to the applied port, physical listener/dialer and exact link-derived tags. The simple fork has one VLESS reverse client per link; Add introduces one listener on P MAIN and two on R2 MAIN, with dialers on R2 MAIN and the A/B BRIDGE profiles. `SIMPLE_FORK_TRAFFIC_REVERSE_INBOUND` retains role, profile, port, client count, bounded tags and the failed check; non-stock tag strings and client UUIDs are not retained.
+
 ```sh
 TMPDIR=/home/leon/.hermes/cache/scratch /usr/bin/unshare --user --map-current-user --net -- \
   /usr/bin/python3 -B -m unittest discover -s scripts/test-b-five -v

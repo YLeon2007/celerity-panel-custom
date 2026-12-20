@@ -65,7 +65,7 @@ class AssembleTests(unittest.TestCase):
         anchor = '1'*24
         fixture = SimpleNamespace(rt=None,deadline=lambda _:10,keep=keep,rows={'P':{'boot':'2'*36}})
         witness = runtime.Witness(fixture,SimpleNamespace(plan=SimpleNamespace(anchor=anchor,dwell_seconds=10)),None,
-                                  tproxy=runtime.TproxyPolicy('10.255.193.0/24',100,100))
+                                  tproxy=runtime.TproxyPolicy('10.255.193.0/24',100,100),wires=[],read_wires=None)
         witness.enrolled = True
         status = {'activePathId':'reserve','paths':[{'ok':False},{'ok':True}]}
         with patch.object(runtime,'guest'), patch.object(runtime,'route_read',return_value=({},status,'local fixture read',7,6)):

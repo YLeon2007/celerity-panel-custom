@@ -609,7 +609,7 @@ def capture_snapshot(session, baseline, readback, *, timeout=100, record=lambda 
 
 _READ_MAJORITY = r'''
 const { MongoClient } = require('mongodb');
-const { uri, name, replica, member } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const { uri, name, replica, member, wiresOnly } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 const client = new MongoClient(uri, { retryReads: false, readPreference: 'primary',
     readConcern: { level: 'majority' }, maxPoolSize: 2, serverSelectionTimeoutMS: 2500 * Number(process.env.TCG_SLOWDOWN || 1) });
 const pick = (object, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(object, key))
@@ -634,6 +634,17 @@ const pick = (object, keys) => Object.fromEntries(keys.filter(key => Object.hasO
             const find = (collection, limit, projection) => db.collection(collection)
                 .find({}, { ...base, limit, projection }).toArray();
             const cols = fields => Object.fromEntries(fields.split(' ').map(k => [k, 1]));
+            if (wiresOnly) {
+                const rows = await find('cascadelinks', 7, cols('_id portalNode bridgeNode active mode ipVersion dualStack tunnelProtocol tunnelTransport tunnelPort rebuildApplied.port rebuildApplied.mode rebuildApplied.protocol rebuildApplied.listener rebuildRelayReserveFor rebuildAppliedRelayReserve'));
+                out = rows.map(r => ({id: String(r._id), source: String(r.portalNode), target: String(r.bridgeNode),
+                    active: r.active, mode: r.mode, ipVersion: r.ipVersion, dualStack: r.dualStack,
+                    protocol: r.tunnelProtocol, transport: r.tunnelTransport, port: r.tunnelPort,
+                    applied: r.rebuildApplied && {...r.rebuildApplied, listener: String(r.rebuildApplied.listener)},
+                    owner: r.rebuildRelayReserveFor == null ? null : String(r.rebuildRelayReserveFor),
+                    selection: r.rebuildAppliedRelayReserve == null ? null : Object.fromEntries(
+                        Object.entries(pick(r.rebuildAppliedRelayReserve, ['nodeId','inboundLinkId','outboundLinkId','geoOutboundLinkId']))
+                            .map(([k,v]) => [k,String(v)]))}));
+            } else {
             const cards = await find('hynodes', 6, cols('_id name ip cascadeRole active machineId sshHostKeySha256 ssh.port ssh.username'));
             const links = await find('cascadelinks', 4, cols('_id portalNode bridgeNode active status autoDeploy mode ipVersion priority tunnelProtocol tunnelTransport tunnelPort tunnelSecurity tunnelEncryption dualStack returnDelaySec geoRouting tunnelUuid rebuildApplied rebuildApplyEpoch rebuildAppliedMainSha256 rebuildRelayReserve rebuildAppliedRelayReserve rebuildRelayReserveFor rebuildDelete lifecycle'));
             const locks = await find('c3_rebuild_locks', 1, { _id: 1 });
@@ -653,6 +664,7 @@ const pick = (object, keys) => Object.fromEntries(keys.filter(key => Object.hasO
                 profileSnapshots: snapshots.map(r => ({nodeIds: r.nodes.map(([id]) => id),
                     linkIds: r.links.map(([id]) => id), profiles: r.profiles})),
             };
+            }
             await session.commitTransaction();
         } finally { await session.endSession(); }
         await check();
@@ -662,7 +674,7 @@ const pick = (object, keys) => Object.fromEntries(keys.filter(key => Object.hasO
 '''
 
 
-def majority_reader(runtime, app, env, uid, *, uri, db, replica, verify):
+def majority_reader(runtime, app, env, uid, *, uri, db, replica, verify, wires_only=False):
     """Bind the read-only observer to vm_panel's original probe identity.
 
     Use original bootstrap uri/db/replica and an owner callback checking the
@@ -672,7 +684,8 @@ def majority_reader(runtime, app, env, uid, *, uri, db, replica, verify):
     member = f'{vm_panel.LO}:{vm_panel.PORTS["mongo"]}'
     need(matches(r'c3_testb_[a-f0-9]{24}', db) and scenario.hexstr(replica, 24) and callable(verify)
          and uri == f'mongodb://{member}/{db}?replicaSet=testb_{db.rsplit("_",1)[1]}&w=majority', 'MONGO_BINDING')
-    wire = json.dumps({'uri': uri, 'name': db, 'replica': replica, 'member': member}).encode()
+    wire = json.dumps({'uri': uri, 'name': db, 'replica': replica, 'member': member,
+                       'wiresOnly': wires_only}).encode()
 
     def readback(timeout):
         verify()

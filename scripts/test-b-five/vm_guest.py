@@ -146,7 +146,7 @@ def check_lac_failure(proof):
                 all(literal(r'[A-Za-z0-9_.,/@: -]{0,170}',v) for v in state.values()))
     for item in [proof['primary'], *cleanup]:
         need(type(item) is dict and {'code','frame','unit','state'} <= item.keys() <=
-             {'code','frame','unit','state','observer','stop','privateRoute','logProbe'} and
+             {'code','frame','unit','state','observer','stop','privateRoute','logProbe','reverseInbound'} and
              literal(r'[A-Z0-9_]{1,80}',item['code']) and item['unit'] in (None,*LAC_DIAG_UNITS), 'PANEL_LAC_FAILURE')
         frame, state = item['frame'], item['state']
         need(type(frame) is dict and frame.keys() == {'file','function','line'} and
@@ -175,6 +175,9 @@ def check_lac_failure(proof):
         if 'logProbe' in item:
             from vm_fork_traffic import LOG_PROBE, valid_log_probe
             need(item['code'] == LOG_PROBE and valid_log_probe(item['logProbe']), 'PANEL_LOG_PROBE_TRACE')
+        if 'reverseInbound' in item:
+            from vm_fork_traffic import REVERSE_INBOUND, valid_reverse_inbound
+            need(item['code'] == REVERSE_INBOUND and valid_reverse_inbound(item['reverseInbound']), 'PANEL_REVERSE_INBOUND_TRACE')
 
 
 def valid_r2_profile_sample(row, stage):

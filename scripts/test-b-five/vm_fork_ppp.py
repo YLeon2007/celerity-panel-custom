@@ -35,7 +35,7 @@ from uuid import uuid4
 import r1_ppp as observer
 import r1_ppp_provision as stock
 import r1_ppp_runner as runner
-from vm_fork_traffic import LogProbeHold, PrivateRouteHold, Refused as TrafficRefused, TproxyPolicy
+from vm_fork_traffic import LogProbeHold, PrivateRouteHold, Refused as TrafficRefused, ReverseInboundHold, TproxyPolicy
 import vm_guest
 from vm_timing import embed, environment as timing_env, scaled
 
@@ -638,6 +638,8 @@ def _lac_failure_item(exc, unit=None, state=None):
         item['privateRoute'] = exc.detail
     if isinstance(exc, LogProbeHold):
         item['logProbe'] = exc.detail
+    if isinstance(exc, ReverseInboundHold):
+        item['reverseInbound'] = exc.detail
     if unit is not None and isinstance(exc, Hold) and exc.stop_trace is not None:
         item['stop'] = exc.stop_trace
     return item

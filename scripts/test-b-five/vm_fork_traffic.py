@@ -49,7 +49,6 @@ REMOTE = ('R1', 'R2', *EXIT_ROLES)
 # blocks, but not these two addresses. Never change the stock PRIVATE guard.
 LANES = {'geo': ('geo.fixture.invalid', '192.0.0.52'),
          'default': ('default.fixture.invalid', '192.0.0.53')}
-TUNNELS = range(25000, 25200)
 XRAY = '/usr/local/bin/xray'
 LOG = '/var/log/xray/access.log'
 API = 61000
@@ -108,6 +107,9 @@ class PrivateRouteHold(Refused):
 
 
 LOG_PROBE = 'SIMPLE_FORK_TRAFFIC_LOG_PROBE'
+REVERSE_INBOUND = 'SIMPLE_FORK_TRAFFIC_REVERSE_INBOUND'
+REVERSE_TAG = r'(?:v6-)?rebuild-rp-(?:egress|ingress|conn|dial)-[0-9a-f]{8}'
+REVERSE_TAG_CAP = 8
 LOG_PROBE_REASONS = ('api-listener','api-reply','log-generation','unit-epoch','row-missing',
                      'row-ambiguous','path-unproved','subscriber-reply')
 
@@ -273,6 +275,8 @@ def refusal_frame(exc):
         frame['privateRoute'] = exc.detail
     if isinstance(exc,LogProbeHold):
         frame['logProbe'] = exc.detail
+    if isinstance(exc,ReverseInboundHold):
+        frame['reverseInbound'] = exc.detail
     return frame
 
 
@@ -547,25 +551,87 @@ def window_mark(opening, current):
     return data
 
 
-def project_profile(config):
+def role_profile(role):
+    return 'BRIDGE' if role in EXIT_ROLES else 'MAIN'
+
+
+def valid_port(port):
+    return type(port) is int and 1 <= port <= 65535
+
+
+def valid_reverse_inbound(detail):
+    return (type(detail) is dict and detail.keys() == {'role','profile','port','clients','tags','check'} and
+            detail['role'] in sf.ROLES and detail['profile'] == role_profile(detail['role']) and
+            (detail['port'] is None or valid_port(detail['port'])) and
+            type(detail['clients']) is int and detail['clients'] >= 0 and type(detail['tags']) is list and
+            len(detail['tags']) == min(REVERSE_TAG_CAP, detail['clients']) and
+            all(tag is None or matches(REVERSE_TAG,tag) for tag in detail['tags']) and
+            detail['check'] in ('link-port','client-count','tag','duplicate','missing'))
+
+
+class ReverseInboundHold(Refused):
+    def __init__(self, detail):
+        need(valid_reverse_inbound(detail),'REVERSE_INBOUND_FRAME')
+        self.detail = detail
+        super().__init__(REVERSE_INBOUND)
+
+
+def valid_wires(wires):
+    return (type(wires) is list and len(wires) <= 6 and all(type(row) is list and len(row) == 4 and
+            row[0] in ('P','R1','R2') and row[1] in REMOTE and row[0] != row[1] and
+            valid_port(row[2]) and matches(r'[0-9a-f]{8}',row[3]) for row in wires) and
+            len({(r[0],r[1]) for r in wires}) == len({(r[0],r[2]) for r in wires}) ==
+            len({r[3] for r in wires}) == len(wires))
+
+
+def project_profile(config, role, wires):
+    need(role in sf.ROLES and valid_wires(wires),'WIRE_SCOPE')
+    listen = {port:short for source,_,port,short in wires if source==role}
+    dial = {(ADDRESSES[source],port):short for source,target,port,short in wires if target==role}
     incoming, outgoing = [], []
+    seen_in, seen_out = set(), set()
+
+    def refuse(port, clients, check):
+        tags = [c.get('reverse',{}).get('tag') if type(c) is dict and
+                type(c.get('reverse')) is dict else None for c in clients[:REVERSE_TAG_CAP]]
+        raise ReverseInboundHold({'role':role,'profile':role_profile(role),
+            'port':port if valid_port(port) else None,'clients':len(clients),
+            'tags':[t if matches(REVERSE_TAG,t) else None for t in tags],'check':check})
+
     for row in config['inbounds']:
-        if row['protocol']!='vless':
-            continue
         clients = row.get('settings', {}).get('clients', [])
-        if not any('reverse' in client for client in clients):
+        if not any(type(c) is dict and 'reverse' in c for c in clients):
             continue
-        need(row['port'] in TUNNELS and len(clients)==1 and
-             matches(r'rebuild-rp-egress-[0-9a-f]{8}', clients[0].get('reverse',{}).get('tag')), 'REVERSE_INBOUND')
-        incoming.append([row['port'], clients[0]['reverse']['tag'],row.get('listen','0.0.0.0')])
+        port = row.get('port')
+        if not valid_port(port) or port not in listen:
+            refuse(port, clients, 'link-port')
+        if len(clients) != 1:
+            refuse(port, clients, 'client-count')
+        short = listen[port]
+        rev = clients[0].get('reverse')
+        tag = 'rebuild-rp-egress-'+short
+        if (row['protocol'] != 'vless' or row.get('tag') != 'rebuild-rp-conn-'+short or
+                type(rev) is not dict or rev.get('tag') != tag):
+            refuse(port, clients, 'tag')
+        if port in seen_in:
+            refuse(port, clients, 'duplicate')
+        seen_in.add(port)
+        incoming.append([port,tag,row.get('listen','0.0.0.0')])
+    if seen_in != listen.keys():
+        refuse(min(listen.keys()-seen_in), [], 'missing')
     for row in config['outbounds']:
         settings = row.get('settings',{})
-        rev = settings.get('reverse',{}).get('tag')
-        if not rev:
+        if 'reverse' not in settings:
             continue
-        need(row['protocol']=='vless' and settings['port'] in TUNNELS and settings['address'] in ADDRESSES.values()
-             and matches(r'rebuild-rp-ingress-[0-9a-f]{8}',rev), 'REVERSE_OUTBOUND')
-        outgoing.append([settings['address'],settings['port'],rev])
+        addr, port, rev = settings.get('address'), settings.get('port'), settings.get('reverse')
+        need(type(addr) is str and valid_port(port) and type(rev) is dict,'REVERSE_OUTBOUND')
+        key = addr, port
+        short = dial.get(key)
+        need(short is not None and key not in seen_out and row['protocol']=='vless' and
+             row.get('tag')=='rebuild-rp-dial-'+short and rev.get('tag')=='rebuild-rp-ingress-'+short, 'REVERSE_OUTBOUND')
+        seen_out.add(key)
+        outgoing.append([addr,port,rev['tag']])
+    need(seen_out == dial.keys(),'REVERSE_OUTBOUND')
     return incoming, outgoing
 
 
@@ -615,12 +681,13 @@ def prove_api_log(role, log, before, port, end):
         time.sleep(min(.025,remaining))
 
 
-def snapshot(role, end, offset=None, login=None):
+def snapshot(role, end, offset=None, login=None, *, wires):
     is_exit = role in EXIT_ROLES
     unit = 'xray-bridge.service' if is_exit else 'xray.service'
     profile = '/usr/local/etc/'+unit.removesuffix('.service')+'/config.json'
     opening = service(unit,end)
     if role == 'R2' and opening['ActiveState'] == 'inactive':
+        project_profile({'inbounds':[],'outbounds':[]},role,wires)
         need(opening['MainPID'] == '0' and service(unit,end) == opening and offset in (None,0), 'IDLE_UNIT')
         mark = {'epoch':[0,'0'],'invocation':opening['InvocationID'],'profile':None,'log':None,'offset':0,
                 'in':[],'out':[],'owners':{}}
@@ -633,7 +700,7 @@ def snapshot(role, end, offset=None, login=None):
     need(argv == [XRAY.encode(), b'run', b'-config', profile.encode(), b''], 'SERVING_ARGV')
     raw, meta = readfile(profile, 4*1024*1024); config = decode(raw)
     need(config['log'].get('access') == LOG and config['log'].get('loglevel') != 'none', 'STOCK_ACCESS_UNAVAILABLE')
-    inbound,outbound = project_profile(config)
+    inbound,outbound = project_profile(config,role,wires)
     ports = {row[0] for row in inbound}
     if not is_exit:
         ports.add(API)
@@ -983,7 +1050,7 @@ def remote(frame):
                     # This authenticated boot-bound pipe was opened before
                     # Install. Arm once, with the initial R1 observation only.
                     need(role == 'R1' and op == 'mark' and opening is None and tproxy is None and
-                         request.keys() == {'op','ms','tproxy'}, 'TPROXY_WIRE')
+                         request.keys() == {'op','ms','wires','tproxy'}, 'TPROXY_WIRE')
                     tproxy = TproxyPolicy.from_wire(request.pop('tproxy'))
                 guest(row,end,tproxy=tproxy)
                 if role == 'R2' and op == 'reserve-profile' and request.keys() == {'op','ms','stage'}:
@@ -992,10 +1059,11 @@ def remote(frame):
                          'RESERVE_PROFILE_SEQUENCE')
                     profile, result = reserve_profile_sample(row, stage, end, reserve_main)
                     reserve_main, reserve_phase = (profile, 'after') if stage == 'before' else (None, 'done')
-                elif op == 'mark' and request.keys()=={'op','ms'}:
-                    opening = snapshot(role,end); result = opening
+                elif op == 'mark' and request.keys()=={'op','ms','wires'}:
+                    opening_wires = request['wires']
+                    opening = snapshot(role,end,wires=opening_wires); result = opening
                 elif op == 'window' and request.keys()=={'op','ms'} and opening is not None:
-                    result = snapshot(role,end,opening['offset'])
+                    result = snapshot(role,end,opening['offset'],wires=opening_wires)
                 elif op == 'arm' and origin is not None and request.keys()=={'op','ms','lane','port','nonce'}:
                     if opening is None or proc_epoch(opening['epoch'][0])!=opening['epoch']:
                         raise Refused('SIMPLE_FORK_TRAFFIC_ORIGIN_BRIDGE_EPOCH')
@@ -1056,6 +1124,11 @@ class Wire:
             need(result.keys() == {'refused','logProbe'} and valid_log_probe(detail) and
                  detail['role'] == self.role,'LOG_PROBE_FRAME')
             raise LogProbeHold(**detail)
+        if type(result) is dict and result.get('refused') == REVERSE_INBOUND:
+            detail = result.get('reverseInbound')
+            need(result.keys() == {'refused','reverseInbound'} and valid_reverse_inbound(detail) and
+                 detail['role'] == self.role,'REVERSE_INBOUND_FRAME')
+            raise ReverseInboundHold(detail)
         if type(result) is dict and result.keys()=={'refused'} and matches(r'SIMPLE_FORK_TRAFFIC_[A-Z_]{1,38}',result['refused']):
             raise Refused(result['refused'])
         return result
@@ -1175,9 +1248,10 @@ def load_controller(source):
 
 
 class Witness:
-    def __init__(self,fixture,baseline,login,*,tproxy):
+    def __init__(self,fixture,baseline,login,*,tproxy,wires,read_wires):
         self.f,self.baseline,self.login=fixture,baseline,login
         self.tproxy=tproxy
+        self.wires,self.read_wires,self.wire_phase=wires,read_wires,'baseline'
         self.spent=set(); self.next=sf.ORIGIN_PORTS.start; self.enrolled=False
 
     def _batch(self,roles,op,end,**fields):
@@ -1219,8 +1293,9 @@ class Witness:
         # Read native generations for all roles; P is the actual panel worker,
         # not an SSH proxy on the host. Inactive R2 alone has an empty window.
         self.f.gate(); guest(self.f.rows['P'],end)
-        row=snapshot('P',end,None if opening is None else opening['P']['offset'],self.login)
-        return {'P':row,**self._batch(REMOTE,'mark' if opening is None else 'window',end)}
+        row=snapshot('P',end,None if opening is None else opening['P']['offset'],self.login,wires=self.wires)
+        return {'P':row,**(self._batch(REMOTE,'mark',end,wires=self.wires) if opening is None else
+                          self._batch(REMOTE,'window',end))}
 
     def _destination(self,lane,target):
         endpoint=Destination(target,LANES[lane][1],self.next)
@@ -1393,7 +1468,11 @@ class Witness:
              request.target==self.f.targets[request.lane] and matches(sf.NONCE,request.nonce) and
              request.nonce not in self.spent and self.next in sf.ORIGIN_PORTS,'FLOW_INPUT')
         self.spent.add(request.nonce)
-        end=self.f.deadline(timeout); marks,opening=self._verified_marks(end)
+        end=self.f.deadline(timeout)
+        if (self.wire_phase,request.phase) in (('baseline','added'),('added','removed')):
+            self.wires=self.read_wires(request.phase,left(end))
+            self.wire_phase=request.phase
+        marks,opening=self._verified_marks(end)
         endpoint=self._destination(request.lane,request.target)
         observed=self._observe_subscriber(request.lane,marks,endpoint,request.nonce,end,opening=opening)
         observed.pop('windows')
@@ -1434,14 +1513,16 @@ class Fixture:
         need(type(row) is dict and row.keys() == {'result'}, 'SSH_RESULT')
         return row['result']
 
-    def bind(self,baseline,login,*,tproxy):
+    def bind(self,baseline,login,*,tproxy,read_wires):
         from simple_fork_baseline import Baseline, STOCK_DWELL_SECONDS
         need(not self.bound and type(baseline) is Baseline and baseline.snapshot_verified and type(login) is Login and
-             type(tproxy) is TproxyPolicy and
+             type(tproxy) is TproxyPolicy and callable(read_wires) and
              baseline.plan.dwell_seconds==STOCK_DWELL_SECONDS and baseline.plan.portal_restart is False and
              (baseline.plan.geo_target,baseline.plan.default_target)==(self.geo_target,self.default_target), 'BIND_SCOPE')
         self.bound=True
-        return Witness(self,baseline,login,tproxy=tproxy)
+        wires = [[listener,dialer,port,link_id[-8:]] for dialer,listener,port,link_id,_ in baseline.links]
+        need(valid_wires(wires),'WIRE_SCOPE')
+        return Witness(self,baseline,login,tproxy=tproxy,wires=wires,read_wires=read_wires)
 
 
 @contextmanager

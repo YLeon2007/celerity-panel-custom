@@ -114,8 +114,8 @@ class Contracts(unittest.TestCase):
             v.check_private_routes('R1','-4',[route],lambda:[rule])
 
     def test_remote_installed_policy_is_r1_only_and_cannot_be_replaced(self):
-        initial = {'op':'mark','ms':10,'tproxy':self.installed}
-        mark = {'op':'mark','ms':10}
+        initial = {'op':'mark','ms':10,'wires':[],'tproxy':self.installed}
+        mark = {'op':'mark','ms':10,'wires':[]}
         close = {'op':'close'}
         def worker(role, requests, refuses=False):
             row = {'role':role,'boot':'a','dmi':'b'}
@@ -142,7 +142,7 @@ class Contracts(unittest.TestCase):
         wires = {role:Mock() for role in v.REMOTE}
         for wire in wires.values():
             wire.receive.return_value = {'result':None}
-        witness = v.Witness(SimpleNamespace(wires=wires),None,None,tproxy=policy)
+        witness = v.Witness(SimpleNamespace(wires=wires),None,None,tproxy=policy,wires=[],read_wires=None)
         end = time.monotonic()+2
         witness._batch(v.REMOTE,'mark',end)
         self.assertEqual(wires['R1'].send.call_args.args[0]['tproxy'],self.installed)
@@ -339,7 +339,7 @@ class Contracts(unittest.TestCase):
 
     def test_bridge_marks_advance_only_after_both_targeted_probes(self):
         targets = {lane:SimpleNamespace(host=name,tls_sha256='e'*64) for lane,(name,_) in v.LANES.items()}
-        witness = v.Witness(SimpleNamespace(targets=targets),None,None,tproxy=v.TproxyPolicy('10.255.193.0/24',115,144))
+        witness = v.Witness(SimpleNamespace(targets=targets),None,None,tproxy=v.TproxyPolicy('10.255.193.0/24',115,144),wires=[],read_wires=None)
         started = {role:{'offset':0} for role in sf.ROLES}
         after_a = dict(started,A={'offset':42,'data':'opaque'})
         after_b = dict(after_a,B={'offset':57,'data':'opaque'})
@@ -356,7 +356,7 @@ class Contracts(unittest.TestCase):
         self.assertEqual((result['A'],result['B'],result['R2']),({'offset':42},{'offset':57},{'offset':0}))
 
     def test_bridge_https_receipt_without_fresh_access_row_holds(self):
-        witness = v.Witness(SimpleNamespace(trust='test'),None,None,tproxy=v.TproxyPolicy('10.255.193.0/24',115,144))
+        witness = v.Witness(SimpleNamespace(trust='test'),None,None,tproxy=v.TproxyPolicy('10.255.193.0/24',115,144),wires=[],read_wires=None)
         nonce, leaf = 'e'*32, 'f'*64
         name, addr = v.LANES['geo']
         endpoint = v.Destination(SimpleNamespace(host=name,tls_sha256=leaf),addr,24007)
@@ -405,7 +405,7 @@ class Contracts(unittest.TestCase):
             raise OSError(errno.ECONNRESET,'do not export private payload')
         end = time.monotonic()+2
         witness = v.Witness(SimpleNamespace(trust='test',end=end,wires={r:wire(r) for r in v.EXIT_ROLES}),
-                            None,None,tproxy=None)
+                            None,None,tproxy=None,wires=[],read_wires=None)
         with patch.object(sf,'subscriber',return_value=nullcontext(12345)), \
              patch.object(sf,'https',side_effect=fault), self.assertRaises(v.LogProbeHold) as refused:
             witness._observe_subscriber('geo',marks,dest,nonce,end,'A',opening=marks)
@@ -430,6 +430,83 @@ class Contracts(unittest.TestCase):
         raw = v.encode({'kind':'fork-ppp-failure','primary':item,'cleanup':[]})
         with self.assertRaisesRegex(Exception,'PANEL_LOG_PROBE_TRACE'):
             vm_guest.check_evidence(v.digest(raw),raw)
+
+
+class ReverseWiresTest(unittest.TestCase):
+    def test_only_link_bound_ports_and_tags_enter_the_roster(self):
+        import vm_fork_entry as entry
+        ids = [f'{i:024x}' for i in range(1,12)]
+        nodes = dict(zip(sf.ROLES,ids[:5]))
+        pairs = [('P','R1'),('R1','A'),('R1','B'),('P','R2'),('R2','B'),('R2','A')]
+        ports = [25101,25102,25103,10086,10087,10088]
+        links = ids[5:]
+        anchor = links[0]
+        selection = dict(zip(('inboundLinkId','outboundLinkId','geoOutboundLinkId'),links[3:]),nodeId=nodes['R2'])
+        baseline = SimpleNamespace(plan=SimpleNamespace(anchor=anchor,portal=nodes['P'],primary=nodes['R1'],
+            reserve=nodes['R2'],geo=nodes['A'],default=nodes['B']),
+            links=[(target,source,port,link,'s'*64) for (source,target),port,link in zip(pairs[:3],ports,links)])
+        rows = [{'id':link,'source':nodes[source],'target':nodes[target], 'active':True,'mode':'reverse',
+                 'protocol':'vless','transport':'tcp','port':port,'selection':selection if i==0 else None,
+                 'owner':anchor if i>=3 else None,'applied':{'port':port,'listener':nodes[source],
+                     'mode':'reverse','protocol':'vless'}} for i,((source,target),port,link) in enumerate(zip(pairs,ports,links))]
+        self.assertEqual(entry.settled_wires(baseline,'added',rows),
+                         [[*pair,p,link[-8:]] for pair,p,link in zip(pairs,ports,links)])
+        for field,value in [('port',25188),('owner',None),('target',nodes['A'])]:
+            bad = [dict(row) for row in rows]
+            bad[4][field] = value
+            with self.subTest(field=field),self.assertRaisesRegex(entry.Hold,'WIRE_LINK'):
+                entry.settled_wires(baseline,'added',bad)
+        with self.assertRaisesRegex(entry.Hold,'WIRE_ROWS'):
+            entry.settled_wires(baseline,'removed',rows)
+        rows[0]['selection'] = None
+        self.assertEqual(len(entry.settled_wires(baseline,'removed',rows[:3])),3)
+
+    def test_stock_allocated_port_is_not_limited_to_primary_fixture_range(self):
+        row = {'protocol':'vless','port':10086,'tag':'rebuild-rp-conn-01234567',
+               'listen':'0.0.0.0','settings':{'clients':[{'id':'test-secret',
+                    'reverse':{'tag':'rebuild-rp-egress-01234567'}}]}}
+        config = {'inbounds':[row], 'outbounds':[]}
+        expected = [['P','R2',10086,'01234567']]
+        call = lambda: v.project_profile(config,'P',expected)
+        self.assertEqual(call(), ([[10086,'rebuild-rp-egress-01234567','0.0.0.0']], []))
+        row['port'] = 25199
+        with self.assertRaises(v.ReverseInboundHold) as caught:
+            call()
+        self.assertEqual(caught.exception.detail, {'role':'P','profile':'MAIN','port':25199,
+            'clients':1,'tags':['rebuild-rp-egress-01234567'],'check':'link-port'})
+        row['port'] = 10086
+        row['settings']['clients'].append(dict(row['settings']['clients'][0]))
+        with self.assertRaises(v.ReverseInboundHold) as caught:
+            call()
+        self.assertEqual(caught.exception.detail['check'], 'client-count')
+        self.assertEqual(len(caught.exception.detail['tags']),2)
+        self.assertNotIn(b'test-secret',v.encode(v.refusal_frame(caught.exception)))
+        row['settings']['clients'] = [{'id':'test-secret','reverse':{'tag':'12345678-1234-1234-1234-123456789abc'}}]
+        with self.assertRaises(v.ReverseInboundHold) as caught:
+            call()
+        frame = v.refusal_frame(caught.exception)
+        self.assertEqual(frame['reverseInbound']['tags'],[None])
+        self.assertEqual(frame['reverseInbound']['check'],'tag')
+        self.assertNotIn(b'123456789abc',v.encode(frame))
+
+    def test_remote_inbound_hold_survives_ssh_and_guest_receipt(self):
+        import vm_fork_ppp as ppp
+        import vm_guest
+        detail = {'role':'A','profile':'BRIDGE','port':10086,'clients':1,'tags':[None],'check':'link-port'}
+        row = v.refusal_frame(v.ReverseInboundHold(detail))
+        # Consume one real framed SSH reply through Wire.receive's normal decoder.
+        wire = v.Wire.__new__(v.Wire)
+        with open(os.devnull,'rb') as wire.output:
+            wire.role,wire.buf = 'A',bytearray(v.encode(row))
+            with self.assertRaises(v.ReverseInboundHold) as caught:
+                wire.receive(time.monotonic()+2)
+            item = ppp._lac_failure_item(caught.exception)
+            self.assertEqual(item['reverseInbound'],detail)
+            raw = v.encode({'kind':'fork-ppp-failure','primary':item,'cleanup':[]})
+            vm_guest.check_evidence(v.digest(raw),raw)
+            wire.role,wire.buf = 'B',bytearray(v.encode(row))
+            with self.assertRaisesRegex(v.Refused,'REVERSE_INBOUND_FRAME'):
+                wire.receive(time.monotonic()+2)
 
 
 def native(parent,xray,node,archive,work):
@@ -493,7 +570,7 @@ def native(parent,xray,node,archive,work):
         def marks():
             result={}
             for role,src in sources.items():
-                inc,out=v.project_profile(fixture['serving'][role]); m=src.mark()
+                inc,out=v.project_profile(fixture['serving'][role],role,fixture['wireRoster']); m=src.mark()
                 result[role]={'epoch':list(m.generation[:2]),'in':inc,'out':out,
                               'owners':v.listeners(src.pid,{r[0] for r in inc})}
             return result
