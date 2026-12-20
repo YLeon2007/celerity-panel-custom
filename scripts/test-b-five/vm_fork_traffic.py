@@ -75,6 +75,9 @@ ROUTE_FIELDS = ('dst','dev','table','gateway','protocol','type','scope')
 RULE_FIELDS = ('table','priority','src','srclen','dst','dstlen','fwmark','fwmask','iif','oif','uidrange','not')
 ROUTE_FORBIDDEN = frozenset(('gateway','via','nhid','nexthops','encap','newdst'))
 ROUTE_DEFAULTS = ('default','0.0.0.0/0','::/0')
+# l2tpSimpleService.js DEFAULT_ROUTE_TABLE / DEFAULT_FWMARK.
+# The TEST exception is pinned to the one operator-approved client CIDR.
+TPROXY_TABLE, TPROXY_MARK, TPROXY_SOURCE = '100', '0x64', '10.255.44.0'
 
 
 class PrivateRouteHold(Refused):
@@ -109,31 +112,60 @@ def route_table_id(value):
     return aliases.get(str(value),str(value))
 
 
+def stock_tproxy_local(routes, rules):
+    """Return the only permitted offending row, or None without a full match."""
+    table_routes = [r for r in routes if route_table_id(r.get('table')) == TPROXY_TABLE]
+    table_rules = [r for r in rules if route_table_id(r.get('table')) == TPROXY_TABLE]
+    if len(table_routes) != 1 or len(table_rules) != 1:
+        return None
+    route, rule = table_routes[0], table_rules[0]
+    # ip -N renders RTN_LOCAL and RT_SCOPE_HOST numerically. It also prevents
+    # rt_tables aliases from hiding a second rule for the same kernel table.
+    if (route.keys() <= {'type','dst','dev','scope','table','flags','protocol'} and
+            route.get('type') in ('local','2',2) and route.get('dst') == 'default' and
+            route.get('dev') == 'lo' and route.get('scope') in ('host','254',254) and
+            route.get('flags',[]) == [] and
+            rule.keys() <= {'priority','src','srclen','table','fwmark','protocol'} and
+            type(rule.get('priority')) is int and rule.get('fwmark') == TPROXY_MARK and
+            ((rule.get('src') == TPROXY_SOURCE+'/24' and 'srclen' not in rule) or
+             (rule.get('src') == TPROXY_SOURCE and type(rule.get('srclen')) is int and rule['srclen'] == 24))):
+        return route
+    return None
+
+
 def check_private_routes(role, family, routes, read_rules):
-    bad, count = [], 0
+    blocked_rows = []
     for row in routes:
         blocked = ROUTE_FORBIDDEN.intersection(row)
         if row.get('dst') in ROUTE_DEFAULTS:
             blocked |= {'default'}
         if blocked:
-            count += 1
-            if count <= PRIVATE_ROUTE_CAP:
-                bad.append({**{k:row[k] if k in row and route_token(row[k]) else None for k in ROUTE_FIELDS},
-                            'blockedBy':sorted(blocked)})
-    if not bad:
+            blocked_rows.append((row,blocked))
+    if not blocked_rows:
         return
-    # Additional context is best-effort; the already detected route still HOLDs.
-    matched = None
-    known = {route_table_id(r['table'] if r['table'] is not None else 'main') for r in bad}
+    # Read the full RPDB from this guest and family for the same check. A
+    # missing/invalid dump can enrich nothing and cannot justify an exception.
+    rules = None
     try:
-        rules = read_rules()
-        if type(rules) is list and all(type(r) is dict for r in rules):
-            selected = (r for r in rules if 'table' in r and route_token(r['table']) and route_table_id(r['table']) in known)
-            matched = [{k:r[k] for k in RULE_FIELDS if k in r and route_token(r[k])} for r in selected][:PRIVATE_ROUTE_CAP]
+        observed = read_rules()
+        if type(observed) is list and all(type(r) is dict for r in observed):
+            rules = observed
     except (Refused,OSError,ValueError,TypeError,sp.SubprocessError):
         pass
+    if role == 'R1' and family == '-4' and rules is not None:
+        allowed = stock_tproxy_local(routes,rules)
+        blocked_rows = [(row,blocked) for row,blocked in blocked_rows if row is not allowed]
+    if not blocked_rows:
+        return
+    bad = [{**{k:row[k] if k in row and route_token(row[k]) else None for k in ROUTE_FIELDS},
+            'blockedBy':sorted(blocked)} for row,blocked in blocked_rows[:PRIVATE_ROUTE_CAP]]
+    matched = None
+    if rules is not None:
+        known = {route_table_id(r['table'] if r['table'] is not None else 'main') for r in bad}
+        selected = (r for r in rules if 'table' in r and route_token(r['table']) and route_table_id(r['table']) in known)
+        matched = [{k:r[k] for k in RULE_FIELDS if k in r and route_token(r[k])} for r in selected][:PRIVATE_ROUTE_CAP]
     raise PrivateRouteHold({'role':role,'family':'ipv4' if family=='-4' else 'ipv6',
-                            'rows':bad,'count':count,'rules':matched})
+                            'rows':bad,'count':len(blocked_rows),'rules':matched})
 
 
 def refusal_frame(exc):
@@ -258,9 +290,10 @@ def guest(row, end):
          [(v['family'],v['local'],v['prefixlen']) for v in addresses[0]['addr_info']] ==
          [('inet',ADDRESSES[role],24)], 'PRIVATE_FABRIC')
     for family in ('-4', '-6'):
-        routes = decode(run(['/usr/sbin/ip', '-j', family, 'route', 'show', 'table', 'all'], end).stdout)
+        ip = ['/usr/sbin/ip','-j',*(['-N'] if role == 'R1' and family == '-4' else []),family]
+        routes = decode(run([*ip,'route','show','table','all'],end).stdout)
         check_private_routes(role,family,routes,
-                             lambda:decode(run(['/usr/sbin/ip','-j',family,'rule','show'],end).stdout))
+                             lambda:decode(run([*ip,'rule','show'],end).stdout))
 
 
 def service(unit, end):

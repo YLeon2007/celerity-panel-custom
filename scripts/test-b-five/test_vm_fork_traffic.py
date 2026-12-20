@@ -23,6 +23,60 @@ HERE=Path(__file__).resolve().parent
 
 
 class Contracts(unittest.TestCase):
+    def test_private_route_admits_only_the_stock_r1_tproxy_pair(self):
+        route = {'type':'local','dst':'default','dev':'lo','scope':'host','table':'100','flags':[]}
+        rule = {'priority':10077,'src':'10.255.44.0','srclen':24,'fwmark':'0x64','table':'100'}
+        stock = [{'priority':0,'src':'all','table':'local'}, rule,
+                 {'priority':32766,'src':'all','table':'main'}]
+        connected = {'dst':'10.77.57.0/24','dev':'test0','protocol':'kernel'}
+        for local, own in ((route, rule),
+                           (dict(route, type='2', scope='254'), rule),
+                           (route, dict((k,x) for k,x in dict(rule,src='10.255.44.0/24').items() if k != 'srclen'))):
+            with self.subTest(local=local, own=own):
+                v.check_private_routes('R1','-4',[connected,local],lambda:[stock[0],own,stock[2]])
+
+    def test_private_route_tproxy_near_misses_still_hold_and_emit_the_row(self):
+        route = {'type':'local','dst':'default','dev':'lo','scope':'host','table':'100','flags':[]}
+        rule = {'priority':10077,'src':'10.255.44.0','srclen':24,'fwmark':'0x64','table':'100'}
+        cases = [
+            ('R1','-4',[dict(route,dev='ppp0')],[rule]),
+            ('R1','-4',[dict(route,gateway='10.77.57.2')],[rule]),
+            ('R1','-4',[route],[rule,{'priority':10078,'src':'all','table':100}]),
+            ('R1','-4',[route,route],[rule]),
+            ('R1','-4',[route],[]),
+            ('R1','-4',[route],None),
+            ('R1','-4',[dict(route,dst='0.0.0.0/0')],[rule]),
+            ('R1','-4',[dict(route,table='101')],[dict(rule,table='101')]),
+            ('R1','-4',[dict(route,type='unicast')],[rule]),
+            ('R1','-4',[dict(route,scope='link')],[rule]),
+            ('R1','-4',[dict(route,flags=['linkdown'])],[rule]),
+            *[(role,'-4',[route],[rule]) for role in ('P','A','B','R2')],
+            ('R1','-6',[route],[rule]),
+            *[('R1','-4',[route],[dict(rule,**fields)]) for fields in (
+                {'srclen':32},{'src':'10.255.43.0'},{'src':'10.255.44.0/24','srclen':24},
+                {'fwmark':'0x65'},{'fwmask':'0xfe'},{'not':True},{'iif':'test0'},{'goto':10078})],
+            *[('R1','-4',[dict(route,**{key:None})],[rule]) for key in ('via','nhid','nexthops','encap','newdst')],
+        ]
+        for role,family,rows,rules in cases:
+            with self.subTest(role=role,family=family,rows=rows,rules=rules):
+                with self.assertRaisesRegex(v.PrivateRouteHold,'^SIMPLE_FORK_TRAFFIC_PRIVATE_ROUTE$') as refused:
+                    v.check_private_routes(role,family,rows,lambda:rules)
+                detail = v.refusal_frame(refused.exception)['privateRoute']
+                self.assertTrue(v.valid_private_route(detail))
+                self.assertEqual((detail['role'],detail['family'],detail['count']),
+                                 (role,'ipv4' if family=='-4' else 'ipv6',len(rows)))
+                self.assertEqual([{k:r[k] for k in v.ROUTE_FIELDS} for r in detail['rows']],
+                                 [{k:r.get(k) for k in v.ROUTE_FIELDS} for r in rows])
+                self.assertEqual(detail['rows'][0]['blockedBy'],sorted({'default'} | (rows[0].keys() & v.ROUTE_FORBIDDEN)))
+
+    def test_private_route_tproxy_pair_does_not_hide_a_different_offending_route(self):
+        local = {'type':'local','dst':'default','dev':'lo','scope':'host','table':'100'}
+        rule = {'priority':10077,'src':'10.255.44.0','srclen':24,'fwmark':'0x64','table':'100'}
+        with self.assertRaises(v.PrivateRouteHold) as refused:
+            v.check_private_routes('R1','-4',[local,{'dst':'192.0.2.0/24','dev':'test0','gateway':'10.77.57.2'}],lambda:[rule])
+        self.assertEqual(refused.exception.detail['count'],1)
+        self.assertEqual(refused.exception.detail['rows'][0]['gateway'],'10.77.57.2')
+
     def test_private_route_hold_preserves_exact_rows_and_remote_role(self):
         import vm_fork_ppp as ppp
         import vm_guest
