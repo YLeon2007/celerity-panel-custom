@@ -118,6 +118,15 @@ def link(name):
     return row['ifindex'], (a['local'], peer)
 
 
+def r1_fabric(mac):
+    # `ip -4 address` omits the link-layer address. Read both in one dump
+    # and apply the original IPv4-only constraint to the addresses locally.
+    rows = json.loads(native('/usr/bin/ip', '-j', 'address', 'show', 'dev', 'test0'))
+    need(len(rows) == 1 and rows[0].get('ifname') == 'test0' and rows[0]['address'] == mac and
+         [(a['local'], a['prefixlen']) for a in rows[0]['addr_info'] if a['family'] == 'inet'] == [('10.77.57.3', 24)],
+         'PPP_R1_FABRIC')
+
+
 def guest_identity(boot, dmi):
     need(os.geteuid() == 0 and (PROC/'1/comm').read_text().strip() == 'systemd', 'PPP_NOT_R1_GUEST')
     dev = Path('/dev/vda1').stat()
@@ -126,10 +135,7 @@ def guest_identity(boot, dmi):
          and 'relay_debs' in manifest['files'] and (PROC/'sys/kernel/random/boot_id').read_text().strip() == boot
          and Path('/sys/class/dmi/id/product_uuid').read_text().strip().lower() == dmi,
          'PPP_NOT_R1_GUEST')
-    rows = json.loads(native('/usr/bin/ip', '-j', '-4', 'address', 'show', 'dev', 'test0'))
-    need(len(rows) == 1 and rows[0]['address'] == manifest['mac'] and
-         [(a['local'], a['prefixlen']) for a in rows[0]['addr_info']] == [('10.77.57.3', 24)],
-         'PPP_R1_FABRIC')
+    r1_fabric(manifest['mac'])
     return os.stat('/proc/self/ns/net').st_ino
 
 

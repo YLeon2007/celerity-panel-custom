@@ -26,6 +26,28 @@ class NamespaceTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return json.loads(proc.stdout)
 
+    def test_real_ip_fabric_requires_both_mac_and_exact_ipv4_address(self):
+        self.assertEqual(self.private('''
+import json, subprocess as s, r1_ppp as p
+ip = '/usr/bin/ip'
+mac = '02:01:02:03:04:05'
+def cmd(*a): return s.check_output([ip, *a])
+cmd('link', 'add', 'test0', 'address', mac, 'type', 'dummy')
+cmd('link', 'set', 'test0', 'up')
+cmd('addr', 'add', '10.77.57.3/24', 'dev', 'test0')
+cmd('-6', 'addr', 'add', '2001:db8::3/64', 'dev', 'test0', 'nodad')
+projection = json.loads(cmd('-j', '-4', 'address', 'show', 'dev', 'test0'))[0]
+assert 'address' not in projection
+def check(expected):
+    try: p.r1_fabric(expected)
+    except p.Hold as exc: return str(exc)
+    return 'verified'
+results = [check(mac), check('02:01:02:03:04:06')]
+cmd('addr', 'add', '10.77.57.4/24', 'dev', 'test0')
+results.append(check(mac))
+print(json.dumps(results))
+'''), ['verified', 'PPP_R1_FABRIC', 'PPP_R1_FABRIC'])
+
     def test_real_absent_ppp_and_non_ppp_link(self):
         self.assertEqual(self.private('''
 import json, subprocess as s, r1_ppp as p
