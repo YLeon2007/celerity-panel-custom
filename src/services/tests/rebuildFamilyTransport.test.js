@@ -617,10 +617,12 @@ function composeSimpleFork() {
         tunnelPort: 17000 + n, tunnelTransport: 'tcp', tunnelEncryption: 'none',
         tunnelUuid: `129a0000-0000-4000-8000-${id(n).slice(-12)}`, ...extra,
     });
-    const stock = { nodes, links: [link(11, 1, 2), link(12, 2, 5), link(13, 2, 4, {
+    const primaryGeo = link(13, 2, 4, {
         geoRouting: { enabled: true, domains: ['full:geo.fixture.invalid'], geoip: ['198.51.100.42/32'] },
-    })] };
-    const reserveLinks = [link(14, 1, 3), link(15, 3, 5), link(16, 3, 4)];
+    });
+    const stock = { nodes, links: [link(11, 1, 2), link(12, 2, 5), primaryGeo] };
+    const reserveLinks = [link(14, 1, 3), link(15, 3, 5),
+        link(16, 3, 4, { geoRouting: structuredClone(primaryGeo.geoRouting) })];
     const { profiles, previousProfiles, changes } = composeSimpleForkReserveProfiles({ stock, reserveLinks, probeTargets: {
         [id(4)]: { host: 'geo.fixture.invalid' }, [id(5)]: { host: 'default.fixture.invalid', address: '198.51.100.43' },
     } });
