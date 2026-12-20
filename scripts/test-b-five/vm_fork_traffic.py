@@ -107,6 +107,23 @@ class PrivateRouteHold(Refused):
         self.detail = detail
 
 
+LOG_PROBE = 'SIMPLE_FORK_TRAFFIC_LOG_PROBE'
+LOG_PROBE_REASONS = ('api-listener','api-reply','log-generation','unit-epoch','row-missing',
+                     'row-ambiguous','path-unproved','subscriber-reply')
+
+
+def valid_log_probe(detail):
+    return (type(detail) is dict and detail.keys() == {'role','missing'} and
+            detail['role'] in sf.ROLES and detail['missing'] in LOG_PROBE_REASONS)
+
+
+class LogProbeHold(Refused):
+    def __init__(self, role, missing):
+        self.detail = {'role':role,'missing':missing}
+        need(valid_log_probe(self.detail),'LOG_PROBE_FRAME')
+        super().__init__(LOG_PROBE)
+
+
 def route_token(value):
     return (type(value) is bool or type(value) is int and 0 <= value <= 0xffffffff or
             matches(r'[A-Za-z0-9_.:/@%+-]{1,64}',value))
@@ -196,6 +213,8 @@ def refusal_frame(exc):
     frame = {'refused':reason if matches(r'SIMPLE_FORK_TRAFFIC_[A-Z_]{1,38}',reason) else 'SIMPLE_FORK_TRAFFIC_REMOTE_IO'}
     if isinstance(exc,PrivateRouteHold):
         frame['privateRoute'] = exc.detail
+    if isinstance(exc,LogProbeHold):
+        frame['logProbe'] = exc.detail
     return frame
 
 
@@ -419,6 +438,52 @@ def project_profile(config):
     return incoming, outgoing
 
 
+def api_log_probe(port, end):
+    """One read-only HTTP/2 PING on the live stock loopback gRPC ingress."""
+    nonce = uuid4().bytes[:8]
+    preface = b'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n'
+    settings = b'\x00\x00\x00\x04\x00\x00\x00\x00\x00'
+    ping = b'\x00\x00\x08\x06'
+    with socket.create_connection(('127.0.0.1',port),timeout=left(end)) as sock:
+        peer = sock.getsockname()
+        sf._send(sock,preface+settings+ping+b'\x00'*5+nonce,end)
+        for _ in range(8):
+            hdr = sf._read(sock,9,end)
+            size = int.from_bytes(hdr[:3],'big')
+            need(size <= 16384 and hdr[5:] == b'\x00'*4,'LOG_PROBE_H2')
+            body = sf._read(sock,size,end)
+            if hdr[3:5] == b'\x06\x01' and body == nonce:
+                return peer
+        need(False,'LOG_PROBE_H2')
+
+
+def prove_api_log(role, log, before, port, end):
+    end = min(end,time.monotonic()+scaled(2))
+    try:
+        peer = api_log_probe(port,end)
+    except (OSError,sf.Refused,Refused):
+        raise LogProbeHold(role,'api-reply') from None
+    dest = SimpleNamespace(port=port,address='127.0.0.1',target=SimpleNamespace(host='127.0.0.1'))
+    while True:
+        try:
+            # Bound the read by the exact candidate closing mark, so the
+            # accepted row is before the offset returned to the caller.
+            after = log.mark()
+            need(after.generation == before.generation and after.offset >= before.offset,'LOG_EPOCH')
+            data = log.window(before)[:after.offset-before.offset]
+            rows = [row for row in sf.access_evidence(data,dest) if row[0] == peer]
+        except (OSError,sf.Refused,Refused):
+            raise LogProbeHold(role,'log-generation') from None
+        if rows:
+            if rows != [(peer,'127.0.0.1','API_INBOUND','API')]:
+                raise LogProbeHold(role,'row-ambiguous')
+            return after
+        remaining = end-time.monotonic()
+        if remaining <= 0:
+            raise LogProbeHold(role,'row-missing')
+        time.sleep(min(.025,remaining))
+
+
 def snapshot(role, end, offset=None, login=None):
     is_exit = role in EXIT_ROLES
     unit = 'xray-bridge.service' if is_exit else 'xray.service'
@@ -439,30 +504,43 @@ def snapshot(role, end, offset=None, login=None):
     need(config['log'].get('access') == LOG and config['log'].get('loglevel') != 'none', 'STOCK_ACCESS_UNAVAILABLE')
     inbound,outbound = project_profile(config)
     ports = {row[0] for row in inbound}
+    if not is_exit:
+        ports.add(API)
     if role == 'P':
-        ports.update((443, API))
+        ports.add(443)
         if login is not None:
             login.check(config)
+    if not is_exit and offset is None:
+        try:
+            bind = listeners(pid,{API})[str(API)]
+            need(bind[0]=='127.0.0.1','API_LOOPBACK')
+        except (OSError,Refused):
+            raise LogProbeHold(role,'api-listener') from None
     owners = listeners(pid, ports)
     log = sf.AccessLog(LOG,pid)
-    logmark = log.mark()
-    need(list(logmark.generation[:2]) == epoch, 'LOG_OWNER_EPOCH')
-    logid = list(logmark.generation[2:]); log_owns = False
-    for fd in Path(f'/proc/{pid}/fd').iterdir():
+    try:
+        logmark = log.mark()
+        need(list(logmark.generation[:2]) == epoch, 'LOG_OWNER_EPOCH')
+        if offset is not None:
+            need(type(offset) is int and 0 <= offset <= logmark.offset, 'LOG_OFFSET')
+            data = log.window(sf.LogMark(logmark.generation,offset))
+    except (OSError,sf.Refused,Refused):
+        raise LogProbeHold(role,'log-generation') from None
+    if not is_exit and offset is None:
+        logmark = prove_api_log(role,log,logmark,API,end)
         try:
-            fdstat = fd.stat()
-            log_owns |= logid == [fdstat.st_dev, fdstat.st_ino]
-        except FileNotFoundError:
-            continue
-    need(log_owns, 'LOG_FD_OWNER')
-    mark = {'epoch':epoch,'invocation':opening['InvocationID'],'profile':digest(raw),'log':logid,
+            need(listeners(pid,{API})[str(API)] == owners[str(API)],'API_LOOPBACK_EPOCH')
+        except (OSError,Refused):
+            raise LogProbeHold(role,'api-listener') from None
+    mark = {'epoch':epoch,'invocation':opening['InvocationID'],'profile':digest(raw),'log':list(logmark.generation[2:]),
             'offset':logmark.offset,'in':inbound,'out':outbound,'owners':owners}
     if offset is not None:
-        need(type(offset) is int and 0 <= offset <= logmark.offset, 'LOG_OFFSET')
-        data = log.window(sf.LogMark(logmark.generation,offset))
         mark.update(data=b64(data), offset=offset+len(data))
-    need(proc_epoch(pid)==epoch and service(unit,end)==opening and
-         _version(os.stat(profile,follow_symlinks=False))==_version(meta), 'SERVING_EPOCH')
+    try:
+        need(proc_epoch(pid)==epoch and service(unit,end)==opening and
+             _version(os.stat(profile,follow_symlinks=False))==_version(meta), 'SERVING_EPOCH')
+    except (OSError,Refused):
+        raise LogProbeHold(role,'unit-epoch') from None
     return mark
 
 
@@ -825,6 +903,11 @@ class Wire:
             need(result.keys() == {'refused','privateRoute'} and valid_private_route(detail) and
                  detail['role'] == self.role,'PRIVATE_ROUTE_FRAME')
             raise PrivateRouteHold(detail)
+        if type(result) is dict and result.get('refused') == LOG_PROBE:
+            detail = result.get('logProbe')
+            need(result.keys() == {'refused','logProbe'} and valid_log_probe(detail) and
+                 detail['role'] == self.role,'LOG_PROBE_FRAME')
+            raise LogProbeHold(**detail)
         if type(result) is dict and result.keys()=={'refused'} and matches(r'SIMPLE_FORK_TRAFFIC_[A-Z_]{1,38}',result['refused']):
             raise Refused(result['refused'])
         return result
@@ -961,19 +1044,35 @@ class Witness:
             result[role]=row['result']
         return result
 
-    def _marks(self,end,opening=None):
+    def _read_marks(self,end,opening=None):
         # Read native generations for all roles; P is the actual panel worker,
         # not an SSH proxy on the host. Inactive R2 alone has an empty window.
         self.f.gate(); guest(self.f.rows['P'],end)
         row=snapshot('P',end,None if opening is None else opening['P']['offset'],self.login)
         return {'P':row,**self._batch(REMOTE,'mark' if opening is None else 'window',end)}
 
+    def _destination(self,lane,target):
+        endpoint=Destination(target,LANES[lane][1],self.next)
+        self.next+=1
+        return endpoint
+
+    def _verified_marks(self,end):
+        # Bridge units have no loopback API. Verify them by visiting both
+        # dedicated exit lanes with the existing, pinned subscriber transport.
+        opening=self._read_marks(end)
+        draft=opening
+        for role,lane in zip(EXIT_ROLES,LANES):
+            endpoint=self._destination(lane,self.f.targets[lane])
+            proof=self._observe_subscriber(lane,draft,endpoint,uuid4().hex,end,role,opening=opening)
+            draft={r:{k:v for k,v in row.items() if k!='data'} for r,row in proof['windows'].items()}
+        return draft,opening
+
     @clean
     def enroll(self,plan,challenge,timeout):
         from simple_fork_baseline import ListenerProof
         need(not self.enrolled and plan==self.baseline.plan and matches(sf.NONCE,challenge) and
              not plan.portal_restart, 'HOT_PORTAL_COHORT')
-        end=self.f.deadline(timeout); marks=self._marks(end)
+        end=self.f.deadline(timeout); marks,opening=self._verified_marks(end)
         from simple_fork_scenario import PAIRS
         proofs=[]
         need(tuple((d,l) for d,l,*_ in self.baseline.links)==PAIRS and
@@ -987,8 +1086,7 @@ class Witness:
         p=marks['P']; api, reply=rpc_info(p['epoch'][0],API,None,self.f.rt,end)
         need(type(api) is dict, 'BASELINE_API')
         _,absence=rpc_info(p['epoch'][0],API,None,self.f.rt,end,absent='rebuild-simple-fork-'+plan.anchor)
-        for role,row in self._marks(end,marks).items():
-            window_mark(marks[role],row)
+        self._windows(end,marks,opening)
         evidence=self.f.keep({'kind':'enrollment','challenge':challenge,'roles':self.f.rows,'marks':marks,
                              'nativeApiSha256':digest(reply),'noBalancerReply':absence.decode('ascii'),'controllerPin':CONTROLLER_PIN,
                              'controllerProbe':probe_environment(),'originReadiness':self.f.ready},end)
@@ -1018,6 +1116,74 @@ class Witness:
         return RouteSample(group_id,digest(encode(gen)),obs,switched,st['activePathId'],
                            st['paths'][0]['ok'],st['paths'][1]['ok'])
 
+    def _windows(self,end,marks,opening):
+        windows=self._read_marks(end,opening)
+        raw={}
+        for role,row in windows.items():
+            start=opening[role]
+            offset=marks[role]['offset']
+            try:
+                need(start['offset'] <= offset <= row['offset'],'LOG_OFFSET')
+                raw[role]=window_mark(start,row)[offset-start['offset']:]
+            except Refused:
+                raise LogProbeHold(role,'log-generation') from None
+        return windows,raw
+
+    def _observe_subscriber(self,lane,marks,endpoint,nonce,end,probe_role=None,*,opening):
+        arm=self._batch(EXIT_ROLES,'arm',end,lane=lane,port=endpoint.port,nonce=nonce)
+        need(all(arm[r]=={'ready':nonce,'target':list(endpoint.endpoint),'pid':marks[r]['epoch'][0]} for r in EXIT_ROLES),
+             'ORIGIN_ARM_READBACK')
+        try:
+            with sf.subscriber(XRAY,self.login,end) as socks:
+                leaf=sf.https(socks,endpoint,nonce,self.f.trust,end)
+        except (OSError,Refused,sf.Refused):
+            if probe_role:
+                raise LogProbeHold(probe_role,'subscriber-reply') from None
+            raise
+        closed=self._batch(EXIT_ROLES,'finish',end,nonce=nonce)
+        hit=[(role,row) for role,row in closed.items() if row is not None]
+        if probe_role and (len(hit)!=1 or hit[0][0]!=probe_role):
+            raise LogProbeHold(probe_role,'path-unproved')
+        need(len(hit)==1,'ORIGIN_ROSTER')
+        role,row=hit[0]
+        need(type(row) is dict and set(row)=={'gateway','host','nonce','local','peer','pid'} and
+             row['gateway']==role and row['host']==endpoint.target.host and row['nonce']==nonce and
+             row['local']==list(endpoint.endpoint) and len(row['peer'])==2 and
+             row['peer'][0] in {address for _,address in LANES.values()} and
+             type(row['peer'][1]) is int and 1<=row['peer'][1]<=65535 and leaf==endpoint.target.tls_sha256,'ORIGIN_RECEIPT')
+        accepted=sf.OriginReceipt(row['nonce'],row['host'],tuple(row['local']),tuple(row['peer']),row['gateway'],row['pid'])
+        wait_until=min(end,time.monotonic()+scaled(2)) if probe_role else end
+        evidence={}
+        while True:
+            try:
+                windows,raw=self._windows(wait_until,marks,opening)
+            except Refused as exc:
+                if probe_role and str(exc)=='SIMPLE_FORK_TRAFFIC_DEADLINE':
+                    if evidence:
+                        raise LogProbeHold(probe_role,'path-unproved' if evidence[probe_role] else 'row-missing') from None
+                    raise LogProbeHold(probe_role,'log-generation') from None
+                raise
+            for r in sf.ROLES:
+                try:
+                    evidence[r]=sf.access_evidence(raw[r],endpoint)
+                except sf.Refused:
+                    if probe_role:
+                        raise LogProbeHold(r,'row-ambiguous') from None
+                    raise
+            try:
+                path=attributed(marks,evidence,accepted)
+            except Refused:
+                if probe_role:
+                    raise LogProbeHold(probe_role,'path-unproved') from None
+                raise
+            if path:
+                break
+            if probe_role and wait_until-time.monotonic() <= .025:
+                raise LogProbeHold(probe_role,'path-unproved' if evidence[probe_role] else 'row-missing')
+            time.sleep(min(.025,left(wait_until)))
+        return {'windows':windows,'origin':row,'tlsSha256':leaf,'path':path,
+                'access':evidence,'rawWindowSha256':{r:digest(raw[r]) for r in sf.ROLES}}
+
     @clean
     def flow(self,request,timeout):
         from simple_fork_scenario import Flow,FlowRequest
@@ -1025,35 +1191,13 @@ class Witness:
              request.target==self.f.targets[request.lane] and matches(sf.NONCE,request.nonce) and
              request.nonce not in self.spent and self.next in sf.ORIGIN_PORTS,'FLOW_INPUT')
         self.spent.add(request.nonce)
-        endpoint=Destination(request.target,LANES[request.lane][1],self.next); self.next+=1
-        end=self.f.deadline(timeout); marks=self._marks(end)
-        arm=self._batch(EXIT_ROLES,'arm',end,lane=request.lane,port=endpoint.port,nonce=request.nonce)
-        need(all(arm[r]=={'ready':request.nonce,'target':list(endpoint.endpoint),'pid':marks[r]['epoch'][0]} for r in EXIT_ROLES),
-             'ORIGIN_ARM_READBACK')
-        with sf.subscriber(XRAY,self.login,end) as socks:
-            leaf=sf.https(socks,endpoint,request.nonce,self.f.trust,end)
-        closed=self._batch(EXIT_ROLES,'finish',end,nonce=request.nonce)
-        hit=[(role,row) for role,row in closed.items() if row is not None]
-        need(len(hit)==1,'ORIGIN_ROSTER')
-        role,row=hit[0]
-        need(type(row) is dict and set(row)=={'gateway','host','nonce','local','peer','pid'} and
-             row['gateway']==role and row['host']==request.target.host and row['nonce']==request.nonce and
-             row['local']==list(endpoint.endpoint) and len(row['peer'])==2 and
-             row['peer'][0] in {address for _,address in LANES.values()} and
-             type(row['peer'][1]) is int and 1<=row['peer'][1]<=65535 and leaf==request.target.tls_sha256,'ORIGIN_RECEIPT')
-        accepted=sf.OriginReceipt(row['nonce'],row['host'],tuple(row['local']),tuple(row['peer']),row['gateway'],row['pid'])
-        while True:
-            windows=self._marks(end,marks)
-            raw={r:window_mark(marks[r],windows[r]) for r in sf.ROLES}
-            evidence={r:sf.access_evidence(raw[r],endpoint) for r in sf.ROLES}
-            path=attributed(marks,evidence,accepted)
-            if path:
-                break
-            time.sleep(min(.025,left(end)))
-        proof={'kind':'subscriber','request':asdict(request),'origin':row,'tlsSha256':leaf,'path':path,
-               'target':endpoint.endpoint,'epoch':{r:(self.f.rows[r]['boot'],marks[r]) for r in sf.ROLES},
-               'access':evidence,'rawWindowSha256':{r:digest(raw[r]) for r in sf.ROLES}}
-        return Flow(request.nonce,request.target.host,leaf,path,self.f.keep(proof,end))
+        end=self.f.deadline(timeout); marks,opening=self._verified_marks(end)
+        endpoint=self._destination(request.lane,request.target)
+        observed=self._observe_subscriber(request.lane,marks,endpoint,request.nonce,end,opening=opening)
+        observed.pop('windows')
+        proof={'kind':'subscriber','request':asdict(request),**observed,
+               'target':endpoint.endpoint,'epoch':{r:(self.f.rows[r]['boot'],marks[r]) for r in sf.ROLES}}
+        return Flow(request.nonce,request.target.host,observed['tlsSha256'],observed['path'],self.f.keep(proof,end))
 
 
 class Fixture:

@@ -1,6 +1,6 @@
 """TEST witness contracts plus opt-in native controls; no VM launches."""
 import asyncio
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from io import BytesIO
 import json
 import os
@@ -206,6 +206,99 @@ class Contracts(unittest.TestCase):
             with self.assertRaises(v.Refused):
                 v.window_mark(opening, row)
 
+    def test_idle_log_needs_no_open_fd_but_needs_a_fresh_exact_probe_row(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work)/'access.log'
+            expected = b'2026/12/20 08:00:00.000001 from 127.0.0.1:48484 accepted tcp:127.0.0.1:61000 [API_INBOUND -> API]\n'
+            unrelated = expected.replace(b':48484', b':48485')
+            log = sf.AccessLog(str(path),os.getpid())
+            def attempt(_, end):
+                self.assertFalse(any(os.path.realpath(fd) == str(path) for fd in Path('/proc/self/fd').iterdir()))
+                with path.open('ab') as f:
+                    f.write(self.append)
+                return ('127.0.0.1',48484)
+            for append, reason in ((expected,None), (b'','row-missing'), (unrelated,'row-missing'),
+                                   (expected[:-1],'row-missing'), (expected*2,'row-ambiguous')):
+                with self.subTest(append=append):
+                    path.write_bytes(expected)  # must not accept a matching stale line
+                    self.append = append
+                    with patch.object(v,'api_log_probe',side_effect=attempt):
+                        before = log.mark()
+                        if reason:
+                            with self.assertRaises(v.LogProbeHold) as refused:
+                                v.prove_api_log('R1',log,before,61000,time.monotonic()+.08)
+                            self.assertEqual(refused.exception.detail,{'role':'R1','missing':reason})
+                        else:
+                            after = v.prove_api_log('R1',log,before,61000,time.monotonic()+1)
+                            self.assertEqual(after.generation,before.generation)
+                            self.assertEqual(after.offset,before.offset+len(expected))
+
+    def test_api_probe_cannot_prove_a_replaced_log(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work)/'access.log'
+            path.touch()
+            log = sf.AccessLog(str(path),os.getpid())
+            before = log.mark()
+            def replace(_, end):
+                path.rename(path.with_suffix('.old'))
+                path.touch()
+                return ('127.0.0.1',48484)
+            with patch.object(v,'api_log_probe',side_effect=replace), self.assertRaises(v.LogProbeHold) as refused:
+                v.prove_api_log('R1',log,before,61000,time.monotonic()+1)
+            self.assertEqual(refused.exception.detail,{'role':'R1','missing':'log-generation'})
+
+    def test_log_probe_hold_keeps_only_role_and_closed_reason_end_to_end(self):
+        import vm_fork_ppp as ppp
+        import vm_guest
+        detail = {'role':'A','missing':'row-missing'}
+        body = v.encode(v.refusal_frame(v.LogProbeHold(**detail)))
+        with tempfile.TemporaryFile() as pipe:
+            wire = object.__new__(v.Wire)
+            wire.role,wire.buf,wire.output = 'A',bytearray(body),pipe
+            with self.assertRaises(v.LogProbeHold) as refused:
+                wire.receive(time.monotonic()+1)
+            item = ppp._lac_failure_item(refused.exception)
+            self.assertEqual(item['logProbe'],detail)
+            raw = v.encode({'kind':'fork-ppp-failure','primary':item,'cleanup':[]})
+            self.assertEqual(vm_guest.check_evidence(v.digest(raw),raw),'fork-ppp-failure')
+            wire.role,wire.buf = 'B',bytearray(body)
+            with self.assertRaisesRegex(v.Refused,'LOG_PROBE_FRAME'):
+                wire.receive(time.monotonic()+1)
+
+    def test_bridge_marks_advance_only_after_both_targeted_probes(self):
+        targets = {lane:SimpleNamespace(host=name,tls_sha256='e'*64) for lane,(name,_) in v.LANES.items()}
+        witness = v.Witness(SimpleNamespace(targets=targets),None,None,tproxy=v.TproxyPolicy('10.255.193.0/24',115,144))
+        started = {role:{'offset':0} for role in sf.ROLES}
+        after_a = dict(started,A={'offset':42,'data':'opaque'})
+        after_b = dict(after_a,B={'offset':57,'data':'opaque'})
+        end = time.monotonic()+2
+        with patch.object(witness,'_read_marks',return_value=started), \
+             patch.object(witness,'_observe_subscriber',side_effect=[{'windows':after_a},{'windows':after_b}]) as probe:
+            result, opening = witness._verified_marks(end)
+            a,b = (c.args for c in probe.call_args_list)
+        self.assertEqual(opening,started)
+        self.assertEqual((a[0],b[0],a[-1],b[-1]),('geo','default','A','B'))
+        self.assertNotEqual(a[2].port,b[2].port)
+        self.assertNotEqual(a[3],b[3])
+        self.assertEqual(b[1]['A'],{'offset':42})
+        self.assertEqual((result['A'],result['B'],result['R2']),({'offset':42},{'offset':57},{'offset':0}))
+
+    def test_bridge_https_receipt_without_fresh_access_row_holds(self):
+        witness = v.Witness(SimpleNamespace(trust='test'),None,None,tproxy=v.TproxyPolicy('10.255.193.0/24',115,144))
+        nonce, leaf = 'e'*32, 'f'*64
+        name, addr = v.LANES['geo']
+        endpoint = v.Destination(SimpleNamespace(host=name,tls_sha256=leaf),addr,24007)
+        marks = {r:{'epoch':[i+20,'100']} for i,r in enumerate(sf.ROLES)}
+        arm = {r:{'ready':nonce,'target':list(endpoint.endpoint),'pid':marks[r]['epoch'][0]} for r in v.EXIT_ROLES}
+        close = {'A':{'gateway':'A','host':name,'nonce':nonce,'pid':marks['A']['epoch'][0],
+                      'local':list(endpoint.endpoint),'peer':[addr,44007]},'B':None}
+        with patch.object(witness,'_batch',side_effect=[arm,close]), \
+             patch.object(witness,'_windows',return_value=(marks,{r:b'' for r in sf.ROLES})), \
+             patch.object(sf,'subscriber',return_value=nullcontext(12345)), \
+             patch.object(sf,'https',return_value=leaf), self.assertRaises(v.LogProbeHold) as refused:
+            witness._observe_subscriber('geo',marks,endpoint,nonce,time.monotonic()+.02,'A',opening=marks)
+        self.assertEqual(refused.exception.detail,{'role':'A','missing':'row-missing'})
+
 
 def native(parent,xray,node,archive,work):
     assert os.readlink('/proc/self/ns/net')!=parent
@@ -257,6 +350,12 @@ def native(parent,xray,node,archive,work):
     login.check(exact['serving']['P'])
     with ExitStack() as stack:
         sources={r:donor.syntax_and_start(work,xray,fixture['serving'][r],r,stack) for r in sf.ROLES}
+        for role,port in zip(('P','R1','R2'),(19001,19002,19003)):
+            source = sources[role]
+            before = source.mark()
+            assert v.listeners(source.pid,{port})[str(port)][0] == '127.0.0.1'
+            after = v.prove_api_log(role,source,before,port,time.monotonic()+3)
+            assert after.generation == before.generation and after.offset > before.offset
         for p,tags in zip((19001,19002,19003),(fixture['hops']['portal_egress'],*fixture['hops']['relay_egress'])):
             donor.until(lambda: all(t in donor.run(xray,'api','lso',f'--server=127.0.0.1:{p}') for t in tags),'registration')
         def marks():
