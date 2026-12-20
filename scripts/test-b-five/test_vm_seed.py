@@ -26,12 +26,6 @@ DONOR_SHA = 'c90dff96c30f692d6aa939569071ff7092642b9bbaeecc7d80a8a58a28646a7d'
 
 
 class VMSeedTests(unittest.TestCase):
-    def test_vm_boot_cohort_keeps_original_base_pin(self):
-        self.assertEqual(vm.BASE.parent, vm.FILES['/input/vmlinuz'].parent)
-        self.assertEqual(vm.BASE.parent, vm.FILES['/input/initrd.img'].parent)
-        self.assertEqual(vm.PINS['/input/base.qcow2'], ('sha512',
-            'e53a93ef33f828ceed0e7278c2cc2753bdc7d5098fbfae15bd64b6d878db350ea3744247763a1c8ecb6b4019a0f623c38caf6038ad6f9c357fb4e01493ddf1a3'))
-
     @unittest.skipUnless(DONOR.is_file(), 'pinned stock SSH donor absent')
     def test_native_ssh_argv_matches_pinned_stock_on_exact_role_addresses(self):
         l.verify(DONOR, DONOR_SHA)

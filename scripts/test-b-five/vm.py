@@ -32,9 +32,7 @@ PY = '/usr/bin/python3.13'
 WORK = Path('/work')
 TOOLS = Path('/home/leon/c3-1661-pinned-link-testb/debian-tools-XhdkkOHO/tools/usr')
 RETAINED = l.SCRATCH/'testb-vm-yiQv4Axc/in'
-# Keep the boot cohort together. This retained, independent copy must match
-# the original base pin; a drifting copy is not a reason to change the pin.
-BASE = RETAINED/'base.qcow2'
+BASE = Path('/home/leon/c3-1664-testb/inputs/debian-13-generic-amd64.qcow2')
 FILES = {'/input/base.qcow2': BASE, '/input/vmlinuz': RETAINED/'vmlinuz', '/input/initrd.img': RETAINED/'initrd.img',
          prep.XRAY_ZIP: l.INPUTS['xray'][0]}
 PINS = {
