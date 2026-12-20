@@ -6,9 +6,10 @@ const { spawnSync } = require('node:child_process');
 const { appendFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
+const { inflateSync } = require('node:zlib');
 const { CONTROLLER_RELEASE, createPathController, planPathController } = require('../rebuildPathController');
 const { pathControllerReady, prepareRelayReserveControllers } = require('../rebuildPathCutover');
-const panelRelease = '1.6.77';
+const panelRelease = '1.6.78';
 const machineId = 'a'.repeat(32);
 const groupId = 'b'.repeat(24);
 const bootId = '12345678-1234-4321-abcd-123456789abc';
@@ -188,7 +189,7 @@ for (const installedRelease of ['1.6.67', '1.6.68', '1.6.69', '1.6.70', '1.6.71'
     }
 });
 
-test('a successor panel loads the frozen 1.6.60 and 1.6.63 pair and rejects a corrupted package asset', t => {
+test('a successor panel retains legacy and grouped config capabilities and rejects a corrupted package asset', t => {
     const root = mkdtempSync(join(tmpdir(), 'c3-path-controller-'));
     t.after(() => rmSync(root, { recursive: true, force: true }));
     const services = join(root, 'src', 'services');
@@ -210,6 +211,9 @@ test('a successor panel loads the frozen 1.6.60 and 1.6.63 pair and rejects a co
         assert.throws(() => successor.planPathController({ ...before, config: relayConfig() }, config),
             { code: 'REBUILD_PATH_GROUP_INVALID' });
     }
+    const grouped = groupedConfig();
+    const before = { bootId, generation: '1'.repeat(32), config: grouped, running: true, enabled: true, release: '1.6.77' };
+    assert.deepEqual(successor.planPathController(before, grouped), { action: 'update', before, config: grouped, release });
     delete require.cache[path];
     appendFileSync(historical, '\n# corrupted fixture\n');
     assert.throws(() => require(path), /Invalid path controller compatibility artifact/);
@@ -379,6 +383,53 @@ test('status distinguishes primary and reserve in either family', async () => {
             await assert.rejects(client.status(groupId), { code: 'REBUILD_PATH_CONTROLLER_UNAVAILABLE' });
         }
     }
+});
+
+test('the packaged receiver resolves the exact artifacts installed by v1.6.60 through v1.6.77', async t => {
+    // SHA-256 of the runtime and unit blobs from each published Git tag.
+    // Keep this roster independent of releases.json so missing aliases fail.
+    const oldUnit = '33cbfd9d2abd9962bca9c9a9c0df84738439594dcac416a74cfd65003c6ba048';
+    const newUnit = '25db10d1d213c2b599d17c7d80da75a8a2689bd337943d880543279a59440678';
+    const pairs = [
+        [60, 63, '37647cc744a45bf8f9242609462c44e28480eaa4cc1812bc32c03c25df937f8f', oldUnit],
+        [64, 65, '603f8c3be52489860231ee2935fbedd0477e489dd8bfcd1e6b73fc686acb1248', newUnit],
+        [66, 76, '074fc10c15053562fcda338bb43bf88a030d96bc6b17a2fef5e94b4416ef07c7', newUnit],
+        [77, 77, 'c27fa23866aa4add1a666389c66088c04ffe3d742723bd7157f3efa6ded42222', newUnit],
+    ];
+    const expected = Object.fromEntries(pairs.flatMap(([first, last, runtime, unit]) =>
+        Array.from({ length: last - first + 1 }, (_, i) => [`1.6.${first + i}`, [runtime, unit]])));
+    const refused = ['1.6.61.1', '99.0.0'];
+    let command;
+    const client = createPathController({ machineId, verify: async () => true, async execPinned(receiver) {
+        command = receiver;
+        return ok(absent);
+    } });
+    await client.inspect();
+    const payload = command.match(/[A-Za-z0-9+/]{100,}={0,2}/)?.[0];
+    assert.ok(payload, 'SSH receiver payload');
+    const program = inflateSync(Buffer.from(payload, 'base64')).toString('utf8');
+    const entry = 'raise SystemExit(host_main())';
+    assert.ok(program.endsWith(entry));
+    // Invoke the real Python artifact lookup, without dispatching a host operation.
+    const script = program.slice(0, -entry.length) + `
+import json
+result = {}
+for release in sys.argv[1:]:
+    try:
+        result[release] = [sha256(blob).hexdigest() for blob in artifacts_for(release)]
+    except Refused as error:
+        result[release] = str(error)
+print(json.dumps(result))
+`;
+    const child = spawnSync('/usr/bin/python3', ['-I', '-B', '-S', '-', ...Object.keys(expected), ...refused], {
+        input: script, encoding: 'utf8', timeout: 5000,
+    });
+    assert.equal(child.status, 0, child.stderr);
+    const actual = JSON.parse(child.stdout);
+    for (const [release, pair] of Object.entries(expected)) {
+        await t.test(`v${release}`, () => assert.deepEqual(actual[release], pair));
+    }
+    for (const release of refused) assert.equal(actual[release], 'foreign');
 });
 
 test('the exact SSH receiver loads the packaged Python and refuses an empty frame', async () => {

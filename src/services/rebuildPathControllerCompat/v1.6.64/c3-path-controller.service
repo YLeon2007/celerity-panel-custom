@@ -1,0 +1,36 @@
+[Unit]
+Description=C3 Rebuild Xray path controller
+After=xray.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+DynamicUser=yes
+User=c3-path-controller
+ExecStart=/usr/bin/python3 -I -B -S /etc/c3-path-controller/controller.py run
+ExecStopPost=/usr/bin/python3 -I -B -S /etc/c3-path-controller/controller.py reset
+Restart=on-failure
+RestartSec=2s
+TimeoutStartSec=10s
+TimeoutStopSec=28s
+RuntimeDirectory=c3-path-controller
+RuntimeDirectoryMode=0755
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+InaccessiblePaths=-/usr/local/etc/xray -/usr/local/etc/xray-bridge -/etc/xray -/etc/xray-bridge -/etc/cc-agent -/var/lib/cc-agent -/etc/letsencrypt -/etc/ssl/private -/etc/ipsec.secrets -/etc/ipsec.d -/etc/ppp
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

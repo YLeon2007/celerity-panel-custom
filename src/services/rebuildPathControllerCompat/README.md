@@ -1,10 +1,10 @@
 # Path controller compatibility assets
 
-`legacy/` contains the exact runtime and unit shipped by the unversioned 1.6.60 TEST predecessor at `66f5be9a776c2bf15804f3bf46b1f3244fbf2bc8`. The 1.6.60 release uses the same bytes with a versioned owner manifest. The 1.6.59 release had no controller.
+`legacy/` contains the exact runtime and unit shipped by the unversioned 1.6.60 TEST predecessor at `66f5be9a776c2bf15804f3bf46b1f3244fbf2bc8`. The `v1.6.60` through `v1.6.63` tags use the same bytes with versioned owner manifests. Their runtime predates same-family relay reserves. The 1.6.59 release had no controller.
 
-The versioned 1.6.63 predecessor at `ee5981de25fd107dee90c208805b39e57938c0df` ships the same runtime and unit bytes. Its versioned owner manifest identifies release `1.6.63`. Its runtime supports separate IPv4 and IPv6 paths and predates same-family relay reserves.
+`v1.6.64/` matches tags `v1.6.64` and `v1.6.65`. `v1.6.67/` matches tags `v1.6.66` through `v1.6.76`. Both pairs support single-probe relay reserves.
 
-`v1.6.67/` is also byte-identical to the runtime and unit at each of the `v1.6.68` through `v1.6.76` tags. These releases support single-probe relay reserves, not grouped HTTPS probes.
+`v1.6.77/` matches tag `v1.6.77` and supports grouped HTTPS probes. The `groupedProbes` flag preserves this config capability for inspection and rollback after the panel version changes.
 
 Keep each supported predecessor's exact runtime and unit from its released tree in this directory and register its panel SemVer and both SHA-256 digests in `releases.json`. Reuse an entry when multiple releases ship identical bytes. When changing either artifact, bump the panel version and keep the prior release entry intact. Entries are packaged with the panel and supplied in the SSH receiver itself. The installed manifest selects the expected pair and the receiver checks the exact managed files before accepting it. During Apply or rollback, stdin selects a registered release and never supplies runtime or unit bytes.
 

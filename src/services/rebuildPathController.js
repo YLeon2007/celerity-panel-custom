@@ -21,6 +21,7 @@ const runtime = asset('rebuildPathControllerRuntime.py').toString('base64');
 const unit = asset('c3-path-controller.service').toString('base64');
 const artifacts = new Map();
 const legacyReleases = new Set(compatibility.legacy.releases);
+const groupedProbeReleases = new Set([CONTROLLER_RELEASE]);
 function historicalAsset(dir, name, hash) {
     const data = asset('rebuildPathControllerCompat', dir, name);
     if (createHash('sha256').update(data).digest('hex') !== hash) throw new Error('Invalid path controller compatibility artifact');
@@ -34,6 +35,7 @@ for (const [dir, entry] of Object.entries(compatibility)) {
             throw new Error('Invalid path controller compatibility release');
         }
         artifacts.set(release, pair);
+        if (entry.groupedProbes === true) groupedProbeReleases.add(release);
     }
 }
 if (artifacts.has(CONTROLLER_RELEASE) && !same(artifacts.get(CONTROLLER_RELEASE), [runtime, unit])) {
@@ -52,6 +54,7 @@ const shippedArtifacts = [...releasesByArtifact].map(([pair, releases]) =>
 const program = `import base64, sys, types
 CONTROLLER_RELEASE = ${JSON.stringify(CONTROLLER_RELEASE)}
 LEGACY_RELEASES = ${JSON.stringify([...legacyReleases])}
+GROUPED_PROBE_RELEASES = ${JSON.stringify([...groupedProbeReleases])}
 SHIPPED_ARTIFACTS = {${shippedArtifacts}}
 module = types.ModuleType('rebuildPathControllerRuntime')
 sys.modules[module.__name__] = module
@@ -142,7 +145,7 @@ function snapshot(value, synthetic = false) {
         typeof value.running !== 'boolean' || typeof value.enabled !== 'boolean' ||
         (value.config === null ? value.running || value.enabled || value.release !== null :
             !artifacts.has(value.release))) throw error(invalid);
-    return { ...value, config: normalize(value.config, !legacyReleases.has(value.release), value.release === CONTROLLER_RELEASE) };
+    return { ...value, config: normalize(value.config, !legacyReleases.has(value.release), groupedProbeReleases.has(value.release)) };
 }
 
 function planPathController(before, config) {

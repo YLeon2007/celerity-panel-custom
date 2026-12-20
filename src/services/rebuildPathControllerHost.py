@@ -21,7 +21,7 @@ from rebuildPathControllerRuntime import (DIRECTORY, FRESH_SEC, HEX24, HEX32, IS
 # The SSH bootstrap supplies only pairs from the panel package.
 SHIPPED_ARTIFACTS: dict
 LEGACY_RELEASES: list
-CONTROLLER_RELEASE: str
+GROUPED_PROBE_RELEASES: list
 
 
 UNIT_NAME = 'c3-path-controller.service'
@@ -230,7 +230,7 @@ def inspect(boot, paths, staged=False):
                 config_bytes = read_fixed(CONFIG, 0o644, MAX_CONFIG)
                 try:
                     config = config_for(decode(config_bytes), allow_relay=release not in LEGACY_RELEASES,
-                                        allow_grouped=release == CONTROLLER_RELEASE)
+                                        allow_grouped=release in GROUPED_PROBE_RELEASES)
                 except (ValueError, RecursionError) as error:
                     raise Refused('foreign') from error
                 require(config_bytes == encode(config) and read_fixed(PROGRAM, 0o644, 65536) == expected_runtime)
@@ -528,7 +528,7 @@ def request(frame):
             artifacts_for(to['release'], 'invalid')
             try:
                 to = dict(to, config=config_for(to['config'], allow_relay=to['release'] not in LEGACY_RELEASES,
-                                                allow_grouped=to['release'] == CONTROLLER_RELEASE))
+                                                allow_grouped=to['release'] in GROUPED_PROBE_RELEASES))
             except ValueError as error:
                 raise Refused('invalid') from error
             preflight()

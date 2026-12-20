@@ -27,7 +27,7 @@ CONFIG = {'version': 1, 'apiPort': 9010, 'groups': [{
               {'pathId': 'v4', 'family': 4, 'tag': 'original', 'priority': 1, 'probePort': 30004}],
 }]}
 GROUP = CONFIG['groups'][0]
-PANEL_RELEASE = '1.6.77'
+PANEL_RELEASE = '1.6.78'
 COMPAT = runtime.decode((Path(runtime.__file__).parent / 'rebuildPathControllerCompat' / 'releases.json').read_bytes())
 
 
@@ -544,10 +544,12 @@ class HostTests(unittest.TestCase):
         self.recovery_error = False
         self.job = ''
         self.src = Path(runtime.__file__).resolve().parent
-        historical = self.src / 'rebuildPathControllerCompat' / 'legacy'
-        self.legacy_pair = ((historical / 'controller.py').read_bytes(), (historical / self.unit.name).read_bytes())
-        historical = historical.parent / 'v1.6.67'
-        self.single_pair = ((historical / 'controller.py').read_bytes(), (historical / self.unit.name).read_bytes())
+        compat = self.src / 'rebuildPathControllerCompat'
+        pairs = {name: ((compat / name / 'controller.py').read_bytes(), (compat / name / self.unit.name).read_bytes())
+                 for name in COMPAT}
+        self.legacy_pair = pairs['legacy']
+        self.single_pair = pairs['v1.6.67']
+        self.grouped_pair = pairs['v1.6.77']
         self.current_pair = ((self.src / 'rebuildPathControllerRuntime.py').read_bytes(), (self.src / self.unit.name).read_bytes())
         edits = dict(SYSTEMD=self.system, UNIT=self.unit, WANTS=self.wants, WANT=self.want,
                      DIRECTORY=self.package, MANIFEST=self.package / 'owner.json', INTENT=self.package / 'intent.json',
@@ -556,10 +558,10 @@ class HostTests(unittest.TestCase):
                      manager=self.manager, write_manager=self.write_manager,
                      main_owned_bindings=lambda config, group: [[11, 12], [11, 13]],
                      unit_paths=lambda: {self.system, self.vendor}, guard_binary=lambda: None,
-                     LEGACY_RELEASES=COMPAT['legacy']['releases'], CONTROLLER_RELEASE=PANEL_RELEASE,
-                     SHIPPED_ARTIFACTS={**dict.fromkeys(COMPAT['legacy']['releases'], self.legacy_pair),
-                                        **dict.fromkeys(COMPAT['v1.6.67']['releases'], self.single_pair),
-                                        PANEL_RELEASE: self.current_pair})
+                     LEGACY_RELEASES=COMPAT['legacy']['releases'],
+                     GROUPED_PROBE_RELEASES=['1.6.77', PANEL_RELEASE],
+                     SHIPPED_ARTIFACTS={**{release: pairs[name] for name, entry in COMPAT.items()
+                                           for release in entry['releases']}, PANEL_RELEASE: self.current_pair})
         patcher = patch.multiple(host, create=True, **edits)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -747,14 +749,39 @@ class HostTests(unittest.TestCase):
         self.assertEqual(back, dict(before, generation='3' * 32))
         self.assertEqual(tuple(path.read_bytes() for path in old_paths), old_bytes)
 
-    def seed_predecessor(self, release='legacy'):
+    def test_grouped_1677_controller_can_be_read_updated_and_restored(self):
+        grouped = grouped_relay_config()
+        owner = self.seed_predecessor('1.6.77', grouped, pair=self.grouped_pair)
+        before = self.request()
+        self.assertEqual((before['release'], before['config']), ('1.6.77', grouped))
+        group = grouped['groups'][0]
+        self.assertEqual(self.request('status', groupId=GROUP_ID), runtime.status_for(group, 'running'))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(host.MANIFEST.read_bytes(), runtime.encode(owner))
+        changed = self.change(before, '2', grouped)
+        self.assertEqual(changed['release'], PANEL_RELEASE)
+        restored = self.change(changed, '3', grouped, release='1.6.77')
+        self.assertEqual(restored, dict(before, generation='3' * 32))
+        self.assertEqual(restored, self.request())
+        self.assertEqual((host.PROGRAM.read_bytes(), self.unit.read_bytes()), self.grouped_pair)
+
+    def test_versioned_1662_legacy_controller_inspects_without_manager_writes(self):
+        owner = self.seed_predecessor('1.6.62')
+        before = self.request()
+        self.assertEqual((before['release'], before['config'], before['running']), ('1.6.62', CONFIG, True))
+        self.assertEqual(self.request('status', groupId=GROUP_ID), runtime.status_for(GROUP, 'running'))
+        self.assertEqual(host.MANIFEST.read_bytes(), runtime.encode(owner))
+        self.assertEqual(self.calls, [])
+
+    def seed_predecessor(self, release='legacy', config=CONFIG, pair=None):
+        runtime_bytes, unit_bytes = self.legacy_pair if pair is None else pair
         self.package.mkdir(mode=0o755)
         self.wants.mkdir(mode=0o755)
-        runtime.atomic_write(host.PROGRAM, self.legacy_pair[0], 0o644)
-        runtime.atomic_write(host.CONFIG, runtime.encode(CONFIG), 0o644)
-        runtime.atomic_write(self.unit, self.legacy_pair[1], 0o644)
+        runtime.atomic_write(host.PROGRAM, runtime_bytes, 0o644)
+        runtime.atomic_write(host.CONFIG, runtime.encode(config), 0o644)
+        runtime.atomic_write(self.unit, unit_bytes, 0o644)
         owner = dict(owner='c3-rebuild-path-controller', version=1, generation='1' * 32,
-                     configSha256=runtime.sha256(runtime.encode(CONFIG)).hexdigest())
+                     configSha256=runtime.sha256(runtime.encode(config)).hexdigest())
         if release != 'legacy':
             owner.update(version=2, release=release)
         runtime.atomic_write(host.MANIFEST, runtime.encode(owner), 0o600)

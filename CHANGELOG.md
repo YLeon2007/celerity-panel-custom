@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.6.78 · Совместимость контроллера путей / Path controller compatibility
+
+### RU
+
+- Панель снова читает состояние контроллеров путей, установленных предыдущими версиями, включая 1.6.62. Переустанавливать контроллеры на узлах не нужно.
+
+### EN
+
+- The panel can read the status of path controllers installed by earlier releases, including 1.6.62, without reinstalling them on nodes.
+
 ## v1.6.77 · Резервный релей для развилки портала / Backup relay for a two-exit portal
 
 ### RU
