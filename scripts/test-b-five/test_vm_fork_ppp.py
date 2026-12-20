@@ -29,6 +29,7 @@ class CompileTest(unittest.TestCase):
         self.assertIn(b'left=10.77.57.2\n', plan.ike)
         self.assertIn(b'type=transport\n', plan.ike)
         self.assertIn(b'install_routes = no\n', plan.strongswan)
+        self.assertIn(b'routing_table = 0\n', plan.strongswan)
         self.assertIn(b'pppoptfile = /proc/12/fd/3\n', plan.xl2tp)
         self.assertIn(b'nodefaultroute\n', plan.ppp)
         self.assertIn(b'noresolvconf\n', plan.ppp)

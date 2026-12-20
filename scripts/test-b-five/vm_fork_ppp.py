@@ -113,7 +113,10 @@ conn testb-fork-lac
     reauth=no
     auto=start
 '''
+    # install_routes does not prevent kernel-netlink from creating rules for
+    # the default IPsec table. This fixed transport link uses the fabric route.
     strongswan = f'''charon {{
+    routing_table = 0
     install_routes = no
     install_virtual_ip = no
     interfaces_use = test0
