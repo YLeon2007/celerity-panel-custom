@@ -1,9 +1,16 @@
 """Fast refusal tests; the separate stock-composer fixture exercises real sockets."""
+from contextlib import nullcontext
 from dataclasses import replace
+import errno
+import hashlib
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
+from unittest.mock import Mock, patch
+
+import subscriber_flow as sf
 
 from simple_fork_scenario import FlowRequest, Target
 from subscriber_flow import (AccessLog, Destination, Hops, LogMark, OriginReceipt, Refused, attributed_path,
@@ -21,6 +28,61 @@ class SubscriberTests(unittest.TestCase):
                                       ('198.51.100.52', 24443), ('198.51.100.52', 34912), 'A', 412)
         self.rows = {'P': (('subscriber', 'to-r1'),), 'R1': (('from-p1', 'r1-a'),), 'R2': (),
                      'A': (('from-r1-a', 'freedom'),), 'B': ()}
+
+    def test_client_reports_original_socket_and_dialer_errors_without_text(self):
+        deadline = time.monotonic() + 2
+        trace = sf.ClientTrace()
+        with patch.object(sf.ssl.SSLContext,'load_verify_locations'), \
+             patch.object(sf.socket,'create_connection',side_effect=OSError(errno.ECONNREFUSED,'private text')), \
+             self.assertRaisesRegex(sf.Refused,'^TEST_SUBSCRIBER_HTTPS_IO$'):
+            sf.https(12345,self.destination,self.request.nonce,'trust',deadline,trace=trace)
+        self.assertEqual(trace.stage,'socks-connect')
+        assert trace.error is not None
+        self.assertEqual(trace.error['errno'],errno.ECONNREFUSED)
+        self.assertIn(trace.error['frame']['function'],('https','_execute_mock_call'))
+        self.assertEqual(trace.tcp,{'sent':0,'received':0})
+        self.assertNotIn('private text',str(trace.error))
+        trace = sf.ClientTrace()
+        with patch('builtins.open',side_effect=PermissionError(errno.EACCES,'private path')), \
+             self.assertRaises(PermissionError):
+            with sf.subscriber('unused',None,deadline,trace=trace):
+                self.fail('unreadable binary started')
+        self.assertEqual(trace.stage,'socks-connect')
+        assert trace.error is not None
+        self.assertEqual(trace.error['errno'],errno.EACCES)
+        self.assertNotIn('private path',str(trace.error))
+
+    def test_client_distinguishes_socks_reply_tls_and_http_refusals(self):
+        deadline = time.monotonic()+2
+        connect = b'\x05\x00\x00\x01'
+        for stage,code,reply in (
+                ('socks-reply','SOCKS_CONNECT',[b'\x05\x00',b'\x05\x05\x00\x01']),
+                ('tls','TLS_VERIFY',[b'\x05\x00',connect,b'\x00'*6]),
+                ('http','HTTPS_RESPONSE',[b'\x05\x00',connect,b'\x00'*6])):
+            with self.subTest(stage=stage):
+                sock = Mock()
+                sock.recv.side_effect = reply
+                sock.dup.side_effect = OSError('meter unavailable')
+                tls = Mock()
+                secure = Mock()
+                dest = self.destination
+                if stage == 'tls':
+                    tls.wrap_socket.side_effect = sf.ssl.SSLCertVerificationError(1,'raw cert text')
+                elif stage == 'http':
+                    dest = replace(self.destination,target=replace(self.destination.target,
+                                   tls_sha256=hashlib.sha256(b'fixture leaf').hexdigest()))
+                    tls.wrap_socket.return_value = nullcontext(secure)
+                    secure.getpeercert.return_value = b'fixture leaf'
+                    secure.recv.return_value = b'x'*len(sf._head(self.request.nonce))
+                trace = sf.ClientTrace()
+                with patch.object(sf.ssl,'SSLContext',return_value=tls), \
+                     patch.object(sf.socket,'create_connection',return_value=nullcontext(sock)), \
+                     self.assertRaisesRegex(sf.Refused,'^TEST_SUBSCRIBER_'+code+'$'):
+                    sf.https(12345,dest,self.request.nonce,'trust',deadline,trace=trace)
+                self.assertEqual(trace.stage,stage)
+                assert trace.error is not None
+                self.assertEqual(trace.error['code'],'TEST_SUBSCRIBER_'+code)
+                self.assertNotIn('raw cert text',str(trace.error))
 
     def test_path_is_observed_and_lane_is_not_a_path_hint(self):
         self.assertEqual(attributed_path(self.hops, self.rows, self.accepted), ('P', 'R1', 'A'))

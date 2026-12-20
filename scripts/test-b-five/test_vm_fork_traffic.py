@@ -292,12 +292,72 @@ class Contracts(unittest.TestCase):
         arm = {r:{'ready':nonce,'target':list(endpoint.endpoint),'pid':marks[r]['epoch'][0]} for r in v.EXIT_ROLES}
         close = {'A':{'gateway':'A','host':name,'nonce':nonce,'pid':marks['A']['epoch'][0],
                       'local':list(endpoint.endpoint),'peer':[addr,44007]},'B':None}
-        with patch.object(witness,'_batch',side_effect=[arm,close]), \
+        arm = {r:(row,None) for r,row in arm.items()}
+        close = {r:({'accepted':bool(row),'nonceSeen':bool(row),'receipt':row,'error':None},None) for r,row in close.items()}
+        with patch.object(witness,'_exchange_origins',side_effect=[arm,close]), \
              patch.object(witness,'_windows',return_value=(marks,{r:b'' for r in sf.ROLES})), \
              patch.object(sf,'subscriber',return_value=nullcontext(12345)), \
              patch.object(sf,'https',return_value=leaf), self.assertRaises(v.LogProbeHold) as refused:
             witness._observe_subscriber('geo',marks,endpoint,nonce,time.monotonic()+.02,'A',opening=marks)
-        self.assertEqual(refused.exception.detail,{'role':'A','missing':'row-missing'})
+        self.assertEqual((refused.exception.detail['role'],refused.exception.detail['missing']),('A','row-missing'))
+        self.assertTrue(refused.exception.detail['subscriber']['finish']['A']['nonceSeen'])
+
+    def test_primary_error_survives_both_finishes_and_closed_receipt_validation(self):
+        import errno
+        import vm_fork_ppp as ppp
+        import vm_guest
+        nonce = 'e'*32
+        host,addr = v.LANES['geo']
+        dest = v.Destination(SimpleNamespace(host=host,tls_sha256='f'*64),addr,24007)
+        marks = {r:{'epoch':[i+20,'100']} for i,r in enumerate(sf.ROLES)}
+        events = []
+        def wire(role):
+            def send(row,end):
+                events.append(('send',role,row['op']))
+                self.assertEqual(row['nonce'],nonce)
+            def receive(end):
+                step = 'arm' if len(events) < 6 else 'finish'
+                events.append(('receive',role,step))
+                if step == 'arm':
+                    return {'result':{'ready':nonce,'target':list(dest.endpoint),'pid':marks[role]['epoch'][0]}}
+                if role == 'A':
+                    raise TimeoutError('private worker text')
+                try:
+                    sf.require(False,'ORIGIN_PEER')
+                except sf.Refused as exc:
+                    return {'result':{'accepted':True,'nonceSeen':True,'receipt':None,'error':sf.error_receipt(exc)}}
+            return SimpleNamespace(send=send,receive=receive)
+        def fault(*a,trace):
+            trace.stage = 'http'
+            trace.tcp = {'sent':470,'received':666}
+            raise OSError(errno.ECONNRESET,'do not export private payload')
+        end = time.monotonic()+2
+        witness = v.Witness(SimpleNamespace(trust='test',end=end,wires={r:wire(r) for r in v.EXIT_ROLES}),
+                            None,None,tproxy=None)
+        with patch.object(sf,'subscriber',return_value=nullcontext(12345)), \
+             patch.object(sf,'https',side_effect=fault), self.assertRaises(v.LogProbeHold) as refused:
+            witness._observe_subscriber('geo',marks,dest,nonce,end,'A',opening=marks)
+        item = ppp._lac_failure_item(refused.exception)
+        probe = item['logProbe']['subscriber']
+        self.assertEqual(probe['endpoint'],[addr,24007])
+        self.assertEqual(probe['host'],host)
+        self.assertEqual(probe['stage'],'http')
+        self.assertEqual(probe['tcp'],{'sent':470,'received':666})
+        self.assertEqual(probe['error']['errno'],errno.ECONNRESET)
+        self.assertEqual(probe['error']['frame']['function'],'fault')
+        self.assertEqual(set(probe['arm']),{'A','B'})
+        self.assertIsNone(probe['finish']['A']['nonceSeen'])
+        self.assertTrue(probe['finish']['B']['nonceSeen'])
+        self.assertEqual(probe['finish']['B']['error']['code'],'TEST_SUBSCRIBER_ORIGIN_PEER')
+        self.assertEqual(events[-4:],[('send','A','finish'),('send','B','finish'),
+                                     ('receive','A','finish'),('receive','B','finish')])
+        raw = v.encode({'kind':'fork-ppp-failure','primary':item,'cleanup':[]})
+        self.assertNotIn(b'private',raw)
+        self.assertEqual(vm_guest.check_evidence(v.digest(raw),raw),'fork-ppp-failure')
+        probe['finish']['B']['error']['payload'] = 'raw TLS'
+        raw = v.encode({'kind':'fork-ppp-failure','primary':item,'cleanup':[]})
+        with self.assertRaisesRegex(Exception,'PANEL_LOG_PROBE_TRACE'):
+            vm_guest.check_evidence(v.digest(raw),raw)
 
 
 def native(parent,xray,node,archive,work):
@@ -399,9 +459,14 @@ def native(parent,xray,node,archive,work):
                     before={r:source.mark() for r,source in sources.items()}; observed=marks()
                     end=time.monotonic()+6
                     origin.arm(lane,dest.port,nonce,sources[role].pid,end)
-                    with sf.subscriber(xray,login,end) as socks:
-                        assert sf.https(socks,dest,nonce,trust,end)==leaf
-                    receipt=origin.finish(nonce,end)
+                    trace=sf.ClientTrace()
+                    with sf.subscriber(xray,login,end,trace=trace) as socks:
+                        assert sf.https(socks,dest,nonce,trust,end,trace=trace)==leaf
+                    finish=origin.finish(nonce,end)
+                    assert finish['accepted'] and finish['nonceSeen'] and finish['error'] is None
+                    assert trace.stage=='http' and trace.error is None
+                    assert all(n is not None and n>13 for n in trace.tcp.values())
+                    receipt=finish['receipt']
                     assert receipt['pid']==sources[role].pid
                     accepted=sf.OriginReceipt(**receipt)
                     def sample():

@@ -112,14 +112,69 @@ LOG_PROBE_REASONS = ('api-listener','api-reply','log-generation','unit-epoch','r
                      'row-ambiguous','path-unproved','subscriber-reply')
 
 
+def valid_error(row):
+    if (type(row) is not dict or row.keys() != {'code','errno','frame'} or
+            not (sf.matches(sf.ERROR_CODE,row['code']) or row['code'] in
+                 ('TIMEOUT','OS_ERROR','SUBPROCESS_ERROR','OBSERVATION_ERROR')) or
+            not (row['errno'] is None or type(row['errno']) is int and 0 <= row['errno'] <= 65535)):
+        return False
+    frame = row['frame']
+    return (type(frame) is dict and frame.keys() == {'file','function','line'} and
+            matches(r'[A-Za-z0-9_.<>-]{1,90}',frame['file']) and
+            matches(r'[A-Za-z0-9_<>-]{1,80}',frame['function']) and
+            type(frame['line']) is int and 0 <= frame['line'] <= 20000)
+
+
+def valid_finish_state(row):
+    return (type(row['accepted']) is bool and type(row['nonceSeen']) is bool and
+            (not row['nonceSeen'] or row['accepted']) and
+            (row['error'] is None or valid_error(row['error'])))
+
+
+def valid_subscriber_probe(row):
+    if type(row) is not dict or row.keys() != {'host','endpoint','nonce','stage','tcp','error','arm','finish'}:
+        return False
+    endpoint = row['endpoint']
+    if (type(endpoint) is not list or len(endpoint) != 2 or (row['host'],endpoint[0]) not in LANES.values() or
+            type(endpoint[1]) is not int or endpoint[1] not in sf.ORIGIN_PORTS or not matches(sf.NONCE,row['nonce']) or
+            row['stage'] not in sf.STAGES or not (row['error'] is None or valid_error(row['error']))):
+        return False
+    tcp = row['tcp']
+    if (type(tcp) is not dict or tcp.keys() != {'sent','received'} or
+            not all(n is None or type(n) is int and 0 <= n < 2**64 for n in tcp.values())):
+        return False
+    arm, finish = row['arm'], row['finish']
+    if not all(type(x) is dict and x.keys() == set(EXIT_ROLES) for x in (arm,finish)):
+        return False
+    for role in EXIT_ROLES:
+        a,f = arm[role],finish[role]
+        if not (type(a) is dict and a.keys() == {'ack','error'} and type(f) is dict and
+                f.keys() == {'accepted','nonceSeen','replied','error'}):
+            return False
+        ack = a['ack']
+        if not (a['error'] is None and type(ack) is dict and ack.keys() == {'ready','pid','target'} and
+                ack['ready'] == row['nonce'] and ack['target'] == endpoint and type(ack['pid']) is int and ack['pid']>1 or
+                ack is None and valid_error(a['error'])):
+            return False
+        if not (valid_finish_state(f) and type(f['replied']) is bool and
+                (not f['replied'] or f['nonceSeen'] and f['error'] is None) or
+                f['accepted'] is f['nonceSeen'] is f['replied'] is None and valid_error(f['error'])):
+            return False
+    return True
+
+
 def valid_log_probe(detail):
-    return (type(detail) is dict and detail.keys() == {'role','missing'} and
-            detail['role'] in sf.ROLES and detail['missing'] in LOG_PROBE_REASONS)
+    return (type(detail) is dict and {'role','missing'} <= detail.keys() <= {'role','missing','subscriber'} and
+            (detail['role'] in sf.ROLES or detail['role'] is None and 'subscriber' in detail) and
+            detail['missing'] in LOG_PROBE_REASONS and
+            ('subscriber' not in detail or valid_subscriber_probe(detail['subscriber'])))
 
 
 class LogProbeHold(Refused):
-    def __init__(self, role, missing):
+    def __init__(self, role, missing, subscriber=None):
         self.detail = {'role':role,'missing':missing}
+        if subscriber is not None:
+            self.detail['subscriber'] = subscriber
         need(valid_log_probe(self.detail),'LOG_PROBE_FRAME')
         super().__init__(LOG_PROBE)
 
@@ -723,24 +778,34 @@ class Origins:
         dest = Destination(target,address,port)
         listener = local_origin(address,port)
         cancel = threading.Event()
+        observed = {'accepted':False,'nonceSeen':False}
         def receive():
             with listener:
-                while not cancel.is_set():
-                    if select.select([listener],[],[],min(.025,left(end)))[0]:
-                        return sf.receive(listener,dest,nonce,cert,key,{self.role:pid},end)
+                while True:
+                    closing = cancel.is_set()
+                    if select.select([listener],[],[],0 if closing else min(.025,left(end)))[0]:
+                        return sf.receive(listener,dest,nonce,cert,key,{self.role:pid},end,observation=observed)
+                    if closing:
+                        break
             return None
-        self.armed = (nonce,cancel,self.pool.submit(receive))
+        self.armed = (nonce,cancel,self.pool.submit(receive),observed)
         return {'ready':nonce,'pid':pid,'target':[address,port]}
 
     def finish(self,nonce,end):
         armed = self.armed
         if armed is None or armed[0]!=nonce:
             raise Refused('SIMPLE_FORK_TRAFFIC_ORIGIN_JOIN')
-        _,cancel,worker = armed
+        _,cancel,worker,observed = armed
         cancel.set()
-        row = worker.result(timeout=left(end))
-        self.armed = None
-        return asdict(row) if row is not None else None
+        # Leave a small slice for the bounded RPC to return a worker timeout.
+        try:
+            row = worker.result(timeout=max(0,left(end)-.05))
+        except (OSError,RuntimeError,ValueError,sp.SubprocessError) as exc:
+            return {**observed,'receipt':None,'error':sf.error_receipt(exc,refusal=(Refused,sf.Refused))}
+        finally:
+            if worker.done():
+                self.armed = None
+        return {**observed,'receipt':asdict(row) if row is not None else None,'error':None}
 
     def cancel(self):
         if self.armed is not None:
@@ -1044,6 +1109,29 @@ class Witness:
             result[role]=row['result']
         return result
 
+    def _exchange_origins(self,op,end,validate,*,salvage=False,**fields):
+        """Send both requests before joining; a broken exit cannot erase the other ACK."""
+        result = {}
+        for role in EXIT_ROLES:
+            try:
+                ms = min(scaled(20000),max(1,int(left(end)*1000)))
+                self.f.wires[role].send(dict(op=op,ms=ms,**fields),end)
+            except Exception as exc:
+                result[role] = (None,sf.error_receipt(exc,refusal=(Refused,sf.Refused)))
+        pending = [r for r in EXIT_ROLES if r not in result]
+        for i,role in enumerate(pending):
+            try:
+                # In the diagnostic window reserve time for B even if A
+                # stops replying. The normal path keeps its original cutoff.
+                now = time.monotonic()
+                allotment = max(0,(end-now)/(len(pending)-i))
+                reply = self.f.wires[role].receive(now+allotment if salvage else end)
+                need(type(reply) is dict and reply.keys() == {'result'},'SSH_RESULT')
+                result[role] = (validate(role,reply['result']),None)
+            except Exception as exc:
+                result[role] = (None,sf.error_receipt(exc,refusal=(Refused,sf.Refused)))
+        return result
+
     def _read_marks(self,end,opening=None):
         # Read native generations for all roles; P is the actual panel worker,
         # not an SSH proxy on the host. Inactive R2 alone has an empty window.
@@ -1130,27 +1218,58 @@ class Witness:
         return windows,raw
 
     def _observe_subscriber(self,lane,marks,endpoint,nonce,end,probe_role=None,*,opening):
-        arm=self._batch(EXIT_ROLES,'arm',end,lane=lane,port=endpoint.port,nonce=nonce)
-        need(all(arm[r]=={'ready':nonce,'target':list(endpoint.endpoint),'pid':marks[r]['epoch'][0]} for r in EXIT_ROLES),
-             'ORIGIN_ARM_READBACK')
+        trace = sf.ClientTrace()
+        target = list(endpoint.endpoint)
+        host = endpoint.target.host
+        def arm_ack(role,row):
+            need(row == {'ready':nonce,'target':target,'pid':marks[role]['epoch'][0]},'ORIGIN_ARM_READBACK')
+            return row
+        def finish_ack(role,row):
+            need(type(row) is dict and row.keys() == {'accepted','nonceSeen','receipt','error'} and
+                 valid_finish_state(row),'ORIGIN_FINISH_READBACK')
+            hit = row['receipt']
+            if hit is not None:
+                need(row['nonceSeen'] and row['error'] is None and type(hit) is dict and
+                     hit.keys() == {'gateway','host','nonce','local','peer','pid'} and hit['gateway']==role and
+                     hit['host']==host and hit['nonce']==nonce and hit['local']==target and
+                     type(hit['peer']) is list and len(hit['peer'])==2 and
+                     hit['peer'][0] in [address for _,address in LANES.values()] and
+                     type(hit['peer'][1]) is int and 1<=hit['peer'][1]<=65535 and
+                     type(hit['pid']) is int and hit['pid']==marks[role]['epoch'][0],'ORIGIN_RECEIPT')
+            return row
+        arm = self._exchange_origins('arm',end,arm_ack,lane=lane,port=endpoint.port,nonce=nonce)
+        leaf = None
         try:
-            with sf.subscriber(XRAY,self.login,end) as socks:
-                leaf=sf.https(socks,endpoint,nonce,self.f.trust,end)
-        except (OSError,Refused,sf.Refused):
-            if probe_role:
-                raise LogProbeHold(probe_role,'subscriber-reply') from None
-            raise
-        closed=self._batch(EXIT_ROLES,'finish',end,nonce=nonce)
+            need(all(error is None for _,error in arm.values()),'ORIGIN_ARM_READBACK')
+            with sf.subscriber(XRAY,self.login,end,trace=trace) as socks:
+                leaf=sf.https(socks,endpoint,nonce,self.f.trust,end,trace=trace)
+        except Exception as exc:
+            trace.failed(exc,refusal=(Refused,sf.Refused))
+        finally:
+            # Diagnostic join only: no redial and no change to the caller's
+            # acceptance deadline. The original guest lease still applies.
+            finish_end = end if trace.error is None else min(self.f.end,time.monotonic()+scaled(2))
+            joined=self._exchange_origins('finish',finish_end,finish_ack,salvage=trace.error is not None,nonce=nonce)
+        detail = {'host':host,'endpoint':target,'nonce':nonce,'stage':trace.stage,'tcp':trace.tcp,'error':trace.error,
+                  'arm':{r:{'ack':ack,'error':e} for r,(ack,e) in arm.items()},
+                  'finish':{r:({'accepted':row['accepted'],'nonceSeen':row['nonceSeen'],
+                                 'replied':row['receipt'] is not None,'error':row['error']} if row is not None else
+                                {'accepted':None,'nonceSeen':None,'replied':None,'error':e})
+                            for r,(row,e) in joined.items()}}
+        def hold(reason,role=probe_role,exc=None):
+            if detail['error'] is None and exc is not None:
+                detail['error'] = sf.error_receipt(exc,refusal=(Refused,sf.Refused))
+            return LogProbeHold(role,reason,detail)
+        if trace.error is not None:
+            raise hold('subscriber-reply') from None
+        if any(row['error'] is not None for row in detail['finish'].values()):
+            raise hold('path-unproved')
+        closed={r:row['receipt'] for r,(row,_) in joined.items()}
         hit=[(role,row) for role,row in closed.items() if row is not None]
-        if probe_role and (len(hit)!=1 or hit[0][0]!=probe_role):
-            raise LogProbeHold(probe_role,'path-unproved')
-        need(len(hit)==1,'ORIGIN_ROSTER')
+        if len(hit)!=1 or probe_role and hit[0][0]!=probe_role:
+            raise hold('path-unproved')
         role,row=hit[0]
-        need(type(row) is dict and set(row)=={'gateway','host','nonce','local','peer','pid'} and
-             row['gateway']==role and row['host']==endpoint.target.host and row['nonce']==nonce and
-             row['local']==list(endpoint.endpoint) and len(row['peer'])==2 and
-             row['peer'][0] in {address for _,address in LANES.values()} and
-             type(row['peer'][1]) is int and 1<=row['peer'][1]<=65535 and leaf==endpoint.target.tls_sha256,'ORIGIN_RECEIPT')
+        need(leaf==endpoint.target.tls_sha256,'ORIGIN_RECEIPT')
         accepted=sf.OriginReceipt(row['nonce'],row['host'],tuple(row['local']),tuple(row['peer']),row['gateway'],row['pid'])
         wait_until=min(end,time.monotonic()+scaled(2)) if probe_role else end
         evidence={}
@@ -1160,26 +1279,26 @@ class Witness:
             except Refused as exc:
                 if probe_role and str(exc)=='SIMPLE_FORK_TRAFFIC_DEADLINE':
                     if evidence:
-                        raise LogProbeHold(probe_role,'path-unproved' if evidence[probe_role] else 'row-missing') from None
-                    raise LogProbeHold(probe_role,'log-generation') from None
+                        raise hold('path-unproved' if evidence[probe_role] else 'row-missing',exc=exc) from None
+                    raise hold('log-generation',exc=exc) from None
                 raise
             for r in sf.ROLES:
                 try:
                     evidence[r]=sf.access_evidence(raw[r],endpoint)
-                except sf.Refused:
+                except sf.Refused as exc:
                     if probe_role:
-                        raise LogProbeHold(r,'row-ambiguous') from None
+                        raise hold('row-ambiguous',role=r,exc=exc) from None
                     raise
             try:
                 path=attributed(marks,evidence,accepted)
-            except Refused:
+            except Refused as exc:
                 if probe_role:
-                    raise LogProbeHold(probe_role,'path-unproved') from None
+                    raise hold('path-unproved',exc=exc) from None
                 raise
             if path:
                 break
             if probe_role and wait_until-time.monotonic() <= .025:
-                raise LogProbeHold(probe_role,'path-unproved' if evidence[probe_role] else 'row-missing')
+                raise hold('path-unproved' if evidence[probe_role] else 'row-missing')
             time.sleep(min(.025,left(wait_until)))
         return {'windows':windows,'origin':row,'tlsSha256':leaf,'path':path,
                 'access':evidence,'rawWindowSha256':{r:digest(raw[r]) for r in sf.ROLES}}
