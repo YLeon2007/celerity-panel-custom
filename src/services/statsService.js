@@ -332,8 +332,11 @@ class StatsService {
         }
     }
     
-    async invalidateCache() {
-        if (!cache.isConnected()) return;
+    async invalidateCache(observer) {
+        if (!cache.isConnected()) {
+            observer?.incomplete();
+            return;
+        }
         
         try {
             // Use SCAN instead of KEYS for non-blocking key search
@@ -341,13 +344,19 @@ class StatsService {
             if (keys.length > 0) {
                 // Delete in batches of 100 keys using UNLINK (non-blocking deletion)
                 const BATCH_SIZE = 100;
+                const total = Math.ceil(keys.length / BATCH_SIZE);
+                let done = 0;
                 for (let i = 0; i < keys.length; i += BATCH_SIZE) {
                     const batch = keys.slice(i, i + BATCH_SIZE);
                     await cache.redis.unlink(...batch);
+                    // Count acknowledged batch commands, not keys returned by
+                    // SCAN (which may repeat or expire before UNLINK).
+                    observer?.units(++done, total);
                 }
             }
         } catch (e) {
             // Ignore cache errors
+            observer?.incomplete();
         }
     }
     

@@ -156,8 +156,11 @@ class CacheService {
      * Invalidate subscription (all formats)
      * Uses SCAN instead of KEYS for non-blocking operation
      */
-    async invalidateSubscription(token) {
-        if (!this.isConnected()) return;
+    async invalidateSubscription(token, onIncomplete) {
+        if (!this.isConnected()) {
+            onIncomplete?.();
+            return;
+        }
         
         try {
             const pattern = `${PREFIX.SUB}${token}:*`;
@@ -169,6 +172,7 @@ class CacheService {
             }
         } catch (err) {
             logger.error(`[Cache] invalidateSubscription error: ${err.message}`);
+            onIncomplete?.();
         }
     }
 
@@ -286,8 +290,11 @@ class CacheService {
     /**
      * Invalidate user cache
      */
-    async invalidateUser(userId) {
-        if (!this.isConnected()) return;
+    async invalidateUser(userId, onIncomplete) {
+        if (!this.isConnected()) {
+            onIncomplete?.();
+            return;
+        }
         
         try {
             const key = `${PREFIX.USER}${userId}`;
@@ -295,6 +302,7 @@ class CacheService {
             logger.debug(`[Cache] INVALIDATE user: ${userId}`);
         } catch (err) {
             logger.error(`[Cache] invalidateUser error: ${err.message}`);
+            onIncomplete?.();
         }
     }
 
@@ -597,14 +605,18 @@ class CacheService {
     /**
      * Invalidate traffic stats cache
      */
-    async invalidateTrafficStats() {
-        if (!this.isConnected()) return;
+    async invalidateTrafficStats(onIncomplete) {
+        if (!this.isConnected()) {
+            onIncomplete?.();
+            return;
+        }
         
         try {
             await this.redis.del(PREFIX.TRAFFIC_STATS);
             logger.debug('[Cache] INVALIDATE traffic stats');
         } catch (err) {
             logger.error(`[Cache] invalidateTrafficStats error: ${err.message}`);
+            onIncomplete?.();
         }
     }
 
@@ -695,14 +707,18 @@ class CacheService {
     /**
      * Invalidate dashboard counters cache
      */
-    async invalidateDashboardCounts() {
-        if (!this.isConnected()) return;
+    async invalidateDashboardCounts(onIncomplete) {
+        if (!this.isConnected()) {
+            onIncomplete?.();
+            return;
+        }
         
         try {
             await this.redis.del(PREFIX.DASHBOARD_COUNTS);
             logger.debug('[Cache] INVALIDATE dashboard counts');
         } catch (err) {
             logger.error(`[Cache] invalidateDashboardCounts error: ${err.message}`);
+            onIncomplete?.();
         }
     }
 

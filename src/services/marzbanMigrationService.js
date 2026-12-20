@@ -105,9 +105,10 @@ async function testConnection({ baseUrl, username, password }) {
  * @param {Object<string, string>} [opts.groupMap]  Marzban admin username → Celerity ServerGroup _id
  * @param {string|null} [opts.defaultGroupId]       Fallback ServerGroup _id when admin not in map
  * @param {{onlyActive?: boolean, importVlessUuid?: boolean}} [opts.options]
+ * @param {string} [progressOwner] Session binding for the optional task meter
  * @returns {string} taskId
  */
-function startImport(opts) {
+function startImport(opts, progressOwner) {
     const taskId = crypto.randomUUID();
     const task = {
         id: taskId,
@@ -122,6 +123,7 @@ function startImport(opts) {
         done: false,
         success: false,
         error: null,
+        meter: progressOwner ? { owner: progressOwner, step: 'connect-marzban', settled: 0, cohort: null } : null,
     };
     _tasks.set(taskId, task);
 
@@ -163,6 +165,8 @@ async function _runImport(task, opts) {
     _log(task, `Authenticating against ${url}…`);
     const token = await _authenticate(url, opts.username, opts.password);
     const client = _buildClient(url, token);
+    const meter = task.meter;
+    if (meter) { meter.step = 'fetch-users'; meter.startedAt = Date.now(); }
 
     _log(task, 'Counting users…');
     const headRes = await client.get('/api/users', { params: { limit: 1, offset: 0 } });
@@ -171,6 +175,7 @@ async function _runImport(task, opts) {
     _log(task, `Marzban reports ${total} users.`);
 
     if (total === 0) {
+        if (meter) meter.cohort = 0;
         task.done = true;
         task.success = true;
         _log(task, 'Nothing to import — finished.');
@@ -191,6 +196,10 @@ async function _runImport(task, opts) {
 
     const pageCount = Math.ceil(total / PAGE_SIZE);
     const pageIndexes = Array.from({ length: pageCount }, (_, i) => i);
+    // The API's head count schedules the original fetches; it is not the
+    // denominator. Short/failed pages and source churn can change the cohort.
+    let unresolvedPages = pageIndexes.length;
+    let fetched = 0;
 
     let pending = [];
     const flush = async () => {
@@ -205,6 +214,9 @@ async function _runImport(task, opts) {
         } catch (err) {
             task.errors += batch.length;
             _log(task, `bulkWrite error: ${err.message}`);
+        } finally {
+            // Include matched no-ops and failed writes as processed, not imported.
+            if (meter) meter.settled += batch.length;
         }
     };
 
@@ -224,8 +236,16 @@ async function _runImport(task, opts) {
                 task.errors += 1;
                 _log(task, `Page offset=${offset} failed: ${_formatAxiosError(err)}`);
                 continue;
+            } finally {
+                if (meter) {
+                    fetched += page?.length || 0;
+                    if (--unresolvedPages === 0) meter.cohort = fetched;
+                }
             }
 
+            if (meter && page.length && meter.step !== 'import-users') {
+                meter.step = 'import-users'; meter.startedAt = Date.now();
+            }
             for (const u of page) {
                 const op = _mapMarzbanUser(u, {
                     onlyActive,
@@ -236,6 +256,7 @@ async function _runImport(task, opts) {
                     task,
                 });
                 if (op) pending.push(op);
+                else if (meter) meter.settled += 1;
                 task.progress += 1;
             }
 

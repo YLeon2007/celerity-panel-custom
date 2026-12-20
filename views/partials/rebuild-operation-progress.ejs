@@ -1,5 +1,6 @@
 <%
 const l = key => t('network.rebuildProgress.' + key);
+const maintenanceMode = typeof maintenance !== 'undefined' && maintenance === true;
 const progressWords = { unknownStage: l('unknownStage'), position: l('position'), ordinal: l('ordinal'), wait: l('wait') };
 for (const [group, keys] of Object.entries({
     status: ['running', 'succeeded', 'failed', 'unknown', 'rolled-back', 'waiting'],
@@ -7,10 +8,18 @@ for (const [group, keys] of Object.entries({
     error: ['refused', 'readback-mismatch', 'rolled-back', 'unconfirmed'],
     result: ['started', 'succeeded', 'failed', 'unknown'],
 })) progressWords[group] = Object.fromEntries(keys.map(key => [key, l(group + '.' + key)]));
+if (maintenanceMode) {
+    const steps = ['backup', 'trigger', 'write-tag', 'pull', 'fetch', 'checkout', 'build', 'rollback-checkout', 'recreate', 'verify-version',
+        'fetch-releases', 'read-updater-status', 'dump', 'archive', 's3', 's3-rotation', 'rotation', 'upload', 'extract-validate', 'restore', 'cleanup',
+        'reset-user-traffic', 'reenable-traffic-users', 'invalidate-traffic-cache', 'delete-stat-snapshots', 'invalidate-stats-cache',
+        'flush-redis-cache', 'truncate-access-events', 'clear-access-log-spool', 'reset-access-log-counters', 'delete-users',
+        'connect-marzban', 'fetch-users', 'import-users', 'create-nodes', 'prepare-access', 'setup-hysteria', 'setup-xray', 'sync-xray', 'complete-onboarding'];
+    for (const step of steps) progressWords.stage[step] = t('network.maintenanceProgress.' + step);
+}
 %>
 <link rel="stylesheet" href="/css/rebuild-progress.css?v=bab36f8154770e70">
 <aside id="rebuildOperationProgress" lang="<%= typeof lang === 'string' ? lang : 'en' %>" aria-label="<%= l('title') %>"
-    data-words="<%= JSON.stringify(progressWords) %>" hidden>
+    data-words="<%= JSON.stringify(progressWords) %>"<% if (maintenanceMode) { %> data-maintenance="1"<% } %> hidden>
     <div class="rebuild-progress-heading">
         <strong data-operation-status role="status"></strong>
         <button class="btn btn-sm btn-outline" type="button" aria-haspopup="dialog"><%= l('journal') %></button>
@@ -28,4 +37,4 @@ for (const [group, keys] of Object.entries({
     </div>
     <form method="dialog"><button class="btn btn-outline" type="submit"><%= t('common.close') %></button></form>
 </dialog>
-<script src="/js/rebuild-operation-progress.js?v=4ed8056dd66ce3bf"></script>
+<script src="/js/rebuild-operation-progress.js?v=59b37624ad9473a1"></script>

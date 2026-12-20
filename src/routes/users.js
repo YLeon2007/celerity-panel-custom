@@ -16,6 +16,7 @@ const { recomputeEnabled } = require('../utils/userActivity');
 const expireScheduler = require('../services/expireScheduler');
 const { requireScope } = require('../middleware/auth');
 const webhook = require('../services/webhookService');
+const { observeMaintenance } = require('../services/maintenanceProgress');
 
 /**
  * Lazy-load syncService to avoid circular dependency
@@ -427,6 +428,7 @@ router.put('/:userId', requireScope('users:write'), async (req, res) => {
  * Body: { userIds: string[] }
  */
 router.post('/bulk-delete', requireScope('users:write'), async (req, res) => {
+    let progress;
     try {
         const { userIds } = req.body || {};
 
@@ -435,6 +437,7 @@ router.post('/bulk-delete', requireScope('users:write'), async (req, res) => {
         }
 
         const uniqueUserIds = [...new Set(userIds.map(userId => userId.trim()))];
+        progress = observeMaintenance(req, 'bulk-delete-users', { firstStep: 'delete-users' });
         const result = {
             success: true,
             deleted: 0,
@@ -454,14 +457,18 @@ router.post('/bulk-delete', requireScope('users:write'), async (req, res) => {
 
                 result.deleted += 1;
                 result.deletedUserIds.push(userId);
+                // Count acknowledged stock deletions, not misses or attempts.
+                progress?.units(result.deleted, uniqueUserIds.length);
             } catch (error) {
                 logger.error(`[Users API] Bulk delete error for ${userId}: ${error.message}`);
                 result.errors.push({ userId, error: error.message });
             }
         }
 
+        progress?.finish(result.deleted === uniqueUserIds.length ? 'succeeded' : 'unknown');
         res.json(result);
     } catch (error) {
+        progress?.finish('failed');
         logger.error(`[Users API] Bulk delete error: ${error.message}`);
         res.status(500).json({ error: error.message });
     }

@@ -20,6 +20,7 @@ const logger = require('../../utils/logger');
 const { sendRestoreError } = require('./restoreResponse');
 const classicSettings = require('../../classicSettings');
 const { backupUpload } = require('./helpers');
+const { observeMaintenance } = require('../../services/maintenanceProgress');
 
 // ─── Log Helpers ─────────────────────────────────────────────────────────────
 
@@ -198,9 +199,12 @@ router.get('/logs/search', async (req, res) => {
 
 // POST /panel/backup
 router.post('/backup', async (req, res) => {
+    let progress;
     try {
         const settings = await Settings.get();
-        const result = await backupService.createBackup(settings);
+        progress = observeMaintenance(req, 'backup', { firstStep: 'dump' });
+        const result = await backupService.createBackup(settings, progress);
+        progress?.finish(result.s3?.enabled && !result.s3.success ? 'failed' : 'succeeded');
 
         if (result.s3?.enabled && !result.s3.success) {
             res.setHeader('X-Celerity-S3-Status', 'failed');
@@ -213,6 +217,7 @@ router.post('/backup', async (req, res) => {
             }
         });
     } catch (error) {
+        progress?.finish('failed');
         logger.error(`[Backup] Error: ${error.message}`);
         res.status(500).json({ error: error.message });
     }
@@ -221,7 +226,11 @@ router.post('/backup', async (req, res) => {
 const parseBackupUpload = backupUpload.single('backup');
 
 function acceptBackupUpload(req, res, next) {
+    // This middleware runs after the panel authentication/onboarding guards.
+    const progress = observeMaintenance(req, 'restore', { firstStep: 'upload' });
+    if (progress) res.locals.backupRestoreObservation = backupService.trackRestore(progress);
     parseBackupUpload(req, res, error => {
+        if (error) progress?.finish('failed');
         if (error?.code === 'BACKUP_UPLOAD_INVALID_TYPE') {
             return res.status(400).json({ error: error.message });
         }
@@ -237,16 +246,26 @@ function acceptBackupUpload(req, res, next) {
 
 // POST /panel/restore
 router.post('/restore', acceptBackupUpload, async (req, res) => {
+    const observation = res.locals.backupRestoreObservation;
     if (!req.file) {
+        observation?.finish('failed');
         return res.status(400).json({ error: 'Файл backup не загружен' });
     }
 
+    let status = 'failed';
     try {
-        await backupService.restoreUploadedBackup(req.file.path, req.file.originalname);
+        await backupService.restoreUploadedBackup(req.file.path, req.file.originalname, observation);
+        status = 'succeeded';
     } catch (error) {
+        if (error?.code === 'BACKUP_RESTORE_UNCONFIRMED') status = 'unknown';
         return sendRestoreError(res, error);
     } finally {
-        await fsp.unlink(req.file.path).catch(() => {});
+        if (observation) {
+            await observation.cleanup(() => fsp.unlink(req.file.path));
+            observation.finish(status);
+        } else {
+            await fsp.unlink(req.file.path).catch(() => {});
+        }
     }
     res.json({ success: true, message: 'База данных успешно восстановлена' });
 });

@@ -18,6 +18,7 @@ const Settings = require('../../models/settingsModel');
 const cacheService = require('../../services/cacheService');
 const cryptoService = require('../../services/cryptoService');
 const migrationService = require('../../services/marzbanMigrationService');
+const { panelOperationSession } = require('../../services/panelOperationObserver');
 const syncService = require('../../services/syncService');
 const logger = require('../../utils/logger');
 const { _isValidPath, PATH_BLACKLIST } = require('../marzbanCompat');
@@ -34,6 +35,24 @@ const migrationLimiter = rateLimit({
 });
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+
+function progressOwner(req) {
+    if (panelOperationSession(req)) return JSON.stringify([req.sessionID, req.session.adminUsername]);
+}
+
+function importProgress(task) {
+    const { step, cohort, settled } = task.meter;
+    const status = !task.done ? 'running' : task.success && task.errors === 0 ? 'succeeded' : 'failed';
+    return {
+        operationId: task.id, kind: 'marzban-migration', status, current: { step, index: 1, count: 1 },
+        work: {
+            stepNumber: null, stepCount: null, completedWeight: settled,
+            totalWeight: cohort, percent: cohort > 0 ? Math.min(status === 'succeeded' ? 100 : 99, Math.floor(settled * 100 / cohort)) : null,
+            startedAt: new Date(task.meter.startedAt ?? task.startedAt).toISOString(),
+        },
+        events: [],
+    };
+}
 
 function _normalizePath(raw) {
     return String(raw || '').trim().toLowerCase().replace(/^\/+|\/+$/g, '');
@@ -101,7 +120,7 @@ router.post('/migration/start', migrationLimiter, async (req, res) => {
             groupMap,
             defaultGroupId,
             options: { onlyActive, importVlessUuid },
-        });
+        }, progressOwner(req));
 
         res.json({ taskId });
     } catch (err) {
@@ -127,6 +146,8 @@ router.get('/migration/status/:taskId', (req, res) => {
 
     let sentLogIdx = 0;
     let lastProgress = -1;
+    let lastMeter;
+    const observe = req.query.progress === '1' && task.meter && task.meter.owner === progressOwner(req);
 
     const send = (type, data) => {
         if (!res.writableEnded) {
@@ -138,6 +159,14 @@ router.get('/migration/status/:taskId', (req, res) => {
     const flush = () => {
         while (sentLogIdx < task.logs.length) {
             send('log', { message: task.logs[sentLogIdx++] });
+        }
+        const progress = observe ? importProgress(task) : undefined;
+        if (progress && !task.done) {
+            const key = `${progress.current.step}:${progress.work.completedWeight}:${progress.work.totalWeight}`;
+            if (key !== lastMeter) {
+                lastMeter = key;
+                send('maintenance-progress', { progress });
+            }
         }
         if (task.progress !== lastProgress) {
             lastProgress = task.progress;
@@ -157,6 +186,7 @@ router.get('/migration/status/:taskId', (req, res) => {
                 skipped:   task.skipped,
                 errors:    task.errors,
                 conflicts: task.conflicts || [],
+                ...(progress && { progress }),
             });
             clearInterval(intervalId);
             res.end();

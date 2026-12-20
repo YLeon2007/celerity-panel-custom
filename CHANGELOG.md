@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.6.81 · Ход обслуживания / Maintenance progress
+
+### RU
+
+- Общий виджет показывает стадии проверки и установки обновлений. С совместимым апдейтером та же вкладка после F5 и пересоздания панели продолжает чтение по ID исходного запуска без повторной отправки.
+- Видны стадии создания, загрузки и восстановления резервных копий. Статус восстановления хранится вне заменяемой базы.
+- Миграция Marzban, мастер первого запуска и массовые операции показывают ход работы. Процент опирается на завершённую работу с известным объёмом. При ошибке или откате шкала не доходит до 100%.
+
+### EN
+
+- The shared widget shows update check and installation stages. With a compatible updater, the same tab resumes the original run by ID after reload and backend recreation without resubmitting it.
+- Backups, uploads and restores show their current stage. Restore status is kept outside the database being replaced.
+- Marzban migration, first-run setup and bulk actions show progress. Percentages use completed work with a known total. Failures and rollbacks never show 100%.
+
+### zh-CN
+
+- 共用组件显示更新检查和安装阶段。刷新页面或重建后端后，原标签页会通过兼容的更新服务按原任务 ID 继续查询，不会重新提交。
+- 显示备份、上传和恢复阶段。恢复状态保存在被替换的数据库之外。
+- 显示 Marzban 迁移、首次设置和批量操作的进度。仅在已知工作总量时显示已完成百分比，失败或回滚不会达到 100%。
+
 ## v1.6.80 · Ход операций панели / Panel operation progress
 
 ### RU

@@ -32,12 +32,15 @@
         const i18n = opts.i18n || {};
         const notify = opts.showToast || window.showToast || function () {};
 
+        const progress = window.C3Maintenance?.begin('backup');
+        progress?.watch();
         notify(getMessage(i18n, ['creatingBackup'], 'Creating backup...'), 'info');
 
         try {
             const res = await fetch(opts.url || '/panel/backup', {
                 method: 'POST',
                 credentials: 'include',
+                headers: progress?.headers,
             });
 
             if (!res.ok) {
@@ -89,6 +92,8 @@
             return false;
         }
 
+        const progress = window.C3Maintenance?.begin('restore');
+        progress?.watch();
         notify(getMessage(i18n, ['restoringDb', 'restoring'], 'Restoring...'), 'info');
 
         const formData = new FormData();
@@ -98,6 +103,7 @@
             const res = await fetch(opts.url || '/panel/restore', {
                 method: 'POST',
                 credentials: 'include',
+                headers: progress?.headers,
                 body: formData,
             });
             const data = await res.json();

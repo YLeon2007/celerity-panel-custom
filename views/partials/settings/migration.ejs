@@ -457,12 +457,26 @@ PY</pre>
 
     // ─── Step 3: SSE progress ────────────────────────────────────────────────
     function streamProgress(taskId) {
-        const es = new EventSource('/panel/migration/status/' + encodeURIComponent(taskId));
+        const observe = typeof window.C3Maintenance?.paint === 'function';
+        const es = new EventSource('/panel/migration/status/' + encodeURIComponent(taskId) + (observe ? '?progress=1' : ''));
         const log = $('#migPLog');
         const bar = $('#migPBar');
+        bar.parentElement.hidden = observe;
+        if (observe) {
+            $('#migPProgress').textContent = '—';
+            $('#migPTotal').textContent = '—';
+        }
         es.onmessage = (ev) => {
+            if (state.taskId !== taskId) { es.close(); return; }
             let msg;
             try { msg = JSON.parse(ev.data); } catch (_) { return; }
+            const detail = msg.progress;
+            if (observe && (msg.type === 'maintenance-progress' || msg.type === 'done') &&
+                detail?.kind === 'marzban-migration' && detail.operationId === taskId) {
+                window.C3Maintenance?.paint?.(detail);
+                $('#migPProgress').textContent = detail.work?.completedWeight ?? '—';
+                $('#migPTotal').textContent = detail.work?.totalWeight ?? '—';
+            }
             if (msg.type === 'log') {
                 const div = document.createElement('div');
                 div.className = 'line';
@@ -470,15 +484,17 @@ PY</pre>
                 log.appendChild(div);
                 log.scrollTop = log.scrollHeight;
             } else if (msg.type === 'progress') {
-                $('#migPProgress').textContent = msg.progress;
-                $('#migPTotal').textContent    = msg.total;
                 $('#migPImported').textContent = msg.imported;
                 $('#migPSkipped').textContent  = msg.skipped;
-                const pct = msg.total > 0 ? Math.min(100, (msg.progress / msg.total) * 100) : 0;
-                bar.style.width = pct.toFixed(1) + '%';
+                if (!observe) {
+                    $('#migPProgress').textContent = msg.progress;
+                    $('#migPTotal').textContent    = msg.total;
+                    const pct = msg.total > 0 ? Math.min(100, (msg.progress / msg.total) * 100) : 0;
+                    bar.style.width = pct.toFixed(1) + '%';
+                }
             } else if (msg.type === 'done') {
                 state.result = msg;
-                bar.style.width = '100%';
+                if (!observe) bar.style.width = '100%';
                 $('#migFImported').textContent  = msg.imported  || 0;
                 $('#migFSkipped').textContent   = msg.skipped   || 0;
                 $('#migFErrors').textContent    = msg.errors    || 0;

@@ -21,6 +21,7 @@ const router = express.Router();
 
 const { render } = require('./helpers');
 const logger = require('../../utils/logger');
+const { observeMaintenance } = require('../../services/maintenanceProgress');
 
 // Parse a bounded date from a query string; returns null when absent/invalid.
 function parseDate(v) {
@@ -197,24 +198,29 @@ router.get('/access-logs/api/status', async (req, res) => {
 });
 
 router.post('/access-logs/api/purge', async (req, res) => {
+    const progress = observeMaintenance(req, 'purge-access-logs', { firstStep: 'truncate-access-events' });
     try {
         const fsp = require('fs/promises');
         const paths = require('../../services/accessLogs/paths');
         const clickhouse = require('../../services/accessLogs/clickhouseService');
 
         // Drop stored events in ClickHouse (keeps the schema).
+        let truncateSkipped = false;
         try {
             await clickhouse.truncate();
         } catch (e) {
+            truncateSkipped = true;
             logger.warn(`[AccessLogs] purge: ClickHouse truncate skipped: ${e.message}`);
         }
 
         // Clear the local incoming spool so pending batches are not re-inserted.
+        progress?.stage('clear-access-log-spool');
         await fsp.rm(paths.INCOMING_DIR, { recursive: true, force: true });
         await fsp.mkdir(paths.INCOMING_DIR, { recursive: true });
 
         // Reset the aggregate ingest counters so the settings dashboard reflects
         // the now-empty dataset.
+        progress?.stage('reset-access-log-counters');
         const Settings = require('../../models/settingsModel');
         await Settings.update({
             'accessLogs.stats.ingestedBatches': 0,
@@ -224,8 +230,10 @@ router.post('/access-logs/api/purge', async (req, res) => {
         });
 
         logger.info('[AccessLogs] stored dataset purged by admin');
+        progress?.finish(truncateSkipped ? 'unknown' : 'succeeded');
         res.json({ ok: true });
     } catch (error) {
+        progress?.finish('failed');
         logger.error('[Panel] access-logs purge error:', error.message);
         res.status(500).json({ error: 'purge failed' });
     }

@@ -12,7 +12,7 @@ RUN git config --system --add safe.directory '*'
 
 WORKDIR /updater
 
-COPY server.js ./
+COPY server.js operationFiles.js ./
 
 EXPOSE 8484
 

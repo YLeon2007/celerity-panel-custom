@@ -66,7 +66,7 @@
         const since = Date.parse(detail?.work?.startedAt);
         if (waitingLabel) {
             waitingLabel.textContent = '';
-            if (status === 'running' && waitSteps.has(current?.step) && Number.isFinite(since)) {
+            if (status === 'running' && (waitSteps.has(current?.step) || root.dataset.maintenance === '1') && Number.isFinite(since)) {
                 const tick = () => {
                     const seconds = Math.max(0, Math.floor((Date.now() - since) / 1000));
                     waitingLabel.textContent = seconds >= 3 ? format(words.wait, { seconds }) : '';
@@ -298,5 +298,10 @@
         return detail;
     }
 
-    window.C3RebuildProgress = Object.freeze({ track, restore, resolvedApplyStatus, resolutionStatus, watchResolution, newId, headers, observe, resume, waiting });
+    function paintMaintenance(status, detail) {
+        if (root.dataset.maintenance !== '1') return;
+        generation++;
+        render(status, detail);
+    }
+    window.C3RebuildProgress = Object.freeze({ track, restore, resolvedApplyStatus, resolutionStatus, watchResolution, newId, headers, observe, resume, waiting, paintMaintenance });
 })();

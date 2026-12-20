@@ -430,7 +430,8 @@
 }
 </style>
 
-<script defer src="/js/backup-actions.js"></script>
+<%- include('partials/maintenance-progress') %>
+<script defer src="/js/backup-actions.js?v=5f5c673d2b6732a6"></script>
 <script>
 const i18n = {
     noLogs: <%- JSON.stringify(t("dashboard.noLogs")) %>,

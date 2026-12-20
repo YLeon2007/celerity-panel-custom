@@ -1,3 +1,4 @@
+<%- include('partials/maintenance-progress') %>
 <div class="page-header sticky-header">
     <div class="page-header-left">
         <span class="results-count"><%= t('common.total') %>: <%= pagination.total %></span>
@@ -362,10 +363,14 @@ bulkDeleteBtn.addEventListener('click', async () => {
     bulkDeleteBtn.disabled = true;
 
     try {
+        const progress = window.C3Maintenance?.begin?.('bulk-delete-users');
+        progress?.show({ operationId: progress.id, kind: 'bulk-delete-users', status: 'running',
+            current: { step: 'delete-users' }, work: { percent: null }, events: [] });
+        progress?.watch();
         const res = await fetch('/api/users/bulk-delete', {
             method: 'POST',
             credentials: 'include',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...progress?.headers },
             body: JSON.stringify({ userIds }),
         });
         const data = await res.json().catch(() => ({}));

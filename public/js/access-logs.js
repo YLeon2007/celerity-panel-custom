@@ -460,7 +460,11 @@
         purge.addEventListener('click', async () => {
             if (!window.confirm(I18N.purgeConfirm)) return;
             try {
-                const res = await fetch('/panel/access-logs/api/purge', { method: 'POST', credentials: 'include' });
+                const progress = window.C3Maintenance?.begin?.('purge-access-logs');
+                progress?.watch();
+                const res = await fetch('/panel/access-logs/api/purge', {
+                    method: 'POST', credentials: 'include', ...(progress && { headers: progress.headers }),
+                });
                 if (!res.ok) throw new Error('HTTP ' + res.status);
                 toast('OK', 'success');
                 refreshAll();

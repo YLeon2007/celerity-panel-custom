@@ -14,7 +14,7 @@
                     <div class="update-versions" style="display:flex; gap:24px; flex-wrap:wrap; margin-bottom:16px;">
                         <div>
                             <div style="font-size:12px; color:var(--text-muted);"><%= t('settings.updateCurrentVersion') || 'Текущая версия' %></div>
-                            <div style="font-size:18px; font-weight:600;">v<%= appVersion %></div>
+                            <div style="font-size:18px; font-weight:600;" id="updateCurrentVersion">v<%= appVersion %></div>
                         </div>
                         <div>
                             <div style="font-size:12px; color:var(--text-muted);"><%= t('settings.updateLatestVersion') || 'Последняя версия' %></div>
@@ -242,10 +242,30 @@
         done: <%- JSON.stringify(t('settings.updateDone') || 'Готово') %>,
     };
 
-    const currentVersion = card.dataset.currentVersion;
+    let currentVersion = card.dataset.currentVersion;
     const totpEnabled = card.dataset.totpEnabled === '1';
     let releases = [];
     let selectedVersion = null;
+    let observedUpdate = null;
+    const exactUpdateUrl = id => '/panel/settings/update-status?operationId=' + encodeURIComponent(id);
+
+    function followUpdate(handle) {
+        observedUpdate = handle;
+        document.getElementById('updateApplyBtn').disabled = true;
+        handle.done?.then(result => {
+            if (observedUpdate !== handle) return;
+            const status = typeof result === 'string' ? result : result?.status;
+            // A missing/unknown receipt is not a reason to repeat the POST.
+            if (!['succeeded', 'failed', 'rolled-back'].includes(status)) return;
+            if (status === 'succeeded' && result.currentVersion === result.targetVersion &&
+                typeof result.currentVersion === 'string' && /^\d+\.\d+\.\d+(?:\.\d+)?$/.test(result.currentVersion)) {
+                currentVersion = result.currentVersion;
+                document.getElementById('updateCurrentVersion').textContent = 'v' + currentVersion;
+            }
+            observedUpdate = null;
+            if (releases.length) onVersionChange();
+        });
+    }
 
     function cmp(a, b) {
         const pa = String(a).split('.').map(Number);
@@ -296,7 +316,7 @@
         const authFields = document.getElementById('updateAuthFields');
 
         const diff = cmp(selectedVersion, currentVersion);
-        applyBtn.disabled = diff === 0;
+        applyBtn.disabled = diff === 0 || Boolean(observedUpdate);
         label.textContent = diff < 0 ? t.rollback : t.install;
         downgradeWarn.style.display = diff < 0 ? '' : 'none';
         authFields.style.display = diff === 0 ? 'none' : '';
@@ -359,9 +379,15 @@
 
     window.checkForUpdates = async function () {
         const btns = [document.getElementById('updateCheckBtn'), document.getElementById('updateCheckBtnManual')].filter(Boolean);
+        if (btns.some(b => b.disabled)) return;
         btns.forEach((b) => { b.disabled = true; });
+        const journal = window.C3Maintenance?.begin('update-check');
         try {
-            const res = await fetch('/panel/settings/check-updates', { method: 'POST', credentials: 'include' });
+            const pending = fetch('/panel/settings/check-updates', {
+                method: 'POST', credentials: 'include', headers: journal?.headers,
+            });
+            journal?.watch();
+            const res = await pending;
             const data = await res.json();
             if (res.ok) {
                 applyState(data);
@@ -373,14 +399,17 @@
             } else {
                 showToast((data.error || t.error), 'error');
             }
+            journal?.end(res.ok && !data.error ? 'succeeded' : 'failed');
         } catch (e) {
             showToast(t.error + ': ' + e.message, 'error');
+            journal?.stop();
         } finally {
             btns.forEach((b) => { b.disabled = false; });
         }
     };
 
     window.submitUpdate = async function () {
+        if (observedUpdate || document.getElementById('updateApplyBtn').disabled) return;
         const password = document.getElementById('updatePassword').value;
         const totpToken = document.getElementById('updateTotp').value;
         const backup = document.getElementById('updateBackup').checked;
@@ -390,239 +419,69 @@
         const confirmBtn = document.getElementById('updateApplyBtn');
         const confirmLabel = document.getElementById('updateApplyLabel');
         const originalLabel = confirmLabel.textContent;
+        const maintenance = window.C3Maintenance;
+        const journal = maintenance?.begin('update', { persist: true, url: exactUpdateUrl });
+        if (maintenance && !journal) return;
+        if (journal) followUpdate(journal);
         confirmBtn.disabled = true;
         confirmLabel.textContent = t.starting;
 
+        let accepted = false;
         try {
-            const res = await fetch('/panel/settings/apply-update', {
+            const pending = fetch('/panel/settings/apply-update', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json', ...journal?.headers },
                 credentials: 'include',
                 body: JSON.stringify({ version: selectedVersion, currentPassword: password, totpToken, backup }),
             });
+            journal?.watch();
+            const res = await pending;
             const data = await res.json();
             if (res.status === 202) {
-                startProgressOverlay(selectedVersion);
+                accepted = true;
+                if (journal) journal.watch();
+                else startProgressOverlay(selectedVersion);
             } else {
                 showToast((data.error || t.failed), 'error');
-                confirmBtn.disabled = false;
-                confirmLabel.textContent = originalLabel;
+                if (journal && [400, 401, 403, 429].includes(res.status)) journal.end('failed');
+                else journal?.watch();
             }
         } catch (e) {
             showToast(t.failed + ': ' + e.message, 'error');
-            confirmBtn.disabled = false;
+            journal?.watch();
+        } finally {
+            if (!journal && !accepted) confirmBtn.disabled = false;
             confirmLabel.textContent = originalLabel;
         }
     };
 
-    // Ordered pipeline stages shown in the overlay. Raw updater/flow step names
-    // are mapped onto these four buckets so the UI stays readable regardless of
-    // mode (hub vs source use different internal steps).
-    const UPD_STAGES = [
-        { id: 'backup', label: t.stepBackup, icon: 'ti-database' },
-        { id: 'prepare', label: t.stepPrepare, icon: 'ti-git-branch' },
-        { id: 'image', label: t.stepImage, icon: 'ti-package' },
-        { id: 'restart', label: t.stepRestart, icon: 'ti-refresh' },
-    ];
-
-    function stageIndexFromStep(scope, step) {
-        if (scope === 'flow') {
-            if (step === 'backup') return 0;
-            return 1; // trigger
-        }
-        // updater scope
-        switch (step) {
-            case 'start': case 'write-tag': case 'fetch': case 'checkout': case 'rollback-checkout': return 1;
-            case 'pull': case 'build': return 2;
-            case 'recreate': case 'up': return 3;
-            case 'done': return 3;
-            default: return 1;
-        }
-    }
-
-    function renderStages() {
-        const wrap = document.getElementById('updSteps');
-        wrap.innerHTML = '';
-        UPD_STAGES.forEach((s) => {
-            const row = document.createElement('div');
-            row.className = 'upd-step';
-            row.dataset.stage = s.id;
-            row.innerHTML = '<span class="upd-step-ic"><i class="ti ' + s.icon + '"></i></span>'
-                + '<span class="upd-step-label">' + s.label + '</span>';
-            wrap.appendChild(row);
-        });
-    }
-
-    function setStepIcon(row, kind, fallbackIcon) {
-        const ic = row.querySelector('.upd-step-ic i');
-        if (kind === 'active') ic.className = 'ti ti-loader-2';
-        else if (kind === 'done') ic.className = 'ti ti-check';
-        else if (kind === 'error') ic.className = 'ti ti-x';
-        else ic.className = 'ti ' + fallbackIcon;
-    }
-
-    // Mark stages: everything before activeIdx is done, activeIdx is active
-    // (or error/allDone). activeIdx = stage index; opts.error / opts.allDone.
-    function paintStages(activeIdx, opts = {}) {
-        const rows = document.querySelectorAll('#updSteps .upd-step');
-        rows.forEach((row, i) => {
-            row.classList.remove('is-active', 'is-done', 'is-error');
-            const stageIcon = UPD_STAGES[i].icon;
-            if (opts.allDone) {
-                row.classList.add('is-done');
-                setStepIcon(row, 'done', stageIcon);
-            } else if (i < activeIdx) {
-                row.classList.add('is-done');
-                setStepIcon(row, 'done', stageIcon);
-            } else if (i === activeIdx) {
-                if (opts.error) { row.classList.add('is-error'); setStepIcon(row, 'error', stageIcon); }
-                else { row.classList.add('is-active'); setStepIcon(row, 'active', stageIcon); }
-            } else {
-                setStepIcon(row, 'pending', stageIcon);
-            }
-        });
-    }
-
+    // Legacy assets can still submit through the stock flow. Without an
+    // exact observer, display only that the request was accepted, never a
+    // stage or verdict borrowed from another update.
     function startProgressOverlay(targetVersion) {
-        const overlay = document.getElementById('updateOverlay');
-        const iconEl = document.getElementById('updIcon');
-        const titleEl = document.getElementById('updTitle');
-        const subEl = document.getElementById('updSub');
-        const elapsedEl = document.getElementById('updElapsed');
-        const logWrapEl = document.getElementById('updLogWrap');
-        const logToggleEl = document.getElementById('updLogToggle');
-        const logEl = document.getElementById('updLog');
-        const actionsEl = document.getElementById('updActions');
-
-        logToggleEl.onclick = () => {
-            const open = logEl.style.display !== 'none';
-            logEl.style.display = open ? 'none' : '';
-            logToggleEl.classList.toggle('is-open', !open);
-            logToggleEl.setAttribute('aria-expanded', String(!open));
-            if (!open) logEl.scrollTop = logEl.scrollHeight;
-        };
-
-        renderStages();
-        titleEl.textContent = t.inProgress;
-        subEl.textContent = 'v' + currentVersion + '  →  v' + targetVersion;
-        iconEl.className = 'upd-icon';
-        iconEl.innerHTML = '<i class="ti ti-loader-2"></i>';
-        overlay.style.display = 'flex';
-        paintStages(0);
-
-        let settled = false;
-        let maxStage = 0;
-        const started = Date.now();
-        const POLL_TIMEOUT_MS = 30 * 60 * 1000;
-
-        const elapsedTimer = setInterval(() => {
-            const s = Math.floor((Date.now() - started) / 1000);
-            const mm = String(Math.floor(s / 60)).padStart(2, '0');
-            const ss = String(s % 60).padStart(2, '0');
-            elapsedEl.textContent = mm + ':' + ss;
-        }, 1000);
-
-        function showLog(lines) {
-            if (!lines || !lines.length) return;
-            logWrapEl.style.display = '';
-            const text = lines.join('\n');
-            if (logEl.textContent !== text) {
-                logEl.textContent = text;
-                if (logEl.style.display !== 'none') logEl.scrollTop = logEl.scrollHeight;
-            }
-        }
-
-        function openLog() {
-            logWrapEl.style.display = '';
-            logEl.style.display = '';
-            logToggleEl.classList.add('is-open');
-            logToggleEl.setAttribute('aria-expanded', 'true');
-            logEl.scrollTop = logEl.scrollHeight;
-        }
-
-        // Advance the visible stage monotonically (never jump backwards on a
-        // transient status blip).
-        function advance(idx) {
-            if (idx > maxStage) maxStage = idx;
-            paintStages(maxStage);
-        }
-
-        function finishSuccess() {
-            settled = true;
-            clearInterval(elapsedTimer);
-            paintStages(0, { allDone: true });
-            iconEl.className = 'upd-icon is-success';
-            iconEl.innerHTML = '<i class="ti ti-check"></i>';
-            titleEl.textContent = t.success.replace('{version}', targetVersion);
-            subEl.textContent = t.done;
-            setTimeout(() => location.reload(), 1600);
-        }
-
-        function finishError(message, log) {
-            settled = true;
-            clearInterval(elapsedTimer);
-            paintStages(maxStage, { error: true });
-            iconEl.className = 'upd-icon is-error';
-            iconEl.innerHTML = '<i class="ti ti-alert-triangle"></i>';
-            titleEl.textContent = t.failed;
-            subEl.textContent = message || '';
-            if (log && log.length) { showLog(log); openLog(); }
-            actionsEl.style.display = '';
-        }
-
-        async function poll() {
-            if (settled) return;
-            if (Date.now() - started > POLL_TIMEOUT_MS) {
-                finishError(t.failed + ' (timeout)');
-                return;
-            }
-            try {
-                const res = await fetch('/panel/settings/update-status', { credentials: 'include', cache: 'no-store' });
-                if (res.ok) {
-                    const data = await res.json();
-                    const u = data.updater || {};
-                    const flow = data.flow || {};
-
-                    // Panel-side failure (pre-update backup or trigger) happens
-                    // before the updater touches anything - safe to stop.
-                    if (flow.state === 'error') {
-                        finishError(flow.error || '');
-                        return;
-                    }
-                    if (flow.state === 'running' && flow.step) {
-                        advance(stageIndexFromStep('flow', flow.step));
-                    }
-
-                    // Only trust the sidecar when its run started after our flow
-                    // (it persists the LAST run; ISO timestamps compare lexically).
-                    const updaterCurrent = !!(u.startedAt && flow.startedAt && u.startedAt >= flow.startedAt);
-                    if (updaterCurrent) {
-                        if (u.log) showLog(u.log);
-                        if (u.state === 'running' && u.step) advance(stageIndexFromStep('updater', u.step));
-                        if (u.state === 'error') { finishError(u.error || '', u.log); return; }
-                    }
-
-                    // Success once the running panel reports the new version.
-                    if (cmp(String(data.currentVersion), String(targetVersion)) === 0 && (Date.now() - started) > 3000) {
-                        finishSuccess();
-                        return;
-                    }
-                }
-            } catch (_) {
-                // Panel is mid-restart and briefly unreachable - that IS the
-                // final stage, so surface it as such.
-                advance(3);
-            }
-            setTimeout(poll, 3000);
-        }
-        setTimeout(poll, 4000);
+        document.getElementById('updTitle').textContent = t.waiting;
+        document.getElementById('updSub').textContent = 'v' + currentVersion + '  →  v' + targetVersion;
+        document.getElementById('updElapsed').style.display = 'none';
+        document.getElementById('updActions').style.display = '';
+        document.getElementById('updateOverlay').style.display = 'flex';
     }
 
     document.getElementById('updateVersionSelect')?.addEventListener('change', onVersionChange);
     document.getElementById('updateChangelogToggle')?.addEventListener('click', toggleChangelog);
 
-    // Load current status once the maintenance tab is first shown, but cheaply on
-    // page load is fine too (single cached call).
-    loadStatus();
+    function initializeUpdateCard() {
+        const resumed = window.C3Maintenance?.resume('update', { url: exactUpdateUrl });
+        if (resumed) {
+            followUpdate(resumed);
+            resumed.done?.then(result => {
+                const status = typeof result === 'string' ? result : result?.status;
+                if (['succeeded', 'failed', 'rolled-back'].includes(status)) loadStatus();
+            });
+        } else {
+            loadStatus();
+        }
+    }
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initializeUpdateCard, { once: true });
+    else initializeUpdateCard();
 })();
 </script>

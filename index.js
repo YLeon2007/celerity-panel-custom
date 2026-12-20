@@ -271,6 +271,10 @@ app.use((req, res, next) => {
     next();
 });
 
+// Exact session-bound reads use Redis sessions and file receipts. Mount them
+// before the sidebar, Marzban compatibility and onboarding can query Mongo.
+app.use('/panel', require('./src/routes/panel/maintenanceRead'));
+
 // Expose the access-logs feature flag to views (drives the sidebar nav entry).
 // Cached briefly so it is effectively free per request; only computed for panel
 // HTML routes to avoid work on API/static traffic.

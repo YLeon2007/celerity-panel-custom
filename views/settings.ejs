@@ -57,6 +57,7 @@
         </span>
     </div>
 
+    <%- include('partials/maintenance-progress') %>
     <%- include('partials/settings/system') %>
 
     <%- include('partials/settings/subscription') %>
@@ -74,7 +75,7 @@
 
 <div id="toast" class="toast"></div>
 
-<script defer src="/js/backup-actions.js"></script>
+<script defer src="/js/backup-actions.js?v=5f5c673d2b6732a6"></script>
 <script>
 const i18n = {
     resetConfirm: <%- JSON.stringify(t("settings.resetConfirm")) %>,
@@ -233,11 +234,14 @@ async function createBackupNow() {
     const btn = document.getElementById('createBackupBtn');
     btn.disabled = true;
     btn.textContent = i18n.creatingBackup;
+    const progress = window.C3Maintenance?.begin('backup');
+    progress?.watch();
     
     try {
         const res = await fetch('/panel/settings/create-backup', {
             method: 'POST',
-            credentials: 'include'
+            credentials: 'include',
+            headers: progress?.headers
         });
         
         const data = await res.json();
@@ -368,13 +372,15 @@ async function loadBackupsList() {
 
 async function restoreBackup(source, identifier) {
     if (!confirm(i18n.restoreConfirm)) return;
+    const progress = window.C3Maintenance?.begin('restore');
+    progress?.watch();
     
     showToast(i18n.restoring, 'info');
     
     try {
         const res = await fetch('/panel/settings/restore-backup', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...progress?.headers },
             credentials: 'include',
             body: JSON.stringify({ source, identifier })
         });
@@ -401,7 +407,11 @@ async function resetStats() {
     btn.textContent = i18n.resetting;
     
     try {
-        const res = await fetch('/panel/settings/reset-stats', { method: 'POST', credentials: 'include' });
+        const progress = window.C3Maintenance?.begin?.('reset-stats');
+        progress?.watch();
+        const res = await fetch('/panel/settings/reset-stats', {
+            method: 'POST', credentials: 'include', ...(progress && { headers: progress.headers }),
+        });
         const data = await res.json();
         
         if (data.success) {
@@ -424,9 +434,20 @@ async function flushCache() {
     btn.disabled = true;
     btn.textContent = i18n.flushing;
     
+    const progress = window.C3Maintenance?.begin?.('flush-cache');
+    const showFlush = status => progress?.show({ operationId: progress.id, kind: 'flush-cache', status,
+        current: { step: 'flush-redis-cache' }, work: { percent: null }, events: [] });
     try {
-        const res = await fetch('/panel/settings/flush-cache', { method: 'POST', credentials: 'include' });
+        showFlush('running');
+        const res = await fetch('/panel/settings/flush-cache', {
+            method: 'POST', credentials: 'include', ...(progress && { headers: progress.headers }),
+        });
         const data = await res.json();
+        // FLUSHDB also removes the session used by the progress GET. Keep the
+        // original POST's explicit result; a lost response stays unconfirmed.
+        if (progress && ((res.ok && data.success === true) || (!res.ok && data.success === false))) {
+            showFlush(data.success ? 'succeeded' : 'failed');
+        } else progress?.watch();
         
         if (data.success) {
             showToast(i18n.cacheFlushed, 'success');
@@ -434,6 +455,7 @@ async function flushCache() {
             showToast(i18n.error + ': ' + (data.error || 'unknown'), 'error');
         }
     } catch (e) {
+        progress?.watch();
         showToast(i18n.error, 'error');
     }
     
@@ -450,7 +472,11 @@ async function resetTraffic() {
     btn.textContent = i18n.resetting;
     
     try {
-        const res = await fetch('/panel/settings/reset-traffic', { method: 'POST', credentials: 'include' });
+        const progress = window.C3Maintenance?.begin?.('reset-traffic');
+        progress?.watch();
+        const res = await fetch('/panel/settings/reset-traffic', {
+            method: 'POST', credentials: 'include', ...(progress && { headers: progress.headers }),
+        });
         const data = await res.json();
         
         if (data.success) {

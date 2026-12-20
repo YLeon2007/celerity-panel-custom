@@ -19,6 +19,7 @@ const sshKeyService = require('../../services/sshKeyService');
 const nodeSetup = require('../../services/nodeSetup');
 const { withNodeWriterFence, assertRelaySetupAllowed, describeRoleError } = require('../../services/rebuildRelayRoleGuard');
 const { withNodes } = require('../../services/rebuildLocks');
+const { panelOperationSession } = require('../../services/panelOperationObserver');
 const config = require('../../../config');
 const logger = require('../../utils/logger');
 const { invalidateOnboardingCache } = require('./helpers');
@@ -39,6 +40,20 @@ const wizardLimiter = rateLimit({
 });
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
+
+function progressOwner(req) {
+    if (panelOperationSession(req)) return JSON.stringify([req.sessionID, req.session.adminUsername]);
+}
+
+function bootstrapProgress(taskId, meter, stage, status) {
+    const { step, number, startedAt } = stage;
+    return {
+        operationId: taskId, kind: 'onboarding-wizard', status, current: { step, index: 1, count: 1 },
+        work: { stepNumber: number, stepCount: number === null ? null : meter.plan.length,
+            completedWeight: null, totalWeight: null, percent: null, startedAt },
+        events: [],
+    };
+}
 
 /**
  * Mark the onboarding wizard as completed and persist to DB.
@@ -305,6 +320,11 @@ router.post('/wizard/self-host', wizardLimiter, async (req, res) => {
             });
         }
 
+        const owner = progressOwner(req);
+        const meter = owner ? { owner, plan: ['create-nodes', 'prepare-access',
+            ...(installHysteria ? ['setup-hysteria'] : []), ...(installXray ? ['setup-xray', 'sync-xray'] : []),
+            'complete-onboarding'], stages: [{ step: 'create-nodes', number: 1, startedAt: new Date().toISOString(), logIndex: 0 }] } : null;
+
         // Preflight all existing cards before creating any new ones. The
         // background runner rechecks them under its own fence before effects.
         const createdNodeIds = await withNodeWriterFence(async (options, verify) => {
@@ -343,10 +363,14 @@ router.post('/wizard/self-host', wizardLimiter, async (req, res) => {
             success: false,
             error: null,
             starterSubscription: null,
+            meter,
         });
 
         // Run setup in background, do not await
         _runBootstrap(taskId, createdNodeIds).catch(err => {
+            // Keep the legacy log-only rejection path; the optional meter can
+            // still reflect the failure without adding the exception to its DTO.
+            if (meter) meter.failed = true;
             logger.error(`[Wizard] Bootstrap error: ${err.message}`);
         });
 
@@ -366,9 +390,17 @@ async function _runBootstrap(taskId, nodeIds) {
     if (!task) return;
 
     const pushLog = (line) => { task.logs.push(line); };
+    const stage = step => {
+        const meter = task.meter;
+        if (!meter) return;
+        const prev = meter.stages.at(-1).number;
+        const number = prev !== null && meter.plan[prev] === step ? prev + 1 : null;
+        meter.stages.push({ step, number, startedAt: new Date().toISOString(), logIndex: task.logs.length });
+    };
 
     let allSuccess = true;
     let statusChanged = false;
+    stage('prepare-access');
 
     try {
         await withNodeWriterFence((options, verify) => {
@@ -415,6 +447,7 @@ async function _runBootstrap(taskId, nodeIds) {
                     pushLog(`\n--- Setting up ${node.type.toUpperCase()} node: ${node.name} (${node.ip}) ---`);
 
                     let result;
+                    stage(node.type === 'xray' ? 'setup-xray' : 'setup-hysteria');
                     await verify();
                     try {
                         if (node.type === 'xray') {
@@ -436,6 +469,7 @@ async function _runBootstrap(taskId, nodeIds) {
 
                     if (result.success) {
                         if (node.type === 'xray') {
+                            stage('sync-xray');
                             const completion = await require('../../services/syncService').finishXraySetup(node, [], {
                                 agentToken: result.agentToken, writeOptions: options, verify,
                             });
@@ -481,6 +515,7 @@ async function _runBootstrap(taskId, nodeIds) {
     }
 
     if (allSuccess) {
+        stage('complete-onboarding');
         await completeOnboarding('self-host');
         pushLog(task.xrayHealth?.xray_verification === 'unavailable'
             ? '[Warning] Onboarding finished without Xray runtime verification.'
@@ -536,6 +571,9 @@ router.get('/wizard/progress/:taskId/stream', (req, res) => {
     res.flushHeaders();
 
     let sentIndex = 0;
+    let sentStage = 0;
+    let failureSent = false;
+    const meter = req.query.progress === '1' && task.meter && task.meter.owner === progressOwner(req) ? task.meter : null;
 
     const send = (type, data) => {
         if (!res.writableEnded) {
@@ -546,16 +584,27 @@ router.get('/wizard/progress/:taskId/stream', (req, res) => {
 
     const flush = () => {
         const logs = task.logs;
-        while (sentIndex < logs.length) {
-            send('log', { message: logs[sentIndex] });
-            sentIndex++;
+        // There are at most two stock nodes. Retain their few actual stage
+        // transitions so a late subscriber sees them in order with the logs.
+        while (sentIndex <= logs.length) {
+            while (meter?.stages[sentStage]?.logIndex === sentIndex) {
+                send('maintenance-progress', { progress: bootstrapProgress(taskId, meter, meter.stages[sentStage++], 'running') });
+            }
+            if (sentIndex === logs.length) break;
+            send('log', { message: logs[sentIndex++] });
         }
 
+        if (meter?.failed && !failureSent) {
+            failureSent = true;
+            send('maintenance-progress', { progress: bootstrapProgress(taskId, meter, meter.stages.at(-1), 'failed') });
+        }
         if (task.done) {
             send('done', {
                 success: task.success,
                 ...task.xrayHealth,
                 starterSubscription: task.starterSubscription,
+                ...(meter && { progress: bootstrapProgress(taskId, meter, meter.stages.at(-1),
+                    !task.success ? 'failed' : task.xrayHealth?.xray_verification === 'unavailable' ? 'unknown' : 'succeeded') }),
             });
             clearInterval(intervalId);
             res.end();

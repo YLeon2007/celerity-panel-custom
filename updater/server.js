@@ -26,6 +26,7 @@ const { execFile } = require('child_process');
 const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
+const { isOperationId, isVersion, operationFiles } = require('./operationFiles');
 
 const PORT = parseInt(process.env.UPDATER_PORT, 10) || 8484;
 const SECRET = process.env.UPDATER_SECRET || '';
@@ -36,6 +37,7 @@ const SERVICE = process.env.SERVICE || 'backend';
 const ENV_FILE = path.join(PROJECT_DIR, '.env');
 const STATE_DIR = process.env.UPDATER_STATE_DIR || path.join(PROJECT_DIR, 'data', 'updater');
 const LAST_RUN_FILE = path.join(STATE_DIR, 'last-run.json');
+const operations = operationFiles(path.join(STATE_DIR, 'operations-v1'));
 
 // Signature freshness window and replay protection.
 const TIMESTAMP_WINDOW_MS = 60 * 1000;
@@ -81,6 +83,8 @@ if (configError && configured) {
 
 // In-flight guard: at most one update at a time.
 let running = false;
+let activeOperationId = null;
+let currentIsExact = false;
 let currentStatus = {
     state: 'idle', // idle | running | success | error
     version: null,
@@ -240,11 +244,11 @@ async function performHubUpdate(version) {
     const tag = version.replace(/^v/, '');
     const previousTag = await readPanelTag();
 
-    currentStatus.step = 'write-tag';
+    enterStep('write-tag');
     await writePanelTag(tag);
 
     try {
-        currentStatus.step = 'pull';
+        enterStep('pull');
         await run('docker', composeArgs(['pull', SERVICE]));
     } catch (err) {
         // Restore the previous .env state so a later manual `up` does not
@@ -254,14 +258,14 @@ async function performHubUpdate(version) {
         throw err;
     }
 
-    currentStatus.step = 'recreate';
+    enterStep('recreate');
     await run('docker', composeArgs(['up', '-d', SERVICE]));
 }
 
 async function performSourceUpdate(version) {
     const tag = version.startsWith('v') ? version : `v${version}`;
 
-    currentStatus.step = 'fetch';
+    enterStep('fetch');
     await run('git', ['fetch', '--tags', '--prune', '--force']);
 
     // Remember the current checkout so we can restore it on build failure.
@@ -279,25 +283,47 @@ async function performSourceUpdate(version) {
     // --force: the deployment copy is not a development checkout and released
     // tags are the source of truth. Untracked/ignored files (.env, data/,
     // logs/, backups/) are never touched by a forced checkout.
-    currentStatus.step = 'checkout';
+    enterStep('checkout');
     await run('git', ['-c', 'advice.detachedHead=false', 'checkout', '--force', tag]);
 
     try {
-        currentStatus.step = 'build';
+        enterStep('build');
         await run('docker', composeArgs(['build', SERVICE]));
     } catch (err) {
         if (previousRef) {
-            currentStatus.step = 'rollback-checkout';
+            enterStep('rollback-checkout');
             await run('git', ['-c', 'advice.detachedHead=false', 'checkout', '--force', previousRef]).catch(() => {});
         }
         throw err;
     }
 
-    currentStatus.step = 'recreate';
+    enterStep('recreate');
     await run('docker', composeArgs(['up', '-d', SERVICE]));
 }
 
-async function performUpdate(version) {
+let activeReceipt = null;
+
+function publishReceipt(changes) {
+    if (!activeReceipt) return;
+    activeReceipt = { ...activeReceipt, ...changes };
+    try {
+        operations.publish(activeReceipt.operationId, activeReceipt);
+    } catch (_) {
+        // Progress is advisory once admission is durable. Do not drop the
+        // admission or change the stock commands' outcome.
+        console.error('[Updater] Could not persist exact update progress');
+    }
+}
+
+function enterStep(step) {
+    currentStatus.step = step;
+    const stepStartedAt = Date.now();
+    publishReceipt({ step, stepStartedAt, ...(step === 'recreate' && { recreateStartedAt: stepStartedAt }) });
+}
+
+async function performUpdate(version, admission = null) {
+    activeReceipt = admission;
+    currentIsExact = Boolean(admission);
     currentStatus = {
         state: 'running',
         version,
@@ -317,15 +343,21 @@ async function performUpdate(version) {
         }
         currentStatus.state = 'success';
         currentStatus.step = 'done';
+        // This is only command completion. The backend verifies its own
+        // running version against this receipt; Docker exit is not success.
+        publishReceipt({ state: 'recreated', finishedAt: Date.now() });
         appendLog(`Update to ${version} completed`);
     } catch (err) {
         currentStatus.state = 'error';
         currentStatus.error = err.message;
+        publishReceipt({ state: currentStatus.step === 'recreate' ? 'unknown' : 'failed', finishedAt: Date.now() });
         appendLog(`Update failed: ${err.message}`);
     } finally {
         currentStatus.finishedAt = new Date().toISOString();
+        activeReceipt = null;
+        activeOperationId = null;
         running = false;
-        await persistLastRun();
+        if (!admission) await persistLastRun();
     }
 }
 
@@ -358,6 +390,11 @@ function readBody(req) {
 }
 
 function publicStatus() {
+    // Exact records and their command output are not visible unscoped.
+    if (currentIsExact) return {
+        mode: MODE, service: SERVICE, state: 'idle', version: null, step: null,
+        startedAt: null, finishedAt: null, error: null, log: [],
+    };
     return {
         mode: MODE,
         service: SERVICE,
@@ -371,6 +408,28 @@ function publicStatus() {
     };
 }
 
+function exactStatus(id) {
+    const admission = operations.admission(id);
+    if (!admission || admission.operationId !== id || admission.mode !== MODE || !isVersion(admission.version)) return null;
+    const saved = operations.state(id);
+    const row = saved?.operationId === id && saved.version === admission.version && saved.mode === MODE ? saved : admission;
+    const steps = MODE === 'source'
+        ? ['fetch', 'checkout', 'build', 'rollback-checkout', 'recreate'] : ['write-tag', 'pull', 'recreate'];
+    const state = row.state === 'running' && activeOperationId === id ? 'running'
+        : ['recreated', 'failed'].includes(row.state) ? row.state : 'unknown';
+    return {
+        operationId: id,
+        mode: MODE,
+        version: admission.version,
+        state,
+        step: steps.includes(row.step) ? row.step : steps[0],
+        startedAt: admission.startedAt,
+        stepStartedAt: Number.isSafeInteger(row.stepStartedAt) ? row.stepStartedAt : admission.startedAt,
+        recreateStartedAt: Number.isSafeInteger(row.recreateStartedAt) ? row.recreateStartedAt : null,
+        finishedAt: Number.isSafeInteger(row.finishedAt) ? row.finishedAt : null,
+    };
+}
+
 const server = http.createServer(async (req, res) => {
     try {
         if (configError) {
@@ -380,9 +439,17 @@ const server = http.createServer(async (req, res) => {
         const url = (req.url || '').split('?')[0];
 
         if (req.method === 'GET' && url === '/status') {
-            const rawBody = '';
-            const verdict = verifyRequest(req, rawBody);
+            const exact = req.url !== '/status';
+            const prefix = '/status?operationId=';
+            const id = exact && req.url.startsWith(prefix) ? req.url.slice(prefix.length) : null;
+            if (exact && !isOperationId(id)) return sendJson(res, 404, { error: 'Not found' });
+            const verdict = verifyRequest(req, exact ? `GET ${req.url}` : '');
             if (!verdict.ok) return sendJson(res, verdict.code, { error: verdict.error });
+            if (exact) {
+                res.setHeader('Cache-Control', 'no-store');
+                const receipt = exactStatus(id);
+                return receipt ? sendJson(res, 200, receipt) : sendJson(res, 404, { error: 'Not found' });
+            }
             return sendJson(res, 200, publicStatus());
         }
 
@@ -416,6 +483,10 @@ const server = http.createServer(async (req, res) => {
             if (!requestId) {
                 return sendJson(res, 400, { error: 'requestId is required' });
             }
+            const exact = payload.operationJournal === 1;
+            if (exact && (!isOperationId(payload.requestId) || !isVersion(version))) {
+                return sendJson(res, 400, { error: 'Invalid operation parameters' });
+            }
 
             pruneSeenRequests();
             if (seenRequests.has(requestId)) {
@@ -424,16 +495,32 @@ const server = http.createServer(async (req, res) => {
             seenRequests.set(requestId, Date.now());
 
             if (running) {
-                return sendJson(res, 409, { error: 'An update is already in progress' });
+                return sendJson(res, 409, { error: 'An update is already in progress',
+                    ...(exact && !operations.admission(requestId) && { operationId: requestId, admitted: false }),
+                });
             }
 
+            let admission = null;
+            if (exact) {
+                admission = {
+                    operationId: requestId, version, mode: MODE, state: 'running',
+                    step: MODE === 'source' ? 'fetch' : 'write-tag', startedAt: Date.now(),
+                };
+                try {
+                    operations.admit(requestId, admission);
+                } catch (err) {
+                    if (err.code === 'EEXIST') return sendJson(res, 409, { error: 'Duplicate request' });
+                    return sendJson(res, 503, { error: 'Operation admission unavailable' });
+                }
+                activeOperationId = requestId;
+            }
             running = true;
             // Fire-and-forget: respond immediately, let the panel poll /status.
-            performUpdate(version).catch((err) => {
+            performUpdate(version, admission).catch((err) => {
                 console.error(`[Updater] Unhandled update error: ${err.message}`);
             });
 
-            return sendJson(res, 202, { accepted: true, version });
+            return sendJson(res, 202, { accepted: true, version, ...(exact ? { operationId: requestId } : {}) });
         }
 
         return sendJson(res, 404, { error: 'Not found' });

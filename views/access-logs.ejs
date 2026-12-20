@@ -6,6 +6,7 @@
 </div>
 <% } %>
 
+<%- include('partials/maintenance-progress') %>
 <div id="accessLogsApp" data-enabled="<%= enabled ? '1' : '0' %>">
     <!-- Indeterminate top progress bar; active whenever a request is in flight -->
     <div id="alProgress" class="al-progress"></div>
@@ -356,4 +357,4 @@ window.__AL_I18N = {
 // Node id -> display name, so raw event rows show a readable node instead of a hash.
 window.__AL_NODES = <%- JSON.stringify((nodes || []).reduce((m, n) => { m[String(n._id)] = n.name; return m; }, {})) %>;
 </script>
-<script defer src="/js/access-logs.js"></script>
+<script defer src="/js/access-logs.js?v=f092ee1d85a2a215"></script>

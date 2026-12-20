@@ -86,6 +86,7 @@ test('panel upload routes accept normal multipart and reject invalid files befor
         if (isPanel) {
             if (id.endsWith('/config')) return {};
             if (id === '../../classicSettings') return { stateDirectory: dir };
+            if (id === '../../services/maintenanceProgress') return { observeMaintenance: () => undefined };
             if (id === '../../services/backupService') return {
                 async restoreUploadedBackup(path, name) { backupCalls.push({ path, name, bytes: await fs.readFile(path) }); },
             };

@@ -82,7 +82,7 @@ function getS3Client(settings) {
 /**
  * Create MongoDB backup
  */
-async function createBackup(settings) {
+async function createBackup(settings, progress) {
     const backupDir = path.join(__dirname, '../../backups');
 
     await fs.mkdir(backupDir, { recursive: true });
@@ -106,6 +106,8 @@ async function createBackup(settings) {
                 await fs.rm(path.join(backupPath, entry.name, `${REBUILD_LOCK_COLLECTION}.${suffix}`), { force: true });
             }
         }
+        progress?.complete();
+        progress?.stage('archive');
         await execFileAsync('tar', ['-czf', privateArchive, '-C', staging, backupName]);
         await fs.chmod(privateArchive, 0o600);
         await fs.link(privateArchive, archivePath);
@@ -114,6 +116,7 @@ async function createBackup(settings) {
 
         const stats = await fs.stat(archivePath);
         const sizeMB = (stats.size / 1024 / 1024).toFixed(2);
+        progress?.complete();
 
         let s3 = {
             enabled: !!settings?.backup?.s3?.enabled,
@@ -125,7 +128,8 @@ async function createBackup(settings) {
 
         if (settings?.backup?.s3?.enabled) {
             try {
-                s3 = await uploadToS3(archivePath, `${backupName}.tar.gz`, settings);
+                progress?.stage('s3');
+                s3 = await uploadToS3(archivePath, `${backupName}.tar.gz`, settings, progress);
             } catch (error) {
                 s3 = {
                     enabled: true,
@@ -139,7 +143,8 @@ async function createBackup(settings) {
         }
 
         const keepLast = settings?.backup?.keepLast || 7;
-        await rotateBackups(backupDir, keepLast);
+        progress?.stage('rotation');
+        await rotateBackups(backupDir, keepLast, progress);
 
         const Settings = require('../models/settingsModel');
         await Settings.update({ 'backup.lastBackup': new Date() });
@@ -166,7 +171,7 @@ async function createBackup(settings) {
 /**
  * Upload file to S3
  */
-async function uploadToS3(filePath, fileName, settings) {
+async function uploadToS3(filePath, fileName, settings, progress) {
     const client = getS3Client(settings);
     if (!client) {
         throw new Error('S3 client not available');
@@ -190,10 +195,12 @@ async function uploadToS3(filePath, fileName, settings) {
     }));
 
     logger.info(`[Backup] Uploaded to S3: ${key}`);
+    progress?.complete();
 
     // Rotate in S3 if configured
     if (settings.backup.s3.keepLast) {
-        await rotateS3Backups(settings);
+        progress?.stage('s3-rotation');
+        await rotateS3Backups(settings, progress);
     }
 
     return {
@@ -208,9 +215,12 @@ async function uploadToS3(filePath, fileName, settings) {
 /**
  * Rotate backups in S3
  */
-async function rotateS3Backups(settings) {
+async function rotateS3Backups(settings, progress) {
     const client = getS3Client(settings);
-    if (!client) return;
+    if (!client) {
+        progress?.failStep?.();
+        return;
+    }
     
     try {
         const { ListObjectsV2Command, DeleteObjectCommand } = require('@aws-sdk/client-s3');
@@ -226,6 +236,7 @@ async function rotateS3Backups(settings) {
         const contents = listResults.flatMap(result => result.Contents || []);
 
         if (contents.length <= keepLast) {
+            progress?.complete();
             return;
         }
         
@@ -244,8 +255,10 @@ async function rotateS3Backups(settings) {
             }));
             logger.info(`[Backup] Deleted from S3: ${obj.Key}`);
         }
+        progress?.complete();
         
     } catch (error) {
+        progress?.failStep?.();
         logger.error(`[Backup] S3 rotation error: ${error.message}`);
     }
 }
@@ -253,7 +266,7 @@ async function rotateS3Backups(settings) {
 /**
  * Rotate local backups (keep last N)
  */
-async function rotateBackups(backupDir, keepLast) {
+async function rotateBackups(backupDir, keepLast, progress) {
     try {
         const entries = await fs.readdir(backupDir, { withFileTypes: true });
         const files = await Promise.all(
@@ -268,6 +281,7 @@ async function rotateBackups(backupDir, keepLast) {
         files.sort((a, b) => a.mtime - b.mtime);
 
         if (files.length <= keepLast) {
+            progress?.complete();
             return;
         }
 
@@ -279,8 +293,10 @@ async function rotateBackups(backupDir, keepLast) {
         }
 
         logger.info(`[Backup] Rotation complete. Kept ${keepLast} backups, deleted ${toDelete.length}`);
+        progress?.complete();
 
     } catch (error) {
+        progress?.failStep?.();
         logger.error(`[Backup] Rotation error: ${error.message}`);
     }
 }
@@ -512,7 +528,33 @@ function runRestoreChild(args, notStarted) {
     });
 }
 
-async function restoreArchive(archivePath) {
+// All restore sources share one cleanup stage, including the upload owned
+// by the route. A failed best-effort removal doesn't advance that stage.
+function trackRestore(progress) {
+    let cleaning = false;
+    let cleanupFailed = false;
+    return {
+        progress,
+        cleanup(remove) {
+            if (!cleaning) {
+                cleaning = true;
+                progress?.stage('cleanup');
+            }
+            return remove().catch(() => { cleanupFailed = true; });
+        },
+        finish(status) {
+            if (cleaning && !cleanupFailed) progress?.complete();
+            progress?.finish(cleanupFailed && status === 'succeeded' ? 'failed' : status);
+        },
+    };
+}
+
+function cleanupRestore(observation, remove) {
+    return observation ? observation.cleanup(remove) : remove().catch(() => {});
+}
+
+async function restoreArchive(archivePath, observation) {
+    const progress = observation?.progress;
     // Use the very DB the writer routes use, including multi-host/SRV URIs.
     const connection = require('mongoose').connection;
     const dbName = connection.db?.databaseName;
@@ -523,20 +565,23 @@ async function restoreArchive(archivePath) {
     try {
         const dbDir = path.join(extractDir, dbName);
         await stageDump(archivePath, dbName, dbDir);
+        progress?.complete();
         if (restoreStopping) throw Object.assign(new Error('Restore admission is closed for shutdown'), { code: 'BACKUP_RESTORE_STOPPING' });
+        progress?.stage('restore');
         const writer = locks.runRestore(notStarted => runRestoreChild(['--uri', config.MONGO_URI, '--drop', '--gzip',
             '--stopOnError', '--writeConcern', '{"w":"majority"}', '--nsExclude', `${dbName}.${REBUILD_LOCK_COLLECTION}`,
             '--db', dbName, dbDir], notStarted));
         restoreWriters.add(writer);
         try { await writer; }
         finally { restoreWriters.delete(writer); }
+        progress?.complete();
         return { success: true };
     } finally {
-        await fs.rm(extractDir, { recursive: true, force: true }).catch(() => {});
+        await cleanupRestore(observation, () => fs.rm(extractDir, { recursive: true, force: true }));
     }
 }
 
-async function restoreBackup(settings, source, identifier) {
+async function restoreBackup(settings, source, identifier, observation) {
     if (source === 's3') {
         if (!isBackupKeyForPrefix(identifier, settings?.backup?.s3?.prefix || 'backups')) {
             throw new Error('Invalid S3 key');
@@ -545,18 +590,20 @@ async function restoreBackup(settings, source, identifier) {
         const archivePath = path.join(dir, 'archive.tar.gz');
         try {
             await downloadFromS3(settings, identifier, archivePath);
-            return await restoreArchive(archivePath);
+            observation?.progress?.complete();
+            observation?.progress?.stage('extract-validate');
+            return await restoreArchive(archivePath, observation);
         } finally {
-            await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+            await cleanupRestore(observation, () => fs.rm(dir, { recursive: true, force: true }));
         }
     }
-    return restoreArchive(getLocalBackupPath(identifier));
+    return restoreArchive(getLocalBackupPath(identifier), observation);
 }
 
 /**
  * Restore from an uploaded archive file.
  */
-async function restoreUploadedBackup(filePath, originalName) {
+async function restoreUploadedBackup(filePath, originalName, observation) {
     const safeName = path.basename(originalName || filePath || '');
     if (!safeName || safeName === '.' || safeName === '..') {
         throw new Error('Invalid backup file');
@@ -571,7 +618,9 @@ async function restoreUploadedBackup(filePath, originalName) {
         throw new Error('Backup file not found');
     }
 
-    return restoreArchive(filePath);
+    observation?.progress?.complete();
+    observation?.progress?.stage('extract-validate');
+    return restoreArchive(filePath, observation);
 }
 
 module.exports = {
@@ -582,6 +631,7 @@ module.exports = {
     getLocalBackupPath,
     restoreBackup,
     restoreUploadedBackup,
+    trackRestore,
     stopRestoreWrites,
     isBackupKeyForPrefix,
     shouldRunBackup,

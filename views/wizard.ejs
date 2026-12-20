@@ -314,6 +314,7 @@
 <body class="onboarding-page">
 <div class="onboarding-shell">
 <div class="onboarding-card">
+    <%- include('partials/maintenance-progress') %>
 
     <div class="onboarding-header">
         <span class="logo-icon">⚡</span>
@@ -727,10 +728,14 @@
     const taskId     = '<%= typeof taskId !== "undefined" ? taskId : "" %>';
 
     if (logEl && taskId) {
-        const es = new EventSource('/panel/wizard/progress/' + taskId + '/stream');
+        const es = new EventSource('/panel/wizard/progress/' + encodeURIComponent(taskId) + '/stream?progress=1');
 
         es.onmessage = function (event) {
             const data = JSON.parse(event.data);
+            if ((data.type === 'maintenance-progress' || data.type === 'done') &&
+                data.progress?.operationId === taskId && data.progress.kind === 'onboarding-wizard') {
+                window.C3Maintenance?.paint?.(data.progress);
+            }
 
             if (data.type === 'log') {
                 const msg = data.message || '';

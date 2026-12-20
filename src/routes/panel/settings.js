@@ -739,10 +739,14 @@ router.post('/settings/totp/disable', async (req, res) => {
     }
 });
 
+const { observeMaintenance: observeBulkMaintenance } = require('../../services/maintenanceProgress');
+
 // POST /settings/reset-traffic - Reset traffic counters for all users
 router.post('/settings/reset-traffic', async (req, res) => {
+    let progress;
     try {
         const now = new Date();
+        progress = observeBulkMaintenance(req, 'reset-traffic', { firstStep: 'reset-user-traffic' });
         const result = await HyUser.updateMany(
             {},
             {
@@ -760,6 +764,7 @@ router.post('/settings/reset-traffic', async (req, res) => {
         // was hitting their traffic limit. Filter `enabled:false, !expired,
         // trafficLimit>0` — those are the over-traffic auto-disabled set
         // (after the reset above their counter is 0, so they're under-limit).
+        progress?.stage('reenable-traffic-users');
         const reenableCandidates = await HyUser.find(
             {
                 enabled: false,
@@ -774,6 +779,7 @@ router.post('/settings/reset-traffic', async (req, res) => {
         ).lean();
 
         let reenabledCount = 0;
+        let incomplete = result.acknowledged === false;
         if (reenableCandidates.length > 0) {
             const ids = reenableCandidates.map(u => u._id);
             const flip = await HyUser.updateMany(
@@ -781,6 +787,7 @@ router.post('/settings/reset-traffic', async (req, res) => {
                 { $set: { enabled: true } }
             );
             reenabledCount = flip.modifiedCount;
+            incomplete ||= flip.acknowledged === false || reenabledCount !== reenableCandidates.length;
 
             for (const u of reenableCandidates) {
                 syncService.addUserToAllXrayNodes(u).catch(() => {});
@@ -788,27 +795,38 @@ router.post('/settings/reset-traffic', async (req, res) => {
             }
         }
 
+        progress?.stage('invalidate-traffic-cache');
         const users = await HyUser.find({}).select('userId subscriptionToken').lean();
+        let missed = 0;
+        const onIncomplete = progress ? () => { missed += 1; } : undefined;
         const invalidateTasks = users.flatMap((user) => {
-            const tasks = [() => cache.invalidateUser(user.userId)];
+            const tasks = [() => cache.invalidateUser(user.userId, onIncomplete)];
             if (user.subscriptionToken) {
-                tasks.push(() => cache.invalidateSubscription(user.subscriptionToken));
+                tasks.push(() => cache.invalidateSubscription(user.subscriptionToken, onIncomplete));
             }
             return tasks;
         });
 
         const BATCH_SIZE = 100;
+        // The existing task list plus the two aggregate invalidations is known
+        // before dispatch. This counts confirmed invalidations, not users/keys.
+        const total = invalidateTasks.length + 2;
         for (let i = 0; i < invalidateTasks.length; i += BATCH_SIZE) {
-            await Promise.all(invalidateTasks.slice(i, i + BATCH_SIZE).map((task) => task()));
+            const batch = invalidateTasks.slice(i, i + BATCH_SIZE);
+            await Promise.all(batch.map((task) => task()));
+            progress?.units(i + batch.length - missed, total);
         }
 
-        await cache.invalidateDashboardCounts();
-        await cache.invalidateTrafficStats();
+        await cache.invalidateDashboardCounts(onIncomplete);
+        progress?.units(total - 1 - missed, total);
+        await cache.invalidateTrafficStats(onIncomplete);
+        progress?.units(total - missed, total);
 
         if (reenabledCount > 0) {
             logger.info(`[Panel] Auto-reenabled ${reenabledCount} over-traffic user(s) after bulk reset`);
         }
 
+        progress?.finish(incomplete || missed > 0 ? 'unknown' : 'succeeded');
         res.json({
             success: true,
             count: result.modifiedCount,
@@ -816,6 +834,7 @@ router.post('/settings/reset-traffic', async (req, res) => {
             message: `Трафик сброшен у ${result.modifiedCount} пользователей`
         });
     } catch (error) {
+        progress?.finish('failed');
         logger.error('[Panel] Traffic reset error:', error.message);
         res.status(500).json({ success: false, error: error.message });
     }
@@ -823,14 +842,21 @@ router.post('/settings/reset-traffic', async (req, res) => {
 
 // POST /settings/reset-stats - Reset statistics
 router.post('/settings/reset-stats', async (req, res) => {
+    const progress = observeBulkMaintenance(req, 'reset-stats', { firstStep: 'delete-stat-snapshots' });
     try {
         const StatsSnapshot = require('../../models/statsSnapshotModel');
         const result = await StatsSnapshot.deleteMany({});
         
         logger.warn(`[Panel] Stats reset: ${result.deletedCount} snapshots deleted by admin: ${req.session.adminUsername}`);
         
+        progress?.stage('invalidate-stats-cache');
         const statsService = require('../../services/statsService');
-        await statsService.invalidateCache();
+        let incomplete = result.acknowledged === false;
+        await statsService.invalidateCache(progress ? {
+            units: (done, total) => progress.units(done, total),
+            incomplete: () => { incomplete = true; },
+        } : undefined);
+        progress?.finish(incomplete ? 'unknown' : 'succeeded');
         
         res.json({ 
             success: true, 
@@ -838,6 +864,7 @@ router.post('/settings/reset-stats', async (req, res) => {
             message: `Удалено ${result.deletedCount} записей статистики`
         });
     } catch (error) {
+        progress?.finish('failed');
         logger.error('[Panel] Stats reset error:', error.message);
         res.status(500).json({ success: false, error: error.message });
     }
@@ -891,16 +918,20 @@ router.post('/settings/homepage/reset', async (req, res) => {
 
 // POST /settings/flush-cache - Flush all Redis cache
 router.post('/settings/flush-cache', async (req, res) => {
+    const progress = observeBulkMaintenance(req, 'flush-cache', { firstStep: 'flush-redis-cache' });
     try {
         const result = await cache.flushAll();
         
         if (result.success) {
             logger.info(`[Panel] Cache flushed by admin: ${req.session.adminUsername}`);
+            progress?.finish('succeeded');
             res.json({ success: true, message: 'Cache cleared' });
         } else {
+            progress?.finish('failed');
             res.status(500).json({ success: false, error: result.error || 'Failed to flush cache' });
         }
     } catch (error) {
+        progress?.finish('failed');
         logger.error('[Panel] Cache flush error:', error.message);
         res.status(500).json({ success: false, error: error.message });
     }
@@ -910,11 +941,15 @@ router.post('/settings/flush-cache', async (req, res) => {
 
 // POST /settings/create-backup - Create backup now
 router.post('/settings/create-backup', async (req, res) => {
+    let progress;
     try {
+        const { observeMaintenance } = require('../../services/maintenanceProgress');
         const backupService = require('../../services/backupService');
         const settings = await Settings.get();
         
-        const result = await backupService.createBackup(settings);
+        progress = observeMaintenance(req, 'backup', { firstStep: 'dump' });
+        const result = await backupService.createBackup(settings, progress);
+        progress?.finish(result.s3?.enabled && !result.s3.success ? 'failed' : 'succeeded');
         
         res.json({
             success: true,
@@ -923,6 +958,7 @@ router.post('/settings/create-backup', async (req, res) => {
             s3: result.s3,
         });
     } catch (error) {
+        progress?.finish('failed');
         logger.error(`[Backup] Manual backup error: ${error.message}`);
         res.status(500).json({ error: error.message });
     }
@@ -1103,6 +1139,7 @@ router.get('/settings/backups-s3/download', async (req, res) => {
 
 // POST /settings/restore-backup - Restore from backup (local or S3)
 router.post('/settings/restore-backup', async (req, res) => {
+    let observation;
     try {
         const backupService = require('../../services/backupService');
         const settings = await Settings.get();
@@ -1120,12 +1157,19 @@ router.post('/settings/restore-backup', async (req, res) => {
             return res.status(400).json({ error: 'S3 not configured' });
         }
         
-        await backupService.restoreBackup(settings, source, identifier);
+        const { observeMaintenance } = require('../../services/maintenanceProgress');
+        const progress = observeMaintenance(req, 'restore', {
+            firstStep: source === 's3' ? 'fetch' : 'extract-validate',
+        });
+        if (progress) observation = backupService.trackRestore(progress);
+        await backupService.restoreBackup(settings, source, identifier, observation);
+        observation?.finish('succeeded');
         
         logger.info(`[Restore] Completed successfully`);
         
         res.json({ success: true, message: 'Database restored successfully' });
     } catch (error) {
+        observation?.finish(error?.code === 'BACKUP_RESTORE_UNCONFIRMED' ? 'unknown' : 'failed');
         sendRestoreError(res, error);
     }
 });
@@ -1259,7 +1303,7 @@ router.get('/settings/update-status', async (req, res) => {
             updateService.getVersionInfo({ force: false }),
             updateService.getUpdaterStatus({ force: false }),
         ]);
-        res.json({ ...versionInfo, updater, flow: updateService.getUpdateFlow() });
+        res.json({ ...versionInfo, updater, flow: updateService.getUpdateFlow({ legacy: true }) });
     } catch (error) {
         logger.error('[Panel] update-status error:', error.message);
         res.status(500).json({ error: error.message });
@@ -1270,11 +1314,21 @@ router.get('/settings/update-status', async (req, res) => {
 // Only the release feed is re-fetched; the updater sidecar status comes from
 // the micro-cache (a version check must not cost an extra sidecar round-trip).
 router.post('/settings/check-updates', checkUpdatesLimiter, async (req, res) => {
+    const tracker = req.get('X-Rebuild-Operation-Journal') === '1'
+        ? require('../../services/maintenanceProgress').observeMaintenance(req, 'update-check', {
+            firstStep: 'fetch-releases', plan: [['fetch-releases', 1], ['read-updater-status', 1]],
+        })
+        : undefined;
     try {
         const versionInfo = await updateService.getVersionInfo({ force: true });
+        if (!versionInfo.error) tracker?.complete();
+        tracker?.stage('read-updater-status');
         const updater = await updateService.getUpdaterStatus({ force: false });
+        tracker?.complete();
+        tracker?.finish(versionInfo.error ? 'failed' : 'succeeded');
         res.json({ ...versionInfo, updater });
     } catch (error) {
+        tracker?.finish('failed');
         logger.error('[Panel] check-updates error:', error.message);
         res.status(500).json({ error: error.message });
     }
@@ -1325,11 +1379,22 @@ router.post('/settings/apply-update', applyUpdateLimiter, async (req, res) => {
         // far beyond sane HTTP/proxy timeouts. Progress is polled via
         // update-status. A backup failure aborts the flow before the updater
         // is ever contacted.
-        const flow = updateService.startUpdateFlow(version, { backup: wantBackup });
+        const wantsJournal = req.get('X-Rebuild-Operation-Journal') === '1';
+        let flow;
+        let operationId;
+        if (wantsJournal) {
+            const { operationIdFromRequest, maintenanceBinding } = require('../../services/maintenanceProgress');
+            operationId = operationIdFromRequest(req);
+            const binding = operationId && maintenanceBinding(req);
+            if (!binding) return res.status(400).json({ error: 'Invalid operation parameters' });
+            flow = updateService.startUpdateFlow(version, { backup: wantBackup, operationId, binding });
+        } else {
+            flow = updateService.startUpdateFlow(version, { backup: wantBackup });
+        }
 
         logger.warn(`[Panel] Update to ${version} triggered by admin: ${req.session.adminUsername} (IP: ${req.ip})`);
 
-        res.status(202).json({ accepted: true, version, flow });
+        res.status(202).json({ accepted: true, version, flow, ...(operationId ? { operationId } : {}) });
     } catch (error) {
         logger.error('[Panel] apply-update error:', error.message);
         res.status(error.statusCode || 500).json({ error: error.message });

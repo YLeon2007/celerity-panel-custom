@@ -133,6 +133,42 @@ async function fixture(t, body, reducedLimit) {
 
 const hasCode = code => e => e.code === code && !e.message.includes(marker);
 
+test('restore progress advances only after archive validation, fenced child close and handback', async t => fixture(t, async f => {
+    const transitions = [];
+    const tracker = {
+        stage(step) { transitions.push(step); },
+        complete() { transitions.push('complete'); },
+        finish(status) { transitions.push(status); },
+    };
+    assert.equal(typeof f.service.trackRestore, 'function', 'restore service must expose the observational cleanup scope');
+    const observation = f.service.trackRestore(tracker);
+    f.state.beforeClose = deferred();
+    const doing = f.service.restoreUploadedBackup(f.archive, 'legacy.tgz', observation);
+    void doing.catch(() => {});
+    try {
+        await f.waitDispatch();
+        assert.deepEqual(transitions, ['complete', 'extract-validate', 'complete', 'restore']);
+        assert.deepEqual(f.getOwner(), f.state.dispatch[0].row);
+        assert.equal(f.state.deletes, 0);
+    } finally { f.state.beforeClose.resolve(); await doing; }
+    observation.finish('succeeded');
+    assert.equal(f.getOwner(), null);
+    assert.deepEqual(transitions, ['complete', 'extract-validate', 'complete', 'restore', 'complete', 'cleanup', 'complete', 'succeeded']);
+}));
+
+test('restore observer does not confirm a cleanup that could not remove a temporary file', async t => fixture(t, async f => {
+    const transitions = [];
+    const observation = f.service.trackRestore({
+        stage: step => transitions.push(step),
+        complete: () => transitions.push('complete'),
+        finish: status => transitions.push(status),
+    });
+    await observation.cleanup(async () => { throw new Error('fixture removal refused'); });
+    await observation.cleanup(async () => {});
+    observation.finish('succeeded');
+    assert.deepEqual(transitions, ['cleanup', 'failed']);
+}));
+
 test('restore preserves original metadata bytes and ordered compound index keys', async t => fixture(t, async f => {
     const original = gzipSync(String.raw`{"indexes":[{"key":{"z":{"$numberInt":"1"},"0":{"$numberInt":"-1"}},"name":"z_1_0_-1"}],"collectionName":"ordinary","options":{"validator":{"label":"} \" {"}},"type":"collection"}`);
     fs.writeFileSync(join(f.dump, 'ordinary.metadata.json.gz'), original);

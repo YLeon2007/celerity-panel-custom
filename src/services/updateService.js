@@ -15,10 +15,19 @@
  */
 
 const crypto = require('crypto');
+const path = require('node:path');
 const logger = require('../utils/logger');
 const cache = require('./cacheService');
+const classicSettings = require('../classicSettings');
+const { isOperationId, isVersion, operationFiles } = require('../../updater/operationFiles');
 
 const { version: currentVersion } = require('../../package.json');
+const panelOperations = operationFiles(path.join(classicSettings?.stateDirectory
+    || path.join(__dirname, '../../data'), 'update-operations-v1'));
+const backendStartedAt = performance.timeOrigin;
+const BACKEND_BOOT_GRACE_MS = 30 * 1000;
+const VERIFY_WINDOW_MS = 5 * 60 * 1000;
+const UNCONFIRMED_WINDOW_MS = 30 * 60 * 1000;
 
 const GITHUB_REPO = process.env.UPDATE_GITHUB_REPO || 'YLeon2007/celerity-panel-custom';
 const RELEASES_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=20`;
@@ -38,8 +47,7 @@ let statusCache = { at: 0, value: null };
 
 // Panel-side update flow state (pre-update backup + trigger call). Kept off the
 // HTTP request path: apply-update responds 202 immediately and the UI reads
-// this via update-status. Lost on restart by design - after the backend is
-// recreated the UI detects success by comparing the running version.
+// this via legacy update-status. It is not recovery evidence for exact runs.
 let updateFlow = {
     state: 'idle', // idle | running | done | error
     step: null,    // backup | trigger
@@ -192,9 +200,9 @@ function isUpdaterConfigured() {
     return Boolean(UPDATER_URL && UPDATER_SECRET && UPDATER_SECRET.length >= 32);
 }
 
-async function requestUpdater(method, path, bodyObj) {
+async function requestUpdater(method, path, bodyObj, { exact = false } = {}) {
     const rawBody = bodyObj ? JSON.stringify(bodyObj) : '';
-    const { ts, signature } = signRequest(rawBody);
+    const { ts, signature } = signRequest(exact && method === 'GET' ? `GET ${path}` : rawBody);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), method === 'POST' ? 10000 : 2500);
     try {
@@ -207,8 +215,21 @@ async function requestUpdater(method, path, bodyObj) {
             },
             body: method === 'POST' ? rawBody : undefined,
             signal: controller.signal,
+            ...(exact ? { redirect: 'error' } : {}),
         });
-        const text = await res.text();
+        let text;
+        if (exact) {
+            const chunks = [];
+            let size = 0;
+            for await (const chunk of res.body || []) {
+                size += chunk.length;
+                if (size > 4096) throw new Error('Oversized updater receipt');
+                chunks.push(chunk);
+            }
+            text = Buffer.concat(chunks).toString('utf8');
+        } else {
+            text = await res.text();
+        }
         let json = null;
         try { json = text ? JSON.parse(text) : null; } catch (_) { json = null; }
         return { ok: res.ok, status: res.status, json };
@@ -257,25 +278,134 @@ async function getUpdaterStatus({ force = false } = {}) {
  * validated the version against the release whitelist and re-authenticated the
  * admin. Returns { accepted } or throws with a descriptive message.
  */
-async function applyUpdate(version) {
+async function applyUpdate(version, operationId) {
     if (!isUpdaterConfigured()) {
         throw new Error('Updater is not available');
     }
-    const requestId = crypto.randomUUID();
-    const { ok, status, json } = await requestUpdater('POST', '/update', { version, requestId });
+    const requestId = operationId || crypto.randomUUID();
+    const { ok, status, json } = await requestUpdater('POST', '/update', {
+        version, requestId, ...(operationId ? { operationJournal: 1 } : {}),
+    }, { exact: Boolean(operationId) });
     // Invalidate the micro-cache so the UI immediately sees the running state.
     statusCache = { at: 0, value: null };
     if (!ok) {
-        const msg = (json && json.error) || `Updater returned HTTP ${status}`;
+        const msg = (!operationId && json?.error) || `Updater returned HTTP ${status}`;
         const err = new Error(msg);
         err.statusCode = status;
+        err.exactRefused = Boolean(operationId) && status === 409 && json?.operationId === operationId && json.admitted === false;
         throw err;
     }
-    return { accepted: true, requestId, version };
+    return { accepted: true, requestId, version, ...(operationId && {
+        exactAccepted: status === 202 && json?.accepted === true && json?.operationId === operationId,
+    }) };
 }
 
-function getUpdateFlow() {
+let currentFlowIsExact = false;
+
+function getUpdateFlow({ legacy = false } = {}) {
+    if (legacy && currentFlowIsExact) return {
+        state: 'idle', step: null, version: null, error: null, startedAt: null, finishedAt: null,
+    };
     return { ...updateFlow };
+}
+
+function publishPanelPhase(admission, phase) {
+    if (!admission) return;
+    try {
+        panelOperations.publish(admission.operationId, { operationId: admission.operationId, phase });
+    } catch (_) {
+        logger.warn('[Update] Could not persist exact panel progress');
+    }
+}
+
+const SIDECAR_STEPS = {
+    hub: ['write-tag', 'pull', 'recreate'],
+    source: ['fetch', 'checkout', 'build', 'rollback-checkout', 'recreate'],
+};
+const canonicalVersion = version => isVersion(version) ? version.replace(/^v/, '') : null;
+
+function exactDto(admission, status, step, mode, stamp) {
+    const plan = Object.hasOwn(SIDECAR_STEPS, mode) ? [
+        ...(admission.backup ? ['backup'] : []), 'trigger',
+        ...SIDECAR_STEPS[mode].filter(s => s !== 'rollback-checkout'), 'verify-version',
+    ] : null;
+    const index = plan?.indexOf(step === 'rollback-checkout' ? 'build' : step) ?? -1;
+    const stepCount = index < 0 ? null : plan.length;
+    const completedWeight = index < 0 ? null : status === 'succeeded' ? stepCount : index;
+    const startedAt = Number.isSafeInteger(stamp) && stamp >= admission.startedAt && stamp <= Date.now() ? stamp : admission.startedAt;
+    return {
+        operationId: admission.operationId, kind: 'update', status,
+        current: { step, index: 1, count: 1 },
+        work: { stepNumber: index < 0 ? null : index + 1, stepCount, completedWeight, totalWeight: stepCount,
+            percent: stepCount === null ? null : Math.floor(100 * completedWeight / stepCount), startedAt: new Date(startedAt).toISOString() },
+        events: [], targetVersion: admission.targetVersion, currentVersion: canonicalVersion(currentVersion),
+    };
+}
+
+let activePanelOperationId = null;
+
+async function readExactUpdate(operationId, binding) {
+    if (!isOperationId(operationId) || typeof binding !== 'string' || !binding) return null;
+    const admission = panelOperations.admission(operationId);
+    if (!admission || admission.operationId !== operationId || admission.binding !== binding
+        || !isVersion(admission.targetVersion) || !Number.isSafeInteger(admission.startedAt)) return null;
+
+    const result = panelOperations.result(operationId);
+    if (result?.operationId === operationId && result.status === 'succeeded') {
+        return exactDto(admission, 'succeeded', 'verify-version', result.mode, result.verifiedAt);
+    }
+    const progress = panelOperations.state(operationId);
+    const phase = progress?.operationId === operationId ? progress.phase : null;
+    const active = updateFlow.state === 'running' && activePanelOperationId === operationId;
+    if (phase === 'backup-failed') return exactDto(admission, 'failed', 'backup');
+    if (phase === 'trigger-refused') return exactDto(admission, 'failed', 'trigger');
+    const initialStep = admission.backup ? 'backup' : 'trigger';
+    if (!phase && active && updateFlow.step === 'backup') return exactDto(admission, 'running', initialStep);
+    if (phase === 'legacy-sidecar') return exactDto(admission, 'unknown', 'trigger');
+
+    let receipt;
+    if (isUpdaterConfigured()) {
+        try {
+            const { ok, json } = await requestUpdater('GET', `/status?operationId=${operationId}`, null, { exact: true });
+            if (ok && json?.operationId === operationId && canonicalVersion(json.version) === admission.targetVersion
+                && Number.isSafeInteger(json.startedAt) && json.startedAt >= admission.startedAt
+                && typeof json.mode === 'string' && Object.hasOwn(SIDECAR_STEPS, json.mode)
+                && SIDECAR_STEPS[json.mode].includes(json.step)) receipt = json;
+        } catch (_) { /* no other operation or latest status may substitute */ }
+    }
+    if (!receipt) {
+        if (!phase) return exactDto(admission, active ? 'running' : 'unknown', initialStep);
+        return exactDto(admission, Date.now() - admission.startedAt > UNCONFIRMED_WINDOW_MS ? 'unknown' : 'running', 'trigger');
+    }
+    if (receipt.state === 'running' || receipt.state === 'failed') {
+        return exactDto(admission, receipt.state, receipt.step, receipt.mode, receipt.stepStartedAt);
+    }
+    if (receipt.state !== 'recreated' || receipt.step !== 'recreate') {
+        return exactDto(admission, 'unknown', receipt.step, receipt.mode, receipt.stepStartedAt);
+    }
+
+    // A new process must report its actual loaded version. Compose exit alone
+    // (or a copy already running at that version) cannot prove completion.
+    const { recreateStartedAt, finishedAt } = receipt;
+    const now = Date.now();
+    if (!Number.isSafeInteger(recreateStartedAt) || !Number.isSafeInteger(finishedAt)
+        || recreateStartedAt < receipt.startedAt || finishedAt < recreateStartedAt || finishedAt > now) {
+        return exactDto(admission, 'unknown', 'verify-version');
+    }
+    if (backendStartedAt >= recreateStartedAt && backendStartedAt <= finishedAt + BACKEND_BOOT_GRACE_MS
+        && canonicalVersion(currentVersion) === admission.targetVersion) {
+        try { panelOperations.settle(operationId, { operationId, status: 'succeeded', mode: receipt.mode, verifiedAt: now }); }
+        catch (err) {
+            const saved = err.code === 'EEXIST' ? panelOperations.result(operationId) : null;
+            if (saved?.operationId === operationId && saved.status === 'succeeded') {
+                return exactDto(admission, 'succeeded', 'verify-version', saved.mode, saved.verifiedAt);
+            }
+            logger.warn('[Update] Could not persist exact version verification');
+            return exactDto(admission, 'running', 'verify-version', receipt.mode, finishedAt);
+        }
+        return exactDto(admission, 'succeeded', 'verify-version', receipt.mode, now);
+    }
+    return exactDto(admission, now - finishedAt > VERIFY_WINDOW_MS ? 'unknown' : 'running', 'verify-version', receipt.mode, finishedAt);
 }
 
 /**
@@ -289,7 +419,7 @@ function getUpdateFlow() {
  * HTTP request (and any reverse proxy in front) should be kept open for -
  * hence fire-and-forget with observable state instead of awaiting inline.
  */
-function startUpdateFlow(version, { backup = true } = {}) {
+function startUpdateFlow(version, { backup = true, operationId, binding } = {}) {
     if (updateFlow.state === 'running') {
         const err = new Error('An update is already in progress');
         err.statusCode = 409;
@@ -299,6 +429,22 @@ function startUpdateFlow(version, { backup = true } = {}) {
         throw new Error('Updater is not available');
     }
 
+    let admission = null;
+    if (operationId !== undefined) {
+        const targetVersion = canonicalVersion(version);
+        if (!isOperationId(operationId) || typeof binding !== 'string' || !binding || !targetVersion) {
+            throw Object.assign(new Error('Invalid operation parameters'), { statusCode: 400 });
+        }
+        admission = { operationId, binding, targetVersion, backup, startedAt: Date.now() };
+        try {
+            panelOperations.admit(operationId, admission);
+        } catch (err) {
+            if (err.code === 'EEXIST') throw Object.assign(new Error('Duplicate operation'), { statusCode: 409 });
+            throw Object.assign(new Error('Operation admission unavailable'), { statusCode: 503 });
+        }
+    }
+    activePanelOperationId = admission?.operationId || null;
+    currentFlowIsExact = Boolean(admission);
     updateFlow = {
         state: 'running',
         step: backup ? 'backup' : 'trigger',
@@ -319,15 +465,21 @@ function startUpdateFlow(version, { backup = true } = {}) {
             }
 
             updateFlow.step = 'trigger';
-            await applyUpdate(version);
+            publishPanelPhase(admission, 'dispatching');
+            const dispatched = await applyUpdate(version, operationId);
+            if (admission && !dispatched.exactAccepted) publishPanelPhase(admission, 'legacy-sidecar');
 
             updateFlow.state = 'done';
             updateFlow.finishedAt = new Date().toISOString();
         } catch (err) {
             logger.error(`[Update] Update flow failed at step "${updateFlow.step}": ${err.message}`);
+            if (updateFlow.step === 'backup') publishPanelPhase(admission, 'backup-failed');
+            else if (err.exactRefused) publishPanelPhase(admission, 'trigger-refused');
             updateFlow.state = 'error';
             updateFlow.error = `${updateFlow.step}: ${err.message}`;
             updateFlow.finishedAt = new Date().toISOString();
+        } finally {
+            activePanelOperationId = null;
         }
     });
 
@@ -340,6 +492,7 @@ module.exports = {
     applyUpdate,
     startUpdateFlow,
     getUpdateFlow,
+    readExactUpdate,
     isKnownRelease,
     isUpdaterConfigured,
     compareVersions,
