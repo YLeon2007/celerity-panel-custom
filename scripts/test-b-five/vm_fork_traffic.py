@@ -72,7 +72,7 @@ class Refused(RuntimeError):
 PRIVATE_ROUTE = 'SIMPLE_FORK_TRAFFIC_PRIVATE_ROUTE'
 PRIVATE_ROUTE_CAP = 12
 ROUTE_FIELDS = ('dst','dev','table','gateway','protocol','type','scope')
-RULE_FIELDS = ('table','priority','src','dst','fwmark','fwmask','iif','oif','uidrange','not')
+RULE_FIELDS = ('table','priority','src','srclen','dst','dstlen','fwmark','fwmask','iif','oif','uidrange','not')
 ROUTE_FORBIDDEN = frozenset(('gateway','via','nhid','nexthops','encap','newdst'))
 ROUTE_DEFAULTS = ('default','0.0.0.0/0','::/0')
 

@@ -30,7 +30,7 @@ class Contracts(unittest.TestCase):
                 {'type':'local','dst':'default','dev':'lo','table':'177','protocol':'boot','scope':'host'},
                 {'dst':'192.0.2.0/24','dev':'test0','gateway':'10.77.57.2','protocol':'dhcp'},
                 {'dst':'198.51.100.0/24','nexthops':[{'gateway':'10.77.57.2'}]}]
-        rules = [{'priority':10077,'src':'all','fwmark':'0x4d','table':'177'}]
+        rules = [{'priority':10077,'src':'10.255.44.0','srclen':24,'fwmark':'0x4d','table':'177'}]
         with self.assertRaisesRegex(v.Refused,'^SIMPLE_FORK_TRAFFIC_PRIVATE_ROUTE$') as refused:
             v.check_private_routes('R1','-4',rows,lambda:rules)
         frame = v.refusal_frame(refused.exception)
