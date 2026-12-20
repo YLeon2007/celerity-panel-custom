@@ -52,6 +52,7 @@ EVIDENCE_KEYS = {
     'fork-ppp-unit': {'kind','role','unit','reason','commands','kernel'},
     'fork-ppp-ike': {'kind','reason','sides'},
     'fork-ppp-ppp': {'kind','reason','sides'},
+    'fork-ppp-fabric': {'kind','reason','boot','tables'},
     'fork-ppp-failure': {'kind','primary','cleanup'},
 }
 BOOT_ID = r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}'
@@ -66,6 +67,7 @@ IKE_SNAPSHOT_COMMANDS = {'statusall':1500, 'journal':2800, 'nft':2200, 'xfrmStat
 PPP_SNAPSHOT_COMMANDS = {'journal':2800, 'pppdJournal':2100, 'pppLinks':1000, 'ipAddr':1600, 'control':700,
                          'ssUdp':1000, 'xfrmState':2000, 'kernelJournal':1800}
 LAC_STOP_KEYS = ('LoadState','ActiveState','SubState','Result','MainPID','Job','InvocationID','ControlGroup')
+FABRIC_TABLES = ('addr','routes4','routes6','rules4','rules6')
 R1_UNIT_LABELS = ('LoadState', 'ActiveState', 'SubState', 'UnitFileState', 'MainPID', 'NeedDaemonReload',
                   'User', 'Group', 'PrivateNetwork', 'KillMode', 'FragmentPath', 'SourcePath')
 R1_UNIT_PRESENCE = ('Job', 'DropInPaths', 'ExecCondition', 'PassEnvironment', 'Environment', 'EnvironmentFiles',
@@ -159,6 +161,22 @@ def check_evidence(pin, raw):
     if proof['kind'] == 'fork-ppp-failure':
         check_lac_failure(proof)
         return proof['kind']
+    if proof['kind'] == 'fork-ppp-fabric':
+        tables = proof['tables']
+        need(proof['reason'] == 'FORK_PPP_FABRIC_CHANGED' and literal(BOOT_ID,proof['boot']) and
+             type(tables) is dict and bool(tables) and tables.keys() <= set(FABRIC_TABLES), 'PANEL_FABRIC_DIFF')
+        def rows(value):
+            return type(value) is list and all(type(r) is dict for r in value)
+        for diff in tables.values():
+            need(type(diff) is dict and diff.keys() == {'removed','added','order'} and
+                 rows(diff['removed']) and rows(diff['added']), 'PANEL_FABRIC_DIFF')
+            order = diff['order']
+            if order is None:
+                need(diff['removed'] or diff['added'], 'PANEL_FABRIC_DIFF')
+            else:
+                need(not diff['removed'] and not diff['added'] and type(order) is dict and
+                     order.keys() == {'before','after'} and rows(order['before']) and rows(order['after']) and
+                     order['before'] != order['after'], 'PANEL_FABRIC_DIFF')
     if proof['kind'] in ('fork-ppp-ike','fork-ppp-ppp'):
         sides = proof['sides']
         ike = proof['kind'] == 'fork-ppp-ike'
@@ -566,7 +584,7 @@ class ActivationContext:
     def retain(self, pin, raw):
         self.remaining()
         kind = check_evidence(pin, raw)
-        if kind in ('fork-ppp-ike','fork-ppp-ppp'):
+        if kind in ('fork-ppp-ike','fork-ppp-ppp','fork-ppp-fabric'):
             need(kind not in self._peer_snapshots, 'PANEL_IKE_SNAPSHOT_REPLAY')
             self._peer_snapshots.add(kind)
             for frame in panel_log_frames(self.nonce, kind, raw):

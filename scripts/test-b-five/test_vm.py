@@ -218,6 +218,8 @@ wire.write(serial_frame('PANEL', dict(nonce=nonce, boot=boot, payloadSha256=payl
     keep({'kind':'fork-ppp-ppp','reason':'FORK_PPP_CONTROL_FIFO','sides':{role:{'boot':context.roles[role]['boot'],
           'error':None,'commands':{name:{'exit':0,'stdout':'b'*cap,'stderr':'','truncated':False}
                                   for name,cap in PPP_SNAPSHOT_COMMANDS.items()}} for role in ('P','R1')}})
+    keep({'kind':'fork-ppp-fabric','reason':'FORK_PPP_FABRIC_CHANGED','boot':context.roles['P']['boot'],
+          'tables':{'routes6':{'removed':[],'added':[{'dev':'test0','dst':'2001:db8::/64'}],'order':None}}})
     frame = {'file':'vm_fork_ppp.py','function':'fifo','line':7}
     keep({'kind':'fork-ppp-failure','primary':{'code':'FORK_PPP_CONTROL_FIFO','frame':frame,'unit':None,'state':None},
           'cleanup':[{'code':'FORK_PPP_UNIT_STOP_UNVERIFIED','frame':dict(frame,function='stop'),
@@ -291,6 +293,8 @@ emit(g.serial_frame('PANEL',{'nonce':nonce,'boot':data['roles']['P']['boot'],
                     ppp_file = root/'fork-ppp-unit.json'
                     self.assertGreater(ppp_file.stat().st_size, guest.SERIAL_LIMIT)
                     self.assertEqual(l.load(ppp_file)['reason'], 'FORK_PPP_CONTROL_FIFO')
+                    self.assertEqual(l.load(root/'fork-ppp-fabric.json')['tables']['routes6']['added'],
+                                     [{'dev':'test0','dst':'2001:db8::/64'}])
                     self.assertEqual(l.load(root/'fork-ppp-failure.json')['cleanup'][0]['state']['Job'], '')
                     caller = root/'fake-outer'
                     (caller/'vm').mkdir(parents=True)

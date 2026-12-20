@@ -11,6 +11,7 @@ keep the context open through snapshot capture and the scenario's independent
 R1 continuity window. On HOLD do not replay or send panel recovery/cleanup;
 the original owner disposes the guests. No CLI or host dispatch entry point.
 """
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -547,16 +548,51 @@ def _route_key(row):
     return json.dumps(row, sort_keys=True)
 
 
+_ROUTE_TIMER_FIELDS = frozenset(('valid_life_time','preferred_life_time','expires'))
+
+
+class FabricChanged(Hold):
+    def __init__(self, tables):
+        super().__init__('FORK_PPP_FABRIC_CHANGED')
+        self.tables = tables
+
+
+def _strip_route_timers(value):
+    if isinstance(value, dict):
+        return {k:_strip_route_timers(v) for k,v in value.items() if k not in _ROUTE_TIMER_FIELDS}
+    if isinstance(value, list):
+        return [_strip_route_timers(item) for item in value]
+    return value
+
+
+def _on_ppp0(row):
+    return row.get('dev') == 'ppp0' or row.get('ifname') == 'ppp0'
+
+
+def _fabric_changed_tables(before, after):
+    result = {}
+    for name, previous, current in zip(vm_guest.FABRIC_TABLES,before,after,strict=True):
+        old, new = ([_route_key(_strip_route_timers(r)) for r in snapshot if not _on_ppp0(r)]
+                    for snapshot in (previous,current))
+        old_set, new_set = Counter(old), Counter(new)
+        if old_set != new_set or (name not in ('addr','routes4') and old != new):
+            order = None
+            if old_set == new_set:
+                order = {'before':list(map(json.loads,old)), 'after':list(map(json.loads,new))}
+            result[name] = {'removed':list(map(json.loads,(old_set-new_set).elements())),
+                            'added':list(map(json.loads,(new_set-old_set).elements())), 'order':order}
+    return result
+
+
 def _p_active_routes(before, after, local, peer):
-    links, v4, v6, rules4, rules6 = after
-    need(sorted(_route_key(r) for r in links if r['ifname'] != 'ppp0') == sorted(map(_route_key, before[0])) and
-         (v6, rules4, rules6) == before[2:], 'FABRIC_CHANGED')
-    retained = [r for r in v4 if r.get('dev') != 'ppp0']
-    need(sorted(map(_route_key, retained)) == sorted(map(_route_key, before[1])), 'FABRIC_CHANGED')
-    rows = [r for r in v4 if r.get('dev') == 'ppp0']
+    diff = _fabric_changed_tables(before,after)
+    if diff:
+        raise FabricChanged(diff)
+    rows = [r for r in after[1] if _on_ppp0(r)]
     need({(r.get('table', 'main'), r.get('type', 'unicast'), r.get('dst')) for r in rows} ==
          {('main','unicast',peer), ('local','local',local)} and len(rows) == 2 and
-         all(r.get('protocol') == 'kernel' and not r.keys() & {'gateway','via','nhid','nexthops','encap','newdst'} for r in rows), 'PPP_ROUTE_SCOPE')
+         all(r.get('dev') == 'ppp0' and r.get('protocol') == 'kernel' and
+             not r.keys() & {'gateway','via','nhid','nexthops','encap','newdst'} for r in rows), 'PPP_ROUTE_SCOPE')
 
 
 def _wait(deadline, gate, query, check):
@@ -739,7 +775,17 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None)
                      observer.process(pp, observer.PPP, xp[2], netns, parent=xp[1]) == ppp_proc and
                      all(_invocation(_service(deadline, name), name) == owner for name,owner in owned.items()) and
                      _ipsec_ready(deadline), 'P_SESSION_CHANGED')
-                _p_active_routes(before, _p_routes(deadline), local, peer)
+                try:
+                    _p_active_routes(before, _p_routes(deadline), local, peer)
+                except FabricChanged as fault:
+                    if retain is not None:
+                        try:
+                            raw = json.dumps({'kind':'fork-ppp-fabric','reason':str(fault),'boot':prep.p_boot,
+                                              'tables':fault.tables}, sort_keys=True,separators=(',',':')).encode()
+                            retain(stock.sha(raw),raw)
+                        except (RuntimeError,OSError,ValueError):
+                            record({'kind':'fork-ppp-fabric-diagnostic-unavailable'})
+                    raise
             check()
             yield check
             check()

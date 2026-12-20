@@ -137,6 +137,48 @@ class CompileTest(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ppp.Hold):
                 ppp._p_active_routes(before, (after[0], [*after[1], bad], *after[2:]), '10.255.40.11', '10.255.40.1')
 
+    def test_fabric_accepts_only_ppp_rows_and_countdown_metadata(self):
+        before = ([{'ifname':'test0','addr_info':[{'local':'10.77.57.2', 'prefixlen':24,
+                    'valid_life_time':700, 'preferred_life_time':400}]}],
+                  [{'dev':'test0','dst':'10.77.57.0/24','expires':700}],
+                  [{'dev':'test0','dst':'fe80::/64','expires':600}],
+                  [{'priority':32766,'table':'main'}],[{'priority':32766,'table':'main'}])
+        live4 = [{'dev':'ppp0','dst':'10.255.40.1','protocol':'kernel'},
+                 {'dev':'ppp0','dst':'10.255.40.11','protocol':'kernel','table':'local','type':'local'}]
+        after: tuple[list[dict[str, Any]], ...] = copy.deepcopy(before)
+        after[0][0]['addr_info'][0].update(valid_life_time=699, preferred_life_time=399)
+        after[0].append({'ifname':'ppp0'})
+        after[1][0]['expires'] -= 1
+        after[1].extend(live4)
+        after[2][0]['expires'] -= 1
+        after[2].extend([{'dev':'ppp0','dst':'ff00::/8','table':'local','type':'multicast'},
+                         {'dev':'ppp0','dst':'fe80::/64'}])
+        after[3].append({'ifname':'ppp0','priority':200,'table':'main'})
+        after[4].append({'dev':'ppp0','priority':200,'table':'main'})
+        ppp._p_active_routes(before, after, '10.255.40.11','10.255.40.1')
+
+        changed = copy.deepcopy(after)
+        changed[0][0]['addr_info'][0]['local'] = '10.77.57.19'
+        changed[2].append({'dev':'test0','dst':'2001:db8::/64','expires':5})
+        changed[4][0]['table'] = 'local'
+        with self.assertRaisesRegex(ppp.FabricChanged, '^FORK_PPP_FABRIC_CHANGED$') as seen:
+            ppp._p_active_routes(before, changed, '10.255.40.11','10.255.40.1')
+        tables = seen.exception.tables
+        self.assertEqual(set(tables), {'addr','routes6','rules6'})
+        self.assertEqual(tables['addr']['removed'], [{'ifname':'test0','addr_info':[{'local':'10.77.57.2','prefixlen':24}]}])
+        self.assertEqual(tables['addr']['added'][0]['addr_info'][0]['local'], '10.77.57.19')
+        self.assertEqual(tables['routes6']['added'], [{'dev':'test0','dst':'2001:db8::/64'}])
+        self.assertEqual(tables['rules6']['removed'], [{'priority':32766,'table':'main'}])
+
+    def test_fabric_rule_order_remains_strict(self):
+        first, second = {'priority':1,'table':'main'}, {'priority':1,'table':'local'}
+        before = ([{'ifname':'lo'}], [], [], [first,second], [])
+        after = (before[0], [], [], [second,first], [])
+        with self.assertRaisesRegex(ppp.FabricChanged,'^FORK_PPP_FABRIC_CHANGED$') as seen:
+            ppp._p_active_routes(before, after, '10.255.40.11','10.255.40.1')
+        self.assertEqual(seen.exception.tables['rules4'], {'removed':[],'added':[],
+                              'order':{'before':[first,second],'after':[second,first]}})
+
     def test_ike_ack_is_not_sas_and_policies(self):
         block = 'src {} dst {}\n\tproto esp spi 0x{:x} reqid 1 mode transport\n\treplay-window 32 flag af-unspec\n'
         state = (block.format(ppp.P, ppp.R1,4)+block.format(ppp.R1, ppp.P,9)).encode()
