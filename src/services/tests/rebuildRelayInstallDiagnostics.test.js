@@ -209,7 +209,7 @@ async function localizedFrontend(html, expected, { app, headers, csrf }) {
     };
     const progressRead = checkRead(1, progressUrl, {});
     assert.equal((await progressRead.reply).status, 200);
-    assert.equal(bar.value, 10);
+    assert.equal(bar.value, 0, 'legacy checkpoints do not assign a progress percentage');
     assert.equal(label.textContent, translate('rebuildL2tp.installProgress.reserve', headers['accept-language']));
     const result = await calls[0].reply;
     assert.equal(result.status, 409);

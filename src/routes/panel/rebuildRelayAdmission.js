@@ -1,6 +1,8 @@
 'use strict';
 
 const { observe } = require('./rebuildL2tpObservation');
+const { observedRoute } = require('./rebuildRelayInstallProgress');
+const { l2tpProgress } = require('../../services/rebuildInstallProgress');
 
 const { requireAuth } = require('./helpers');
 const { isSshHostKeyType } = require('../../services/rebuildRelayIdentityProbe');
@@ -93,29 +95,36 @@ function mountAdmission(router, service, { requireSessionId, checkCsrf, requireC
         if (needsChallenge(action) ? keys.length !== 1 || keys[0] !== 'challenge' || !matches(pinPattern, body.challenge)
             : keys.length !== 0) return reject(res);
         next();
-    }, limiter, requireCompletedOnboarding(res => errorResponse(res, 503, unavailable)), async (req, res) => {
+    }, limiter, requireCompletedOnboarding(res => errorResponse(res, 503, unavailable)),
+    observedRoute('l2tp-admission', async (req, res, _next, complete) => {
         const [,,, nodeId] = req.path.split('/');
         const action = actionFrom(req.path);
         const acknowledge = action === 'confirm' || action === 'revoke' ? observe(req) : null;
+        const journal = l2tpProgress('l2tp-admission');
+        journal?.plan(['snapshot', 'l2tp-admission', 'finish']);
         try {
+            journal?.advance('l2tp-admission');
             const result = publicReceipt(action, nodeId, await getService().perform({ action, nodeId,
                 actor: req.session.adminUsername, sessionId: req.sessionID, challenge: req.body.challenge }));
             if (!result) return errorResponse(res, 503, unavailable);
             acknowledge?.(action === 'confirm' ? 'granted' : 'revoked');
             // Do not derive an ETag from the one-use challenge.
-            return res.type('application/json').end(JSON.stringify(result));
+            const reply = res.type('application/json').end(JSON.stringify(result));
+            complete('succeeded');
+            return reply;
         } catch (error) {
             const code = error?.code;
             const status = grantEffectStatus(code) ?? errorStatuses.get(code);
             if (!status) return errorResponse(res, 503, unavailable);
             const conflict = code === grantConflict ? publicConflict(error) : undefined;
             const identityRefused = code === identityChanged && error.outcome === 'refused' && error.retryAllowed !== false;
+            if (identityRefused || code === 'REBUILD_L2TP_ADMISSION_CHALLENGE_INVALID') complete('refused');
             return res.status(status).json({ error: { code, ...(conflict && { conflict }),
                 ...(identityRefused && { outcome: 'refused' }),
                 ...(error?.outcome === 'unknown' && { outcome: 'unknown' }),
                 ...((refreshCodes.has(code) || error?.retryAllowed === false || error?.outcome === 'unknown') && { retryAllowed: false }) } });
         }
-    });
+    }));
     router.all(admissionPath, (_req, res) => errorResponse(res.set('Allow', 'POST'), 405, 'METHOD_NOT_ALLOWED'));
     router.all(admissionPath, (_err, _req, res, _next) => errorResponse(res, 503, unavailable));
 }

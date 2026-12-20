@@ -84,19 +84,87 @@
         return false;
     }
 
+    const operationKinds = Object.freeze({ install: 'l2tp-install', remove: 'l2tp-remove', cancel: 'l2tp-cancel',
+        recover: 'l2tp-recover', create: 'l2tp-accounts', disable: 'l2tp-accounts', delete: 'l2tp-accounts',
+        exit: 'l2tp-accounts', reconcile: 'l2tp-accounts', probe: 'l2tp-admission', verify: 'l2tp-admission',
+        confirm: 'l2tp-admission', revoke: 'l2tp-admission' });
+    const operationKey = scope => `c3:rebuild:l2tp:${scope}`;
+    const journalId = id => typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\s\S])/.test(id);
+    function pendingId(scope) {
+        try { const id = window.sessionStorage.getItem(operationKey(scope)); return journalId(id) ? id : null; }
+        catch { return null; }
+    }
+    function forgetOperation(scope, id = pendingId(scope)) {
+        if (!id || pendingId(scope) !== id) return;
+        try { window.sessionStorage.removeItem(operationKey(scope)); } catch { /* Advisory. */ }
+    }
+    function knownRefusal(response, data, extra = []) {
+        if (!response || response.ok || unknownOutcome(data)) return;
+        const error = data?.error;
+        if (error?.outcome === 'rolled_back') return 'rolled-back';
+        if (error?.outcome === 'refused' || extra.includes(error?.code)
+            || ([400, 403, 429].includes(response.status) && data && (typeof error?.code === 'string'
+                || typeof data.code === 'string' || response.status === 429))) return 'failed';
+    }
+    function sendObserved(scope, send, acknowledge) {
+        const progress = window.C3RebuildProgress;
+        if (!progress?.observe || !progress.newId || !progress.headers) return send({});
+        let id, headers;
+        try {
+            id = progress.newId();
+            if (journalId(id)) headers = progress.headers(id);
+        } catch { /* Journal unavailable. */ }
+        if (!headers) return send({});
+        try {
+            // Probe/verify challenges cannot be recovered from the journal.
+            if (scope !== 'probe' && scope !== 'verify') window.sessionStorage.setItem(operationKey(scope), id);
+        } catch { /* Advisory. */ }
+        return progress.observe(id, operationKinds[scope], () => send(headers), result => {
+            const disposition = acknowledge(result);
+            if (disposition) forgetOperation(scope, id);
+            return disposition === 'succeeded';
+        });
+    }
+    function resumeOperations(scopes, onSettled) {
+        const progress = window.C3RebuildProgress;
+        if (!progress?.resume) {
+            if (document.readyState === 'loading') {
+                document.addEventListener('DOMContentLoaded', () => resumeOperations(scopes, onSettled), { once: true });
+            }
+            return;
+        }
+        for (const scope of scopes) {
+            const id = pendingId(scope), kind = operationKinds[scope];
+            if (!id) continue;
+            // Reload observes the original UUID only. No payload, ticket, CSRF
+            // token, target or authentication material is restored from storage.
+            void Promise.resolve().then(() => progress.resume(id, kind)).then(detail => {
+                if (!active || pendingId(scope) !== id || detail?.operationId !== id || detail.kind !== kind
+                    || !['succeeded', 'failed'].includes(detail.status)) return;
+                forgetOperation(scope, id);
+                onSettled?.();
+            }).catch(() => {});
+        }
+    }
+
     const page = document.getElementById('rebuild-l2tp');
     if (!page) {
         const form = document.querySelector?.('[data-l2tp-remove]');
         if (form) bindRemove(form);
+        resumeOperations(['remove', 'cancel']);
         return;
     }
     const words = JSON.parse(page.dataset.messages);
     const installChecks = JSON.parse(page.dataset.installChecks || '{}');
     const admissionWords = JSON.parse(page.dataset.admissionMessages || '{}');
 
-    function post(url, body, signal, token, csrf = page.dataset.csrf) {
+    function post(url, body, signal, token, csrf = page.dataset.csrf, journalHeaders) {
         return request(url, JSON.stringify(body), { 'Content-Type': 'application/json', 'x-csrf-token': csrf,
-            ...(token && { [observation]: token }) }, signal);
+            ...(token && { [observation]: token }), ...journalHeaders }, signal);
+    }
+
+    function postObserved(scope, url, body, token, csrf, acknowledge) {
+        return sendObserved(scope, headers => post(url, body, undefined, token, csrf, headers), acknowledge);
     }
 
     function bindRemove(form, embedded) {
@@ -113,13 +181,44 @@
                 event.preventDefault(); return;
             }
             if (event.submitter?.value !== 'confirm') {
-                if (embedded) {
+                if (event.submitter?.value === 'cancel' && window.C3RebuildProgress?.observe) {
+                    event.preventDefault();
+                    if (pendingId('cancel')) { status.textContent = words.uncertain; return; }
+                    submitted = true;
+                    for (const button of form.querySelectorAll('button')) button.disabled = true;
+                    status.textContent = words.working;
+                    const csrf = form.elements.namedItem('_csrf').value;
+                    const body = new URLSearchParams({ decision: 'cancel', ticket: form.elements.namedItem('ticket').value });
+                    const destination = new URL('/panel/nodes', location.origin).href;
+                    const canceled = response => response.ok && response.redirected && response.url === destination;
+                    try {
+                        const { response } = await sendObserved('cancel', async headers => {
+                            const response = await fetch(`${form.action}/cancel`, {
+                                ...requestOptions, redirect: 'follow', method: 'POST', body,
+                                headers: { Accept: 'application/json', 'x-csrf-token': csrf, ...headers },
+                            });
+                            const data = !response.ok && !response.redirected ? await response.json().catch(() => null) : null;
+                            return { response, data };
+                        }, ({ response, data }) => canceled(response) ? 'succeeded' : knownRefusal(response, data,
+                            ['REBUILD_L2TP_REMOVE_CONFIRMATION_REQUIRED']));
+                        if (canceled(response)) {
+                            if (embedded) embedded.close();
+                            else location.assign('/panel/nodes');
+                            return;
+                        }
+                    } catch { /* Do not submit the ticket again. */ }
+                    if (active) {
+                        if (embedded) embedded.close(words.uncertain, true);
+                        else { status.textContent = words.uncertain; refresh.hidden = false; }
+                    }
+                } else if (embedded) {
                     event.preventDefault();
                     if (event.submitter?.value === 'cancel') embedded.close();
                 }
-                return; // Preserve the native Cancel on the standalone node card.
+                return; // Without the shared UI, preserve the native standalone Cancel.
             }
             event.preventDefault();
+            if (pendingId('remove')) { status.textContent = words.uncertain; return; }
             submitted = true;
             const csrf = form.elements.namedItem('_csrf').value;
             const body = new URLSearchParams({ decision: 'confirm', ticket: form.elements.namedItem('ticket').value });
@@ -127,12 +226,20 @@
             for (const button of form.querySelectorAll('button')) button.disabled = true;
             status.textContent = words.working;
             let result;
-            try { result = await request(form.action, body, { Accept: 'application/json', 'x-csrf-token': csrf,
-                ...(token && { [observation]: token }) }); } catch { /* no reply */ }
+            const removed = ({ response, data }) => response?.ok && !noRetry(data) && !ambiguous(response, data)
+                && data?.executionMode === 'rebuild' && data.status === 'not_installed' && data.nodeId === form.dataset.nodeId;
+            try {
+                result = await sendObserved('remove', headers => request(form.action, body, {
+                    Accept: 'application/json', 'x-csrf-token': csrf, ...(token && { [observation]: token }), ...headers,
+                }), result => {
+                    if (result.data?.error?.outcome === 'removed' && !unknownOutcome(result.data)) forgetOperation('remove');
+                    return removed(result) ? 'succeeded' : knownRefusal(result.response, result.data,
+                        ['REBUILD_L2TP_REMOVE_CONFIRMATION_REQUIRED', 'REBUILD_L2TP_REMOVE_PREVIEW_CHANGED']);
+                });
+            } catch { /* no reply */ }
             if (!active) return;
             const { response, data } = result ?? {};
-            if (response?.ok && !noRetry(data) && !ambiguous(response, data) && data?.executionMode === 'rebuild'
-                && data.status === 'not_installed' && data.nodeId === form.dataset.nodeId) {
+            if (removed({ response, data })) {
                 if (embedded) {
                     const refreshed = await refreshAcknowledged(csrf);
                     if (active) embedded.close('', !refreshed);
@@ -143,6 +250,7 @@
             if (!response || response.ok || ambiguous(response, data) || (noRetry(data) && !data?.error?.code)) {
                 status.textContent = words.uncertain;
                 if (await pollOverview(csrf, token, snapshot => snapshot.outcome === 'removed' && (!embedded || applyOverview(snapshot)))) {
+                    forgetOperation('remove');
                     if (active) {
                         if (embedded) embedded.close();
                         else location.assign(overviewUrl);
@@ -600,6 +708,7 @@
         async function advance(action) {
             const current = flow;
             if (!active || !current || busy) return;
+            if (pendingId(action)) { notice.textContent = words.uncertain; return; }
             lockForAction();
             cancel.disabled = true;
             for (const button of approvals) button.disabled = true;
@@ -610,7 +719,9 @@
             let errorText = mutating ? words.uncertain : admissionWords.checkUnavailable, stale = mutating, unknown = true;
             try {
                 const body = action === 'verify' || action === 'confirm' ? { challenge: current.identity.challenge } : {};
-                const { response, data } = await post(`${current.url}/${action}`, body, undefined, token, current.csrf);
+                const { response, data } = await postObserved(action, `${current.url}/${action}`, body, token, current.csrf, result =>
+                    result.response.ok && !noRetry(result.data) && matchesReceipt(current, action, result.data) ? 'succeeded'
+                        : knownRefusal(result.response, result.data, ['REBUILD_L2TP_ADMISSION_CHALLENGE_INVALID']));
                 if (!active || current !== flow) return;
                 const blocked = noRetry(data);
                 unknown = ambiguous(response, data) || response.ok;
@@ -667,6 +778,7 @@
                     setActionStatus(errorText, current.nodeId);
                     const outcome = await reconcileUnknown(current.csrf, token, mutating ? [success] : [], current.nodeId);
                     if (active && outcome) {
+                        forgetOperation(action);
                         dismiss();
                         setActionStatus(admissionWords[outcome], current.nodeId);
                     } else if (active) {
@@ -738,13 +850,16 @@
     async function reconcileAccounts() {
         const url = recover?.dataset.reconcileUrl;
         if (!active || busy || flow || requireRefresh || !url) return;
+        if (pendingId('reconcile')) { status.textContent = words.reconcileUnconfirmed; return; }
         lockForAction();
         status.textContent = words.working;
         const csrf = page.dataset.csrf, token = nonce();
         let message = 'reconcileUnconfirmed', note = '';
         let unknown = true;
         try {
-            const { response, data } = await post(url, {}, undefined, token, csrf);
+            const { response, data } = await postObserved('reconcile', url, {}, token, csrf, ({ response, data }) =>
+                response.ok && data?.executionMode === 'rebuild' && data.status === 'settled' && !noRetry(data) ? 'succeeded'
+                    : knownRefusal(response, data, ['REBUILD_L2TP_RECONCILE_DISABLED', 'REBUILD_ACCOUNT_EXIT_ASSIGNED']));
             unknown = ambiguous(response, data) || response.ok;
             if (response.ok && !ambiguous(response, data) && data?.executionMode === 'rebuild') {
                 if (data.status === 'settled' && !noRetry(data)) {
@@ -789,6 +904,7 @@
         if (message === 'reconcileSettled') await finishAcknowledged(csrf, status.textContent);
         else if (unknown && token) {
             const outcome = await reconcileUnknown(csrf, token, ['settled']);
+            if (outcome) forgetOperation('reconcile');
             if (active) status.textContent = words[outcome ? 'reconcileSettled' : 'observationTimeout'];
         }
         busy = false;
@@ -896,6 +1012,7 @@
 
     async function mutate(action, url, body, match, nodeId, installButton) {
         if (!active || busy || flow || requireRefresh) return;
+        if (pendingId(action)) { setActionStatus(words.uncertain, nodeId); return; }
         lockForAction();
         setActionStatus(words.working, nodeId);
         const csrf = page.dataset.csrf;
@@ -908,8 +1025,18 @@
             let response, data;
             for (;;) {
                 unknown = true;
-                const endProgress = action === 'install' ? installProgress(nodeId, csrf, !!body.foreignCleanup) : null;
-                try { ({ response, data } = await post(url, body, undefined, token, csrf)); }
+                const endProgress = action === 'install' && !window.C3RebuildProgress?.observe
+                    ? installProgress(nodeId, csrf, !!body.foreignCleanup) : null;
+                try {
+                    ({ response, data } = await postObserved(action, url, body, token, csrf, ({ response, data }) => {
+                        const canceled = accepted.includes('canceled') && data?.status === 'canceled' && data.recovered === true
+                            && (!revocation || (data.sessionsTerminated === 0 && data.sessionsTerminatedScope === 'request'));
+                        if (response.ok && !noRetry(data) && data?.executionMode === 'rebuild'
+                            && (data.status === expected[action] || canceled) && match(data)) return 'succeeded';
+                        if (action === 'install' && data?.error?.outcome === 'installed' && !unknownOutcome(data)) forgetOperation(action);
+                        return knownRefusal(response, data, ['REBUILD_ACCOUNT_EXIT_ASSIGNED']);
+                    }));
+                }
                 finally { endProgress?.(); }
                 if (!active) return;
                 unknown = ambiguous(response, data);
@@ -1005,6 +1132,7 @@
         } else if (unknown || result === 'uncertain') {
             if (token) {
                 const outcome = await reconcileUnknown(csrf, token, accepted, nodeId);
+                if (outcome) forgetOperation(action);
                 if (active) setActionStatus(words[outcome ?? 'observationTimeout'] + (outcome ? '' : note), nodeId);
             } else {
                 // An unbound GET cannot settle this request; leave the explicit refresh fallback.
@@ -1017,12 +1145,16 @@
 
     async function recoverInstall({ installRecoveryUrl, nodeId }) {
         if (!active || busy || flow || requireRefresh) return;
+        if (pendingId('recover')) { setActionStatus(words.installRecoveryUnconfirmed, nodeId); return; }
         lockForAction();
         setActionStatus(words.working, nodeId);
         const csrf = page.dataset.csrf, token = nonce();
         let message = 'installRecoveryUnconfirmed';
         try {
-            const { response, data } = await post(installRecoveryUrl, {}, undefined, token, csrf);
+            const { response, data } = await postObserved('recover', installRecoveryUrl, {}, token, csrf, ({ response, data }) =>
+                response.ok && !noRetry(data) && data?.executionMode === 'rebuild' && data.status === 'can_install_again'
+                    && data.nodeId === nodeId ? 'succeeded' : knownRefusal(response, data,
+                    ['REBUILD_L2TP_INSTALL_RECOVERY_NO_STATE', 'REBUILD_L2TP_INSTALL_RECOVERY_RECHECK', 'REBUILD_ACCOUNT_EXIT_ASSIGNED']));
             if (response.ok && !ambiguous(response, data) && !noRetry(data) && data?.executionMode === 'rebuild'
                 && data.status === 'can_install_again' && data.nodeId === nodeId) message = 'canInstallAgain';
             else if (response.status === 503 && data?.error?.code === 'REBUILD_L2TP_INSTALL_RECOVERY_RECHECK'
@@ -1041,6 +1173,7 @@
         if (message === 'canInstallAgain' || message === 'installRecoveryRecheck') await finishAcknowledged(csrf, status.textContent, false, nodeId);
         else if (message === 'installRecoveryUnconfirmed' && token) {
             const outcome = await reconcileUnknown(csrf, token, ['can_install_again'], nodeId);
+            if (outcome) forgetOperation('recover');
             if (active) setActionStatus(words[outcome ? 'canInstallAgain' : message], nodeId);
         }
         busy = false;
@@ -1151,4 +1284,7 @@
         for (const hint of page.querySelectorAll('.l2tp-hint.is-open')) hint.classList.remove('is-open');
     });
     bindView();
+    resumeOperations(Object.keys(operationKinds), () => {
+        if (!busy && !flow) void refreshAcknowledged(page.dataset.csrf);
+    });
 })();

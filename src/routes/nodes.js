@@ -16,6 +16,7 @@ const logger = require('../utils/logger');
 const { requireScope } = require('../middleware/auth');
 const { invalidateNodesCache } = require('../utils/helpers');
 const nodeSetup = require('../services/nodeSetup');
+const { observePanelOperation } = require('../services/panelOperationObserver');
 const syncService = require('../services/syncService');
 const vless = require('../utils/vlessEncryption');
 const { assertRebuildVlessEditAllowed } = require('../services/rebuildClientConfigOwnership');
@@ -974,6 +975,8 @@ router.post('/:id/update-config', requireScope('nodes:write'), async (req, res) 
  *   500/502 { success: false, error: string, logs: string[] }
  */
 router.post('/:id/setup', requireScope('nodes:write'), async (req, res) => {
+    const progress = observePanelOperation(req, 'node-setup', { firstStep: 'snapshot' });
+    let setupStarted = false;
     try {
         const reply = (status, body) => ({ status, body });
         const result = await withNodeWrite(req.params.id, async (options, current, verify, nodeLock) => {
@@ -1001,14 +1004,16 @@ router.post('/:id/setup', requireScope('nodes:write'), async (req, res) => {
 
             const nodeSetup = require('../services/nodeSetup');
 
+            setupStarted = true;
             let result;
             if (node.type === 'xray') {
-                result = await setupXrayForRole(node, { restartService, nodeLock });
+                result = await setupXrayForRole(node, { restartService, nodeLock, ...(progress && { progress }) });
             } else {
                 result = await nodeSetup.setupNode(node, {
                     installHysteria,
                     setupPortHopping,
                     restartService,
+                    ...(progress && { progress }),
                 });
             }
 
@@ -1017,9 +1022,11 @@ router.post('/:id/setup', requireScope('nodes:write'), async (req, res) => {
                     const completion = await syncService.finishXraySetup(node, result.logs, {
                         restartService, agentToken: result.agentToken, writeOptions: options, verify,
                     });
+                    if (completion.success) progress?.advance('finish', node.name);
                     await invalidateNodesCache();
                     return reply(completion.success ? 200 : 502, completion);
                 } else {
+                    progress?.advance('finish', node.name);
                     await verify();
                     await HyNode.findByIdAndUpdate(req.params.id, { $set: {
                         status: isXrayBridge(node) ? 'offline' : 'online',
@@ -1039,11 +1046,17 @@ router.post('/:id/setup', requireScope('nodes:write'), async (req, res) => {
                 return reply(500, { success: false, error: result.error, logs: result.logs });
             }
         }, { fullSetup: true });
-        return result ? res.status(result.status).json(result.body) : res.status(404).json({ error: 'Node not found' });
+        const response = result ? res.status(result.status).json(result.body) : res.status(404).json({ error: 'Node not found' });
+        progress?.finish(!setupStarted ? 'refused' : result?.body.success === true ? 'succeeded' : 'unknown');
+        return response;
     } catch (error) {
-        if (sendNodeWriteConflict(res, error)) return;
+        if (sendNodeWriteConflict(res, error)) {
+            progress?.finish(setupStarted ? 'unknown' : 'refused');
+            return;
+        }
         logger.error(`[Nodes API] Setup error: ${error.message}`);
         res.status(500).json({ error: error.message });
+        progress?.finish('unknown');
     }
 });
 

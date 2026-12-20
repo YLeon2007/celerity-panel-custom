@@ -629,7 +629,9 @@ async function runInitScript(conn, node, log, logs, { includeOutput = true } = {
 }
 
 async function setupNode(node, options = {}) {
-    const { installHysteria = true, setupPortHopping = true, restartService = true } = options;
+    const { installHysteria = true, setupPortHopping = true, restartService = true, progress } = options;
+    progress?.plan(['snapshot', 'ssh-connect', ...(installHysteria ? ['core-install'] : []),
+        'node-config', ...(restartService ? ['service-start'] : []), 'finish']);
     
     const logs = [];
     const log = (msg) => {
@@ -650,6 +652,7 @@ async function setupNode(node, options = {}) {
     let conn;
     
     try {
+        progress?.advance('ssh-connect', node.name);
         log('Connecting via SSH...');
         conn = await connectSSH(node);
         log('SSH connected');
@@ -657,6 +660,7 @@ async function setupNode(node, options = {}) {
         await runInitScript(conn, node, log, logs);
         
         if (installHysteria) {
+            progress?.advance('core-install', node.name);
             log('Running system diagnostics and installing Hysteria...');
             const installResult = await execSSH(conn, INSTALL_SCRIPT);
             logs.push(installResult.output);
@@ -671,6 +675,7 @@ async function setupNode(node, options = {}) {
             log('System diagnostics passed, Hysteria installed');
         }
         
+        progress?.advance('node-config', node.name);
         // Determine TLS mode: same-VPS (copy panel certs), ACME, or self-signed
         // Use improved detection: checks domain match, localhost, and PANEL_IP env
         const isSameVpsSetup = isSameVpsAsPanel(node);
@@ -823,6 +828,7 @@ echo "Done: Firewall configured"
         log('Firewall ports opened');
         
         if (restartService) {
+            progress?.advance('service-start', node.name);
             log('Restarting Hysteria service...');
             const restartResult = await execSSH(conn, `
 echo "=== [6/6] Restarting Hysteria service ==="
@@ -1054,7 +1060,7 @@ echo "ACME setup completed for \${DOMAIN}"
  * @returns {{ success, serviceVerified, logs, realityKeys? }}
  */
 async function setupXrayNode(node, options = {}) {
-    const { restartService = true, exitOnly = false } = options;
+    const { restartService = true, exitOnly = false, progress } = options;
 
     const logs = [];
     const log = (msg) => {
@@ -1099,12 +1105,14 @@ async function setupXrayNode(node, options = {}) {
     const exec = (command, opts) => execSSH(conn, command, opts);
 
     try {
+        progress?.advance('ssh-connect', node.name);
         log('Connecting via SSH...');
         conn = await connectSSH(node);
         log('SSH connected');
 
         await runInitScript(conn, node, log, logs, { includeOutput: false });
 
+        progress?.advance('core-install', node.name);
         if (exitOnly) {
             await checkedExec(exec, seedBridgeMainCommand, 'Не удалось подготовить начальный профиль Xray для bridge.');
         }
@@ -1118,6 +1126,7 @@ async function setupXrayNode(node, options = {}) {
             log('⚠ Xray 26.11.x: на набирающей стороне REALITY для поля fingerprint поддерживаются только chrome, firefox и safari.');
         }
 
+        progress?.advance('node-config', node.name);
         const configGenerator = require('./configGenerator');
         const prepareAccess = () => checkedExec(exec,
             prepareAccessCommand(configGenerator.generateXraySystemdService(), { exitOnly }),
@@ -1258,6 +1267,7 @@ echo "Done: Firewall configured"
         log('Firewall configured');
 
         if (restartService) {
+            progress?.advance('service-start', node.name);
             log('Перезапуск и проверка xray.service…');
             await checkedExec(exec, restartCommand, 'Не удалось подтвердить запуск и состояние xray.service.');
             log('xray.service работает; новых перезапусков за время проверки не обнаружено.');
@@ -1604,6 +1614,7 @@ async function setupXrayNodeWithAgentLocked(node, options) {
 
     let conn;
     try {
+        options.progress?.advance('agent-install', preparedNode.name);
         if ((node.xray || {}).agentToken !== agentToken) {
             log('Agent token ensured in database');
         }
@@ -1630,6 +1641,8 @@ async function setupXrayNodeWithAgentLocked(node, options) {
             throw new Error('CC Agent installation failed');
         }
         log(`Agent installed: ${agentResult.agentVersion}`);
+        // The route continues this phase with the existing agent health check.
+        options.progress?.advance('verify', preparedNode.name);
         if (result.serviceVerified) {
             // Agent startup can reconcile on-disk users and restart Xray.
             // Recheck the composed setup's final state; never restart a second time here.

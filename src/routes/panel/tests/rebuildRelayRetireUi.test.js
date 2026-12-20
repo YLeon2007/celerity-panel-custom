@@ -69,6 +69,7 @@ async function launch(lang) {
     const calls = [], replies = [], reloads = [];
     runInNewContext(readFileSync(resolve(root, `public${src}`), 'utf8'), {
         document: { getElementById: key => key === 'relay-retire-dialog' ? dialog : null, querySelectorAll: () => buttons },
+        window: {},
         location: { reload() { reloads.push(true); } },
         async fetch(path, opts) {
             calls.push({ path, body: JSON.parse(opts.body), method: opts.method, csrf: opts.headers['x-csrf-token'], redirect: opts.redirect });

@@ -11,7 +11,7 @@ const { setImmediate: tick } = require('node:timers/promises');
 const { makeLocks, withNodes, noDispatchHandedBack } = require('../rebuildLocks');
 const { createFileCutoverJournal, reserveOrdinaryCutover } = require('../rebuildTransitCutoverJournal');
 const { createCutoverArtifactStore } = require('../rebuildTransitCutoverArtifacts');
-const { planOrdinaryScopedActivation, activateOrdinaryScoped } = require('../rebuildOrdinaryScopedApply');
+const { planOrdinaryScopedActivation, activateOrdinaryScoped, withOrdinaryScopedProgress } = require('../rebuildOrdinaryScopedApply');
 const { markNativeFailure } = require('../rebuildOrdinaryScopedNativeDiagnostics');
 const { scopedUnknownRefusalForError, projectOperationTransitRefusal, verifyScopedConnection } = require('../rebuildOrdinaryScopedRefusals');
 
@@ -601,4 +601,32 @@ test('retire refusal restores the old receiver before reverting ingress; inverse
     await assert.rejects(g.run, { code: 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN' });
     assert.deepEqual(g.trace.filter(x => Array.isArray(x) && x[0] === 'rollback'), [['rollback', 'prepare', receiver]]);
     assert.equal(g.journal.read(g.store.row.cutover.scope).pending.direction, 'rollback');
+});
+
+
+test('scoped progress does not change the native, journal or business sequence', async t => {
+    const a = fixture(t), b = fixture(t);
+    const baseline = await a.run();
+    const steps = [], plans = [];
+    const progress = { advance: (...stage) => steps.push(stage), plan: plan => plans.push(plan) };
+    const names = new Map([[portal, 'Portal'], [receiver, 'Receiver'], [downstream, 'Downstream']]);
+    assert.deepEqual(await withOrdinaryScopedProgress(progress, id => names.get(id), b.run), baseline);
+    assert.deepEqual(b.trace, a.trace);
+    assert.deepEqual(b.store.trace, a.store.trace);
+    // An inode/mtime generation is local to each fixture. Preserve equality and
+    // rotation relationships, while comparing the exact profile bytes and digests.
+    const protocol = operands => {
+        const generations = new Map();
+        return operands.map(({ identity, expected: { generation, ...pin }, ...args }) => {
+            if (!generations.has(generation)) generations.set(generation, generations.size);
+            return { ...args, expected: { ...pin, generation: generations.get(generation) } };
+        });
+    };
+    assert.deepEqual(protocol(b.operands), protocol(a.operands));
+    assert.deepEqual(steps, [...b.plan.steps.flatMap(({ nodeId, phase }, i, rows) => [
+        ...(phase === 'cutover' ? [['traffic']] : []),
+        ['publish', names.get(nodeId), i + 1, rows.length], ['verify', names.get(nodeId), i + 1, rows.length],
+        ...(phase === 'cutover' ? [['traffic']] : []),
+    ]), ['traffic'], ['settle'], ['finish']]);
+    assert.deepEqual(plans, [['prepare', ...steps.map(([step]) => step)]]);
 });

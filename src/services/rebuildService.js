@@ -1040,6 +1040,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const scope = new Set(ids);
                 const readScope = async session => (await readLinks(session)).filter(row =>
                     [row.portalNode,row.bridgeNode,row.source,row.target,row.rebuildApplied?.listener].some(value => scope.has(String(value))));
+                req.progress?.advance?.('servers');
                 const nodes = (await readCards()).sort((a,b)=>String(a._id).localeCompare(String(b._id)));
                 requireProof(nodes.length === ids.length && sameReserveLinkRows(await readScope(),rows));
                 const input = {nodes, links:rows, linkId:req.linkId};
@@ -1145,6 +1146,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     refreshedPortalVersion = version;
                 }
                 const checkCores = async () => requireProof(isDeepStrictEqual(await readCores(),cores),'REBUILD_PREVIEW_CHANGED');
+                req.progress?.advance?.('profiles');
                 const pins = await readReserveProfilePins(transports,opening.roles,{needsIdlePins:opening.needsIdlePins,preview:req.preview});
                 const idlePins = opening.needsIdlePins ? pins.filter(pin=>pin.nodeId===opening.reserveId) : undefined;
                 const readDirect = async () => {
@@ -1191,6 +1193,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         config: JSON.parse(plan.changedProfileBytes(nodeId, profile)[field]) }));
                     const admission = inspectIpv6Admission({ pairs, candidates: images('after'), preimages: images('before'),
                         transports, prove: proveIpv6Pair });
+                    req.progress?.advance?.('traffic');
                     const result = await admission.probe(verifyOwner);
                     if (result.code) throw fail(result.code);
                 }
@@ -1208,7 +1211,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const portalCore = cores.find(([id]) => id === plan.controller.nodeId);
                 const portalVersion = portalCore?.[1];
                 const lane = await prepareRelayReserveActivation({plan,pins,roles:opening.roles,transports,portalVersion,verify:verifyOwner,
-                    directAuthority:direct?.authority, preview:req.preview,retain:retainApply,recheck,progress:req.progress,async settle(observed,beforeCommit,checkBeforeCommit){
+                    directAuthority:direct?.authority, preview:req.preview,retain:retainApply,recheck,progress:req.progress,
+                    displayName:id=>nodes.find(node=>String(node._id)===id)?.name,async settle(observed,beforeCommit,checkBeforeCommit){
                         await settleRelayReserve({Link,Node,plan,snapshot,rows,observed,verify:verifyOwner,readScope:checkedRows,
                             beforeCommit,checkBeforeCommit:directBinding || refreshedPortalVersion!==undefined ? async()=>{
                                 if (directBinding) await recheckReserveBindings();
@@ -1218,6 +1222,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                                 await checkBeforeCommit?.();
                             } : checkBeforeCommit});
                     }});
+                req.progress?.advance?.('recheck');
+                if(req.preview)req.progress?.plan?.(['recheck','finish']);
                 await recheck();
                 const reserveRestart = plan.simple ? { nodes:plan.startup.filter(row=>row.nodeId!==plan.controller.nodeId||lane.portalRestart)
                     .map(({nodeId,profile})=>({nodeId,profile,estimatedSeconds:[5,10],ppp:nodeId===plan.directNodeId})) } : undefined;
@@ -1929,7 +1935,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     const {observeProfilePins}=require('./rebuildOrdinaryLifecycle');
                     const {mainCardIdentity,mainCardBinding}=require('./rebuildMainAuthority');
                     const {deriveOrdinaryScopedStageImages}=require('./rebuildOrdinaryScopedStageImages');
-                    const {planOrdinaryScopedActivation}=require('./rebuildOrdinaryScopedApply');
+                    const {planOrdinaryScopedActivation,withOrdinaryScopedProgress}=require('./rebuildOrdinaryScopedApply');
                     const { planOrdinaryScopedPathObservations, createOrdinaryScopedPathObserver }=require('./rebuildOrdinaryScopedPathProof');
                     const { prepareOrdinaryScopedBusiness,inspectOrdinaryScopedBusiness }=require('./rebuildOrdinaryScopedBusiness');
                     if(typeof prepareOrdinaryScopedBusiness!=='function'||typeof inspectOrdinaryScopedBusiness!=='function')return observation;
@@ -2049,6 +2055,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         observation=scopedReason.PATH_READINESS;
                         const businessPath=verifyBusinessPath(business);
                         observation=scopedReason.NATIVE_READINESS;
+                        req.progress?.advance?.('traffic');
                         previewRouteSha256=await measure('native-readiness',portalId,()=>native.verifyPreviewOpening(businessPath));
                     }
                     observation=scopedReason.AUTHORITY_OBSERVATION;
@@ -2088,7 +2095,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         }
                         const verifyCommitConnections=()=>held()&&[...transports.values()].every(transport=>
                             typeof transport.mainConnectionIssue==='function'&&transport.mainConnectionIssue()===undefined);
-                        const outcome=await business.run({journal,artifacts,peers,timeout,readDirectAuthority,readNodes,
+                        const outcome=await withOrdinaryScopedProgress(req.progress,id=>inventoryNames.get(id),()=>
+                            business.run({journal,artifacts,peers,timeout,readDirectAuthority,readNodes,
                             scopedOperationId:req.scopedOperationId,
                             openGuardedWindow(id,transport,options){
                                 if(transport!==peers.get(id)?.transport||!touched.has(id))throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
@@ -2104,7 +2112,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                                 for(const [id,{transport,direct}] of peers)
                                     if(await readDirectAuthority(id,transport)!==direct)return false;
                                 return verifyCommitConnections();
-                            }});
+                            }}));
                         if(!['applied','refused','rolled-back','not-dispatched'].includes(outcome?.status)||outcome.retryAllowed!==false){
                             retainApply();
                             throw fail('REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN');
@@ -2617,7 +2625,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             },
             async inspectPairControllers(input){
                 return require('./rebuildPathCutover').preparePairControllers({...input,transports,
-                    verify:verifyApply,retain:retainApply});
+                    verify:verifyApply,retain:retainApply,progress:req.progress});
             },
             async checkOrdinarySettlement({desired,candidates}){
                 if([...states.values()].some(state=>state.routingMode!=='follow-relay'||state.routingVersion!==1))return false;
@@ -2856,8 +2864,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         resolveMainCutover:(id,report)=>mainRecovery(id,false,report),getMainCutover:id=>mainRecovery(id,true),
         resolveMembershipOperation:(id,binding)=>{gate();return membershipRecovery.resolve(id,binding);},
         getMembershipOperation:(id,binding)=>membershipRecovery.get(id,binding),
-        previewUnreachableLink:(...args)=>unreachableRemoval().preview(...args),
-        confirmUnreachableLink:(...args)=>unreachableRemoval().confirm(...args),
+        previewUnreachableLink:(linkId,principal,progress)=>unreachableRemoval().preview(linkId,principal,progress),
+        confirmUnreachableLink:(linkId,principal,progress)=>unreachableRemoval().confirm(linkId,principal,progress),
         ...(serial&&{applySerialMain:linkId=>serial(linkId)}),
         createRelayAccount: input=>relayAccounts().create(input),
         disableRelayAccount: input=>relayAccounts().disable(input),

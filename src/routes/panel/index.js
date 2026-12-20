@@ -102,19 +102,29 @@ function createPanelRouter({
     router.use('/', requireAuth, requireOnboarding, accessLogsRoutes);
 
     if (rebuildEnabled) {
+        const { observedRoute, dispositionFor } = installProgress;
+        const sameNode = (req, body) => body.nodeId === req.params.id;
+        const removed = dispositionFor(['not_installed'], sameNode);
+        const canceled = dispositionFor([]);
         router.get(installProgress.path, requireAuth, requireOnboarding, installProgress.handler());
 
         // Same panel IP whitelist, authenticated session, onboarding, CSRF and
         // rate limiter as the stock installer. No API-key-only install route.
         router.post('/rebuild/relays/:id/l2tp/install', requireAuth, requireOnboarding,
-            requirePanelCsrf, injectedL2tpRateLimiter, require('./rebuildRelayInstall'));
+            requirePanelCsrf, injectedL2tpRateLimiter, observedRoute('l2tp-install', require('./rebuildRelayInstall'),
+                dispositionFor(['installed'], sameNode)));
         router.post('/rebuild/relays/:id/l2tp/remove', requireAuth, requireOnboarding,
-            requirePanelCsrf, injectedL2tpRateLimiter, submitRemoval);
+            requirePanelCsrf, injectedL2tpRateLimiter, observedRoute('l2tp-remove', submitRemoval,
+                (req, res, body) => res.statusCode === 303 && res.getHeader('Location') === '/panel/l2tp' ? 'succeeded'
+                    : removed(req, res, body)));
         router.post('/rebuild/relays/:id/l2tp/remove/cancel', requireAuth, requireOnboarding,
-            requirePanelCsrf, injectedL2tpRateLimiter, cancelRemoval);
-        for (const action of ['create', 'disable', 'delete']) {
+            requirePanelCsrf, injectedL2tpRateLimiter, observedRoute('l2tp-cancel', cancelRemoval,
+                (req, res, body) => res.statusCode === 303 && res.getHeader('Location') === '/panel/nodes' ? 'succeeded'
+                    : canceled(req, res, body)));
+        for (const [action, status] of [['create', 'created'], ['disable', 'disabled'], ['delete', 'deleted']]) {
             router.post(`/rebuild/relays/l2tp/accounts/${action}`, requireAuth, requireOnboarding,
-                requirePanelCsrf, injectedL2tpRateLimiter, accountHandler(action));
+                requirePanelCsrf, injectedL2tpRateLimiter, observedRoute('l2tp-accounts', accountHandler(action),
+                    dispositionFor([status, 'canceled'], (req, body) => body.login === req.body.login)));
         }
         return router;
     }

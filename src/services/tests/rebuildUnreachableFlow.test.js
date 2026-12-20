@@ -643,3 +643,26 @@ for (const fault of [null, 'short-audit', 'commit-ack']) {
         assert.equal(f.calls.settle.length, 1);
     });
 }
+
+
+for (const withoutHost of [true, false]) test(`progress preserves exact unreachable protocol (withoutHost=${withoutHost})`, async () => {
+    async function run(observe) {
+        const f = fixture(withoutHost ? ['unreachable', 'unreachable'] : undefined, { withoutHost });
+        const stages = [], plans = [];
+        const progress = observe ? { advance: step => stages.push(step), plan: plan => plans.push(plan) } : undefined;
+        const { token, ...preview } = await f.flow.preview(linkId, auth, progress);
+        const previewStages = stages.splice(0), previewPlans = plans.splice(0);
+        const confirmed = await f.flow.confirm(linkId, { ...auth, token, panelOnly: withoutHost }, progress);
+        const intent = f.intent.map(({ operationId, ...row }) => row);
+        const settlement = f.calls.settle.map(({ verify, assertUnused, ...row }) => row);
+        return { effects: { preview, confirmed, intent, settlement, events: f.events,
+            probes: f.calls.probe, opened: f.calls.open, invalidated: f.calls.invalidate, writes: f.effects, linked: f.linked },
+            previewStages, previewPlans, stages, plans };
+    }
+    const baseline = await run(false), tracked = await run(true);
+    assert.deepEqual(tracked.effects, baseline.effects);
+    assert.deepEqual(tracked.previewStages, ['probe-endpoints', 'recheck', ...(!withoutHost ? ['profiles', 'recheck'] : []), 'finish']);
+    assert.deepEqual(tracked.previewPlans, [tracked.previewStages.slice(1)]);
+    assert.deepEqual(tracked.stages, ['recheck', 'probe-endpoints', 'recheck', ...(!withoutHost ? ['profiles', 'publish'] : []), 'settle', 'finish']);
+    assert.deepEqual(tracked.plans, [tracked.stages.slice(2)]);
+});

@@ -5,12 +5,14 @@ const { AcknowledgedCommitCleanupError, ReservationOutcomeUnknownError } = requi
 const { classifyInstallFailure, installFailure, hasPackagePreparation, requireInstallHostReady,
     checkedInstallId, freshConflict, conflictCode, setCleanupChallenge, withInstallCheck } = require('./rebuildRelayInstallDiagnostics');
 const { IDENTITY_CHANGED, isIdentityChanged } = require('./rebuildRelayEffectAuthority');
+const { l2tpProgress } = require('./rebuildInstallProgress');
 
 const fail = code => Object.assign(new Error(code), { code });
 const UNKNOWN = 'REBUILD_L2TP_INSTALL_OUTCOME_UNKNOWN';
 const ROLLBACK_UNKNOWN = 'REBUILD_L2TP_ROLLBACK_OUTCOME_UNKNOWN';
 
 async function runFreshRelayInstall(id, deps) {
+    const journal = l2tpProgress('l2tp-install');
     // The standalone gate is synchronous; enter its lock without an async
     // yield. A grant-backed gate awaits the registry before requesting it.
     const authorized = deps.authorize();
@@ -63,6 +65,7 @@ async function runFreshRelayInstall(id, deps) {
                 if (deps.foreignCleanup && !deps.cleanupConsent) throw withInstallCheck(fail('REBUILD_L2TP_CLEANUP_CONSENT_REQUIRED'), 'CLEANUP_CONSENT_REQUIRED');
                 inventory = await deps.inventory(id);
                 if (inventory.eligible !== true || inventory.pristine !== true) throw fail('REBUILD_L2TP_NOT_FRESH_RELAY');
+                journal?.advance('l2tp-preflight', inventory.node?.name);
                 if (deps.verifyBinding) await checkAuthority();
                 if (deps.precheckSources) await deps.precheckSources(inventory, checkAuthority);
                 await checkAuthorization();
@@ -116,7 +119,14 @@ async function runFreshRelayInstall(id, deps) {
                 // first host write, using an ID generated only on this server.
                 let plan;
                 if (cleanup && preparePackages) throw fail('REBUILD_L2TP_HOST_NOT_READY');
-                if (!preparePackages) plan = await deps.prepare(inventory, remote, ...(cleanup ? [cleanup] : []));
+                const name = inventory.node?.name;
+                journal?.plan(['l2tp-preflight', ...(preparePackages ? ['l2tp-reserve', 'l2tp-packages', 'l2tp-prepare']
+                    : ['l2tp-prepare', 'l2tp-reserve']), 'l2tp-install', ...(cleanup ? ['l2tp-cleanup'] : []),
+                'l2tp-restart', 'l2tp-verify', 'settle', 'finish']);
+                if (!preparePackages) {
+                    journal?.advance('l2tp-prepare', name);
+                    plan = await deps.prepare(inventory, remote, ...(cleanup ? [cleanup] : []));
+                }
                 const backupId = preparePackages ? randomBytes(16).toString('hex') : plan?.backupId;
                 if (typeof backupId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(backupId)) {
                     throw fail('REBUILD_L2TP_INSTALL_PLAN_INVALID');
@@ -126,6 +136,7 @@ async function runFreshRelayInstall(id, deps) {
                     try { await deps.cleanupConsent.bind(deps.foreignCleanup, backupId); }
                     catch { throw withInstallCheck(fail('REBUILD_L2TP_CLEANUP_CONSENT_UNAVAILABLE'), 'CLEANUP_CONSENT_UNAVAILABLE'); }
                 }
+                journal?.advance('l2tp-reserve', name);
                 try { reservation = await deps.reserve(inventory, backupId, deps.verifyTopology ? topologyGuard : checkAuthority, preparePackages ? host.packagePreparation : undefined); }
                 catch (error) {
                     unsettled = error instanceof ReservationOutcomeUnknownError || error instanceof AcknowledgedCommitCleanupError;
@@ -145,6 +156,7 @@ async function runFreshRelayInstall(id, deps) {
 
                 if (preparePackages) {
                     await guard();
+                    journal?.advance('l2tp-packages', name);
                     await progress('preparePackages', 20);
                     const packageGuard = async () => { await guard(); await topologyGuard(); };
                     if (await remote.preparePackages(backupId, packageGuard, mark => {
@@ -154,6 +166,7 @@ async function runFreshRelayInstall(id, deps) {
                     await guard();
                     // DIRECT repeats ordinary preflight in prepare, on this
                     // same pinned client. Do not reserve or generate an ID again.
+                    journal?.advance('l2tp-prepare', name);
                     await progress('prepare', 50);
                     plan = await deps.prepare(inventory, remote);
                     if (plan?.backupId !== backupId) throw fail('REBUILD_L2TP_INSTALL_PLAN_INVALID');
@@ -179,13 +192,30 @@ async function runFreshRelayInstall(id, deps) {
                         cleanup && !noHostChanges ? 'FOREIGN_CONFIG_RESTORED' : check, { conflict });
                 };
 
-                let installResult;
+                let installResult, cleanupObserved = false, restartObserved = false;
+                const observeCleanup = () => {
+                    if (!cleanup || cleanupObserved || restartObserved) return;
+                    cleanupObserved = true;
+                    journal?.advance('l2tp-cleanup', name);
+                };
+                const observeRestart = () => {
+                    if (restartObserved) return;
+                    restartObserved = true;
+                    journal?.advance('l2tp-restart', name);
+                };
                 try {
                     await guard();
+                    journal?.advance('l2tp-install', name);
                     await progress('install', 65);
                     installResult = await remote.install(plan, guard, mark => {
-                        if (mark === 'foreignCleanup' && cleanup) void progress('foreignCleanup', 70);
-                        if (mark === 'restart') void progress('restart', 80);
+                        if (mark === 'foreignCleanup' && cleanup) {
+                            observeCleanup();
+                            void progress('foreignCleanup', 70);
+                        }
+                        if (mark === 'restart') {
+                            observeRestart();
+                            void progress('restart', 80);
+                        }
                     });
                 } catch (error) {
                     if (isIdentityChanged(error)) throw identityAfterReservation();
@@ -204,7 +234,13 @@ async function runFreshRelayInstall(id, deps) {
                     throw withInstallCheck(fail(UNKNOWN), check === 'HOST_ROLLBACK_UNPROVED' ? check : undefined);
                 }
                 if (installResult === false) await rollback('REBUILD_L2TP_INSTALL_FAILED');
+                // A successful guarded Install RPC acknowledges its included
+                // host work even if optional stderr marks were not delivered.
+                // A thrown/lost RPC never reaches these transitions.
+                observeCleanup();
+                observeRestart();
                 let verified;
+                journal?.advance('l2tp-verify', name);
                 await progress('verify', 92);
                 try { verified = await remote.verify(plan); }
                 catch (error) {
@@ -213,6 +249,7 @@ async function runFreshRelayInstall(id, deps) {
                 }
                 if (verified === false) await rollback('REBUILD_L2TP_VERIFY_FAILED');
                 if (verified !== true) throw fail(UNKNOWN);
+                journal?.advance('settle', name);
                 try {
                     await guard();
                     // Once settlement is attempted, never retry or restore the

@@ -250,8 +250,13 @@ async function saveRebuildDraft({service,Link,Node,linkId,body:b,preview=false},
     outcome.linkId=savedId;
     outcome.priorityAdjustment=priorityAdjustment;
     const result={executionMode:'rebuild',desiredSaved:true,linkId:savedId,status:'saved',...priorityAdjustment};
-    if(!preview || b.autoDeploy!==true)return result;
-    return {...result,status:'awaiting_preview',preview:await service.execute({linkId:savedId,preview:true},verify)};
+    const progress=outcome.progress;
+    if(!preview || b.autoDeploy!==true){
+        progress?.plan?.(['draft-save','finish']);
+        return result;
+    }
+    progress?.advance?.('snapshot');
+    return {...result,status:'awaiting_preview',preview:await service.execute({linkId:savedId,preview:true,...(progress&&{progress})},verify)};
  });
 }
 

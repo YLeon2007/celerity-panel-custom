@@ -60,13 +60,60 @@
         return true;
     }
 
-    async function post(context, action, body) {
+    const kind = 'l2tp-retire', key = 'c3:rebuild:l2tp:retire-confirm';
+    const uuid = id => typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\s\S])/.test(id);
+    function savedId() {
+        try { const id = window.sessionStorage.getItem(key); return uuid(id) ? id : null; }
+        catch { return null; }
+    }
+    function forget(id) {
+        if (savedId() !== id) return;
+        try { window.sessionStorage.removeItem(key); } catch { /* Advisory. */ }
+    }
+    function resume() {
+        const progress = window.C3RebuildProgress, id = savedId();
+        if (!progress?.resume || !id) return;
+        void Promise.resolve().then(() => progress.resume(id, kind)).then(detail => {
+            if (detail?.operationId === id && detail.kind === kind && ['succeeded', 'failed'].includes(detail.status)) forget(id);
+        }).catch(() => {});
+    }
+    if (window.C3RebuildProgress || document.readyState !== 'loading') resume();
+    else document.addEventListener('DOMContentLoaded', resume, { once: true });
+
+    async function request(context, action, body, headers) {
         const response = await fetch(`/panel/rebuild/relays/${context.id}/retire/${action}`, {
             method: 'POST', credentials: 'same-origin', redirect: 'error', cache: 'no-store',
-            headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', 'x-csrf-token': csrf },
+            headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', 'x-csrf-token': csrf, ...headers },
             body: JSON.stringify(body),
         });
         return { response, data: await response.json() };
+    }
+
+    function post(context, action, body) {
+        const progress = window.C3RebuildProgress;
+        if (!progress?.observe || !progress.newId || !progress.headers) return request(context, action, body);
+        let id, headers;
+        try {
+            id = progress.newId();
+            if (uuid(id)) headers = progress.headers(id);
+        } catch { /* Journal unavailable. */ }
+        if (!headers) return request(context, action, body);
+        if (action === 'confirm') {
+            try { window.sessionStorage.setItem(key, id); } catch { /* Advisory. */ }
+        }
+        return progress.observe(id, kind, () => request(context, action, body, headers), ({ response, data }) => {
+            if (response.ok && (action === 'confirm' && data?.nodeId === context.id && data.status === 'deleted'
+                || action === 'preview' && data?.preview?.nodeId === context.id)) {
+                forget(id);
+                return true;
+            }
+            if (response.status === 409 && data?.error?.outcome !== 'unknown' && data?.error?.retryAllowed !== false
+                && ['PREVIEW_CHANGED', 'REBUILD_RETIRE_CONFIRMATION_REQUIRED', 'REBUILD_RETIRE_DECISION_REQUIRED',
+                    'REBUILD_ACCOUNT_EXIT_ASSIGNED'].includes(data?.error?.code)) {
+                forget(id);
+            }
+            return false;
+        });
     }
 
     function showError(key) {
@@ -139,6 +186,7 @@
     approve.addEventListener('click', async event => {
         if (!approval || approval.context !== selected || submitting || !dialog.open || event.detail > 1) return;
         const { context, ticket, decision } = approval;
+        if (savedId()) { hideApproval(); showError('outcomeUnconfirmed'); return; }
         submitting = true;
         close.disabled = true;
         hideApproval();

@@ -1,0 +1,132 @@
+'use strict';
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const { setImmediate: tick } = require('node:timers/promises');
+const { createHash, randomUUID } = require('node:crypto');
+const { readFileSync } = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const ejs = require('ejs');
+const root = path.join(__dirname, '..');
+
+async function setup(lang = 'ru') {
+    const file = 'js/rebuild-operation-progress.js';
+    const sheet = 'css/rebuild-progress.css';
+    const locale = require(`../src/locales/${lang}.json`);
+    const html = await ejs.renderFile(path.join(root, 'views/partials/rebuild-operation-progress.ejs'), {
+        lang, t: key => key.split('.').reduce((o, k) => o?.[k], locale) ?? key,
+    });
+    const asset = name => readFileSync(path.join(root, 'public', name), 'utf8');
+    for (const name of [file, sheet]) {
+        assert.ok(html.includes(`/${name}?v=${createHash('sha256').update(asset(name)).digest('hex').slice(0,16)}"`));
+    }
+    assert.match(html, /<div class="rebuild-progress-track">\s*<progress[^>]+>[^]*?<span data-progress-percent>/);
+    const raw = html.match(/data-words="([^"]+)"/)[1];
+    const element = () => ({ dataset: {}, addEventListener() {}, removeAttribute(k) { delete this[k]; } });
+    const bar = element(), status = element(), stage = element(), percent = element(), wait = element();
+    const meter = { ...element(), lang, dataset: { words: raw.replace(/&#34;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&') },
+        querySelector: k => ({ progress: bar, '[data-operation-status]': status, '[data-progress-text]': stage,
+            '[data-progress-percent]': percent, '[data-progress-wait]': wait })[k] ?? element() };
+    const journal = { querySelector: k => k === 'tbody' ? { replaceChildren() {}, closest: () => element() } : element() };
+    const window = { crypto: { randomUUID } }, urls = [], timers = new Map();
+    let detail, next = 0;
+    const sandbox = { window, AbortSignal, URL, performance, location: { origin: 'http://fixture.invalid' },
+        setTimeout: (fn, ms) => { const id = ++next; timers.set(id, { fn, ms }); return id; },
+        clearTimeout: id => timers.delete(id),
+        document: { getElementById: k => k === 'rebuildOperationProgress' ? meter : journal },
+        fetch(url, options) {
+            assert.equal(options.method, 'GET');
+            urls.push(url);
+            return Promise.resolve({ status: detail ? 200 : 404, url, redirected: false,
+                headers: { get: () => 'application/json' }, json: async () => structuredClone(detail) });
+        },
+    };
+    vm.runInNewContext(asset(file), sandbox, { filename: file });
+    const { C3RebuildProgress: progress } = window;
+    function state(operationId, kind, step, n, count, pct, status = 'running') {
+        detail = { operationId, kind, status, current: { step, nodeName: 'Relay 1', index: 1, count: 1 }, events: [],
+            completed: 1, total: 5, percent: 20, work: { stepNumber: n, stepCount: count, percent: pct,
+                startedAt: new Date(Date.now() - 8000).toISOString() } };
+    }
+    const advance = async () => {
+        for (const [id, timer] of timers) if (timer.ms === 750) { timers.delete(id); timer.fn(); }
+        await tick();
+    };
+    return { meter, bar, status, stage, percent, wait, progress, state, advance, urls };
+}
+
+test('one rendered widget follows draft, Preview, manual approval and Apply without replay', async () => {
+    const p = await setup();
+    const order = [], ids = [];
+    for (const [kind, step, label] of [['chain-draft','draft-save','Сохранение черновика'], ['preview','traffic','Проверка трафика'], ['apply','wait-paths','Ожидание готовности путей']]) {
+        const id = p.progress.newId();
+        assert.ok(!ids.includes(id)); ids.push(id);
+        assert.equal(p.progress.headers(id)['X-Rebuild-Operation-Journal'], '1');
+        const ack = Promise.withResolvers();
+        p.state(id, kind, step, 3, 5, 57);
+        const job = p.progress.observe(id, kind, () => { order.push(kind); return ack.promise; });
+        await tick();
+        assert.equal(p.stage.textContent, `Шаг 3 из 5 · ${label} · Relay 1`);
+        assert.equal(p.percent.textContent, '57%');
+        if (step !== 'draft-save') assert.match(p.wait.textContent, /^ожидание [0-9]+ с$/);
+        await p.advance();
+        assert.equal(p.bar.value, 57);
+        p.state(id, kind, 'finish', 5, 5, 100, 'succeeded');
+        await p.advance();
+        assert.equal(p.percent.textContent, '99%');
+        const result = { allowed: true }; ack.resolve(result);
+        assert.equal(await job, result);
+        await tick();
+        assert.equal(p.percent.textContent, '100%');
+        if (kind === 'preview') {
+            const leave = p.progress.waiting();
+            assert.equal(p.status.textContent, 'Ожидается подтверждение');
+            assert.equal(p.percent.textContent, '');
+            assert.deepEqual(order, ['chain-draft','preview']);
+            leave();
+        }
+    }
+    assert.deepEqual(order, ['chain-draft','preview','apply']);
+});
+
+test('rollback and a lost reply do not show 100; a reload observes only the original UUID', async () => {
+    const p = await setup('en');
+    const id = p.progress.newId(), ack = Promise.withResolvers();
+    p.state(id,'apply','rollback',3,5,55);
+    const job = p.progress.observe(id,'apply',() => ack.promise);
+    const rejection = assert.rejects(job,/lost transport/);
+    await tick();
+    assert.equal(p.percent.textContent,'55%');
+    p.state(id,'apply','finish',5,5,100,'succeeded');
+    ack.reject(Error('lost transport'));
+    await rejection;
+    await tick();
+    assert.equal(p.meter.dataset.status,'unknown');
+    assert.equal(p.percent.textContent,'99%');
+
+    const fresh = await setup('en'), install = fresh.progress.newId();
+    fresh.state(install,'l2tp-install','l2tp-packages',4,10,35);
+    const resume = fresh.progress.resume(install,'l2tp-install');
+    await tick();
+    assert.match(fresh.stage.textContent,/^Step 4 of 10 · Prepare packages/);
+    fresh.state(install,'l2tp-install','l2tp-verify',8,10,80);
+    await fresh.advance();
+    assert.equal(fresh.percent.textContent,'80%');
+    fresh.state(install,'l2tp-install','settle',9,10,85,'failed');
+    await fresh.advance();
+    assert.equal((await resume).status,'failed');
+    assert.ok(fresh.urls.length >= 3 && fresh.urls.every(url => url.endsWith(`/${install}/journal`)));
+});
+
+test('an unknown denominator shows a stage without a percentage in Chinese', async () => {
+    const p = await setup('zh-CN');
+    const id = p.progress.newId(), ack = Promise.withResolvers();
+    p.state(id,'l2tp-admission','l2tp-admission',2,null,null);
+    const job = p.progress.observe(id,'l2tp-admission',() => ack.promise);
+    await tick();
+    assert.match(p.stage.textContent,/^检查准入/);
+    assert.equal(p.percent.textContent,'');
+    assert.equal(p.bar.value,undefined);
+    ack.resolve({ status:'checked' });
+    await job;
+});

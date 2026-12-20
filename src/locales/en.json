@@ -1726,7 +1726,7 @@
     "ipVersionKcpOnlyV4": "For mKCP, choose IPv4 or change the transport.",
     "classicIpv6RebuildOnly": "IPv6 tunnels are available only in Rebuild mode.",
     "rebuildProgress": {
-      "title": "Rebuild progress",
+      "title": "Operation progress",
       "journal": "Journal",
       "empty": "No steps have been recorded for this operation.",
       "time": "Time",
@@ -1735,11 +1735,12 @@
       "outcome": "Result",
       "unknownStage": "Unknown stage",
       "status": {
-        "running": "Rebuild in progress",
+        "running": "Operation in progress",
         "rolled-back": "Rollback confirmed",
-        "succeeded": "Rebuild completed",
-        "failed": "Rebuild failed or was refused",
-        "unknown": "Rebuild outcome unknown. Check the topology before taking another action."
+        "succeeded": "Operation completed",
+        "failed": "Operation failed or was refused",
+        "unknown": "The outcome is unknown. Check the operation and current state before taking further action.",
+        "waiting": "Awaiting confirmation"
       },
       "stage": {
         "snapshot": "Read topology snapshot",
@@ -1759,7 +1760,33 @@
         "resolve-observe": "Observe nodes",
         "resolve-rollback": "Restore the previous state",
         "resolve-final": "Verify the restored state",
-        "account-activation": "Prepare and apply account changes"
+        "account-activation": "Prepare and apply account changes",
+        "recheck": "Recheck conditions",
+        "profiles": "Read and activate profiles",
+        "controller": "Update path controller",
+        "wait-paths": "Wait for paths",
+        "traffic": "Check traffic",
+        "settle": "Record outcome",
+        "draft-save": "Save draft",
+        "probe-endpoints": "Probe endpoints",
+        "ssh-connect": "Connect over SSH",
+        "core-install": "Install core",
+        "node-config": "Configure node, TLS and firewall",
+        "service-start": "Start service",
+        "agent-install": "Install cc-agent",
+        "l2tp-preflight": "Check relay prerequisites",
+        "l2tp-reserve": "Reserve installation",
+        "l2tp-packages": "Prepare packages",
+        "l2tp-prepare": "Prepare relay",
+        "l2tp-install": "Install L2TP",
+        "l2tp-cleanup": "Clean up previous installation",
+        "l2tp-restart": "Restart L2TP services",
+        "l2tp-verify": "Verify L2TP",
+        "l2tp-remove": "Remove L2TP",
+        "l2tp-recover": "Recover installation",
+        "l2tp-accounts": "Update L2TP accounts",
+        "l2tp-admission": "Check admission",
+        "l2tp-retire": "Retire relay"
       },
       "result": {
         "started": "Started",
@@ -1776,7 +1803,9 @@
         "readback-mismatch": "Configuration readback did not match; changes may have been made.",
         "rolled-back": "Rollback confirmed.",
         "unconfirmed": "The result could not be confirmed."
-      }
+      },
+      "ordinal": "Step {index} of {count}",
+      "wait": "waiting {seconds} s"
     },
     "rebuildDefaultExitConflict": "Non-Geo exits from the same node share priority {priority}: {links}.",
     "rebuildDefaultExitBlocked": "The default exit could not be determined unambiguously.",

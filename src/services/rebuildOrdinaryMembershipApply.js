@@ -1,5 +1,6 @@
 'use strict';
 
+const { AsyncLocalStorage } = require('node:async_hooks');
 const { isDeepStrictEqual: equal } = require('node:util');
 const { profileBytes, profileSha256 } = require('./rebuildTransport');
 const { stockSyncIsNoop } = require('./rebuildTransitMainApply');
@@ -30,11 +31,20 @@ async function checked(check, code) {
     return result;
 }
 
+const removalProgress = new AsyncLocalStorage();
+const withRemovalMembershipProgress = (progress, run) => removalProgress.run(progress, run);
+const membershipWriteSteps = Object.freeze(['agent-stop', 'prepare', 'publish', 'main-publication',
+    'agent-start', 'agent-reconcile', 'verify']);
+
 // One original Apply/node lease, one ordinary portal writer. The additional
 // pinned transports are observation-only, never a fallback writer.
 async function activateOrdinaryMembership({ writer, reader, pair, before, observed, agentConfig, successor, card, target, sync,
     verify, verifyOwner, owned, verifyBindings, verifyTrust, verifyOptions, verifyProfiles, observeMain, observeProfilePins, readMain, retain,
     verifyPeers, closeWriter, closeReaders, beforeStop, settledByFinish, finish, progress }) {
+    const removal = removalProgress.getStore();
+    progress ??= removal;
+    const advance = step => progress?.advance?.(step, card.name);
+    if (!removal) progress?.plan?.(['prepare', ...membershipWriteSteps, 'settle', 'finish']);
     let stopAttempted = false, liveProfiles = false, pairConfirmed = false;
     let configWriteUnconfirmed = false, startAttempted = false;
     let phase = 'preflight';
@@ -99,19 +109,21 @@ async function activateOrdinaryMembership({ writer, reader, pair, before, observ
         await beforeStop?.();
         stopAttempted = true;
         phase = 'agent-stop';
+        advance('agent-stop');
         await writer.stopMembershipAgent();
         phase = 'stage';
+        advance('prepare');
         await assertDrained();
         await writer.stagePair(pair);
         await assertDrained();
-        progress?.success();
-        progress?.start('publish');
+        advance('publish');
         phase = 'publish';
         await owner();
         await writer.putPair(pair, () => { liveProfiles = true; });
         need(liveProfiles, profilesCode);
         pairConfirmed = true;
         phase = 'agent-config';
+        advance('main-publication');
         await assertAgentConfig();
         await options();
         await snapshot();
@@ -120,6 +132,7 @@ async function activateOrdinaryMembership({ writer, reader, pair, before, observ
         configWriteUnconfirmed = false;
         await snapshot();
         phase = 'agent-start';
+        advance('agent-start');
         startAttempted = true;
         await writer.startMembershipAgent();
         phase = 'agent-health';
@@ -136,6 +149,7 @@ async function activateOrdinaryMembership({ writer, reader, pair, before, observ
             return true;
         };
         phase = 'agent-reconcile';
+        advance('agent-reconcile');
         const flows = new Map(successor);
         const staged = Buffer.from(profileBytes(main));
         // The stock agent marks MAIN dirty before returning the /sync ACK.
@@ -145,12 +159,13 @@ async function activateOrdinaryMembership({ writer, reader, pair, before, observ
             verifyPayload: async (endpoint, users) => await verifyResume(endpoint) &&
                 stockSyncIsNoop(staged, [...flows.keys()], flows, users),
         });
-        progress?.success();
-        progress?.start('verify');
+        advance('verify');
         phase = 'verify';
         await verifyResume(target);
         await closeWriter();
         await checked(verifyPeers, profilesCode);
+        // A membership DELETE may have observed peer publication inside verifyPeers.
+        if (removal) advance('verify');
         const [mainPin, bridgePin] = await observeProfilePins(reader);
         need(bridgePin[0] === bridgeSha && equal(await reader.readExact('bridge', bridgeSha), bridge), 'REBUILD_READBACK_MISMATCH');
         need(equal(await reader.readExact('main', mainPin[0]), main), 'REBUILD_READBACK_MISMATCH');
@@ -159,11 +174,11 @@ async function activateOrdinaryMembership({ writer, reader, pair, before, observ
             equal(readback.xray, resume.xray));
         await closeReaders();
         await verify();
-        progress?.success();
-        progress?.start('finish');
+        if (!removal) advance('settle');
         phase = 'finish';
         await finish({ mainSha256: mainPin[0], verify, verifyOwner });
         if (!settledByFinish) await verifyOwner();
+        if (!removal) progress?.advance?.('finish');
         return 'applied';
     } catch (error) {
         if (!liveProfiles) {
@@ -204,4 +219,4 @@ async function activateOrdinaryMembership({ writer, reader, pair, before, observ
     }
 }
 
-module.exports = { activateOrdinaryMembership };
+module.exports = { activateOrdinaryMembership, membershipWriteSteps, withRemovalMembershipProgress };

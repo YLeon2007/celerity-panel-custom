@@ -1862,7 +1862,7 @@
     "ipVersionKcpOnlyV4": "使用 mKCP 时，请选择 IPv4 或更换传输方式。",
     "classicIpv6RebuildOnly": "IPv6 隧道仅在 Rebuild 模式下可用。",
     "rebuildProgress": {
-      "title": "重建进度",
+      "title": "操作进度",
       "journal": "日志",
       "empty": "此操作尚无步骤记录。",
       "time": "时间",
@@ -1871,11 +1871,12 @@
       "outcome": "结果",
       "unknownStage": "未知阶段",
       "status": {
-        "running": "正在重建",
+        "running": "操作进行中",
         "rolled-back": "已确认回滚",
-        "succeeded": "重建已完成",
-        "failed": "重建失败或被拒绝",
-        "unknown": "重建结果未知。请先核对拓扑，再进行其他操作。"
+        "succeeded": "操作已完成",
+        "failed": "操作失败或被拒绝",
+        "unknown": "结果未知。继续前请检查操作和当前状态。",
+        "waiting": "等待确认"
       },
       "stage": {
         "snapshot": "读取拓扑快照",
@@ -1895,7 +1896,33 @@
         "resolve-observe": "检查节点状态",
         "resolve-rollback": "恢复先前状态",
         "resolve-final": "验证回滚结果",
-        "account-activation": "准备并应用账户更改"
+        "account-activation": "准备并应用账户更改",
+        "recheck": "重新检查条件",
+        "profiles": "读取并启用配置",
+        "controller": "更新路径控制器",
+        "wait-paths": "等待路径就绪",
+        "traffic": "检查流量",
+        "settle": "记录结果",
+        "draft-save": "保存草稿",
+        "probe-endpoints": "探测端点",
+        "ssh-connect": "建立 SSH 连接",
+        "core-install": "安装核心",
+        "node-config": "配置节点、TLS 和防火墙",
+        "service-start": "启动服务",
+        "agent-install": "安装 cc-agent",
+        "l2tp-preflight": "检查中继前置条件",
+        "l2tp-reserve": "预留安装",
+        "l2tp-packages": "准备软件包",
+        "l2tp-prepare": "准备中继",
+        "l2tp-install": "安装 L2TP",
+        "l2tp-cleanup": "清理旧安装",
+        "l2tp-restart": "重启 L2TP 服务",
+        "l2tp-verify": "验证 L2TP",
+        "l2tp-remove": "移除 L2TP",
+        "l2tp-recover": "恢复安装",
+        "l2tp-accounts": "更新 L2TP 账户",
+        "l2tp-admission": "检查准入",
+        "l2tp-retire": "停用中继"
       },
       "result": {
         "started": "已开始",
@@ -1912,7 +1939,9 @@
         "readback-mismatch": "配置回读不匹配；可能已发生更改。",
         "rolled-back": "已确认回滚。",
         "unconfirmed": "无法确认结果。"
-      }
+      },
+      "ordinal": "第 {index} 步，共 {count} 步",
+      "wait": "已等待 {seconds} 秒"
     },
     "removeUnreachable": {
       "title": "移除不可达链路",

@@ -3,6 +3,7 @@
 const { randomBytes } = require('node:crypto');
 const { performance } = require('node:perf_hooks');
 const { requireAuth } = require('./helpers');
+const { observedRoute } = require('./rebuildRelayInstallProgress');
 const { validNodeId, validActor } = require('./rebuildRelayAdmission');
 const { exitRefusalForError } = require('../../services/rebuildExit');
 const { neighborRefusalForError } = require('../../services/rebuildNeighborRefusal');
@@ -71,7 +72,7 @@ function safeRefusal(error) {
 
 const isRefreshableChange = error => error?.code === changed && error.outcome !== 'unknown' && error.retryAllowed !== false;
 
-async function sendPreview(req, res, nodeId, replacing = false) {
+async function sendPreview(req, res, nodeId, replacing = false, complete) {
     try {
         const preview = await freshPreview(req, nodeId).catch(error => {
             // The replacement itself is the last read, including after stale confirm.
@@ -80,7 +81,9 @@ async function sendPreview(req, res, nodeId, replacing = false) {
             return freshPreview(req, nodeId);
         });
         const body = replacing ? { error: { code: changed }, preview } : { preview };
-        return res.status(replacing ? 409 : 200).type('application/json').end(JSON.stringify(body));
+        const reply = res.status(replacing ? 409 : 200).type('application/json').end(JSON.stringify(body));
+        complete?.(replacing ? 'refused' : 'succeeded');
+        return reply;
     } catch (error) {
         if (error?.code === ACCOUNT_EXIT_ASSIGNED && error.outcome === undefined) return accountExitAssignedResponse(req, res, error);
         if (isRefreshableChange(error)) return respondError(res, 409, changed);
@@ -98,25 +101,34 @@ async function sendPreview(req, res, nodeId, replacing = false) {
     }
 }
 
-async function confirm(req, res, nodeId) {
+async function confirm(req, res, nodeId, complete) {
     const { ticket, decision } = req.body;
     const entry = tickets.get(ticket);
     if (!entry || entry.sessionId !== req.sessionID || entry.actor !== req.session.adminUsername
         || entry.nodeId !== nodeId || entry.expires <= performance.now()) {
+        complete('refused');
         return respondError(res, 409, 'REBUILD_RETIRE_CONFIRMATION_REQUIRED');
     }
     // Consume synchronously before any await, even on a mismatched decision.
     tickets.delete(ticket);
-    if (decision !== entry.decision) return respondError(res, 409, 'REBUILD_RETIRE_DECISION_REQUIRED',
-        entry.decision === 'force' ? { activeClients: entry.activeClients } : undefined);
+    if (decision !== entry.decision) {
+        complete('refused');
+        return respondError(res, 409, 'REBUILD_RETIRE_DECISION_REQUIRED',
+            entry.decision === 'force' ? { activeClients: entry.activeClients } : undefined);
+    }
     try {
         const result = await getService().confirmRetireRelay(nodeId, entry.estimate, entry.decision);
-        if (result?.nodeId === nodeId && result.status === 'deleted') return res.json({ nodeId, status: 'deleted' });
+        if (result?.nodeId === nodeId && result.status === 'deleted') {
+            const reply = res.json({ nodeId, status: 'deleted' });
+            complete('succeeded');
+            return reply;
+        }
     } catch (error) {
         if (error?.code === ACCOUNT_EXIT_ASSIGNED && error.outcome === undefined) return accountExitAssignedResponse(req, res, error);
         // Abandon confirmation must not probe the target, even on refusal.
         // A replacement online preview never retries confirm.
         if (isRefreshableChange(error)) {
+            complete('refused');
             return entry.decision === 'abandon' ? respondError(res, 409, changed) : sendPreview(req, res, nodeId, true);
         }
         const refusal = exitRefusalForError(error) ?? neighborRefusalForError(error);
@@ -142,10 +154,11 @@ function mountRetire(router, { requireSessionId, checkCsrf, requireCompletedOnbo
             : Object.keys(body).length === 0;
         if (!valid) return rejectRetire(res);
         next();
-    }, limiter, requireCompletedOnboarding(res => respondError(res, 503, unavailable)), (req, res) => {
+    }, limiter, requireCompletedOnboarding(res => respondError(res, 503, unavailable)),
+    observedRoute('l2tp-retire', (req, res, _next, complete) => {
         const nodeId = req.path.split('/')[3];
-        return isConfirm(req.path) ? confirm(req, res, nodeId) : sendPreview(req, res, nodeId);
-    });
+        return isConfirm(req.path) ? confirm(req, res, nodeId, complete) : sendPreview(req, res, nodeId, false, complete);
+    }));
     router.all(retirePath, (_req, res) => respondError(res.set('Allow', 'POST'), 405, 'METHOD_NOT_ALLOWED'));
     router.all(retirePath, (_err, _req, res, _next) => respondError(res, 503, unconfirmed));
 }

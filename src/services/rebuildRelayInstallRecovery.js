@@ -1,5 +1,7 @@
 'use strict';
 
+const { l2tpProgress } = require('./rebuildInstallProgress');
+
 const { isDeepStrictEqual: equal } = require('node:util');
 const { withNode } = require('./rebuildLocks');
 const { read, isPristine } = require('./rebuildRelayBackendStore');
@@ -22,6 +24,7 @@ function createRebuildRelayInstallRecovery({ Node, State, L2tpUser, locks, env, 
     createRelayDirect = defaultDriver, getCleanupConsent,
     assertNoRelayAccountIntent = session => assertNoPendingRelayAccounts(L2tpUser.db, session) }) {
     return async id => {
+        const journal = l2tpProgress('l2tp-recover');
         const db = State.db;
         if (typeof id !== 'string' || id.length !== 24 || !/^[a-f0-9]{24}$/.test(id) || !validActor(actor) || !db
             || Node.db !== db || L2tpUser.db !== db || !relayGrantStore || typeof locks?.readInstallRecovery !== 'function'
@@ -70,6 +73,8 @@ function createRebuildRelayInstallRecovery({ Node, State, L2tpUser, locks, env, 
                 return image;
             };
             await check();
+            journal?.plan(['snapshot', 'l2tp-reserve', 'l2tp-recover', 'l2tp-verify', 'settle', 'finish']);
+            journal?.advance('l2tp-reserve', node.name);
             // This checked write also refuses non-transaction-capable
             // stores before any remote recovery dispatch. No stale takeover.
             try {
@@ -97,6 +102,7 @@ function createRebuildRelayInstallRecovery({ Node, State, L2tpUser, locks, env, 
                 const { backupId, packagePreparation } = pending.receipt;
                 const network = { clientCidr, tproxyPort: Number(tproxyPort), fwmark: Number(fwmark), routeTable: Number(routeTable) };
                 await check();
+                journal?.advance('l2tp-recover', node.name);
                 mayHaveDispatched = true;
                 let result;
                 try {
@@ -107,10 +113,12 @@ function createRebuildRelayInstallRecovery({ Node, State, L2tpUser, locks, env, 
                     throw error;
                 }
                 if (!verified || revoked || (result !== 'absent' && result !== 'rolled_back')) throw changed();
+                journal?.advance('l2tp-verify', node.name);
                 closing = true;
                 await remote.close();
                 drained = true;
                 await check();
+                journal?.advance('settle', node.name);
                 await transactOnce(State, L2tpUser, async session => {
                     const image = await check(session);
                     await store.restore(image, session);

@@ -326,7 +326,8 @@ for (const intent of ['cancel', 'escape', 'refused', 'busy dialog', 'apply', 'fo
         const nodes = inventory();
         const report = { allowed: intent !== 'refused', previewId: 'a'.repeat(128), nodes: [{ nodeId: R, profiles:
             ['main', 'bridge'].map(profile => ({ profile, change: 'unchanged', protectedChanged: false, sections: [] })) }] };
-        const calls = [], tracked = [];
+        const calls = [], tracked = [], observed = [];
+        let pauses = 0;
         let reserveGateway = H, reserveGeo = {}, reserveDesired = null, reserveApplied = null, reserveRound = 0;
         const reservePath = '/rebuild/relay-reserve/';
         const reserveTicket = 'b'.repeat(128);
@@ -336,7 +337,14 @@ for (const intent of ['cancel', 'escape', 'refused', 'busy dialog', 'apply', 'fo
             createElement: tag => new Element(tag) };
         global.window = { location: { origin: 'https://panel.invalid' }, crypto: webcrypto, _networkCsrfToken: token,
             _networkRebuildPreviewI18n: { ...strings.network.rebuildPreview, relayReserve: strings.network.relayReserve, cancel: 'Cancel', close: 'Close', lang: 'en' },
-            C3RebuildProgress: { async track(id, kind, send, classify) {
+            C3RebuildProgress: { newId: randomUUID, headers: id => ({ 'X-Rebuild-Operation-Id': id, 'X-Rebuild-Operation-Journal': '1' }),
+                async observe(id, kind, send, acknowledge = () => true) {
+                    const entry = { id, kind };
+                    observed.push(entry);
+                    const response = await send();
+                    entry.ack = acknowledge(response);
+                    return response;
+                }, waiting() { pauses++; }, async track(id, kind, send, classify) {
                 tracked.push([id, kind]);
                 try { const value = await send(); assert.equal(classify({ value }), 'succeeded'); return { value }; }
                 catch (error) { return { error }; }
@@ -454,9 +462,14 @@ for (const intent of ['cancel', 'escape', 'refused', 'busy dialog', 'apply', 'fo
             assert.deepEqual(calls.slice(3).map(([method, path]) => [method, path]), Array.from({ length: 4 }, () => ['GET', reservePath + R]));
             await reserveForm.fire('submit');
             await tick();
+            const save = calls.at(-2);
+            assert.equal(save[3]['X-Rebuild-Operation-Journal'], '1');
+            assert.deepEqual(observed.at(-1), { id: save[3]['X-Rebuild-Operation-Id'], kind: 'reserve-draft', ack: true });
+            assert.equal(calls.at(-1)[3]['X-Rebuild-Operation-Id'], undefined, 'readback is not the draft operation');
             const button = rowElements.get('[data-reserve-preview]');
             const apply = elements.get('rebuildPreviewApply');
             const warning = elements.get('rebuildPreviewWarning');
+            const beforeConsent = pauses;
             const attempt = button.fire('click');
             await tick();
             assert.equal(apply.hidden, false);
@@ -465,6 +478,7 @@ for (const intent of ['cancel', 'escape', 'refused', 'busy dialog', 'apply', 'fo
             apply.onclick();
             await tick();
             assert.equal(preview.open, true);
+            assert.equal(pauses, beforeConsent + 2, 'both fork consent dialogs pause the shared scale');
             assert.equal(calls.filter(([, path]) => path === '/topology/deploy').length, 0);
             elements.get('rebuildPreviewCancel').onclick();
             await attempt;
@@ -480,6 +494,9 @@ for (const intent of ['cancel', 'escape', 'refused', 'busy dialog', 'apply', 'fo
                 ['POST', '/topology/deploy', { linkId: A, expectedPreview: '2'.repeat(128), acceptPortalRestart: '2'.repeat(64) }],
                 ['GET', reservePath + R, undefined],
             ]);
+            const stages = calls.slice(7, 12).filter(([method]) => method !== 'GET').map(call => call[3]['X-Rebuild-Operation-Id']);
+            assert.ok(stages.every(Boolean));
+            assert.equal(new Set(stages).size, 4, 'save, each Preview and Apply have distinct UUIDs');
             const live = rowElements.get('[data-reserve-live]');
             await live.children[0].fire('click');
             await tick();

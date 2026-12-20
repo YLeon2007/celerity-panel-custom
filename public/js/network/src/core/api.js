@@ -110,7 +110,7 @@ export function createRebuildClient() {
         if (window._networkCsrfToken !== token) throw new SessionChanged();
     };
 
-    async function request(path, method, body, operationId, signal, success = [200]) {
+    async function request(path, method, body, operationId, signal, success = [200], progressHeaders) {
         const url = new URL(CASCADE + path, window.location.origin);
         const write = method !== 'GET';
         const preview = window.C3RebuildPreview;
@@ -119,7 +119,7 @@ export function createRebuildClient() {
             await preview.showApplyUnknown();
             throw new Error('Previous Rebuild Apply remains unresolved');
         }
-        const headers = { Accept: 'application/json' };
+        const headers = { Accept: 'application/json', ...progressHeaders };
         if (write) Object.assign(headers, { 'Content-Type': 'application/json', 'x-csrf-token': token });
         if (operationId) {
             headers['X-Rebuild-Operation-Id'] = operationId;
@@ -142,6 +142,12 @@ export function createRebuildClient() {
         return data;
     }
 
+    function saveObserved(kind, path, method, body, success, acknowledge) {
+        const send = headers => request(path, method, body, undefined, undefined, success, headers);
+        const preview = window.C3RebuildPreview;
+        return preview?.observeRequest ? preview.observeRequest(kind, send, acknowledge) : send();
+    }
+
     function apply(path, method, expectedPreview, fields, acceptClientChanges, operationId) {
         if (!isPreviewId(expectedPreview)) throw new Error('Invalid preview ID');
         if (acceptClientChanges !== undefined && (typeof acceptClientChanges !== 'string' ||
@@ -151,16 +157,16 @@ export function createRebuildClient() {
 
     return Object.freeze({
         assertSession,
-        saveChainDraft(body) {
+        saveChainDraft(body, acknowledge) {
             if (!isBatchId(body?.batchId)) throw new Error('Invalid chain draft ID');
-            return request(CHAIN_DRAFTS, 'POST', body, undefined, undefined, [200, 201]);
+            return saveObserved('chain-draft', CHAIN_DRAFTS, 'POST', body, [200, 201], acknowledge);
         },
         getChainDraft: id => request(chainDraftPath(id), 'GET', undefined, undefined, AbortSignal.timeout(TIMEOUT_MS)),
         deleteChainDraft: id => request(chainDraftPath(id), 'DELETE'),
         preview(linkId, removing) {
             if (!isObjectId(linkId)) throw new Error('Invalid cascade link ID');
-            return window.C3RebuildPreview.withPreviewRequest(signal =>
-                request('/rebuild/preview', 'POST', { linkId, ...(removing === true && { remove: true }) }, undefined, signal));
+            return window.C3RebuildPreview.withPreviewRequest((signal, headers) =>
+                request('/rebuild/preview', 'POST', { linkId, ...(removing === true && { remove: true }) }, undefined, signal, undefined, headers));
         },
         deploy: (id, expectedPreview, consent, operationId) => apply(`${linkPath(id)}/deploy`, 'POST', expectedPreview, undefined, consent, operationId),
         deployReserve(linkId, expectedPreview, acceptPortalRestart, operationId) {
@@ -192,13 +198,13 @@ export function createRebuildClient() {
             editBaseline = projectEditLink(row, id);
             return editBaseline;
         },
-        updateDraft(id, changes) {
+        updateDraft(id, changes, acknowledge) {
             const path = linkPath(id);
             assertSession();
             if (!editBaseline || normalizedId(id) !== editBaseline._id) throw new Error('No matching edit read');
             const fields = editPatch(editBaseline, changes);
             if (!Object.keys(fields).length) throw new Error('Empty edit');
-            return request(path, 'PUT', fields);
+            return saveObserved('link-draft', path, 'PUT', fields, undefined, acknowledge);
         },
         async savePositions(rows) {
             const positions = new Map();
@@ -212,12 +218,12 @@ export function createRebuildClient() {
             const data = await request('/topology/positions', 'POST', { positions: Array.from(positions.values()) });
             if (data?.success !== true) throw new Error('Position save not acknowledged');
         },
-        saveDraft(body) {
+        saveDraft(body, acknowledge) {
             // The form provides desired settings, not authority to deploy or
             // override the CSRF header. Keep this route strictly save-only.
             const draft = { ...body };
             for (const key of ['autoDeploy', '_csrf', 'expectedPreview', 'toJSON']) delete draft[key];
-            return request('/links', 'POST', draft);
+            return saveObserved('link-draft', '/links', 'POST', draft, undefined, acknowledge);
         },
     });
 }

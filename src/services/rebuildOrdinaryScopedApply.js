@@ -1,5 +1,6 @@
 'use strict';
 
+const { AsyncLocalStorage } = require('node:async_hooks');
 const { createHash, randomUUID } = require('node:crypto');
 const { isDeepStrictEqual: equal } = require('node:util');
 const { cutoverOwner, nodeLockVerifier } = require('./rebuildLocks');
@@ -21,6 +22,11 @@ const unknown = () => Object.assign(new Error(scopedUnknownCode), {
     code: scopedUnknownCode, remoteOutcomeUncertain: true, retryAllowed: false,
 });
 const plans = new WeakMap(), used = new WeakSet();
+// The existing business adapter builds its own plan and forwards no telemetry
+// fields. Join only this call, not its plan, artifacts, or durable identity.
+const progressScope = new AsyncLocalStorage();
+const withOrdinaryScopedProgress = (progress, displayName, run) =>
+    progress?.advance ? progressScope.run({ progress, displayName }, run) : run();
 const profiles = ['main', 'bridge'];
 const slot = (id, profile) => `${id}:${profile}`;
 
@@ -98,6 +104,10 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
         typeof verify !== 'function' || typeof settleBusiness !== 'function' || typeof verifyBusiness !== 'function') throw unknown();
     used.add(plan);
     const { roster, before, after, opening, actual } = admitted;
+    const { progress, displayName } = progressScope.getStore() ?? {};
+    const order = progress && new Map(actual.map(({ step }, i) => [step.id, i + 1]));
+    progress?.plan?.(['prepare', ...actual.flatMap(({ step }) => step.phase === 'cutover'
+        ? ['traffic', 'publish', 'verify', 'traffic'] : ['publish', 'verify']), 'traffic', 'settle', 'finish']);
     const nodes = new Set(roster.map(({ id }) => id));
     const portalId = plan.steps.find(step => step.phase === 'cutover').nodeId;
     const owns = roster.map(({ id }) => nodeLockVerifier(id));
@@ -229,6 +239,7 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
                 }
             };
             const barrier = phase => diagnose('BARRIER', phase, async () => {
+                progress?.advance?.('traffic');
                 await check();
                 await checkPins();
                 const evidence = await adapter.provePath(phase, identity, Object.freeze(Object.fromEntries(latest)));
@@ -257,6 +268,8 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
                 intentStarted = true; // A failed append can still leave a durable intent.
                 const saved = record(intent);
                 const ctx = Object.freeze({ identity, phase, nodeId, stepId: id, direction });
+                if (inverse) progress?.inverse?.(displayName?.(nodeId), order.get(id), actual.length);
+                else progress?.advance?.('publish', displayName?.(nodeId), order.get(id), actual.length);
                 let live = true, duplicate = false, attempt, native, receipt, returned;
                 async function submit(effect) {
                     if (!live || attempt || typeof effect !== 'function') { duplicate = true; return; }
@@ -297,6 +310,7 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
                     throw error;
                 }
                 need(!duplicate && receipt && returned === receipt);
+                if (!inverse) progress?.advance?.('verify', displayName?.(nodeId), order.get(id), actual.length);
                 await check();
                 const verdict = await adapter.verifyNative(ctx, native);
                 need(!duplicate && plain(verdict) && ['applied', 'refused'].includes(verdict.outcome));
@@ -353,6 +367,7 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
                 }
             }
             const terminalPhase = status === 'applied' ? 'final' : 'restored';
+            if (status === 'applied') progress?.advance?.('traffic');
             const final = await diagnose('BARRIER', terminalPhase, async () => {
                 await check();
                 await checkEstate(status === 'applied' ? after : before, tx);
@@ -383,7 +398,10 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
         exactTail();
         await check();
         terminalStage = 'settle-business';
-        if (final.status === 'applied') need(await settleBusiness(terminal, check) === true);
+        if (final.status === 'applied') {
+            progress?.advance?.('settle');
+            need(await settleBusiness(terminal, check) === true);
+        }
         const business = async () => {
             terminalStage = 'verify-business';
             need(await verifyBusiness(terminal) === true);
@@ -410,6 +428,7 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
             exactTail();
             return true;
         });
+        if (final.status === 'applied') progress?.advance?.('finish');
         result = { status: final.status, retryAllowed: false };
     } catch (error) {
         const readFailure = openingReadErrors.get(error);
@@ -441,4 +460,4 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
     return result;
 }
 
-module.exports = { planOrdinaryScopedActivation, activateOrdinaryScoped };
+module.exports = { planOrdinaryScopedActivation, activateOrdinaryScoped, withOrdinaryScopedProgress };

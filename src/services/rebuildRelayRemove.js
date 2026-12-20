@@ -1,5 +1,7 @@
 'use strict';
 
+const { l2tpProgress } = require('./rebuildInstallProgress');
+
 const { isIP } = require('node:net');
 const { isDeepStrictEqual: equal } = require('node:util');
 const { withNode } = require('./rebuildLocks');
@@ -107,6 +109,7 @@ function ownedAccount(rows, state, nodeId) {
 function createRebuildRelayRemove({ Link, Node, State, L2tpUser, locks, withHeldLock, env, relayGrantStore, createRelayDirect = defaultDriver }) {
     const retirementPreviews = new WeakMap();
     const run = async (id, phase, estimate, heldLock) => {
+        const journal = phase === 'confirm' && !heldLock ? l2tpProgress('l2tp-remove') : undefined;
         if (typeof id !== 'string' || id.length !== 24 || !/^[a-f0-9]{24}$/.test(id)) throw fail('REBUILD_INVALID_REQUEST');
         const proofStore = heldLock ? retirementPreviews : previews;
         const phaseAware = !!(relayGrantStore || heldLock);
@@ -295,6 +298,8 @@ function createRebuildRelayRemove({ Link, Node, State, L2tpUser, locks, withHeld
                         if (accountCount !== estimate.accountCount) throw fail(PREVIEW_CHANGED);
                         checkPreview();
                     }
+                    journal?.plan(['snapshot', 'l2tp-preflight', 'l2tp-reserve', 'l2tp-remove', 'settle', 'finish']);
+                    journal?.advance('l2tp-preflight', node.name);
                     await checkNode();
                     remote = await open();
                     if (typeof remote?.prepareRemove !== 'function' || typeof remote.remove !== 'function' || typeof remote.close !== 'function') {
@@ -338,6 +343,7 @@ function createRebuildRelayRemove({ Link, Node, State, L2tpUser, locks, withHeld
 
                     const transition = { status: 'removing', desiredState: 'absent', updatedAt: new Date() };
                     const reservation = { ...state, ...transition };
+                    journal?.advance('l2tp-reserve', node.name);
                     // All mutation filters bind the unique _id. Multi forms
                     // opt out of the driver's automatic retryable writes.
                     if (fence.listMode) {
@@ -395,6 +401,7 @@ function createRebuildRelayRemove({ Link, Node, State, L2tpUser, locks, withHeld
                         catch (error) { revoked = safe(error); throw revoked; }
                     };
                     await guard();
+                    journal?.advance('l2tp-remove', node.name);
                     try {
                         if (await remote.remove(plan, async () => { await guard(); }) !== true) throw fail(UNKNOWN);
                     } catch (error) {
@@ -421,6 +428,7 @@ function createRebuildRelayRemove({ Link, Node, State, L2tpUser, locks, withHeld
                         throw fail(changed ? PREVIEW_CHANGED : error.code === DIRECT_IPSEC_BUSY ? IPSEC_BUSY : 'REBUILD_L2TP_REMOVE_REFUSED');
                     }
 
+                    journal?.advance('settle', node.name);
                     try {
                         await guard();
                         const settle = async session => {

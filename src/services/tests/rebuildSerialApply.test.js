@@ -1099,26 +1099,29 @@ for (const fault of [undefined, 'progress-publish-reply', 'commit', 'rollback'])
         assert.equal(write.status, fault ? 409 : 200);
         assert.equal(polled.status, status);
         assert(polled.total > 9);
-        const completed = polled.events.filter(e => e.result === 'succeeded' && phases.includes(e.step));
+        const completed = polled.events.filter(e => e.result === 'succeeded' && e.count > 1 && phases.includes(e.step));
         if (fault === 'progress-publish-reply') {
             assert.deepEqual(completed.map(e => e.step), ['agent-stop']);
             assert.deepEqual(polled.current, { step: 'main-publication', nodeName: completed[0].nodeName, index: 1,
-                count: (polled.total - 4) / phases.length });
+                count: completed[0].count });
             assert.equal(f.counts.commit, 0);
         } else if (!fault || fault === 'commit') {
             const count = completed[0].count;
-            assert.equal(polled.total, 4 + phases.length * count);
+            assert.equal(polled.total, polled.work.stepCount);
+            assert.equal(polled.total - Number(fault === 'commit'), polled.events.filter(e => e.result === 'started').length);
             assert.equal(completed.length, count * phases.length);
             assert(new Set(completed.map(e => e.nodeName)).size > 1);
             assert(!completed.some(e => e.nodeName === 'Node 1')); // untouched portal
             for (let i = 1; i <= count; i++) assert.deepEqual(completed.filter(e => e.index === i).map(e => e.step), phases);
-            assert.equal(polled.current.step, 'finish');
+            assert.equal(polled.current.step, fault === 'commit' ? 'settle' : 'finish');
+            assert.equal(polled.events.some(e => e.step === 'settle' && e.result === 'succeeded'), !fault);
             assert.equal(f.counts.commit, 1);
         } else {
             assert(polled.events.some(e => e.step === 'rollback' && e.result === 'succeeded'));
             assert.equal(f.counts.commit, 0);
         }
         assert.equal(polled.percent === 100, !fault);
+        assert.equal(polled.work.percent === 100, !fault);
         const opened = f.counts.open;
         assert.equal((await apply()).body.error.code, 'REBUILD_APPLY_ID_IN_USE');
         assert.equal(f.counts.open, opened);

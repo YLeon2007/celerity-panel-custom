@@ -252,20 +252,26 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
     }
     const prune = now => { for (const [token, ticket] of tickets) if (now >= ticket.expires) tickets.delete(token); };
 
-    async function preview(linkId, options) {
+    async function preview(linkId, options, progress) {
         const { principal } = request(linkId, options, false);
         need(previews < MAX_PREVIEWS, probeBusy);
         previews++;
         try {
             await enabled();
             const scope = await capture(linkId);
+            progress?.advance?.('probe-endpoints');
             const { mode, skipped, reachable } = await classify(scope);
             const skippedIds = skipped.map(end => end.nodeId);
             const report = { mode, linkId, skipped, changes: [], dependencies: [],
                 ...(!openHost && reachable && { skipped: skippedIds,
                     skippedEndpoints: skipped.map(({ nodeId, name }) => ({ nodeId, name })),
                     applyNodeId: reachable.nodeId, applyNodeName: reachable.name }) };
-            if (mode === 'ordinary') return report;
+            if (mode === 'ordinary') {
+                progress?.plan?.(['probe-endpoints', 'finish']);
+                progress?.advance?.('finish');
+                return report;
+            }
+            progress?.advance?.('recheck');
             const { dependencies, warnings } = await dependenciesFor(linkId, scope);
             report.dependencies = dependencies;
             if (warnings.length) report.warnings = warnings;
@@ -275,8 +281,12 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
                 await enabled();
                 return true;
             };
-            const plan = openHost && reachable ? await readHost(reachable, scope, linkId, verify, (_, observed) => observed) : undefined;
+            const inspectHost = openHost && reachable;
+            progress?.plan?.(['recheck', ...(inspectHost ? ['profiles', 'recheck'] : []), 'finish']);
+            if (inspectHost) progress?.advance?.('profiles', reachable.name);
+            const plan = inspectHost ? await readHost(reachable, scope, linkId, verify, (_, observed) => observed) : undefined;
             if (plan) report.changes = plan.changes;
+            if (inspectHost) progress?.advance?.('recheck');
             await verify();
             const now = clock();
             prune(now);
@@ -286,11 +296,12 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
             tickets.set(token, { principal, expires: now + TTL_MS, linkId, mode, nodeIds: scope.nodeIds,
                 consentSha256: scope.consentSha256, warningsSha256: pin(warnings), skipped: skippedIds,
                 applyNodeId: reachable?.nodeId, planSha256: plan?.planSha256 });
+            progress?.advance?.('finish');
             return { ...report, token };
         } finally { previews--; }
     }
 
-    async function confirm(linkId, options) {
+    async function confirm(linkId, options, progress) {
         const { actor, principal, token, panelOnly } = request(linkId, options, true);
         prune(clock());
         const ticket = tickets.get(token);
@@ -326,16 +337,20 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
                 };
                 try {
                     freshTicket();
+                    progress?.advance?.('recheck');
                     const scope = await checkedCapture(undefined, scope => scope.consentSha256 === ticket.consentSha256);
                     // Once locked, demand the full confirmed BSON image at
                     // every host/transaction checkpoint, even for telemetry.
                     const current = session => checkedCapture(session, value => value.scopeSha256 === scope.scopeSha256);
+                    progress?.advance?.('probe-endpoints');
                     const { mode, skipped, reachable } = await classify(scope);
                     const skippedIds = skipped.map(end => end.nodeId);
                     need(mode === ticket.mode && reachable?.nodeId === ticket.applyNodeId &&
                         skippedIds.length === ticket.skipped.length && skippedIds.every((id, i) => id === ticket.skipped[i]), changed);
+                    progress?.advance?.('recheck');
                     need(await unused(await current()), inUse);
                     const writerEnd = openHost && reachable;
+                    progress?.plan?.(['recheck', ...(writerEnd ? ['profiles', 'publish'] : []), 'settle', 'finish']);
                     // For settlement and audit, `skipped` means no host cleanup
                     // was done, not that the endpoint was necessarily offline.
                     const cleanupSkipped = writerEnd ? skippedIds : scope.ends.map(end => end.nodeId);
@@ -352,6 +367,7 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
                         await verify();
                     };
                     const verifyHost = async () => { await current(); return true; };
+                    if (writerEnd) progress?.advance?.('profiles', writerEnd.name);
                     if (writerEnd) await readHost(writerEnd, scope, linkId, verifyHost, async (host, plan) => {
                         need(plan.planSha256 === ticket.planSha256, changed);
                         let live = true, task, granted = false, duplicate = false;
@@ -378,7 +394,10 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
                         };
                         try {
                             let ack;
-                            try { ack = await host.apply({ beforeEffect, verify: verifyHost }); }
+                            try {
+                                progress?.advance?.('publish', writerEnd.name);
+                                ack = await host.apply({ beforeEffect, verify: verifyHost });
+                            }
                             catch (error) {
                                 fail(error instanceof Refusal ? error.code : [applyUnknown, hostOutcomeUnknown].includes(error?.code) ? applyUnknown :
                                     safeCode(error, hostRefusals, applyRefused));
@@ -393,6 +412,7 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
                         }
                     }, () => { closeUnconfirmed = true; });
                     if (writerEnd) phase = 'applied';
+                    progress?.advance?.('settle');
                     need(await unused(await current()), inUse);
                     await record('settlement-intent', { beforePublish: writerEnd ? undefined : freshTicket });
                     let ack;
@@ -431,6 +451,7 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
                 }
             }), { allowStaleUnlock: false });
             if (outcome?.refusal) fail(outcome.refusal);
+            progress?.advance?.('finish');
             return outcome;
         } catch (error) {
             if (committed) fail(commitCleanup);

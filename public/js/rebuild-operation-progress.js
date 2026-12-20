@@ -12,31 +12,69 @@
     const idPattern = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\s\S])/;
     const uuid = id => typeof id === 'string' && idPattern.test(id);
     const integer = n => Number.isSafeInteger(n) && n >= 0;
-    const node = stage => {
+    const node = (stage, showPosition = true) => {
         const { nodeName, index, count } = stage ?? {};
         const name = typeof nodeName === 'string' && nodeName.length <= 120 && /^[\p{L}\p{M}\p{N} _().-]+(?![\s\S])/u.test(nodeName) &&
             !/[a-f0-9]{24,}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/i.test(nodeName) ? nodeName : '';
-        const position = (name || count > 1) && integer(index) && integer(count) && index >= 1 && index <= count
+        const position = showPosition && (name || count > 1) && integer(index) && integer(count) && index >= 1 && index <= count
             ? words.position.replace('{index}', String(index)).replace('{count}', String(count)) : '';
         return [name, position].filter(Boolean).join(' · ');
     };
     const step = phase => label(words.stage, phase.step, words.unknownStage);
     const errorText = code => label(words.error, code, words.error.unconfirmed);
-    const stageText = current => current ? [step(current), node(current)].filter(Boolean).join(' · ') : '';
-    let generation = 0;
+    const stageText = (current, showPosition) => current ? [step(current), node(current, showPosition)].filter(Boolean).join(' · ') : '';
+    let generation = 0, lastDetail, waitingTimer;
+    const waitSteps = new Set(['servers', 'probe-endpoints', 'profiles', 'publish', 'controller', 'wait-paths', 'traffic',
+        'xray-restart', 'agent-reconcile', 'verify', 'ssh-connect', 'core-install', 'service-start', 'agent-install',
+        'l2tp-packages', 'l2tp-install', 'l2tp-restart', 'l2tp-verify', 'l2tp-remove', 'l2tp-recover']);
+    const statusText = status => words.status[status] ?? words.status.running;
+    const format = (template, values) => template?.replace(/\{(\w+)\}/g, (_, key) => String(values[key] ?? '')) ?? '';
+    const workPercent = detail => detail?.work ? detail.work.percent : detail?.total > 0 ? detail.percent : null;
+    const newId = () => {
+        try {
+            if (typeof window.crypto?.randomUUID === 'function') return window.crypto.randomUUID();
+            const bytes = window.crypto.getRandomValues(new Uint8Array(16));
+            bytes[6] = bytes[6] & 15 | 64;
+            bytes[8] = bytes[8] & 63 | 128;
+            const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+            return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
+        } catch { return null; }
+    };
+    const headers = id => uuid(id) ? { 'X-Rebuild-Operation-Id': id, 'X-Rebuild-Operation-Journal': '1' } : {};
     root.querySelector('button').addEventListener('click', () => journal.showModal());
 
     function render(status, detail) {
         root.hidden = false;
+        lastDetail = detail;
+        clearTimeout(waitingTimer);
         root.dataset.status = status;
-        root.querySelector('[data-operation-status]').textContent = [words.status[status],
+        root.querySelector('[data-operation-status]').textContent = [statusText(status),
             ['failed', 'unknown'].includes(status) && errorText(detail?.error)].filter(Boolean).join(' · ');
         const current = detail?.current;
-        root.querySelector('[data-progress-text]').textContent = stageText(current);
-        const hasPlan = detail?.total > 0;
-        if (hasPlan) bar.value = detail.percent;
+        const { stepNumber, stepCount } = detail?.work ?? {};
+        const ordinal = integer(stepNumber) && integer(stepCount) && stepNumber > 0 && stepNumber <= stepCount
+            ? format(words.ordinal, { index: stepNumber, count: stepCount }) : '';
+        root.querySelector('[data-progress-text]').textContent = status === 'waiting' ? '' : [ordinal, stageText(current, !ordinal)].filter(Boolean).join(' · ');
+        const rawPercent = workPercent(detail);
+        const percent = integer(rawPercent) && rawPercent <= 100 && status !== 'waiting'
+            ? Math.min(status === 'succeeded' ? 100 : 99, rawPercent) : null;
+        bar.hidden = status === 'waiting';
+        if (percent !== null) bar.value = percent;
         else bar.removeAttribute('value');
-        root.querySelector('[data-progress-percent]').textContent = hasPlan ? `${detail.percent}%` : '';
+        root.querySelector('[data-progress-percent]').textContent = percent === null ? '' : `${percent}%`;
+        const waitingLabel = root.querySelector('[data-progress-wait]');
+        const since = Date.parse(detail?.work?.startedAt);
+        if (waitingLabel) {
+            waitingLabel.textContent = '';
+            if (status === 'running' && waitSteps.has(current?.step) && Number.isFinite(since)) {
+                const tick = () => {
+                    const seconds = Math.max(0, Math.floor((Date.now() - since) / 1000));
+                    waitingLabel.textContent = seconds >= 3 ? format(words.wait, { seconds }) : '';
+                    waitingTimer = setTimeout(tick, 1000);
+                };
+                tick();
+            }
+        }
         const entries = [];
         for (const event of detail?.events ?? []) {
             if (event?.type !== undefined || typeof event?.at !== 'string' || !Number.isFinite(Date.parse(event.at))) continue;
@@ -76,6 +114,75 @@
     }
 
     const pause = () => new Promise(resolve => setTimeout(resolve, 750));
+    // New callers keep the exact HTTP result (or exception). A journal never
+    // acknowledges a failed transport or alters the caller's retry policy.
+    async function observe(id, kind, send, acknowledge = () => true) {
+        if (!uuid(id)) return send();
+        const epoch = ++generation;
+        let polling = true, last;
+        const show = (status, detail) => { if (epoch === generation) render(status, detail); };
+        show('running');
+        const pending = Promise.resolve().then(send);
+        const observer = (async () => {
+            while (polling && epoch === generation) {
+                const detail = await readJournal(id, kind);
+                if (!polling || epoch !== generation) return;
+                if (detail) { last = detail; show(detail.status === 'succeeded' ? 'running' : detail.status, detail); }
+                await pause();
+            }
+        })();
+        let accepted = false;
+        try {
+            const value = await pending;
+            try { accepted = acknowledge(value) === true; } catch { /* Display only. */ }
+            return value;
+        } finally {
+            polling = false;
+            void observer.catch(() => {});
+            const display = detail => show(accepted ? 'succeeded' : detail?.status === 'failed' ? 'failed' : 'unknown', detail);
+            display(last);
+            if (epoch === generation) void readJournal(id, kind).then(detail => { if (detail) display(detail); }).catch(() => {});
+        }
+    }
+
+    // Reload only observes the original operation and cannot submit it.
+    async function resume(id, kind) {
+        if (!uuid(id)) return;
+        const epoch = ++generation;
+        const deadline = performance.now() + 15 * 60 * 1000;
+        const missingDeadline = performance.now() + 15_000;
+        let last;
+        render('running');
+        while (epoch === generation && performance.now() < deadline) {
+            const detail = await readJournal(id, kind);
+            if (epoch !== generation) return;
+            if (detail) {
+                last = detail;
+                render(detail.status, detail);
+                if (detail.status !== 'running') return detail;
+            } else if (!last && performance.now() >= missingDeadline) break;
+            await pause();
+        }
+        if (epoch === generation) render('unknown', last);
+    }
+    function waiting(dialog) {
+        const epoch = ++generation;
+        const previous = root.dataset.status, detail = lastDetail;
+        const parent = root.parentNode, next = root.nextSibling;
+        if (dialog?.open && typeof dialog.append === 'function') {
+            dialog.append(root);
+            root.dataset.inConfirmation = '';
+        }
+        render('waiting', detail);
+        return () => {
+            if (root.hasAttribute?.('data-in-confirmation')) {
+                root.removeAttribute('data-in-confirmation');
+                parent?.insertBefore(root, next);
+            }
+            if (epoch === generation) render(previous ?? 'succeeded', detail);
+        };
+    }
+
     const isReceipt = (data, status) => data?.status === status && Object.keys(data).length === 2;
     async function track(id, kind, send, acknowledge) {
         const epoch = ++generation;
@@ -191,5 +298,5 @@
         return detail;
     }
 
-    window.C3RebuildProgress = Object.freeze({ track, restore, resolvedApplyStatus, resolutionStatus, watchResolution });
+    window.C3RebuildProgress = Object.freeze({ track, restore, resolvedApplyStatus, resolutionStatus, watchResolution, newId, headers, observe, resume, waiting });
 })();

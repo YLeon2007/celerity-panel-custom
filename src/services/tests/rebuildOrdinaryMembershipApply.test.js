@@ -348,11 +348,13 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
     };
     const lockCollection=collection(lockRows), journalCollection=collection(journalRows), legacyCollection=collection(legacyRows);
     const mainRecoveryCollection=collection(new Map());
+    const chainDraftCollection=collection(new Map());
     const db={
         collection(name){assert.equal(name,'c3_rebuild_locks');return lockCollection;},
         db:{databaseName:'fixture',collection(name){
             if(name==='rebuild_operations')return legacyCollection;
             if(name==='c3_rebuild_main_recovery')return mainRecoveryCollection;
+            if(name==='c3_rebuild_chain_drafts')return chainDraftCollection;
             assert.equal(name,'c3_rebuild_membership_operations');return journalCollection;
         },client:{db(name){
             if(name==='admin')return {async command(){return {optimes:{lastCommittedOpTime:{ts:legacyOplog.at(-1).ts}}};}};
@@ -492,7 +494,7 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
     const service=newService(), context={id:randomUUID(),binding:'fixture-session-binding'};
     const run=(preview,consent={})=>service.execute({nodeId:P,nodeSelection:true,preview,...consent,
         ...(durable&&!preview&&{membershipRecovery:context}),
-        ...(sniDrift&&!preview&&{progress:{success(){},start(phase){
+        ...(sniDrift&&!preview&&{progress:{advance(phase){
             // The coordinator has rebuilt and accepted the real consent and
             // completed admission. Change only the ensuing listener reply.
             if(phase==='prepare'){trust.push('rotate');servedLeaf=differentLeaf;}
@@ -519,7 +521,9 @@ for(const fault of [undefined,'remove-stage','put-lost','lost-commit','drop-read
         assert.deepEqual(f.trust,['listener','dialer']);
         assert.deepEqual(f.events,[]);
         assert.equal(f.lockRows.size,0);
-        const apply=()=>execute({preview:false,...f.consent(preview)});
+        const steps=[], plans=[];
+        const progress={advance:step=>steps.push(step), plan:plan=>plans.push(plan)};
+        const apply=()=>execute({preview:false,...f.consent(preview),progress});
         if(['put-lost','lost-commit','drop-readback'].includes(fault)){
             await assert.rejects(apply(),{code:'REBUILD_DELETE_OUTCOME_UNKNOWN',retryAllowed:false});
             assert.equal(f.lockRows.get('apply').allowStaleUnlock,false);
@@ -527,7 +531,12 @@ for(const fault of [undefined,'remove-stage','put-lost','lost-commit','drop-read
         }else{
             const result=await apply();
             if(fault==='remove-stage')assert.equal(result.status,'not-dispatched');
-            else assert.equal(result.allowed,true);
+            else {
+                assert.equal(result.allowed,true);
+                assert.deepEqual(steps, ['servers','profiles','recheck','prepare','agent-stop','prepare','publish',
+                    'main-publication','agent-start','agent-reconcile','verify','prepare','publish','verify','verify','settle','finish']);
+                assert.deepEqual(plans,[steps.slice(2)]);
+            }
             assert.equal(f.lockRows.size,0);
         }
         if(!fault||fault==='lost-commit'||fault==='drop-readback'){
@@ -1258,8 +1267,13 @@ test('unset: stock Add then actual-receipt Drop; unchanged peers keep bytes and 
         assert.deepEqual(f.events,[]);
         assert.equal(isOrdinaryMembershipConsent({nodeId:P,...f.consent(p)}),true);
         const oldEpoch=f.links[0].rebuildApplyEpoch;
-        const result=await f.run(false,f.consent(p));assert.equal(result.allowed,true);
+        const steps=[], plans=[];
+        const progress={advance:step=>steps.push(step), plan:plan=>plans.push(plan)};
+        const result=await f.run(false,{...f.consent(p),progress});assert.equal(result.allowed,true);
         assert.deepEqual(f.events.splice(0),lifecycle);
+        assert.deepEqual(steps,['servers','profiles','recheck','prepare','agent-stop','prepare','publish',
+            'main-publication','agent-start','agent-reconcile','verify','settle','finish']);
+        assert.deepEqual(plans,[steps.slice(3)]);
         assert.deepEqual(f.acquisitions.at(-1),{allowStaleUnlock:false,ordinaryMembership:true});
         assert.deepEqual(f.peer(),f.originalPeer);assert.deepEqual(f.links[1],other);
         assert.notEqual(f.links[0].rebuildApplyEpoch,oldEpoch);

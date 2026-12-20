@@ -1002,3 +1002,65 @@ for (const [lang, terminal] of [['en', 'uncertainAccount'], ['ru', 'uncertainIns
         }
     });
 }
+test('Install with a lost reply persists only the UUID; F5 observes that UUID and does not POST', async () => {
+    const script = readFileSync(join(root, 'public/js/rebuild-l2tp.js'), 'utf8');
+    const uuid = '4f8e9bd1-28ab-4f24-98a3-023cf21f8ae1';
+    const key = 'c3:rebuild:l2tp:install';
+    const stored = new Map(), calls = [];
+    const words = require('../../locales/ru.json').rebuildL2tp;
+    const installUrl = `${route}/${id}/l2tp/install`;
+    let receipt, observeCount = 0;
+    const sessionStorage = { getItem: key => stored.get(key) ?? null,
+        setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) };
+    const observer = {
+        newId: () => uuid,
+        headers: id => ({ 'X-Rebuild-Operation-Journal': '1', 'X-Rebuild-Operation-Id': id }),
+        async observe(id, kind, send, acknowledge) {
+            observeCount++;
+            assert.equal(id, uuid);
+            assert.equal(kind, 'l2tp-install');
+            const response = await send();
+            acknowledge(response);
+            return response;
+        },
+        async resume(id, kind) {
+            calls.push(['GET', `/api/cascade/rebuild/operations/${id}/journal`, kind]);
+            return receipt;
+        },
+    };
+    function open() {
+        const install = Object.assign(clickControl(), { dataset: { installUrl, nodeId: id } });
+        const status = {}, refresh = {};
+        const page = { contains: () => true, dataset: { csrf, messages: JSON.stringify(words.messages) },
+            querySelector: key => ({ '[data-action-status]': status, '[data-refresh]': refresh })[key] ?? null,
+            querySelectorAll: key => key === '[data-install-url]' ? [install] : [] };
+        runInNewContext(script, {
+            AbortController, performance, setTimeout() {}, clearTimeout() {}, document: { getElementById: () => page },
+            location: { origin: 'https://fixture.invalid' }, window: { addEventListener() {}, sessionStorage, C3RebuildProgress: observer },
+            async fetch(path, options) {
+                calls.push([options.method, path, options.headers['X-Rebuild-Operation-Id']]);
+                if (options.method === 'POST') throw new Error('fixture reply lost');
+                return { status: 404 };
+            },
+        });
+        return install;
+    }
+    const flush = () => new Promise(resolve => setImmediate(resolve));
+    open().click();
+    await flush();
+    assert.deepEqual(calls, [['POST', installUrl, uuid]]);
+    assert.deepEqual([...stored], [[key, uuid]]);
+    receipt = { operationId: '4f8e9bd1-28ab-4f24-98a3-023cf21f8ae2', kind: 'l2tp-install', status: 'succeeded' };
+    const reloaded = open();
+    await flush();
+    reloaded.click();
+    await flush();
+    assert.deepEqual(calls, [['POST', installUrl, uuid], ['GET', `/api/cascade/rebuild/operations/${uuid}/journal`, 'l2tp-install']]);
+    assert.deepEqual([...stored], [[key, uuid]]);
+    receipt = { operationId: uuid, kind: 'l2tp-install', status: 'succeeded' };
+    open();
+    await flush();
+    assert.equal(stored.size, 0);
+    assert.equal(observeCount, 1);
+    assert.ok(calls.slice(1).every(([method]) => method === 'GET'));
+});

@@ -60,7 +60,7 @@ test('only bounded, ordered, action-scoped SSH progress is consumed', () => {
     assert.equal(marks.length, 2);
 });
 
-test('rendered install progress includes the stage, bar and visible percentage only while active', async () => {
+test('rendered legacy checkpoints show a stage without a synthetic percentage', async () => {
     const partial = join(__dirname, '../../../views/partials/rebuild-l2tp-install-progress.ejs');
     const { rebuildL2tp: { installProgress: words } } = require('../../locales/ru.json');
     const render = installProgress => ejs.renderFile(partial, {
@@ -69,15 +69,16 @@ test('rendered install progress includes the stage, bar and visible percentage o
     });
     const idle = await render(null);
     assert.match(idle, /<div data-install-progress[^>]*\bhidden\s*>/);
-    assert.match(idle, /<span data-progress-percent>0%<\/span>/);
+    assert.doesNotMatch(idle, /data-progress-percent|value="0"/);
 
     const active = await render(progress('preparePackages', 35));
     assert.doesNotMatch(active, /<div data-install-progress[^>]*\bhidden\s*>/);
     assert.ok(active.includes(`<span data-progress-text role="status">${words.preparePackages}</span>`));
-    assert.match(active, /<progress max="100" value="35"[^>]*><\/progress>\s*<span data-progress-percent>35%<\/span>/);
+    assert.match(active, /<progress max="100" aria-label=/);
+    assert.doesNotMatch(active, /value="35"|35%/);
 });
 
-test('local progress UI keeps the percentage, stage and bar in sync while its POST owner is active', async () => {
+test('legacy progress polls read-only checkpoints without an exact work denominator', async () => {
     let tick, cleared = 0, read, payload;
     const label = {}, percentage = {}, bar = {}, page = { querySelector: () => root };
     const url = `/panel/rebuild/relays/${id}/l2tp/install/progress`;
@@ -93,27 +94,27 @@ test('local progress UI keeps the percentage, stage and bar in sync while its PO
     const stop = window.rebuildL2tpInstallProgress.start(page, id);
     const displayed = () => [label.textContent, bar.value, percentage.textContent];
     assert.equal(root.hidden, false);
-    assert.deepEqual(displayed(), ['Preflight', 0, '0%']);
+    assert.deepEqual(displayed(), ['Preflight', undefined, undefined]);
     payload = { nodeId: id, installProgress: { stage: 'preparePackages', percent: 45, at: at.toISOString() } };
     await tick();
     assert.equal(read.method, 'GET');
     assert.equal(read.cache, 'no-store');
-    assert.deepEqual(displayed(), ['Packages', 45, '45%']);
+    assert.deepEqual(displayed(), ['Packages', undefined, undefined]);
     payload.installProgress.percent = 30;
     await tick();
-    assert.deepEqual(displayed(), ['Packages', 45, '45%']);
+    assert.deepEqual(displayed(), ['Packages', undefined, undefined]);
     payload.installProgress = { stage: 'installed', percent: 100, at: at.toISOString() };
     await tick();
-    assert.deepEqual(displayed(), ['Packages', 45, '45%'], 'the synchronous POST owns completion');
+    assert.deepEqual(displayed(), ['Packages', undefined, undefined], 'the synchronous POST owns completion');
     stop();
     assert.equal(read.signal.aborted, true);
     assert.equal(cleared, 1);
     assert.equal(root.hidden, true);
-    assert.deepEqual(displayed(), ['Preflight', 0, '0%']);
+    assert.deepEqual(displayed(), ['Preflight', undefined, undefined]);
 
     const stopConsented = window.rebuildL2tpInstallProgress.start(page, id, true);
     assert.equal(root.hidden, false);
-    assert.deepEqual(displayed(), ['Cleanup', 0, '0%']);
+    assert.deepEqual(displayed(), ['Preflight', undefined, undefined]);
     stopConsented();
 });
 

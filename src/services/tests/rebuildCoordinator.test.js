@@ -230,3 +230,37 @@ test('blocked desired transit without a live channel or an ordinary scope has a 
     });
     assert.deepEqual(trace.filter(event => !event.startsWith('build:')), []);
 });
+
+
+test('Preview and ordinary Apply observe the same ordered reads and writes as untracked Rebuild', async () => {
+    async function run(observed) {
+        const { d, store } = fixture();
+        const calls = [], stages = [], plans = [];
+        const progress = { advance: (...stage) => stages.push(stage), plan: plan => plans.push(plan),
+            start() {}, success() {} };
+        d.progressNodeName = id => ({ b: 'Bridge', c: 'Gateway', p: 'Portal', r: 'Relay' })[id];
+        for (const fn of ['checkActivation', 'stagePair', 'prepareActivation', 'persistKeys']) d[fn] = async () => {};
+        for (const fn of ['links', 'build', 'read', 'checkActivation', 'stagePair', 'prepareActivation', 'persistKeys', 'putPair', 'finish']) {
+            const original = d[fn];
+            d[fn] = (...args) => {
+                calls.push([fn, ...args.map(arg => typeof arg === 'function' ? '<callback>' : structuredClone(arg))]);
+                return original(...args);
+            };
+        }
+        const req = { linkId: 'm', ...(observed && { progress }) };
+        const preview = await runRebuild(d, { ...req, preview: true });
+        const previewStages = stages.splice(0), previewPlans = plans.splice(0);
+        const applied = await runRebuild(d, { ...req, preview: false, expectedPreview: preview.previewId });
+        return { effects: { calls, store, preview, applied }, previewStages, previewPlans, stages, plans };
+    }
+    const plain = await run(false), observed = await run(true);
+    assert.deepEqual(observed.effects, plain.effects);
+    assert.deepEqual(observed.previewStages.map(([step]) => step), ['servers', 'profiles', 'recheck', 'finish']);
+    assert.deepEqual(observed.previewPlans, [['recheck', 'finish']]);
+    const peers = ['Bridge', 'Gateway', 'Portal', 'Relay'];
+    assert.deepEqual(observed.stages, [['servers'], ['profiles'], ['recheck'],
+        ...peers.map((name, i) => ['prepare', name, i + 1, 4]), ['prepare'], ['keys'],
+        ...peers.map((name, i) => ['publish', name, i + 1, 4]),
+        ...peers.map((name, i) => ['verify', name, i + 1, 4]), ['settle'], ['finish']]);
+    assert.deepEqual(observed.plans, [observed.stages.slice(2).map(([step]) => step)]);
+});

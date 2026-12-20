@@ -266,14 +266,12 @@ test('requires an exact applied dual group and a stock sibling with its own exit
 });
 
 test('Remove samples the sibling before writing and waits for both surviving carriers before settlement', async () => {
-    for (const { initialReady, openingRefusal } of [
-        { initialReady: false }, { initialReady: true }, { initialReady: true, openingRefusal: true },
-    ]) {
+    async function run({ initialReady, openingRefusal }, tracked) {
         const input = fixture({ removing: true, dualPrimary: true, sharedPortal: true });
         const result = plan(input);
         const { roles } = relayReserveOpening(input);
         const switchOrder = [];
-        const checks = [];
+        const checks = [], stages = [], plans = [], effects = [];
         const runtime = new Map(input.before.map(({ nodeId, profile, config }) => [slot({ nodeId, profile }), {
             bytes: Buffer.from(JSON.stringify(config)), generation: 1,
         }]));
@@ -284,8 +282,9 @@ test('Remove samples the sibling before writing and waits for both surviving car
             const get = profile => runtime.get(slot({ nodeId, profile }));
             const stamp = row => generation(row).join(':');
             return [nodeId, {
-                async verifyMainConnection() { return true; },
+                async verifyMainConnection() { effects.push(['verify-connection', nodeId]); return true; },
                 async observeMain(command) {
+                    effects.push(['observe', nodeId, command]);
                     const profiles = [...command.matchAll(/\/usr\/local\/etc\/xray(-bridge)?\/config\.json/g)]
                         .map(([, bridge]) => bridge ? 'bridge' : 'main');
                     return { code: 0, stdout: JSON.stringify(profiles.map(profile => [digest(get(profile).bytes), generation(get(profile))])) + '\n', stderr: '' };
@@ -294,12 +293,14 @@ test('Remove samples the sibling before writing and waits for both surviving car
                     assert.equal(digest(get(profile).bytes), sha256);
                     return get(profile).bytes;
                 },
-                async inspectFamilyProfile({ onRefusal }) {
+                async inspectFamilyProfile({ onRefusal, ...input }) {
+                    effects.push(['inspect', nodeId, input]);
                     if (!openingRefusal || nodeId !== portal) return true;
                     onRefusal('STEP:host-lock');
                     return false;
                 },
-                async replaceFamilyProfile({ profile, after, beforeDispatch, onDispatch }) {
+                async replaceFamilyProfile({ profile, after, beforeDispatch, onDispatch, verify, ...input }) {
+                    effects.push(['replace', nodeId, profile, after, input]);
                     await beforeDispatch?.();
                     onDispatch();
                     switchOrder.push(slot({ nodeId, profile }));
@@ -318,10 +319,12 @@ test('Remove samples the sibling before writing and waits for both surviving car
                 pathController({ onDispatch }) {
                     assert.equal(nodeId, portal);
                     return {
-                        async inspect() { return controller; },
-                        async status() { return { controller: 'running', observedAt: new Date().toISOString(), activePathId: 'primary',
+                        async inspect() { effects.push(['controller-inspect']); return controller; },
+                        async status() { effects.push(['controller-status']); return { controller: 'running', observedAt: new Date().toISOString(), activePathId: 'primary',
                             activeFamily: 4, paths: [{ pathId: 'primary', family: 4, ok: true }] }; },
-                        async apply({ action }) {
+                        async apply(input) {
+                            const { action } = input;
+                            effects.push(['controller-apply', input]);
                             onDispatch();
                             const before = controller;
                             controller = { ...before, config: null, running: false, enabled: false, release: null, generation: 'b'.repeat(32) };
@@ -334,12 +337,15 @@ test('Remove samples the sibling before writing and waits for both surviving car
         const observed = await readReserveProfilePins(transports, roles);
         const failures = [];
         const prepare = () => prepareRelayReserveActivation({ plan: result, pins: observed, roles, transports, verify: async () => true,
-            recheck: async () => {}, retain: () => assert.fail('unexpected retained operation'),
-            progress: { reserveActivationFailure: failure => failures.push(failure) },
-            async settle(_pins, beforeCommit, finalCheck) {
+            recheck: async () => { effects.push(['recheck']); }, retain: () => assert.fail('unexpected retained operation'),
+            progress: { reserveActivationFailure: failure => failures.push(failure),
+                ...(tracked && { advance: step => stages.push(step), plan: plan => plans.push(plan) }) },
+            async settle(pins, beforeCommit, finalCheck) {
                 assert.ok(initialReady);
+                effects.push(['settle', pins]);
                 await finalCheck();
                 beforeCommit();
+                effects.push(['commit']);
             },
         });
         if (openingRefusal) {
@@ -348,13 +354,22 @@ test('Remove samples the sibling before writing and waits for both surviving car
                 role: 'portal', profile: 'main', detail: 'STEP:host-lock', controllerDiff: undefined }]);
             assert.deepEqual(switchOrder, []);
             assert.deepEqual(checks, []);
-            continue;
+            return { effects, switchOrder, checks, failures };
         }
         const lane = await prepare();
-        assert.equal((await lane.activate()).status, initialReady ? 'applied' : 'not-dispatched');
+        const outcome = await lane.activate();
+        assert.equal(outcome.status, initialReady ? 'applied' : 'not-dispatched');
         assert.deepEqual(switchOrder, initialReady ? result.startup.map(slot) : []);
+        const planned = ['recheck', ...result.startup.map(() => 'publish'), 'verify',
+            'controller', 'traffic', 'verify', 'settle', 'finish'];
+        assert.deepEqual(plans, tracked ? [planned] : []);
+        assert.deepEqual(stages, tracked ? ['controller', ...(initialReady ? planned : ['recheck'])] : []);
         assert.deepEqual(checks, initialReady ? [['registration', false], ['listener', true], ['dialer', true], ['registration', true],
             ['listener', false], ['dialer', false], ['registration', false]] : [['registration', false]]);
+        return { effects, switchOrder, checks, failures, outcome, controller, profiles: [...runtime] };
+    }
+    for (const input of [{ initialReady: false }, { initialReady: true }, { initialReady: true, openingRefusal: true }]) {
+        assert.deepEqual(await run(input, true), await run(input, false));
     }
 });
 

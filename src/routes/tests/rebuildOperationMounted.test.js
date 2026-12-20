@@ -435,6 +435,58 @@ test('mounted card joins stock service, Setup MAIN, transport and inactive BRIDG
     assert.deepEqual(JSON.parse(slot.bridge).inbounds,[]);
 });
 
+test('mounted Preview and Apply keep the same business effects with and without the observer', async t => {
+    const runs = [];
+    for (const journal of [false, true]) {
+        const f = ordinary(), store = persistence(), previewId = randomUUID(), applyId = randomUUID();
+        const app = await mount(t, f.service, store.operations);
+        const preview = await app.send(base + '/rebuild/preview', { method: 'POST', id: previewId, journal,
+            body: { linkId } }).result;
+        assert.equal(preview.status, 200);
+        const read = await app.poll(previewId);
+        assert.equal(read.status, journal ? 200 : 404);
+        if (journal) {
+            assert.equal(read.body.kind, 'preview');
+            assert.equal(read.body.work.percent, 100);
+            assert.equal((await app.poll(previewId, 'actor')).status, 404);
+        }
+        const apply = await post(app, applyId, { journal, body: { linkId, expectedPreview: preview.body.previewId } }).result;
+        assert.equal(apply.status, 200);
+        assert.equal(apply.body.operationId, applyId);
+        assert.equal((await app.status(applyId)).body.status, 'succeeded');
+        const { operationId, previewId: _confirmation, ...receipt } = apply.body;
+        const beforeRemoval = f.calls.length;
+        const finish = f.d.finish;
+        f.d.finish = async input => {
+            f.calls.push(['settle-removal', input.removed.map(row => String(row._id))]);
+            return finish(input);
+        };
+        f.d.activateRemoval = async ({ publishPeers, finish }) => {
+            f.calls.push(['activate-removal']);
+            await publishPeers();
+            await finish();
+            return { status: 'applied' };
+        };
+        const removalPreview = await app.send(base + '/rebuild/preview', { method: 'POST', id: randomUUID(), journal,
+            body: { linkId, remove: true } }).result;
+        assert.equal(removalPreview.status, 200);
+        assert.equal(removalPreview.body.allowed, true);
+        assert.equal(f.calls.length, beforeRemoval);
+        const deleteId = journal ? randomUUID() : undefined;
+        const removal = await app.send(base + `/links/${linkId}`, { method: 'DELETE', id: deleteId, journal,
+            body: { expectedPreview: removalPreview.body.previewId } }).result;
+        assert.equal(removal.status, 200, JSON.stringify(removal.body));
+        assert.equal(removal.body.deleted, linkId);
+        assert.deepEqual(f.calls.filter(([name]) => name === 'settle-removal'), [['settle-removal', [linkId]]]);
+        if (journal) assert.equal((await app.poll(deleteId)).body.work.percent, 100);
+        const { operationId: _deleteId, previewId: _deleteConfirmation, kind: _deleteKind,
+            deleteOutcome: _deleteOutcome, ...removalReceipt } = removal.body;
+        runs.push({ receipt, removalReceipt, calls: f.calls });
+        assert.equal(store.commands.length, journal ? 4 : 0);
+    }
+    assert.deepEqual(runs[0], runs[1]);
+});
+
 test('mounted lost reply: real runGraph continues, poll sees distinct node phases, duplicate never reenters', async t => {
     const f = ordinary(), store = persistence(), id = randomUUID();
     const app = await mount(t, f.service, store.operations);
@@ -450,10 +502,15 @@ test('mounted lost reply: real runGraph continues, poll sees distinct node phase
         status = await app.poll(id);
         if (status.body.current?.step === 'publish') break;
     }
+    // Unblock the writer on an assertion failure as well as on lost HTTP.
+    try {
     assert.equal(status.headers['cache-control'], 'no-store');
     assert.equal(status.headers['access-control-allow-origin'], undefined);
     assert.equal(status.body.status, 'running');
-    assert.equal(status.body.total, 12);
+    assert.equal(status.body.work.stepCount, status.body.total);
+    assert.equal(status.body.work.stepNumber, status.body.completed + 1);
+    assert.ok(status.body.work.totalWeight > status.body.total);
+    assert.ok(status.body.work.percent > 0 && status.body.work.percent < 100);
     assert.deepEqual(status.body.current, { step: 'publish', nodeName: 'Портал 1', index: 1, count: 2 });
     assert.equal(status.body.events.some(e => e.step === 'publish' && e.result === 'succeeded'), false);
     assert.equal((await app.poll(id, 'other')).status, 404);
@@ -461,16 +518,20 @@ test('mounted lost reply: real runGraph continues, poll sees distinct node phase
     assert.equal((await app.poll(id, 'api')).status, 403);
     const duplicate = await app.send(base + `/links/${linkId}/deploy`, { method: 'POST', id, body }).result;
     assert.equal(duplicate.body.error.code, 'REBUILD_APPLY_ID_IN_USE');
+    } finally {
     write.req.destroy(Error('fixture client dropped'));
     await lost;
     gate.resolve();
+    }
     const reader = await mount(t, f.service, store.newStore());
     for (let i = 0; i < 50; i++) {
         status = await reader.poll(id);
         if (status.body.status === 'succeeded') break;
     }
-    assert.deepEqual([status.body.status, status.body.completed, status.body.total, status.body.percent], ['succeeded', 12, 12, 100]);
-    assert.deepEqual(Object.keys(status.body).sort(), ['completed', 'current', 'events', 'kind', 'operationId', 'percent', 'status', 'total']);
+    assert.equal(status.body.status, 'succeeded');
+    assert.equal(status.body.completed, status.body.total);
+    assert.equal(status.body.work.percent, 100);
+    assert.deepEqual(Object.keys(status.body).sort(), ['completed', 'current', 'events', 'kind', 'operationId', 'percent', 'status', 'total', 'work']);
     for (const phase of ['prepare', 'publish', 'verify']) assert.deepEqual(status.body.events.filter(e =>
         e.step === phase && e.nodeName && e.result === 'succeeded').map(e => [e.nodeName, e.index, e.count]), [['Портал 1', 1, 2], ['Relay 2', 2, 2]]);
     assert.deepEqual((await app.status(id)).body, { operationId: id, status: 'succeeded' });

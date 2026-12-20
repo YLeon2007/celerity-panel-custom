@@ -1459,8 +1459,17 @@ async function setupNode() {
     btn.innerHTML = '<span class="action-icon"><i class="ti ti-loader-2"></i></span><span>...</span>';
     document.getElementById('setupResult').innerHTML = '<div class="alert">' + i18n.setupRunning + '</div>';
     try {
-        const res = await fetch('/panel/nodes/<%= node._id %>/setup', { method: 'POST' });
-        const data = await res.json();
+        const progress = window.C3RebuildProgress;
+        const id = progress?.newId?.();
+        const send = async () => {
+            const res = await fetch('/panel/nodes/<%= node._id %>/setup', {
+                method: 'POST', ...(id && { headers: progress.headers(id) }),
+            });
+            return { res, data: await res.json() };
+        };
+        const { res, data } = id
+            ? await progress.observe(id, 'node-setup', send, ({ res, data }) => res.ok && data?.success === true)
+            : await send();
         if (data.logs) showLogs(data.logs);
         if (res.ok && data.success && data.warning) {
             const alert = document.createElement('div');

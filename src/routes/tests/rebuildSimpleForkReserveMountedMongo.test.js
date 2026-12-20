@@ -235,7 +235,7 @@ function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed }) 
         controller: () => structuredClone(controller) };
 }
 
-async function mount(t, models, env, service) {
+async function mount(t, models, env, service, operations) {
     const app = express();
     app.set('env', 'production');
     const sanitizer = readFileSync(resolve(root, 'index.js'), 'utf8')
@@ -249,16 +249,17 @@ async function mount(t, models, env, service) {
         req.sessionID = req.headers['x-fixture-session'] || 'mounted-reserve-fixture';
         next();
     });
-    app.use('/api/cascade', auth, routerForRebuild({ ...models, env, service }));
+    app.use('/api/cascade', auth, routerForRebuild({ ...models, env, service, ...(operations && { operations }) }));
     const server = app.listen(0, '127.0.0.1');
     t.after(async () => { await new Promise((done, reject) => server.close(error => error ? reject(error) : done())); });
     await once(server, 'listening');
     const base = `http://127.0.0.1:${server.address().port}`;
-    return async (path, { method = 'GET', body, operation, sessionId } = {}) => {
+    return async (path, { method = 'GET', body, operation, sessionId, journal } = {}) => {
         const res = await fetch(base + '/api/cascade' + path, { method,
             headers: { origin: base, 'x-csrf-token': csrf, 'sec-fetch-site': 'same-origin', 'accept-language': 'en',
                 ...(body !== undefined && { 'content-type': 'application/json' }),
                 ...(operation && { 'x-rebuild-operation-id': operation }),
+                ...(journal && { 'x-rebuild-operation-journal': '1' }),
                 ...(sessionId && { 'x-fixture-session': sessionId }) },
             body: body === undefined ? undefined : JSON.stringify(body) });
         const text = await res.text();
@@ -266,7 +267,7 @@ async function mount(t, models, env, service) {
     };
 }
 
-async function estate(t, { simple, coldPortal, managed }) {
+async function estate(t, { simple, coldPortal, managed, operations }) {
     assert.deepEqual(Object.keys(require('node:os').networkInterfaces()), ['lo']);
     const mongo = fixture();
     t.after(() => mongo.stop());
@@ -321,8 +322,8 @@ async function estate(t, { simple, coldPortal, managed }) {
     const service = createRebuildService({ ...models, env, L2tpUser, ...(managed && { grantDb: mongo.connection }),
         sync: { async _getUsersForNode() { return []; } },
         cache: { async invalidateAllSubscriptions() { publications.push('subscriptions'); } } });
-    const send = await mount(t, models, env, service);
-    const normalApply = (expectedPreview, operation, consent) => send('/topology/deploy', { method: 'POST', operation,
+    const send = await mount(t, models, env, service, operations);
+    const normalApply = (expectedPreview, operation, consent, journal) => send('/topology/deploy', { method: 'POST', operation, journal,
         body: { linkId: ANCHOR, expectedPreview, ...(consent !== undefined && { acceptPortalRestart: consent }) } });
     const rows = () => Link.collection.find({}, majority).sort({ _id: 1 }).toArray();
     const snapshot = () => snapshots.find({}, majority).sort({ _id: 1 }).toArray();
@@ -331,7 +332,7 @@ async function estate(t, { simple, coldPortal, managed }) {
         states: await State.collection.find({}, majority).toArray(),
         runtime: structuredClone(runtime), controller: host.controller(), publications: publications.slice() });
     return { mongo, env, send, normalApply, rows, snapshot, readback, runtime, host, locks,
-        preview: () => send('/rebuild/preview', { method: 'POST', body: { linkId: ANCHOR } }),
+        preview: (operation, journal) => send('/rebuild/preview', { method: 'POST', operation, journal, body: { linkId: ANCHOR } }),
         save: nodeId => send(`/rebuild/relay-reserve/${ANCHOR}`, { method: 'PUT', body: { nodeId } }),
         status: (operation, sessionId) => send(`/rebuild/operations/${operation}`, { sessionId }) };
 }
@@ -561,6 +562,67 @@ test('real Mongo mounted legacy reserve still settles a three-key Add and Remove
     assert.deepEqual(f.host.unexpected, []);
     assert.equal(f.host.active.size, 0);
     assert.equal(f.mongo.commands.filter(row => row.name === 'commitTransaction' && row.writeConcern?.w === 'majority').length, 4);
+});
+
+for (const simple of [false, true]) test(`reserve Preview and Apply preserve stock order with observation (simple=${simple})`, labels, async t => {
+    const { persistence } = require('../../services/tests/helpers/rebuildOperationFixture');
+    const receipts = [];
+    for (const journal of [false, true]) await t.test(journal ? 'with journal' : 'without journal', async sub => {
+        const p = persistence();
+        const f = await estate(sub, { simple, coldPortal: simple, operations: p.operations });
+        const waitJournal = async (operation, kind) => {
+            const path = `/rebuild/operations/${operation}/journal`;
+            if (!journal) return assert.equal((await f.send(path)).status, 404);
+            for (let i = 0; i < 30; i++) {
+                const reply = await f.send(path);
+                if (reply.body?.status === 'succeeded') {
+                    assert.equal(reply.body.kind, kind);
+                    assert.equal(reply.body.work.percent, 100);
+                    if (kind === 'apply') {
+                        const stages = reply.body.events.filter(x => x.result === 'started').map(x => x.step);
+                        for (const name of ['recheck', 'publish', 'controller', 'verify', 'settle', 'finish']) assert.ok(stages.includes(name), name);
+                    }
+                    return;
+                }
+                await new Promise(done => setTimeout(done, 20));
+            }
+            assert.fail('missing terminal observation');
+        };
+        assertReply(await f.save(R2), 'draft reserve');
+        f.host.setMarker(markerIds(getAnchor(await f.rows()).rebuildRelayReserve));
+        const contract = [];
+        for (const direction of ['add', 'remove']) {
+            if (direction === 'remove') assertReply(await f.save(null), 'clear reserve');
+            const before = await f.readback();
+            const { attempts, effects, reads, direct } = f.host;
+            const offsets = [attempts, effects, reads, direct].map(x => x.length);
+            const runEffects = () => [attempts, effects, reads, direct].map((x, i) => structuredClone(x.slice(offsets[i])));
+            const previewId = randomUUID();
+            const preview = await f.preview(previewId, journal);
+            assertReply(preview, 'reserve Preview');
+            assert.equal(preview.body.allowed, true);
+            assert.deepEqual(await f.readback(), before);
+            const previewEffects = runEffects();
+            assert.deepEqual(previewEffects.slice(0, 2), [[], []]);
+            await waitJournal(previewId, 'preview');
+            const commitCount = f.mongo.commands.filter(x => x.name === 'commitTransaction').length;
+            const applyId = randomUUID();
+            const applied = await f.normalApply(preview.body.previewId, applyId, preview.body.reserveRestart?.consentToken, journal);
+            assertReply(applied, 'reserve Apply');
+            assert.deepEqual(await f.status(applyId), { status: 200, body: { operationId: applyId, status: 'succeeded' } });
+            await waitJournal(applyId, 'apply');
+            const after = await f.readback();
+            assert.equal(await f.locks.findOne({ _id: 'apply' }, majority), null);
+            contract.push({ direction, previewEffects, combinedEffects: runEffects(),
+                commits: f.mongo.commands.filter(x => x.name === 'commitTransaction').length - commitCount,
+                publications: after.publications.slice(before.publications.length),
+                profiles: preview.body.nodes.map(x => [x.nodeId, x.profiles]), controller: Boolean(after.controller.config),
+                links: after.rows.length, applied: Boolean(getAnchor(after.rows).rebuildAppliedRelayReserve) });
+        }
+        assert.equal(p.commands.length > 0, journal);
+        receipts.push(contract);
+    });
+    assert.deepEqual(receipts[1], receipts[0]);
 });
 
 test('real Mongo mounted managed R2 requires PPP consent and settles DIRECT Add and exact Remove', labels, async t => {

@@ -139,8 +139,11 @@ async function reserveSelection(d, req, inventory, explicitAnchor, verify, retir
         const result = { allowed: true, nodes: lane.nodes, previewId };
         const consentToken = lane.reserveRestart ? reserveRestartToken(previewId, lane.reserveRestart.nodes) :
             lane.portalRestart && portalRestartToken(previewId, lane.portalRestart);
-        if (req.preview) return { ...result, ...(lane.reserveRestart ? { reserveRestart: { ...lane.reserveRestart, consentToken } } :
-            consentToken && { portalRestart: { ...lane.portalRestart, consentToken } }) };
+        if (req.preview) {
+            req.progress?.advance?.('finish');
+            return { ...result, ...(lane.reserveRestart ? { reserveRestart: { ...lane.reserveRestart, consentToken } } :
+                consentToken && { portalRestart: { ...lane.portalRestart, consentToken } }) };
+        }
         if (previewId !== req.expectedPreview) throw previewRefusal('REBUILD_PREVIEW_CHANGED', { ...result, allowed: false });
         if (consentToken && req.acceptPortalRestart !== consentToken) {
             throw fail('REBUILD_RELAY_RESERVE_PORTAL_RESTART_CONFIRMATION_REQUIRED');
@@ -270,7 +273,7 @@ function profilePreview(before, after, profile, protectBridge = false, reserveAn
 const runRebuild = (d, req) => runGraph(d, req);
 const runRetireGraph = (d, req) => runGraph(d, req, true);
 async function runGraph(d, req, retire = false) {
-    const progress = !req.preview && !retire ? req.progress : undefined;
+    const progress = !retire ? req.progress : undefined;
     const exactRemoval = !retire && exactRemovalRequest(req);
     const publicationPreview=!retire&&!req.preview&&isCascadePublicationPreview(req);
     let removalStarted = false;
@@ -370,8 +373,7 @@ async function runGraph(d, req, retire = false) {
             if(links.some(row=>row.lifecycle||nodeSelected&&row.rebuildDelete)) throw fail('REBUILD_CONFLICTING_LINK_LIFECYCLE');
             if(retire)checkRetirementLinks(links);
             if(needsIpv6&&!req.preview&&!confirmedLinks)throw beforeDeleteDispatch(fail('REBUILD_PREVIEW_REQUIRED'));
-            progress?.success();
-            progress?.start('servers');
+            progress?.advance?.('servers');
             const isolatedRelaySelection=req.clientConfirmationOnly&&nodeSelected&&!accepts&&!singleton&&
                 !observation&&nodes.length===1&&nodes[0]===req.nodeId&&!inventory.some(row=>mentionsRelay(row,req.nodeId));
             const {candidates,coreIdentities,kcpVersions,transit,extraRelayScoped:relayGuard,extraRelayPaths,accountNetwork,accountMaps,clientAuthority,extraClientRoster,extraNamingChanges,subscriberFingerprints,
@@ -422,6 +424,7 @@ async function runGraph(d, req, retire = false) {
             const memberships=[];
             let accountScope=false;
             let exactProfiles=true;
+            if(nodes.length)progress?.advance?.('profiles');
             for(const nodeId of nodes){
                 const pair=candidates.filter(p=>p.nodeId===nodeId); pairs.set(nodeId,pair);
                 if(pair.length!==2||new Set(pair.map(p=>p.profile)).size!==2||!pair.every(p=>['main','bridge'].includes(p.profile)))throw fail('REBUILD_INCOMPLETE_PROFILES');
@@ -498,6 +501,7 @@ async function runGraph(d, req, retire = false) {
                 fingerprint.update(linkSnapshotBytes({ipv6:[ipv6Admission.binding,ipv6.ownership]}));
                 survivor?.update(linkSnapshotBytes({ipv6:[ipv6Admission.survivorBinding,ipv6.ownership]}));
                 if(req.preview){
+                    progress?.advance?.('traffic');
                     await checkIpv6Fresh();
                     const proof=await ipv6.probe(verify);
                     if(proof.code)return refuseIpv6(proof,report);
@@ -577,8 +581,11 @@ async function runGraph(d, req, retire = false) {
             const firstPath=desired.some(row=>row.dualStack===true && unappliedDraft(row));
             if(firstPath && (scoped || retire || req.remove || removed.length || accountScope || memberships.length || nodeSelected))
                 throw fail('REBUILD_PATH_GROUP_INVALID');
-            const pairControllers=hasPaths&&!scoped&&!retire&&!req.remove&&!removed.length&&!memberships.length&&!accountScope
-                ? await d.inspectPairControllers({links:desired,preimages,candidates}) : undefined;
+            let pairControllers;
+            if(hasPaths&&!scoped&&!retire&&!req.remove&&!removed.length&&!memberships.length&&!accountScope){
+                progress?.advance?.('controller');
+                pairControllers=await d.inspectPairControllers({links:desired,preimages,candidates});
+            }
             if(pairControllers)fingerprint.update(linkSnapshotBytes({pairControllers:pairControllers.binding}));
             let removalMembership;
             if(exactRemoval&&removal&&memberships.length===1&&memberships[0].change?.kind==='removed'&&safeClients&&
@@ -830,6 +837,8 @@ async function runGraph(d, req, retire = false) {
             }
             if(req.preview){
                 if(nodeSelectionDisabled)throw fail('REBUILD_NODE_SELECTION_DISABLED');
+                progress?.advance?.('recheck');
+                progress?.plan?.(['recheck','finish']);
                 await checkSnapshot(publicationChanged);
                 if(d.checkActivation&&!accountActivation&&!ordinaryScoped&&!namingOnly&&!(transitBlocked&&scopedRefusal)){await verify(); await d.checkActivation(nodes,retirement,{transitBlocked:scoped,
                     ...((admissible||publicationChanged)&&{clientConsentPreview:true}),
@@ -838,6 +847,7 @@ async function runGraph(d, req, retire = false) {
                 await checkIpv6Fresh();
                 await checkIdleRelayPreparation();
                 if(scopedNoOp)await verify();
+                if(result.allowed===true)progress?.advance?.('finish');
                 return result;
             }
             if(nodeSelectionDisabled&&!accepts)throw fail('REBUILD_NODE_SELECTION_DISABLED');
@@ -863,18 +873,23 @@ async function runGraph(d, req, retire = false) {
             if(stale&&kcpVersions?.length)refuseStaleKcpPreview();
             if(stale)throw beforeDeleteDispatch(previewRefusal('REBUILD_PREVIEW_CHANGED',result));
             if(ipv6){
+                progress?.advance?.('traffic');
                 await checkIpv6Fresh();
                 const proof=await ipv6.probe(verify);
                 if(proof.code)return refuseIpv6(proof,report);
                 result.ipv6Checks=proof.checks;
             }
+            progress?.advance?.('recheck');
             await verify();
-            progress?.success();
             if(exactRemoval||ordinaryScoped||namingOnly||accountActivation||scopedNoOp||ordinaryLifecycle||serial)await checkIpv6Fresh();
             await d.protectChainDraftsFromCancellation?.(links);
             if(exactRemoval){
                 const memberId=removalMembership&&memberships[0].nodeId;
                 const peers=new Map([...pairs].filter(([nodeId])=>nodeId!==memberId));
+                const membership=memberId&&progress?.advance&&require('./rebuildOrdinaryMembershipApply');
+                progress?.plan?.(['recheck',...(membership?['prepare',...membership.membershipWriteSteps]:[]),
+                    'prepare',...Array(peers.size).fill('publish'),...Array(peers.size).fill('verify'),
+                    ...(membership?['verify']:[]),'settle','finish']);
                 let publishing=false, published=false, finished=false;
                 const recheck=async()=>{
                     await verify();
@@ -900,7 +915,7 @@ async function runGraph(d, req, retire = false) {
                         }
                     }
                     publishing=true;
-                    progress?.start('prepare');
+                    progress?.advance?.('prepare');
                     if(d.stagePair)for(const [nodeId,pair] of peers){await verify(); await d.stagePair(nodeId,pair);}
                     await recheck();
                     for(const {nodeId,profile,config} of preimages)
@@ -909,32 +924,32 @@ async function runGraph(d, req, retire = false) {
                     await recheck();
                     let index=0;
                     for(const [nodeId,pair] of peers){
-                        progress?.start('publish',progressNodeName?.(nodeId),++index,peers.size);
+                        progress?.advance?.('publish',progressNodeName?.(nodeId),++index,peers.size);
                         await verify();
                         await d.putPair(nodeId,pair);
-                        progress?.success();
                     }
                     index=0;
                     for(const [nodeId,pair] of peers){
-                        progress?.start('verify',progressNodeName?.(nodeId),++index,peers.size);
+                        progress?.advance?.('verify',progressNodeName?.(nodeId),++index,peers.size);
                         for(const p of pair)if(!equal(await d.read(nodeId,p.profile,false,p.config),p.config)){
-                            progress?.readbackMismatch();
+                            progress?.readbackMismatch?.();
                             throw fail('REBUILD_READBACK_MISMATCH');
                         }
-                        progress?.success();
                     }
                     published=true;
                 };
                 const finish=async({mainSha256}={})=>{
                     if(!published||finished||memberId&&!/^[a-f0-9]{64}$/.test(mainSha256??''))throw fail('REBUILD_LINK_CHANGED');
-                    progress?.start('finish');
+                    progress?.advance?.('settle');
                     await recheck();
                     await d.finish({nodes,desired,removed,candidates,removal,removalMembership,memberId,mainSha256,
                         checkRemovalSnapshot:session=>checkSnapshot(true,session)});
                     finished=true;
                 };
                 removalStarted=true;
-                const outcome=await (removalMembership?.activate??d.activateRemoval)({publishPeers,finish,verify:recheck});
+                const activate=()=>(removalMembership?.activate??d.activateRemoval)({publishPeers,finish,verify:recheck});
+                if(membership)progress?.advance?.('prepare',progressNodeName?.(memberId));
+                const outcome=await (membership?membership.withRemovalMembershipProgress(progress,activate):activate());
                 const status=typeof outcome==='string'?outcome:outcome?.status;
                 if(status==='rolled-back'){
                     if(d.removalPeersAttempted?.()??publishing)throw fail('REBUILD_DELETE_OUTCOME_UNKNOWN');
@@ -943,18 +958,20 @@ async function runGraph(d, req, retire = false) {
                 if(status==='not-dispatched'&&!publishing)return {...result,allowed:false,status};
                 if(status==='unknown')return {...result,allowed:false,status};
                 if(!finished||status!==undefined&&status!=='applied')throw fail('REBUILD_DELETE_OUTCOME_UNKNOWN');
+                progress?.advance?.('finish');
                 return result;
             }
             if(ordinaryScoped){
                 if(!confirmedLinks||!scopedConfirmation||naming&&!clientAccepted)throw fail('REBUILD_PREVIEW_REQUIRED');
-                progress?.start('prepare');
+                progress?.advance?.('prepare');
                 const outcome=await ordinaryScoped.activate({desired,removed,retirement,candidates},verify);
                 // Preserve an outcome object whose identity the lock may attest.
                 return outcome.status==='applied'?result:outcome;
             }
             if(namingOnly){
                 if(!confirmedLinks||!clientAccepted)throw fail('REBUILD_PREVIEW_REQUIRED');
-                progress?.start('finish');
+                progress?.plan?.(['recheck','settle','finish']);
+                progress?.advance?.('settle');
                 await d.publishExtraNaming(async()=>{
                     await verify();
                     await checkSnapshot();
@@ -962,35 +979,38 @@ async function runGraph(d, req, retire = false) {
                         if(!equal(await d.read(nodeId,profile,true),config))throw fail('REBUILD_PREVIEW_CHANGED');
                     }
                 });
+                progress?.advance?.('finish');
                 return result;
             }
             if(accountActivation){
                 if(!confirmedLinks)throw fail('REBUILD_PREVIEW_REQUIRED');
                 const changed=accountPlan.kind!=='unchanged';
-                progress?.plan(changed?2:1);
+                progress?.plan?.(['recheck',...(changed?['account-activation']:[]),'finish']);
                 if(changed){
-                    progress?.start('account-activation',progressNodeName?.(accountPlan.nodeId));
+                    progress?.advance?.('account-activation',progressNodeName?.(accountPlan.nodeId));
                     await accountActivation.activate();
-                    progress?.success();
                 }
-                progress?.start('finish');
+                progress?.advance?.('finish');
                 return result;
             }
             if(scopedNoOp){
                 if(!confirmedLinks)throw fail('REBUILD_PREVIEW_REQUIRED');
-                progress?.plan(1);
-                progress?.start('finish');
+                progress?.plan?.(['recheck',...(explicitAnchor&&d.clearRevertedDraft?['settle']:[]),'finish']);
                 // No legacy activation check (it can repair runtime metadata),
                 // staging, key persistence, settlement, or cache invalidation.
                 // The token was rebuilt from fresh reads under the same locks.
                 await checkSnapshot();
                 await verify();
-                if(explicitAnchor)await d.clearRevertedDraft?.(explicitAnchor);
+                if(explicitAnchor){
+                    if(d.clearRevertedDraft)progress?.advance?.('settle');
+                    await d.clearRevertedDraft?.(explicitAnchor);
+                }
+                progress?.advance?.('finish');
                 return result;
             }
             if(ordinaryLifecycle?.activateMembership){
                 if(!confirmedLinks||!clientAccepted)throw fail('REBUILD_PREVIEW_REQUIRED');
-                progress?.start('prepare');
+                progress?.advance?.('prepare');
                 await d.prepareExtraClientPublication(lifecycle.change,lifecycle.relayMembership);
                 const status=await ordinaryLifecycle.activateMembership({desired,removed,retirement,candidates,clientAccepted},d.finish);
                 // The owning Apply callback must return normally and dispose
@@ -999,7 +1019,7 @@ async function runGraph(d, req, retire = false) {
             }
             if(serial||ordinaryLifecycle){
                 if(!confirmedLinks)throw fail('REBUILD_PREVIEW_REQUIRED');
-                progress?.start('prepare');
+                progress?.advance?.('prepare');
                 const outcome=await d.activateSerial({ids:nodes,linkVersion,before:ordinaryLifecycle?preimages:transitPreimages,after:candidates,coreIdentities,
                     ...(ordinaryLifecycle&&{lifecycle,anchorId:id(anchor),selectedMainTransition:ordinaryLifecycle.transition})},verify);
                 // Return even a confirmed inverse normally through the owning
@@ -1007,8 +1027,10 @@ async function runGraph(d, req, retire = false) {
                 return outcome.status==='applied'?result:{...result,allowed:false,status:outcome.status,failure:outcome.failure,
                     ...(outcome.fencePredicate&&{fencePredicate:outcome.fencePredicate})};
             }
-            progress?.plan(4+(d.stagePair?pairs.size:0)+2*pairs.size);
-            progress?.start('prepare');
+            const writeKeys=(!publicationChanged&&d.persistKeys)||(req.remove&&!explicitAnchor?.rebuildDelete&&d.markDelete);
+            progress?.plan?.(['recheck',...Array(d.stagePair?pairs.size:0).fill('prepare'),'prepare',
+                ...(writeKeys?['keys']:[]),...Array(pairs.size).fill('publish'),...Array(pairs.size).fill('verify'),
+                ...(pairControllers?['controller','wait-paths']:[]),'settle','finish']);
             await checkSnapshot();
             await d.checkActivation?.(nodes,retirement,clientAccepted?{clientAccepted:true}:undefined);
             const checkConfirmedPreimages=async()=>{
@@ -1030,15 +1052,13 @@ async function runGraph(d, req, retire = false) {
                 await checkSnapshot();
                 await verify();
             }
-            progress?.success();
             let index=0;
             await pairControllers?.inspect();
             if(d.stagePair) for(const [nodeId,pair] of pairs) {
-                progress?.start('prepare',progressNodeName?.(nodeId),++index,pairs.size);
+                progress?.advance?.('prepare',progressNodeName?.(nodeId),++index,pairs.size);
                 await verify(); await d.stagePair(nodeId,pair);
-                progress?.success();
             }
-            progress?.start('prepare');
+            progress?.advance?.('prepare');
             if(nodeSelected||clientAccepted)await checkSnapshot();
             await checkConfirmedPreimages();
             await checkIpv6Fresh();
@@ -1046,19 +1066,20 @@ async function runGraph(d, req, retire = false) {
             if(nodeSelected||clientAccepted)await checkSnapshot();
             await checkConfirmedPreimages();
             await checkIpv6Fresh();
-            progress?.success();
-            progress?.start('keys');
+            if(writeKeys)progress?.advance?.('keys');
             await verify();
             if(!publicationChanged)await d.persistKeys?.(verify);
             if(req.remove && !explicitAnchor?.rebuildDelete) await d.markDelete?.(req.linkId);
-            progress?.success();
             // A connection loss is reported as failure even if only a restart
             // was missed. Never skip an unchanged profile pair on a retry.
             // The ordinary recovery observation does not attest BRIDGE inactivity.
             const observePublish=!idleRelayProof&&!retire&&!req.remove&&!accepts&&!scoped&&!accountScope&&!removed.length&&publishObservers.get(req);
             index=0;
             for(const [nodeId,pair] of pairs) {
-                progress?.start('publish',progressNodeName?.(nodeId),++index,pairs.size);
+                // Keep the original optional provenance capture gated by the
+                // journal; do not add its pre-publication reads to opt-out Apply.
+                if(progress)++index;
+                progress?.advance?.('publish',progressNodeName?.(nodeId),index,pairs.size);
                 await verify();
                 await checkIdleRelayPreparation();
                 if(index===1&&observePublish&&nodes.length<=128){
@@ -1069,24 +1090,23 @@ async function runGraph(d, req, retire = false) {
                     }catch{/* The original Apply proceeds without observation provenance. */}
                 }
                 await d.putPair(nodeId,pair);
-                progress?.success();
             }
             index=0;
             for(const [nodeId,pair] of pairs) {
-                progress?.start('verify',progressNodeName?.(nodeId),++index,pairs.size);
+                progress?.advance?.('verify',progressNodeName?.(nodeId),++index,pairs.size);
                 for(const p of pair) if(!equal(await d.read(nodeId,p.profile,false,p.config),p.config)){
-                    progress?.readbackMismatch();
+                    progress?.readbackMismatch?.();
                     throw fail('REBUILD_READBACK_MISMATCH');
                 }
                 if(idleRelayProof)await d.checkIdleRelayBridgeInactive(nodeId);
-                progress?.success();
             }
-            progress?.start('finish');
+            if(!pairControllers)progress?.advance?.('settle');
             await verify();
             const finish=()=>d.finish({nodes,desired,removed,retirement,candidates,clientAccepted,
                 ...(publicationChanged&&{publicationAccepted:true,checkPublicationSnapshot:session=>checkSnapshot(true,session)})});
             if(pairControllers)await pairControllers.publish(finish);
             else await finish();
+            progress?.advance?.('finish');
             return result;
         });
     }); } catch (error) {

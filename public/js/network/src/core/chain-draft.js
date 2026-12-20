@@ -153,7 +153,7 @@ export async function runChainDraft(client, body, preview, onRefused) {
     let receipt, direct = false;
     try { client.assertSession(); } catch (_) { return { status: 'notSaved' }; }
     try {
-        receipt = await client.saveChainDraft(body);
+        receipt = await client.saveChainDraft(body, data => chainReceipt(data, body));
         client.assertSession();
         direct = chainReceipt(receipt, body);
     } catch (err) {

@@ -503,3 +503,38 @@ test('dual Preview and Apply report degraded TCP and Apply rechecks both familie
     assert.deepEqual(f.calls.map(row => row.family), [6, 4, 6, 4, 6, 4]);
     assert.ok(f.effects.includes('db'));
 });
+
+
+test('path-group progress follows existing controller mutation and readiness before DB settlement', async () => {
+    async function run(observe, failReady) {
+        const f = firstDual('forward');
+        const stages = [], plans = [], controller = [];
+        const makeController = f.controller;
+        f.controller = (...args) => {
+            const c = makeController(...args);
+            for (const name of ['preflight', 'inspect', 'apply', 'status', 'rollback']) {
+                const original = c[name];
+                c[name] = (...args) => { controller.push(name); return original(...args); };
+            }
+            return c;
+        };
+        const progress = observe ? { advance: step => stages.push(step), plan: plan => plans.push(plan) } : undefined;
+        const preview = await f.execute({ preview: true, progress });
+        const previewStages = stages.splice(0);
+        plans.length = 0;
+        f.failReady = failReady;
+        const apply = f.execute({ expectedPreview: preview.previewId, progress });
+        if (failReady) await assert.rejects(apply, { code: 'REBUILD_PATH_CONTROLLER_UNAVAILABLE' });
+        else await apply;
+        return { effects: [f.effects, f.calls.map(({ check }) => check), controller, f.host, f.configs, f.link.rebuildAppliedPathGroup],
+            previewStages, stages, plans };
+    }
+    for (const failReady of [false, true]) {
+        const untracked = await run(false, failReady), tracked = await run(true, failReady);
+        assert.deepEqual(tracked.effects, untracked.effects);
+        assert.deepEqual(tracked.previewStages, ['servers', 'profiles', 'traffic', 'controller', 'recheck', 'finish']);
+        assert.deepEqual(tracked.stages.slice(failReady ? -2 : -4), failReady ? ['controller', 'wait-paths'] :
+            ['controller', 'wait-paths', 'settle', 'finish']);
+        assert.deepEqual(tracked.plans[0].slice(-4), ['controller', 'wait-paths', 'settle', 'finish']);
+    }
+});

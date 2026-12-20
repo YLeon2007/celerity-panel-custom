@@ -9,16 +9,13 @@
         const expected = `/panel/rebuild/relays/${nodeId}/l2tp/install/progress`;
         if (root.dataset.progressUrl !== expected) return;
         const label = root.querySelector('[data-progress-text]'), bar = root.querySelector('progress');
-        const percentage = root.querySelector('[data-progress-percent]');
         const words = JSON.parse(root.dataset.progressWords);
         const controller = new AbortController();
         let active = true, pending = false, last = 0;
-        function show(stage, percent) {
-            label.textContent = words[stage];
-            bar.value = percent;
-            if (percentage) percentage.textContent = `${percent}%`;
-        }
-        show(consented === true ? 'foreignCleanup' : 'preflight', 0);
+        // Old node-local marks are checkpoints, not a per-request work denominator.
+        bar?.removeAttribute?.('value');
+        function show(stage) { label.textContent = words[stage]; }
+        show('preflight');
         root.hidden = false;
         const timer = setInterval(async () => {
             if (!active || pending) return;
@@ -35,7 +32,7 @@
                     || !Number.isInteger(p.percent) || p.percent < Math.max(last, range[0]) || p.percent > range[1]
                     || typeof p.at !== 'string' || !Number.isFinite(Date.parse(p.at))) return;
                 last = p.percent;
-                show(p.stage, last);
+                show(p.stage);
             } catch { /* A GET failure says nothing about the active POST. */ }
             finally { pending = false; }
         }, 2000);
@@ -44,7 +41,7 @@
             clearInterval(timer);
             controller.abort();
             root.hidden = true;
-            show('preflight', 0);
+            show('preflight');
         };
     }
     window.rebuildL2tpInstallProgress = Object.freeze({ start });

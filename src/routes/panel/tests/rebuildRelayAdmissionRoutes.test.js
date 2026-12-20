@@ -290,3 +290,39 @@ test('install, remove and accounts return stable grant errors without internal d
         { error: { code, retryAllowed: false } });
     assert.deepEqual(checked(await send(removalPath, { body: { decision: 'confirm', ticket: preview() } }), 409), { error: { code } });
 });
+
+test('guarded admission observes only the approved request; journal completion cannot hold its reply', async t => {
+    const Module = require('node:module');
+    const events = [];
+    const load = Module._load;
+    t.mock.method(Module, '_load', function (request, parent, isMain) {
+        if (request !== '../../services/panelOperationObserver' || !parent.filename.endsWith('/rebuildRelayInstallProgress.js')) {
+            return load.call(this, request, parent, isMain);
+        }
+        return { observePanelOperation(req, kind, options) {
+            events.push([kind, options.firstStep, req.sessionID]);
+            return {
+                plan(steps) { events.push(steps); },
+                advance(step) { events.push(step); },
+                finish(disposition) { events.push(disposition); return new Promise(() => {}); },
+            };
+        } };
+    });
+    const { send, headers, session, calls, admission } = mount(t);
+    const journal = { ...headers, 'x-rebuild-operation-journal': '1',
+        'x-rebuild-operation-id': '98ec1373-c396-4988-b83b-8811e18a0574' };
+    const noCsrf = { ...journal, 'x-csrf-token': 'wrong' };
+    checked(await send(url('probe'), { session, headers: noCsrf }), 403);
+    assert.deepEqual(events, []);
+    assert.deepEqual(calls, []);
+    const reply = checked(await send(url('probe'), { headers: journal }), 200);
+    assert.equal(reply.challenge, challenge);
+    assert.deepEqual(events, [['l2tp-admission', 'snapshot', 'admin-session-id'],
+        ['snapshot', 'l2tp-admission', 'finish'], 'l2tp-admission', 'finish', 'succeeded']);
+    events.length = 0;
+    admission.error = Object.assign(new Error(privateValue), { outcome: 'unknown', retryAllowed: false });
+    checked(await send(url('revoke'), { headers: journal }), 503);
+    assert.deepEqual(events, [['l2tp-admission', 'snapshot', 'admin-session-id'],
+        ['snapshot', 'l2tp-admission', 'finish'], 'l2tp-admission', 'unknown']);
+    assert.equal(calls.length, 2);
+});

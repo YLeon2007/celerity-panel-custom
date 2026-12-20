@@ -9,7 +9,7 @@ const canApplySettings = node => canRebuildLinks && node._id && node.type === 'x
 const canEditReserve = node => locals.c3RelayReserve === true && canApplySettings(node) && node.cascadeRole === 'relay';
 const canRemoveUnreachable = canRebuildLinks && locals.c3RemoveUnreachable === true;
 const canManageLinks = modernMap && canRebuildLinks;
-const mapAssetRevision = 'af01d98ad03bee78';
+const mapAssetRevision = '03a5b345c3f88c3a';
 const nodeMetaLabels = {
     transportTitle: t('nodes.nodeMetaTransport'),
     securityTitle: t('nodes.nodeMetaSecurity'),
@@ -1429,7 +1429,7 @@ function loadNetworkScripts() {
         'https://cdnjs.cloudflare.com/ajax/libs/dagre/0.8.5/dagre.min.js',
         'https://cdn.jsdelivr.net/npm/cytoscape-dagre@2.5.0/cytoscape-dagre.min.js',
         '/js/network-link-state.js?v=ae9d2386a5fd06e3',
-        window._c3Rebuild ? '/js/network.js?v=300e2293a59e6981' : '/js/network.min.js?v=6c884281f57bbcce'
+        window._c3Rebuild ? '/js/network.js?v=6295a158743b569e' : '/js/network.min.js?v=6c884281f57bbcce'
     ];
 
     let idx = 0;

@@ -14,6 +14,7 @@ const cryptoService = require('../../services/cryptoService');
 const syncService = require('../../services/syncService');
 const configGenerator = require('../../services/configGenerator');
 const nodeSetup = require('../../services/nodeSetup');
+const { observePanelOperation } = require('../../services/panelOperationObserver');
 const { isSameVpsAsPanel } = nodeSetup;
 const { isXrayBridge, setupXrayForRole } = require('../../services/xrayNodeAutoSetup');
 const NodeSSH = require('../../services/nodeSSH');
@@ -1140,6 +1141,8 @@ router.post('/nodes/:id', requireSensitiveNodeFormCsrf, async (req, res) => {
 
 // POST /panel/nodes/:id/setup - Auto-setup node via SSH
 router.post('/nodes/:id/setup', async (req, res) => {
+    const progress = observePanelOperation(req, 'node-setup', { firstStep: 'snapshot' });
+    let setupStarted = false;
     try {
         const reply = (status, body) => ({ status, body });
         const result = await withNodeWrite(req.params.id, async (options, current, verify, nodeLock) => {
@@ -1159,15 +1162,17 @@ router.post('/nodes/:id/setup', async (req, res) => {
 
             logger.info(`[Panel] Starting setup for node ${node.name} (type: ${node.type || 'hysteria'}, role: ${node.cascadeRole || 'standalone'})`);
 
+            setupStarted = true;
             let result;
             if (node.type === 'xray') {
-                result = await setupXrayForRole(node, { nodeLock });
+                result = await setupXrayForRole(node, { nodeLock, ...(progress && { progress }) });
             } else {
                 const skipHopping = isSameVpsAsPanel(node);
                 result = await nodeSetup.setupNode(node, {
                     installHysteria: true,
                     setupPortHopping: !skipHopping,
                     restartService: true,
+                    ...(progress && { progress }),
                 });
             }
 
@@ -1177,7 +1182,9 @@ router.post('/nodes/:id/setup', async (req, res) => {
                     completion = await syncService.finishXraySetup(node, result.logs, {
                         agentToken: result.agentToken, writeOptions: options, verify,
                     });
+                    if (completion.success) progress?.advance('finish', node.name);
                 } else {
+                    progress?.advance('finish', node.name);
                     const updateFields = { status: node.cascadeRole === 'bridge' ? 'offline' : 'online',
                         lastSync: new Date(), lastError: '', healthFailures: 0 };
                     if (node.type !== 'xray') updateFields.useTlsFiles = result.useTlsFiles;
@@ -1213,15 +1220,20 @@ router.post('/nodes/:id/setup', async (req, res) => {
                 return reply(500, { success: false, error: result.error, logs: result.logs || [] });
             }
         }, { fullSetup: true });
-        return result ? res.status(result.status).json(result.body) : res.status(404).json({ success: false, error: 'Нода не найдена', logs: [] });
+        const response = result ? res.status(result.status).json(result.body) : res.status(404).json({ success: false, error: 'Нода не найдена', logs: [] });
+        progress?.finish(!setupStarted ? 'refused' : result?.body.success === true ? 'succeeded' : 'unknown');
+        return response;
     } catch (error) {
         const conflict = describeRoleError(error, res.locals.t);
         if (conflict) {
             const { status, message, ...details } = conflict;
-            return res.status(status).json({ success: false, error: message, logs: [], ...details });
+            const response = res.status(status).json({ success: false, error: message, logs: [], ...details });
+            progress?.finish(setupStarted ? 'unknown' : 'refused');
+            return response;
         }
         logger.error(`[Panel] Setup error: ${error.message}`);
         res.status(500).json({ success: false, error: error.message, logs: [`Exception: ${error.message}`] });
+        progress?.finish('unknown');
     }
 });
 

@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.6.80 · Ход операций панели / Panel operation progress
+
+### RU
+
+- Цепочка сохраняет черновик, проходит предпросмотр и ждёт подтверждения в одном виджете. После подтверждения там видны применение и существующие проверки путей и трафика.
+- Виджет показывает реальные стадии пересборки, резерва, двойного канала, удаления и настройки узла. Процент меняется после завершения взвешенных шагов. Если число шагов неизвестно, видна только стадия.
+- Установка L2TP показывает номер шага и после обновления страницы продолжает опрос без повторного запуска. Для снятия, отмены и восстановления виден ход операции. Для аккаунтов, допуска и вывода релея из эксплуатации видны стадии.
+
+### EN
+
+- One widget follows a chain draft through Preview, confirmation, Apply and the existing path and traffic checks.
+- Rebuild, reserve, dual-path, deletion and node setup show real stages. Progress advances only as weighted steps complete; operations without a known plan show stages without percentages.
+- L2TP installation shows step numbers and resumes polling after reload without another submission. Removal, cancellation and recovery show progress; account, admission and retirement actions show their current stage.
+
 ## v1.6.79 · Снятие резерва после обновления Xray / Reserve removal after an Xray update
 
 ### RU

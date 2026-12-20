@@ -218,7 +218,9 @@ async function checkExact(Link, row, session) {
 }
 
 async function mutate(models, work, observe) {
-    const { service, Link, Node } = models;
+    const { service, Link, Node, progress } = models;
+    progress?.advance?.('draft-save');
+    progress?.plan?.(['draft-save', 'verify', 'finish']);
     let committing = false;
     try {
         return await service.locks.run(async (stockVerify, retain) => {
@@ -231,9 +233,11 @@ async function mutate(models, work, observe) {
                     await verify();
                     return proposed;
                 }, () => { committing = true; });
+                progress?.advance?.('verify');
                 const result = await observe(expected);
                 await verify();
                 require('./cascadeService')._invalidateTopologyCache();
+                progress?.advance?.('finish');
                 return result;
             } catch (error) {
                 if (!committing) throw error;

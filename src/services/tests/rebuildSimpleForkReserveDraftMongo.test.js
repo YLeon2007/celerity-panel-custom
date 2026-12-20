@@ -2,8 +2,8 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { randomUUID } = require('node:crypto');
-const { Types: { ObjectId } } = require('mongoose');
+const { createHash, randomUUID } = require('node:crypto');
+const { mongo: { BSON }, Types: { ObjectId } } = require('mongoose');
 const { fixture } = require('../../modules/relay-l2tp/tests/helpers/installedEditMongoFixture');
 const { compileRebuildGraph } = require('../../modules/relay-l2tp/domain/rebuildTopologyCompiler');
 const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
@@ -161,4 +161,79 @@ test('simple fork draft and dedicated reserve save/read/withdraw use native Mong
     assert.deepEqual(await rows(), beforeWithdraw.map(row => text(row._id) === linkId ? { ...row, rebuildRelayReserve: null } : row));
     await assert.rejects(cancelRebuildChainDraft(models, owner, saved.batchId), { code: 'REBUILD_CHAIN_DRAFT_CHANGED' });
     assert.ok(mongo.commands.some(c => c.name === 'commitTransaction' && c.writeConcern?.w === 'majority'));
+});
+
+
+test('chain draft cancellation preserves the lock, transaction and readback protocol with progress', async t => {
+    const batchId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const member = { _id: oid(R1), portalNode: oid(P), bridgeNode: oid(B),
+        rebuildApplied: null, status: 'pending', active: true, autoDeploy: false };
+    const bytes = BSON.serialize(member);
+    const saved = { _id: batchId, owner, version: 1, state: 'saved', reserveRelayId: null,
+        members: [{ _id: member._id, digest: createHash('sha256').update(bytes).digest('hex') }] };
+    let events;
+    t.mock.method(require('../cascadeService'), '_invalidateTopologyCache', () => events.push('invalidate'));
+    async function cancel(tracked) {
+        events = [];
+        let row = saved, link = member, lock, active;
+        const stages = [], plans = [];
+        const scope = (options, work) => {
+            if (options.session) assert.equal(options.session, session);
+            return work();
+        };
+        const session = {
+            transaction: { transition() { events.push('transition'); active = false; } },
+            startTransaction(options) { events.push(['begin', options]); active = true; },
+            inTransaction() { return active; },
+            async abortTransaction() { events.push('abort'); active = false; },
+            async endSession() { events.push('end'); },
+        };
+        const store = {
+            async insertOne(row, opts) { events.push(['lock', row.allowStaleUnlock, opts]); lock = row; return { acknowledged: true }; },
+            async findOne({ _id, token }, opts) {
+                events.push(['verify-lock', _id, opts]); assert.equal(token, lock.token); return lock;
+            },
+            async deleteMany({ _id, token }) {
+                events.push(['unlock', _id]); assert.equal(token, lock.token); lock = undefined;
+                return { acknowledged: true, deletedCount: 1 };
+            },
+        };
+        const drafts = {
+            async findOne(filter, options) { return scope(options, () => {
+                events.push(['read-draft', filter, !!options.session]); return row;
+            }); },
+            async replaceOne(filter, next, options) { return scope(options, () => {
+                events.push(['tombstone', filter, next]); row = next;
+                return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
+            }); },
+        };
+        const db = {
+            collection() { return store; }, db: { collection() { return drafts; } },
+            async startSession() { events.push('session'); return session; },
+            getClient() { return { db(name) { return { async command(cmd, options) { return scope(options, () => {
+                events.push(['commit', name, cmd]); return { ok: 1 };
+            }); } }; } }; },
+        };
+        const query = (name, filter, rows) => ({ select() { return this; }, session(value) { assert.equal(value, session); return this; },
+            maxTimeMS() { return this; }, async lean() { events.push([name, filter]); return rows; } });
+        const Link = { db, find: filter => query('links', filter, link ? [link] : []), collection: {
+            find(filter, options) { return { async toArray() { return scope(options, () => {
+                events.push(['read-links', filter, !!options.session, options.raw]); return link ? [bytes] : [];
+            }); } }; },
+            async deleteMany(filter, options) { return scope(options, () => {
+                events.push(['delete-links', filter]); assert.ok(link); link = undefined;
+                return { acknowledged: true, deletedCount: 1 };
+            }); },
+        } };
+        const Node = { db, find: filter => query('nodes', filter, []) };
+        const progress = tracked ? { advance: step => stages.push(step), plan: steps => plans.push(steps) } : undefined;
+        const result = await cancelRebuildChainDraft({ Link, Node, State: { db }, service: { locks: makeLocks(store) }, progress }, owner, batchId);
+        assert.equal(lock, undefined);
+        assert.equal(link, undefined);
+        assert.deepEqual(result, { batchId, deleted: true });
+        assert.deepEqual(stages, tracked ? ['draft-save', 'verify', 'finish'] : []);
+        assert.deepEqual(plans, tracked ? [stages] : []);
+        return { events, result, row };
+    }
+    assert.deepEqual(await cancel(true), await cancel(false));
 });

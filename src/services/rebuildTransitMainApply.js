@@ -245,10 +245,18 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
     const reservation = await owner.promote(identity, roster);
     const order = progress && new Map(steps.map((step, i) => [step.id, i + 1]));
     const trace = (ctx, phase) => {
-        if (progress) progress.start(phase, displayName?.(rows.get(ctx.step.id).nodeId), order.get(ctx.step.id), steps.length);
+        progress?.advance?.(phase, displayName?.(rows.get(ctx.step.id).nodeId), order.get(ctx.step.id), steps.length);
     };
-    progress?.success();
-    progress?.plan((mainSteps.length + 1) * steps.length + 1); // checkpoints + independent per-step verify + finish
+    // The caller opened prepare. Count each checked native checkpoint, each
+    // independent witness (including the terminal one), and business settlement.
+    if (progress?.plan) {
+        // Keep the progress plan aligned with the journal's forward proof gate:
+        // it runs after prepare (or portal/selector withdrawal), once only.
+        const proofAt = steps.findIndex(({ phase }) => !['prepare', 'withdraw-portal', 'withdraw-selector'].includes(phase));
+        const remaining = steps.flatMap((_, i) => [...(i === proofAt ? ['traffic'] : []), ...mainSteps, 'verify']);
+        if (proofAt === -1) remaining.push('traffic');
+        progress.plan(['prepare', ...remaining, 'verify', 'settle', 'finish']);
+    }
     let active, failure, fencePredicate, terminal, revoked = false, drain, committedReleaseHead;
     const fact = (state, ctx) => state && equal(state.plan, plan) && equal(ctx.plan, plan);
     function current(ctx, durable = false) {
@@ -537,7 +545,7 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
             const cfg = rows.get(ctx.step.id).agentConfig;
             try {
                 if (ctx.direction === 'rollback') {
-                    progress?.inverse(displayName?.(rows.get(ctx.step.id).nodeId), order.get(ctx.step.id), steps.length);
+                    progress?.inverse?.(displayName?.(rows.get(ctx.step.id).nodeId), order.get(ctx.step.id), steps.length);
                     const original = ctx.history.confirmed.find(entry => entry.step.id === ctx.step.id);
                     const inverse = publicationBefore(json(reopen(ctx, 'publication-forward-before', original?.publication?.before)), !!cfg);
                     await open(ctx, inverse);
@@ -556,7 +564,6 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
                     const traced = !progress || ctx.direction !== 'forward' ? checkpoint : async (phase, predecessor, action) => {
                         trace(ctx, phase);
                         const reply = await checkpoint(phase, predecessor, action);
-                        progress.success();
                         return reply;
                     };
                     let written, restarted;
@@ -639,11 +646,15 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
             need(verified && reply === verified && await confirmHolds(ctx) &&
                 await verifySnapshot(rows.get(ctx.step.id).nodeId, 'after', verified, ctx) === true && await confirmHolds(ctx));
             const confirmed = seal(ctx, 'confirmed', bytes(verified));
-            progress?.success();
+            if (ctx.direction === 'rollback') progress?.success?.();
             return confirmed;
         },
-        async prove(ctx) { return await confirmHolds(ctx) && await prove(ctx) === true && await confirmHolds(ctx); },
+        async prove(ctx) {
+            progress?.advance?.('traffic');
+            return await confirmHolds(ctx) && await prove(ctx) === true && await confirmHolds(ctx);
+        },
         async verifyTerminal(ctx) {
+            if (ctx.direction === 'forward') progress?.advance?.('verify');
             const latest = checkSync('terminal-reopen-step-acks', () => {
                 const latest = new Map();
                 for (const entry of [...ctx.confirmed, ...ctx.restored]) {
@@ -671,7 +682,6 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
         const result = await executor.execute(plan);
         fencePredicate = result.fencePredicate;
         if (result.status === 'applied' || result.status === 'rolled-back') {
-            if (result.status === 'applied') progress?.start('finish');
             const readTerminal = expectedHead => checkSync('terminal-journal-proof', () => {
                 const state = current({ plan }, true);
                 need(terminal && equal(state.terminalProof, terminal.pin) && state.status === result.status && !state.pending &&
@@ -689,6 +699,7 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
             const pins = checkSync('terminal-publication-pins', () =>
                 new Map([...terminal.latest].map(([node, snapshot]) => [node, sha(raw(snapshot.data))])));
             await confirmTerminalHolds();
+            if (result.status === 'applied') progress?.advance?.('settle');
             const settled = await settle(result.status, pins, plan, confirmTerminalHolds);
             checkSync('terminal-settlement-result', () => need(settled === true));
             await reservation.settle(async () => {
@@ -716,6 +727,7 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
                 await verifyPublication(result.status);
                 return exactTail();
             });
+            if (result.status === 'applied') progress?.advance?.('finish');
         } else if (result.status === 'not-dispatched' && readMainCutover(journal, identity).noDispatch) {
             const final = current({ plan });
             await reservation.settleNoDispatch(journal, final.head, async () => {

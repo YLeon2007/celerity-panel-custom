@@ -32,7 +32,7 @@ async function readReserveProfilePins(transports, roles, { needsIdlePins = false
     return result;
 }
 
-async function prepareRelayReserveActivation({ plan, pins, roles, transports, portalVersion, verify, recheck, retain, settle, preview, progress, directAuthority }) {
+async function prepareRelayReserveActivation({ plan, pins, roles, transports, portalVersion, verify, recheck, retain, settle, preview, progress, displayName, directAuthority }) {
     const expected = new Map(pins.map(pin => [key(pin), pin]));
     const originals = new Map();
     const changed = [];
@@ -123,6 +123,7 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
     }
     const portal = transports.get(plan.controller.nodeId);
     let controllerDispatch = false;
+    progress?.advance?.('controller', displayName?.(plan.controller.nodeId));
     const controller = portal.pathController({ verify, onDispatch() { controllerDispatch = true; } });
     const beforeController = await (plan.controller.desired ? controller.preflight() : controller.inspect());
     const controllerPlan = planPathController(beforeController, plan.controller.desired);
@@ -303,6 +304,12 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
     return { binding, portalRestart, async activate() {
         need(!preview && typeof retain === 'function', 'REBUILD_LOCK_LOST');
         try {
+            const waitForPaths = plan.controller.desired?.groups.some(group => group.groupId === plan.linkId);
+            const verifyCarriers = (plan.direction === 'remove' && plan.primaryCarriers?.length) || plan.siblingCarrier;
+            progress?.advance?.('recheck');
+            progress?.plan?.(['recheck', ...plan.startup.map(() => 'publish'), 'verify',
+                ...(coldAddPrimary ? ['wait-paths'] : []), 'controller', ...(waitForPaths ? ['wait-paths'] : []),
+                ...(verifyCarriers ? ['traffic'] : []), 'verify', 'settle', 'finish']);
             phase('recheck');
             await recheck();
             if (portalRestart) {
@@ -313,10 +320,14 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
             await confirmController();
             phase('sibling-before');
             if (plan.siblingCarrier) await requireCarriers([plan.siblingCarrier], false);
+            let index = 0;
             for (const step of plan.startup) {
+                // DIRECT pair and native replacements both own their complete host RPC.
+                progress?.advance?.('publish', displayName?.(step.nodeId), ++index, plan.startup.length);
                 if (step.nodeId === directNodeId) await replaceDirect(step);
                 else await replace(step);
             }
+            progress?.advance?.('verify');
             phase('profiles-attest');
             await attest();
             for (const step of changed) await inspect(step, step.afterSha256, originals.get(key(step)).after);
@@ -326,10 +337,12 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
                 // The new router defaults to primary. Wait for that path to
                 // register and pass its own health probe before the controller
                 // can mistake reverse reconnect for an outage and select reserve.
+                progress?.advance?.('wait-paths', displayName?.(coldAddPrimary.nodeId));
                 phase('cold-add-primary-ready');
                 await requireCarriers([coldAddPrimary], true);
                 await verify();
             }
+            progress?.advance?.('controller', displayName?.(plan.controller.nodeId));
             phase('controller-apply');
             controllerDispatch = false;
             try {
@@ -343,17 +356,23 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
                 throw cause;
             }
             currentController = receipt.after;
+            if (waitForPaths) progress?.advance?.('wait-paths', displayName?.(plan.controller.nodeId));
             phase('controller-ready');
             await ready(plan.controller.desired, coldAddPrimary || plan.simple ? 'primary' : undefined);
             const carriers = [...(plan.direction === 'remove' ? plan.primaryCarriers ?? [] : []),
                 ...(plan.siblingCarrier ? [plan.siblingCarrier] : [])];
             phase('carriers-ready');
-            if (carriers.length) await requireCarriers(carriers, true);
+            if (carriers.length) {
+                progress?.advance?.('traffic', carriers.length === 1 ? displayName?.(carriers[0].nodeId) : undefined);
+                await requireCarriers(carriers, true);
+            }
+            progress?.advance?.('verify');
             phase('final-attest');
             await attest();
             const observed = plan.profiles.map(pin => ({ nodeId: pin.nodeId, profile: pin.profile,
                 sha256: expected.get(key(pin))?.sha256 ?? pin.beforeSha256,
                 ...(pin.nodeId === directNodeId && { generation: expected.get(key(pin)).generation }) }));
+            progress?.advance?.('settle');
             phase('settle');
             await settle(observed, () => { committing = true; }, carriers.length || coldAddPrimary || plan.simple
                 ? async () => {
@@ -363,10 +382,12 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
                     if (coldAddPrimary || plan.simple) await ready(plan.controller.desired, 'primary', 0);
                 }
                 : undefined);
+            progress?.advance?.('finish');
             return { status: 'applied' };
         } catch (cause) {
             recordFailure(cause);
             if (!directEntered && !uncertain && !committing && changed.length) {
+                progress?.inverse?.(undefined, 1, 1);
                 try { await compensate(); }
                 catch { uncertain = true; }
             }

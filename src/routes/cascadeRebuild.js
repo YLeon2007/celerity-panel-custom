@@ -61,6 +61,7 @@ function ownValue(obj,key){
     catch{return undefined;}
 }
 const settledMain=error=>{try{return ownValue(error,'settledMain')===true;}catch{return false;}};
+const {observePanelOperation}=require('../services/panelOperationObserver');
 const applyId=id=>typeof id==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\s\S])$/.test(id);
 const applySession=req=>!req.apiKey&&req.session?.authenticated===true&&typeof req.sessionID==='string'&&!!req.sessionID
     &&typeof req.session.adminUsername==='string'&&!!req.session.adminUsername&&originMatchesHost(req)&&[undefined,'same-origin'].includes(req.get('Sec-Fetch-Site'));
@@ -378,6 +379,11 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         if(binding)outcome.progress=operations.track(id,binding,kind);
     }catch{/* Journal failure does not change the original route. */}
  };
+ const observe=(req,outcome,kind,firstStep)=>{
+    outcome.progress=observePanelOperation(req,kind,{operations,binding:journalBinding,firstStep});
+    return outcome.progress;
+ };
+ const done=(outcome,result,status='succeeded')=>{record(outcome,status);return result;};
  const timed=(outcome,fn)=>require('../services/rebuildOperationTiming').withOperationTiming(outcome.progress,fn);
  const record=(outcome,status,transitRefusal)=>{
     if(outcome.applyRow&&status==='unknown'&&transitRefusal?.code===scopedUnknownCode){
@@ -540,9 +546,11 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         return req.params.id.toLowerCase();
     };
     router.get(path,lockNoStore,read,draftOrigin,wrap(req=>readRelayReserveDraft(models,selected(req))));
-    router.put(path,lockNoStore,...write,draftOrigin,wrap(req=>{
+    router.put(path,lockNoStore,...write,draftOrigin,wrap(async(req,outcome)=>{
         if(!req.is('application/json'))throw fail('REBUILD_INVALID_REQUEST');
-        return saveRelayReserveDraft({service,...models},selected(req),req.body);
+        const progress=observe(req,outcome,'reserve-draft','draft-save');
+        progress?.plan?.(['draft-save','finish']);
+        return done(outcome,await saveRelayReserveDraft({service,...models},selected(req),req.body));
     }));
  }
  if(isRebuildEnabled(env)){
@@ -552,11 +560,12 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     const chainSession=(req,res,next)=>applySession(req)?next():res.sendStatus(403);
     const chainRoute=fn=>wrap((req,outcome)=>{
         outcome.chainDraft=true;
-        return fn(req,journalBinding(req));
+        return fn(req,journalBinding(req),outcome);
     });
-    router.post(chainPath,lockNoStore,requireScope('nodes:write'),chainSession,requirePanelCsrf,chainRoute((req,owner)=>{
+    router.post(chainPath,lockNoStore,requireScope('nodes:write'),chainSession,requirePanelCsrf,chainRoute(async(req,owner,outcome)=>{
         if(!req.is('application/json'))throw fail('REBUILD_INVALID_REQUEST');
-        return saveRebuildChainDraft(models,owner,req.body);
+        const progress=observe(req,outcome,'chain-draft');
+        return done(outcome,await saveRebuildChainDraft({...models,progress},owner,req.body));
     }));
     router.get(`${chainPath}/:batchId`,lockNoStore,read,chainSession,draftOrigin,chainRoute((req,owner)=>
         readRebuildChainDraft(models,owner,req.params.batchId)));
@@ -586,7 +595,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
      return requirePanelCsrf(req,res,next);
  };
  for(const action of ['preview','confirm'])router.post(`/rebuild/links/:id/remove-unreachable/${action}`,
-     lockNoStore,requireScope('nodes:write'),unreachableSession,wrap(req=>{
+     lockNoStore,requireScope('nodes:write'),unreachableSession,wrap(async(req,outcome)=>{
          const confirm=action==='confirm';
          const body=req.body;
          if(!objectId(req.params.id)||!req.is('application/json')||!body||Object.getPrototypeOf(body)!==Object.prototype||
@@ -594,8 +603,12 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
              (confirm&&(!Object.hasOwn(body,'token')||typeof body.token!=='string'||!/^[a-f0-9]{64}(?![\s\S])/.test(body.token)||
                  (Object.hasOwn(body,'panelOnly')&&body.panelOnly!==true))))throw fail('REBUILD_INVALID_REQUEST');
          const principal={actor:req.session.adminUsername,sessionId:req.sessionID};
-         return confirm?service.confirmUnreachableLink(req.params.id.toLowerCase(),{...principal, ...body})
-             :service.previewUnreachableLink(req.params.id.toLowerCase(),principal);
+         const progress=observe(req,outcome,confirm?'unreachable-confirm':'unreachable-preview');
+         if(!confirm)outcome.preview=true;
+         const id=req.params.id.toLowerCase();
+         const result=confirm?await service.confirmUnreachableLink(id,{...principal,...body},progress)
+             :await service.previewUnreachableLink(id,principal,progress);
+         return done(outcome,result,confirm||result.mode==='ordinary'||result.token?'succeeded':'refused');
      }));
  router.post('/rebuild/release-cutover',lockNoStore,requireScope('nodes:write'),(req,res,next)=>{
     if(req.apiKey)return res.sendStatus(403);
@@ -846,8 +859,11 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     record(outcome,'succeeded');
     return reply;
  }));
- const save=editing=>(req,outcome)=>saveRebuildDraft({service,Link,Node,
-    linkId:editing?req.params.id:undefined,body:req.body??{},preview:true},outcome);
+ const save=editing=>async(req,outcome)=>{
+    observe(req,outcome,'link-draft','draft-save');
+    const reply=await saveRebuildDraft({service,Link,Node,linkId:editing?req.params.id:undefined,body:req.body??{},preview:true},outcome);
+    return done(outcome,reply,reply.preview&&reply.preview.allowed!==true?'refused':'succeeded');
+ };
  router.post('/links',...write,wrap(save(false)));router.put('/links/:id',...write,wrap(save(true)));
  router.get('/rebuild/mode',read,wrap(()=>({mode:'rebuild'})));
  return router;

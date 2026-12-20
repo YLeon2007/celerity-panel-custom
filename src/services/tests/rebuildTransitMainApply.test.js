@@ -201,7 +201,7 @@ function fixture(t, { fault = '', loseSync = false, rejectBefore = false, reject
         async observe() { assert.fail('must not auto-reconcile'); },
     };
     return { store, main, agent, oldAgent, newAgent, artifacts, root, events, state, fresh,
-        run: () => locks.run((_, retain) => withNode(id, () => runJournaledMainApply({ ...opts, retain }))) };
+        run: progress => locks.run((_, retain) => withNode(id, () => runJournaledMainApply({ ...opts, retain, progress, displayName: () => 'Portal' }))) };
 }
 
 const forwardFrames = ['read', 'stop', 'capture', 'publish', 'restart', 'start', 'reconcile', 'sync', 'verify'];
@@ -549,4 +549,21 @@ test('joined MAIN wire: a restart timeout after native effect remains pending wi
     assert.deepEqual(f.events, complete.slice(0, 5));
     assert.equal(f.state().pending.checkpoint, 'xray-restart');
     assert.equal(f.store.copy().allowStaleUnlock, false);
+});
+
+
+test('serial progress covers native checkpoints, readback and settlement without new wire effects', async t => {
+    const plain = fixture(t), tracked = fixture(t);
+    const stages = [], plans = [];
+    const progress = { advance: (...stage) => stages.push(stage), plan: plan => plans.push(plan) };
+    assert.deepEqual(await tracked.run(progress), await plain.run());
+    assert.deepEqual(tracked.events, plain.events);
+    assert.deepEqual(fs.readFileSync(tracked.main), fs.readFileSync(plain.main));
+    assert.equal(tracked.store.copy(), null);
+    assert.equal(plain.store.copy(), null);
+    assert.deepEqual(stages, [
+        ...['agent-stop', 'main-publication', 'xray-restart', 'agent-start', 'agent-reconcile', 'verify']
+            .map(step => [step, 'Portal', 1, 1]), ['traffic'], ['verify'], ['settle'], ['finish'],
+    ]);
+    assert.deepEqual(plans, [['prepare', ...stages.map(([step]) => step)]]);
 });

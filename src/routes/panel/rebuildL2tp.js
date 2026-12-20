@@ -13,6 +13,7 @@ const { mountAdmission, admissionPath, validAdmissionJson, reject: rejectAdmissi
     validNodeId, validActor, grantEffectStatus, identityChanged } = require('./rebuildRelayAdmission');
 const { retirePath, validRetireJson, rejectRetire, mountRetire } = require('./rebuildRelayRetire');
 const { observe, readObservation, header, rebuildL2tpScriptVersion } = require('./rebuildL2tpObservation');
+const { observedRoute, dispositionFor } = require('./rebuildRelayInstallProgress');
 const { exitPath, accountExitHandler, invalidAccountRequest } = require('./rebuildRelayAccounts');
 const { ACCOUNT_EXIT_ASSIGNED } = require('../../services/rebuildAccountExitGuard');
 const { accountExitAssignedResponse } = require('./rebuildAccountExitRefusal');
@@ -246,7 +247,7 @@ function mountReconcile(router, getOverview, reconcile, limiter) {
             return revealError(res, 409, 'REBUILD_L2TP_RECONCILE_DISABLED');
         }
         next();
-    }, requireCompletedOnboarding(reconcileUnavailable), limiter, async (req, res) => {
+    }, requireCompletedOnboarding(reconcileUnavailable), limiter, observedRoute('l2tp-accounts', async (req, res) => {
         const acknowledge = observe(req);
         const receipt = (status, count) => res.json({ executionMode: 'rebuild', status,
             ...(count !== undefined && { sessionsTerminated: count, sessionsTerminatedScope: 'request' }) });
@@ -307,7 +308,7 @@ function mountReconcile(router, getOverview, reconcile, limiter) {
         } catch {
             return reconcileUnavailable(res);
         }
-    });
+    }, dispositionFor(['settled'])));
     router.all(reconcilePath, (_req, res) => revealError(res.set('Allow', 'POST'), 405, 'METHOD_NOT_ALLOWED'));
 }
 
@@ -322,7 +323,7 @@ function mountInstallRecovery(router, limiter) {
             return invalidRecovery(res);
         }
         next();
-    }, limiter, requireCompletedOnboarding(unconfirmedRecovery), async (req, res) => {
+    }, limiter, requireCompletedOnboarding(unconfirmedRecovery), observedRoute('l2tp-recover', async (req, res) => {
         const nodeId = req.path.split('/')[3];
         const acknowledge = observe(req);
         try {
@@ -349,7 +350,7 @@ function mountInstallRecovery(router, limiter) {
             const status = error?.code === 'REBUILD_L2TP_INSTALL_DISABLED' ? 409 : grantEffectStatus(error?.code);
             return unconfirmedRecovery(res, status);
         }
-    });
+    }, dispositionFor(['can_install_again'], (req, body) => body.nodeId === req.path.split('/')[3])));
     router.all(installRecoveryPath, (_req, res) => revealError(res.set('Allow', 'POST'), 405, 'METHOD_NOT_ALLOWED'));
 }
 
@@ -422,7 +423,9 @@ function createRoutes(service, admission) {
         mountOverview: (router, exposePanelCsrfToken) => mountOverview(router, getOverview, exposePanelCsrfToken),
         mountAccountExits(router, limiter) {
             const onboarded = requireCompletedOnboarding(res => revealError(res, 503, 'REBUILD_L2TP_ACCOUNTS_PERSISTENCE_UNAVAILABLE'));
-            router.post(exitPath, requireAuth, requireSessionId, requirePanelCsrf, onboarded, limiter, accountExitHandler());
+            router.post(exitPath, requireAuth, requireSessionId, requirePanelCsrf, onboarded, limiter,
+                observedRoute('l2tp-accounts', accountExitHandler(), dispositionFor(['saved'], (req, body) =>
+                    body.login === req.body.login && body.relayId === req.body.relayId)));
             router.get(exitPath, requireAuth, requireSessionId, onboarded, async (req, res) => {
                 if (req.url.includes('?')) return revealError(res, 400, invalidAccountRequest);
                 if (!isRebuildEnabled()) return revealError(res, 409, 'REBUILD_L2TP_ACCOUNTS_DISABLED');

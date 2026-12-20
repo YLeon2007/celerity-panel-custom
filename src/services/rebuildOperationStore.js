@@ -1,6 +1,6 @@
 'use strict';
 
-const { createProgress, initial, kinds, errors, maxEvents, projectStage, results, statuses, unit } = require('./rebuildOperationProgress');
+const { createProgress, initial, kinds, errors, maxEvents, projectStage, projectWork, results, statuses, unit } = require('./rebuildOperationProgress');
 const { projectOperationTransitRefusal } = require('./rebuildOrdinaryScopedRefusals');
 const { projectObservation } = require('./rebuildOrdinaryApplyObservation');
 const { projectTiming } = require('./rebuildOperationTiming');
@@ -39,15 +39,15 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
         ] }] }, write);
     }
     return {
-        track(id, binding, kind) {
+        track(id, binding, kind, { firstStep } = {}) {
             let finished = false, heartbeat, ordinaryObservation;
             // Exactly one original insert owns this advisory stream. A missing
             // ACK or duplicate disables this stream, never the business write.
             const opened = Promise.resolve().then(async () => {
                 const { db, collection } = connect();
-                const at = now(), current = initial();
+                const at = now(), current = initial(firstStep);
                 const ack = await db.command({ insert: collection.collectionName, ordered: true,
-                    documents: [{ _id: id, binding, kind, status: 'running', current, completed: 0, total: 0,
+                    documents: [{ _id: id, binding, kind, status: 'running', current: { ...current, startedAt: at }, completed: 0, total: 0, work: { stepNumber: 1 },
                         events: [{ at, ...current, result: 'started' }], revision: 0, updatedAt: at, expiresAt: expiry(at) }],
                     writeConcern: write.writeConcern }, opts);
                 if (ack?.ok === 1 && ack.n === 1 && !ack.writeConcernError && !ack.writeConcernErrors?.length && !ack.writeErrors?.length) {
@@ -67,7 +67,7 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
                     await backfillLegacyExpiry(collection);
                     await prune(collection, binding);
                 }
-            }, now, { timed: kind === 'apply' || kind === 'preview', monotonicNow });
+            }, now, { timed: kind === 'apply' || kind === 'preview', monotonicNow, firstStep });
             const { heartbeat: _heartbeat, finish, ...observer } = progress;
             return { ...observer, finish(disposition, transitRefusal, observation) {
                 if (!finished && kind === 'apply' && disposition === 'unknown') ordinaryObservation = projectObservation(observation);
@@ -88,7 +88,7 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
         async get(id, binding) {
             const { collection } = connect();
             const row = await collection.findOne({ _id: id, binding }, { ...read, projection: { _id: 0, kind: 1, status: 1, current: 1,
-                error: 1, transitRefusal: 1, updatedAt: 1, expiresAt: 1, completed: 1, total: 1, events: 1 } });
+                error: 1, transitRefusal: 1, updatedAt: 1, expiresAt: 1, completed: 1, total: 1, work: 1, events: 1 } });
             const at = now();
             if (!row || !kinds.includes(row.kind)) return null;
             const expiresAt = date(row.expiresAt) ? row.expiresAt : date(row.updatedAt) ? expiry(row.updatedAt) : null;
@@ -113,6 +113,8 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
             });
             return { operationId: id, kind: row.kind, status, completed, total, percent: total ? Math.floor(100 * completed / total) : 0,
                 current: projectStage(row.current) || initial(), events,
+                ...(row.work && { work: { ...projectWork({ ...row, status }),
+                    ...(date(row.current?.startedAt) && { startedAt: row.current.startedAt.toISOString() }) } }),
                 ...(transitRefusal && { transitRefusal }),
                 ...(['failed', 'unknown'].includes(status) && { error: stale ? 'unconfirmed' : projectError(row.error) }) };
         },

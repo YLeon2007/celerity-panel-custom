@@ -1,5 +1,7 @@
 'use strict';
 
+const { l2tpProgress } = require('./rebuildInstallProgress');
+
 const { isDeepStrictEqual: equal } = require('node:util');
 const { createHash } = require('node:crypto');
 const { isIP } = require('node:net');
@@ -234,11 +236,13 @@ function createRebuildRelayRetire({ Link, Node, State, L2tpUser, env, sync, rela
         return snapshot;
     }
     async function previewRetireRelay(nodeId) {
+        const journal = l2tpProgress('l2tp-retire');
         gate();
         if (!validId(nodeId)) throw fail('REBUILD_INVALID_REQUEST');
         const { estimate, resume } = await locks.run(async (verify, retain) => {
             if (typeof retain !== 'function') throw fail('REBUILD_LOCK_LOST');
             const data = await initial(nodeId, verify);
+            journal?.advance('l2tp-preflight');
             const { mode, unavailableSince } = await classify(nodeId, data);
             const graph = await retireGraph({ nodeId, mode, preview: true }, verify);
             let l2tp = null;
@@ -247,6 +251,8 @@ function createRebuildRelayRetire({ Link, Node, State, L2tpUser, env, sync, rela
             const activeClients = mode === 'abandon' ? null : data.installed ? l2tp?.activeClients ?? null : 0;
             const allowed = graph.allowed && (mode === 'abandon' || !data.installed ||
                 (l2tp?.nodeId === nodeId && l2tp.confirmable === true && l2tp.accountCount === accountCount && count(activeClients)));
+            journal?.plan(['l2tp-preflight', 'verify', 'finish']);
+            journal?.advance('verify');
             await snapshotStill(data.snapshot);
             if (!equal(await image(nodeId), data.before)) throw changed();
             await verifyLinks(nodeId, graph.previewId);
@@ -259,6 +265,7 @@ function createRebuildRelayRetire({ Link, Node, State, L2tpUser, env, sync, rela
         return estimate;
     }
     async function apply(estimate, data, original, l2tp, until) {
+        const journal = l2tpProgress('l2tp-retire');
         gate();
         const { nodeId, mode } = estimate;
         let phase = 'preflight', l2tpRemoved = false;
@@ -272,6 +279,7 @@ function createRebuildRelayRetire({ Link, Node, State, L2tpUser, env, sync, rela
                     await snapshotStill(data.snapshot);
                     await checkRetireExits(nodeId, verify);
                     await verifyLinks(nodeId, original.previewId);
+                    journal?.advance('l2tp-preflight');
                     // Abandon is an explicit relinquishment, even if the
                     // target is back. Only local evidence and survivors apply.
                     let binding;
@@ -289,12 +297,15 @@ function createRebuildRelayRetire({ Link, Node, State, L2tpUser, env, sync, rela
                         await verifyLinks(nodeId, graph.previewId);
                         await verify();
                     };
-                    if (mode === 'online' && data.installed) {
+                    const removeL2tp = mode === 'online' && data.installed;
+                    journal?.plan(['l2tp-preflight', ...(removeL2tp ? ['l2tp-remove', 'verify'] : []), 'l2tp-retire', 'settle', 'finish']);
+                    if (removeL2tp) {
                         if (l2tp?.confirmable !== true) throw confirmationRequired();
                         const backfill = await preservedDirectory(data, binding);
                         await check();
                         fresh();
                         let result;
+                        journal?.advance('l2tp-remove');
                         try {
                             result = await guard(verify, retain, async () => {
                                 // Remove fences its changing state, replicas and
@@ -315,6 +326,7 @@ function createRebuildRelayRetire({ Link, Node, State, L2tpUser, env, sync, rela
                         }
                         phase = 'removed';
                         l2tpRemoved = true;
+                        journal?.advance('verify');
                         await verifyLinks(nodeId, original.previewId);
                         snapshot = await afterRemove(nodeId, data.before, backfill);
                         graph = await retireGraph({ nodeId, mode, preview: true }, verify);
@@ -324,10 +336,14 @@ function createRebuildRelayRetire({ Link, Node, State, L2tpUser, env, sync, rela
                             || !sameProtectedTarget(original, graph)) throw changed();
                     }
                     await check();
+                    journal?.advance('l2tp-retire');
                     await retireGraph({ nodeId, mode, preview: false, expectedPreview: graph.previewId,
                         async beforeEffects() { await check(); if (phase === 'preflight') fresh(); },
                         onEffect() { phase = 'graph'; }, onCommit() { phase = 'committed'; },
-                        finish: session => target().finish(snapshot, session, verify),
+                        finish: session => {
+                            journal?.advance('settle');
+                            return target().finish(snapshot, session, verify);
+                        },
                     }, verify);
                     return { nodeId, status: 'deleted' };
                 } catch (error) {

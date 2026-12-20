@@ -352,6 +352,8 @@ export function createActions(store) {
         }
         const expectedId = binding?.edit._id;
         const matchingId = id => isObjectId(id) && (!binding || id.toLowerCase() === expectedId);
+        const saved = reply => reply?.executionMode === 'rebuild' && reply.status === 'saved' && !Object.hasOwn(reply, 'error')
+            && reply.desiredSaved === true && matchingId(reply.linkId);
         const stillEditable = binding && (() => editableEdge(binding.edgeId, binding.edit));
         let client, reply;
         try {
@@ -361,9 +363,8 @@ export function createActions(store) {
             // pre-write refusal can leave this same baseline open for retry.
             openedEdit = null;
             markWrite();
-            reply = binding ? await client.updateDraft(expectedId, body) : await client.saveDraft(body);
-            if (reply?.executionMode !== 'rebuild' || reply.status !== 'saved' || Object.hasOwn(reply, 'error')
-                || reply.desiredSaved !== true || !matchingId(reply.linkId)) throw new Error('Unconfirmed draft save');
+            reply = binding ? await client.updateDraft(expectedId, body, saved) : await client.saveDraft(body, saved);
+            if (!saved(reply)) throw new Error('Unconfirmed draft save');
         } catch (err) {
             // An acknowledged draft can survive failed cleanup. Such a
             // partial reply must match the target and cannot authorize Apply.

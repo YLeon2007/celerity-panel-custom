@@ -1,5 +1,7 @@
 'use strict';
 
+const { l2tpProgress } = require('./rebuildInstallProgress');
+
 const { randomUUID } = require('node:crypto');
 const { isIPv4 } = require('node:net');
 const { isDeepStrictEqual: equal } = require('node:util');
@@ -290,6 +292,7 @@ function createRebuildRelayAccounts({ Link, Node, State, L2tpUser, locks, env = 
     }
 
     async function recover(intent, key, authority, requested) {
+        const journal = l2tpProgress('l2tp-accounts');
         const password = openIntent(intent, key);
         const { intentId, action, login } = intent;
         const revokedLogin = action === 'create' ? undefined : login;
@@ -350,6 +353,9 @@ function createRebuildRelayAccounts({ Link, Node, State, L2tpUser, locks, env = 
                     if (!inspectionReceipt(receipt, revokedLogin, sameProjection)) throw fail('CHANGED');
                     return receipt;
                 };
+                // The fenced inspections decide whether any relay still needs a
+                // sync. Do not publish a guessed denominator for recovery.
+                journal?.advance('l2tp-preflight');
                 const calls = [];
                 for (const plan of plans) {
                     await recheck();
@@ -362,6 +368,7 @@ function createRebuildRelayAccounts({ Link, Node, State, L2tpUser, locks, env = 
                 // The first pass admits the whole cohort but is not settlement
                 // evidence: a previously dispatched command could still land.
                 // Retire those commands on every host before observing again.
+                journal?.advance('l2tp-accounts');
                 for (const { plan, remote } of calls) {
                     const { installation, currentUsers, desiredUsers } = plan;
                     await recheck();
@@ -369,6 +376,7 @@ function createRebuildRelayAccounts({ Link, Node, State, L2tpUser, locks, env = 
                     await recheck();
                     if (!fields(receipt, ['fenced']) || receipt.fenced !== true) throw fail('CHANGED');
                 }
+                journal?.advance('verify');
                 const classified = [];
                 for (const call of calls) classified.push({ ...call, ...await inspect(call.plan, call.remote) });
 
@@ -387,6 +395,7 @@ function createRebuildRelayAccounts({ Link, Node, State, L2tpUser, locks, env = 
                             ? Object.freeze({ ...user, enabled: false }) : user));
                         phase = 'OUTCOME_UNKNOWN';
                         uncertainNodeId = installation.nodeId;
+                        journal?.advance('l2tp-accounts', plan.node?.name);
                         const synced = await remote.syncChap(installation, observed, desiredUsers, recheck, revokedLogin);
                         if (!(revokedLogin ? revokeReceipt(synced) : chapReceipt(synced)) || synced.changed !== changed) throw fail(phase);
                         if (revokedLogin) {
@@ -403,6 +412,7 @@ function createRebuildRelayAccounts({ Link, Node, State, L2tpUser, locks, env = 
                         uncertainNodeId = incompleteNodeId;
                         throw fail(phase);
                     }
+                    journal?.advance('verify');
                     for (const { plan, remote } of calls) {
                         uncertainNodeId = plan.installation.nodeId;
                         confirmedNodeIds.delete(uncertainNodeId);
@@ -416,6 +426,7 @@ function createRebuildRelayAccounts({ Link, Node, State, L2tpUser, locks, env = 
                 phase = 'FINISH_UNKNOWN';
                 await closeAll();
                 await recheck();
+                journal?.advance('settle');
                 if (cancel) await store.cancel({ intent, recheck, verifyAuthority });
                 else await publication(store, plans, baseline, { intentId, intent, action, login, recheck, verifyAuthority });
                 return { matching, result: { executionMode: 'rebuild', status: cancel ? 'canceled' : statuses[action], login,
@@ -447,6 +458,7 @@ function createRebuildRelayAccounts({ Link, Node, State, L2tpUser, locks, env = 
     }
 
     async function run(action, input) {
+        const journal = l2tpProgress('l2tp-accounts');
         allow();
         const listMode = Object.hasOwn(env, operatorList);
         const list = env[operatorList], installEnabled = env.C3_REBUILD_L2TP_INSTALL_ENABLED;
@@ -511,12 +523,15 @@ function createRebuildRelayAccounts({ Link, Node, State, L2tpUser, locks, env = 
                         const outcome = suffix => fail(suffix, { intentId, retryAllowed: false, confirmedNodeIds: [...confirmedNodeIds],
                             ...(revokedLogin && { confirmedSessionsTerminated: sessionsTerminated }),
                             ...(uncertainNodeId && { uncertainNodeId }) });
+                        if (pending === null) journal?.plan(['snapshot', 'l2tp-preflight', 'l2tp-reserve',
+                            ...plans.map(() => 'l2tp-accounts'), 'settle', 'finish']);
+                        journal?.advance('l2tp-preflight');
                         try {
                             const calls = [];
                             for (const { node, binding, grant, installation, currentUsers, desiredUsers } of plans) {
                                 await recheck();
                                 const remote = track(await createRelayDirect({ node, env, binding, fence: grant.fence }), 'checkChap');
-                                calls.push([remote, installation, currentUsers, desiredUsers]);
+                                calls.push([remote, installation, currentUsers, desiredUsers, node?.name]);
                             }
                             for (const call of calls) {
                                 const [remote, installation, currentUsers, desiredUsers] = call;
@@ -541,6 +556,7 @@ function createRebuildRelayAccounts({ Link, Node, State, L2tpUser, locks, env = 
                             const submitted = { intentId: id, action, login, createdAt: new Date(),
                                 ...(action === 'create' && { passwordEncrypted: plans[0].after.passwordEncrypted }),
                                 relays: recordRelays(plans) };
+                            journal?.advance('l2tp-reserve');
                             await store.begin(submitted);
                             phase = 'PRE_EFFECT_BLOCKED';
                             await authority();
@@ -549,13 +565,14 @@ function createRebuildRelayAccounts({ Link, Node, State, L2tpUser, locks, env = 
                             intent = await store.pending();
                             if (!equal(intent, { _id: 'pending', ...submitted })) throw fail('CHANGED');
                             let incompleteNodeId;
-                            for (const [remote, installation, currentUsers, desiredUsers, changed] of calls) {
+                            for (const [remote, installation, currentUsers, desiredUsers, name, changed] of calls) {
                                 await recheck();
                                 uncertainNodeId = installation.nodeId;
                                 // From this boundary a write may have landed,
                                 // including if DIRECT reports identity loss on
                                 // its post-dispatch check. Never downgrade it.
                                 phase = 'OUTCOME_UNKNOWN';
+                                journal?.advance('l2tp-accounts', name);
                                 const synced = await remote.syncChap(installation, currentUsers, desiredUsers, () => recheck(), revokedLogin);
                                 if (!(revokedLogin ? revokeReceipt(synced) : chapReceipt(synced)) || synced.changed !== changed) throw fail(phase);
                                 if (revokedLogin) {
@@ -581,6 +598,7 @@ function createRebuildRelayAccounts({ Link, Node, State, L2tpUser, locks, env = 
                             phase = 'FINISH_UNKNOWN';
                             await closeAll();
                             await recheck();
+                            journal?.advance('settle');
                             await publication(store, plans, baseline, { intentId, intent, action, login, recheck, verifyAuthority });
                             completed = true;
                             return { ...result, relayCount: ids.length, ...(revokedLogin && { sessionsTerminated }) };
@@ -599,6 +617,7 @@ function createRebuildRelayAccounts({ Link, Node, State, L2tpUser, locks, env = 
         }
     }
     async function setExit(input) {
+        const journal = l2tpProgress('l2tp-accounts');
         allow();
         if (!fields(input, ['relayId', 'login', 'exit']) || !matches(idPattern, input.relayId) || !matches(loginPattern, input.login)) {
             throw fail('INVALID_REQUEST');
@@ -646,9 +665,12 @@ function createRebuildRelayAccounts({ Link, Node, State, L2tpUser, locks, env = 
                         await inventory.check(baseline);
                         await authority();
                     };
+                    journal?.advance('l2tp-accounts');
                     if (exit !== null) resolveAccountExit(await store.exitGraph(relayId), relayId, exit, { chainApply });
                     const changed = previous === undefined || !equal(exit, previous);
+                    journal?.plan(['l2tp-accounts', ...(changed ? ['settle'] : []), 'finish']);
                     if (changed) {
+                        journal?.advance('settle');
                         await store.setExit({ before, exit, verifyAuthority });
                         written = true;
                     } else await verifyAuthority();

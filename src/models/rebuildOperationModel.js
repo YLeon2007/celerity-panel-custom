@@ -8,7 +8,7 @@ const { ordinaryScopedReasons, pythonStdlibMissing, activationRefusalCode, scope
 const phase = {
     step: { type: String, enum: steps }, nodeName: String, index: Number, count: Number,
 };
-const stage = new Schema(phase, { _id: false, strict: 'throw' });
+const stage = new Schema({ ...phase, startedAt: Date }, { _id: false, strict: 'throw' });
 const event = new Schema({ ...phase, at: Date, result: { type: String, enum: results },
     error: { type: String, enum: errors }, type: { type: String, enum: types }, metric: { type: String, enum: metrics },
     nodeId: { type: String, match: nodePattern }, durationMs: Number, count: Number, errors: Number,
@@ -17,6 +17,7 @@ const event = new Schema({ ...phase, at: Date, result: { type: String, enum: res
 // All detail expires. This is not an admission registry.
 const schema = new Schema({ _id: String, binding: String, kind: { type: String, enum: kinds }, status: { type: String, enum: statuses },
     completed: Number, total: Number, current: stage,
+    work: new Schema({ stepNumber: Number, stepCount: Number, completedWeight: Number, totalWeight: Number }, { _id: false, strict: 'throw' }),
     error: { type: String, enum: errors }, events: { type: [event], default: undefined },
     reserveActivationFailure: new Schema({ stage: String, code: String, role: String, profile: String, detail: String,
         controllerDiff: { type: [String], default: undefined } }, { _id: false, strict: 'throw' }),

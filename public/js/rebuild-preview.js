@@ -310,14 +310,18 @@
         return { details: details.join('\n\n'), warning: warnings.join('\n\n'), protectedChanged };
     }
 
-    async function showRebuildPreview({ title, warning, details, allowed, applyLabel = '', followupLabel, explicit, lookup, resolution, onCancel }, labels) {
+    async function showRebuildPreview({ title, warning, details, allowed, applyLabel = '', followupLabel,
+        explicit, lookup, resolution, onCancel, progressWaiting }, labels) {
         const dialog = document.getElementById('rebuildPreview');
         // Never replace a pending question with a different Preview.
         if (previewDialogPending || dialog?.open) return false;
+        const waiting = () => progressWaiting ? window.C3RebuildProgress?.waiting?.(dialog) : undefined;
+        const endWaiting = cleanup => { if (typeof cleanup === 'function') cleanup(); };
         if (typeof dialog?.showModal !== 'function') {
             const text = [warning, title, details].filter(Boolean).join('\n\n');
             if (!allowed || explicit) { window.alert(text); return false; }
-            return window.confirm(text);
+            const cleanup = waiting();
+            try { return window.confirm(text); } finally { endWaiting(cleanup); }
         }
         const get = suffix => document.getElementById('rebuildPreview' + suffix);
         const warningElement = get('Warning'), apply = get('Apply'), cancel = get('Cancel'), followup = get('Followup');
@@ -369,7 +373,7 @@
             followup.hidden = !followupLabel;
         }
         previewDialogPending = true;
-        let cancelled = false;
+        let cancelled = false, cleanup;
         const markCancelled = () => { cancelled = dialog.open; };
         try {
             const approved = new Promise(resolve => {
@@ -445,6 +449,7 @@
                     };
                 }
                 dialog.showModal();
+                if (allowed || followupLabel && followup) cleanup = waiting();
                 if (explicit) cancel.focus?.();
                 get('Body').scrollTop = 0;
             });
@@ -452,6 +457,7 @@
             if (!accepted && cancelled) onCancel?.();
             return accepted;
         } finally {
+            endWaiting(cleanup);
             if (onCancel) dialog.removeEventListener('cancel', markCancelled);
             dialog.onclose = apply.onclick = cancel.onclick = null;
             if (lookupButton) lookupButton.onclick = null;
@@ -1033,11 +1039,13 @@
         const explicit = optIn || !!restart;
         const applyLabel = explicit ? (removing ? removalCopy.review : copy.review) : removing ? labels.remove : labels.apply;
         if (allowed && cancelWarning) text.warning = [text.warning, cancelWarning].filter(Boolean).join('\n\n');
-        const accepted = await showRebuildPreview({ title, ...text, allowed, applyLabel, explicit, onCancel: allowed ? onCancel : undefined }, labels);
+        const accepted = await showRebuildPreview({ title, ...text, allowed, applyLabel, explicit,
+            onCancel: allowed ? onCancel : undefined, progressWaiting: true }, labels);
         if (!allowed || accepted !== true) return stop(allowed ? labels.cancelled : title);
         if (explicit) {
             const confirmed = await showRebuildPreview({ title: restart ? restartCopy.confirmTitle : removing ? removalCopy.confirmTitle : copy.title,
-                ...text, allowed: true, applyLabel: restart ? restartCopy.confirm : removing ? removalCopy.confirm : copy.apply, explicit: true }, labels);
+                ...text, allowed: true, applyLabel: restart ? restartCopy.confirm : removing ? removalCopy.confirm : copy.apply,
+                explicit: true, progressWaiting: true }, labels);
             if (!confirmed) return stop(labels.cancelled);
         }
         if (!removing) lookupApprovedNode = lookupNode;
@@ -1084,12 +1092,24 @@
         return template.replace('{seconds}', String(previewTimeoutMs / 1000));
     }
 
-    async function withPreviewRequest(send) {
+    function observeRequest(kind, send, acknowledge) {
+        const progress = window.C3RebuildProgress;
+        const id = progress?.newId?.();
+        if (!id) return send({});
+        const headers = progress.headers(id);
+        return progress.observe(id, kind, () => send(headers), acknowledge);
+    }
+
+    function withPreviewRequest(send, acknowledge) {
+        return observeRequest('preview', headers => previewDeadline(send, headers), acknowledge);
+    }
+
+    async function previewDeadline(send, headers) {
         const controller = new AbortController();
-        const waiting = document.getElementById('rebuildPreviewWaiting');
+        // Keep the old timeout cue only when no shared progress is available.
+        const waiting = !headers['X-Rebuild-Operation-Id'] && document.getElementById('rebuildPreviewWaiting');
         let timer;
-        waitingPreviews++;
-        if (waiting) waiting.hidden = false;
+        if (waiting) { waitingPreviews++; waiting.hidden = false; }
         try {
             const deadline = new Promise((_, reject) => {
                 timer = setTimeout(() => {
@@ -1097,20 +1117,20 @@
                     controller.abort();
                 }, previewTimeoutMs);
             });
-            return await Promise.race([deadline, send(controller.signal)]);
+            return await Promise.race([deadline, send(controller.signal, headers)]);
         } finally {
             clearTimeout(timer);
-            if (--waitingPreviews === 0 && waiting) waiting.hidden = true;
+            if (waiting && --waitingPreviews === 0) waiting.hidden = true;
         }
     }
 
-    async function panelJson(path, { method = 'GET', csrf, body, timeout = 30000, signal, operationId, journal, allowNoContent } = {}) {
+    async function panelJson(path, { method = 'GET', csrf, body, timeout = 30000, signal, operationId, progressHeaders, allowNoContent } = {}) {
         const url = new URL(path, window.location.origin).href;
         const response = await fetch(url, {
             method, mode: 'same-origin', credentials: 'same-origin', redirect: 'error', cache: 'no-store',
             headers: { Accept: 'application/json', ...(body && { 'Content-Type': 'application/json' }), ...(csrf && { 'x-csrf-token': csrf }),
                 ...(operationId && { 'X-Rebuild-Operation-Id': operationId,
-                    ...((journal || method === 'DELETE' || window.C3RebuildProgress) && { 'X-Rebuild-Operation-Journal': '1' }) }) },
+                    ...((method === 'DELETE' || window.C3RebuildProgress) && { 'X-Rebuild-Operation-Journal': '1' }) }), ...progressHeaders },
             ...(body && { body: JSON.stringify(body) }),
             signal: timeout === null ? signal
                 : signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
@@ -1127,11 +1147,9 @@
         return cascadeJson(`/rebuild/portals/${portalId}/publication`, { method: body ? 'PUT' : 'GET', csrf, body });
     }
     function requestPreview(body, csrf) {
-        let operationId;
-        try { operationId = newOperationId(); } catch (_) { /* Preview is available without the advisory journal. */ }
-        return withPreviewRequest(signal => cascadeJson('/rebuild/preview', {
-            method: 'POST', csrf, body, signal, timeout: null, operationId, journal: true,
-        }));
+        return withPreviewRequest((signal, progressHeaders) => cascadeJson('/rebuild/preview', {
+            method: 'POST', csrf, body, signal, timeout: null, progressHeaders,
+        }), ({ status, data }) => status === 200 && validReportShape(data) && !Object.hasOwn(data, 'error'));
     }
     const pendingApplyKey = 'c3.rebuild.pendingApply';
     const isOperationId = id => typeof id === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\s\S])/.test(id);
@@ -1526,7 +1544,7 @@
         const readback = refreshRemovedLink(linkId);
         try {
             const followup = await showRebuildPreview({ title: copy.title, warning: deleted,
-                details: plan.text(copy.followupQuestion), allowed: false, followupLabel: plan.text(copy.followupButton) }, labels);
+                details: plan.text(copy.followupQuestion), allowed: false, followupLabel: plan.text(copy.followupButton), progressWaiting: true }, labels);
             if (followup !== true) return;
             const result = await applyReachableNode(plan, csrf, lookupNode, labels);
             if (result === null) return;
@@ -1561,7 +1579,9 @@
             const path = `/rebuild/links/${linkId}/remove-unreachable`;
             let plan, refusal;
             try {
-                const { status, data } = await cascadeJson(`${path}/preview`, { method: 'POST', csrf, body: {} });
+                const { status, data } = await observeRequest('unreachable-preview', progressHeaders =>
+                    cascadeJson(`${path}/preview`, { method: 'POST', csrf, body: {}, progressHeaders }),
+                ({ status, data }) => status === 200 && data?.linkId === linkId && !Object.hasOwn(data, 'error'));
                 if (status === 200) plan = renderPlan(data, linkId, copy);
                 else refusal = data?.error?.code;
             } catch (_) { /* A failed preview never supplies authority. */ }
@@ -1575,18 +1595,20 @@
             const approved = await showRebuildPreview({ title: copy.title, details: plan.details, allowed: plan.allowed,
                 warning: plan.allowed ? [notice, plan.relayWarning].filter(Boolean).join('\n\n') :
                     removalWarning(copy, 'refused', plan.blocked ? 'REBUILD_UNREACHABLE_IN_USE' : undefined),
-                applyLabel: copy.confirmPanelOnly }, labels);
+                applyLabel: copy.confirmPanelOnly, progressWaiting: true }, labels);
             if (!approved) return;
             if (applyAttempt) return await showApplyUnknown();
             if (window._networkCsrfToken !== csrf) return await showRefusal(copy.sessionChanged);
             let key = 'confirmUnknown', code;
+            const deleted = ({ status, data }) => status === 200 && data?.deleted === linkId && data.outcome === 'panel-only' &&
+                (oneSide ? data.applyNodeId === plan.applyNodeId : !Object.hasOwn(data, 'applyNodeId')) && !Object.hasOwn(data, 'error');
             try {
-                const { status, data } = await cascadeJson(`${path}/confirm`, { method: 'POST', csrf, timeout: 120000,
-                    body: { token: plan.token, ...(!oneSide && { panelOnly: true }) } });
+                const result = await observeRequest('unreachable-confirm', progressHeaders =>
+                    cascadeJson(`${path}/confirm`, { method: 'POST', csrf, timeout: 120000, progressHeaders,
+                        body: { token: plan.token, ...(!oneSide && { panelOnly: true }) } }), deleted);
+                const { status, data } = result;
                 code = data?.error?.code;
-                if (status === 200 && data?.deleted === linkId && data.outcome === 'panel-only' &&
-                    (oneSide ? data.applyNodeId === plan.applyNodeId : !Object.hasOwn(data, 'applyNodeId')) &&
-                    !Object.hasOwn(data, 'error')) key = 'panelOnlyDeleted';
+                if (deleted(result)) key = 'panelOnlyDeleted';
                 else if (status === 409 && code === 'REBUILD_UNREACHABLE_APPLY_UNKNOWN') key = 'applyUnknown';
                 else if (status === 409 && code === 'REBUILD_UNREACHABLE_SETTLEMENT_UNKNOWN') key = 'settlementUnknown';
                 else if (status === 409 && code === 'REBUILD_UNREACHABLE_COMMITTED_CLEANUP_FAILED') key = 'cleanupUnconfirmed';
@@ -2132,12 +2154,16 @@
                     setStatus(copy.loading);
                     let acknowledged = false;
                     let refused;
+                    const savedReply = ({ status, data }) => status === 204 ||
+                        status === 200 && !!data && !Object.hasOwn(data, 'error') && data.success !== false;
                     try {
-                        const { status, data } = await cascadeJson(path(linkId), { method: 'PUT', csrf, body: { nodeId }, allowNoContent: true });
+                        const result = await observeRequest('reserve-draft', progressHeaders =>
+                            cascadeJson(path(linkId), { method: 'PUT', csrf, body: { nodeId }, allowNoContent: true, progressHeaders }), savedReply);
+                        const { status, data } = result;
                         if (csrfRejected(status, data)) return setStatus(labels.clientChanges.sessionChanged);
                         if ([400, 404, 422, 429].includes(status)) return setStatus(operationErrorText(data?.error) || copy.saveRefused);
                         if (status === 409) refused = operationErrorText(data?.error) || copy.saveRefused;
-                        acknowledged = status === 204 || status === 200 && data && !Object.hasOwn(data, 'error') && data.success !== false;
+                        acknowledged = savedReply(result);
                     } catch (_) { /* An interrupted response is reconciled by a read. */ }
                     try {
                         const chains = await read();
@@ -2320,7 +2346,7 @@
         allPortalRelayReserve: true,
         openChainRelayReserve: (...args) => openChainRelayReserve?.(...args) ?? false,
         publicationDraft, publicationSettings, publicationRouteId,
-        withPreviewRequest, previewTimeoutMessage,
+        observeRequest, withPreviewRequest, previewTimeoutMessage,
         beginApply, finishApply, applyRefused, applySucceeded, applyReceipt, deleteReceipt, showApplyUnknown, applyPending,
         defaultExitHint, adjustedPriorityText, pathStatusControl, relayReserveControls,
         removeUnreachable, onRemoveReadback, isRemovingUnreachable: () => removingUnreachable });

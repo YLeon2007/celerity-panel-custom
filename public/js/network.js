@@ -375,11 +375,11 @@
             if (sshDrawerRefusal && sshDrawerRefusal.linkId === payload.linkId) sshDrawerRefusal = null;
             let response;
             try {
-                ({ response, data: report } = await preview.withPreviewRequest(async signal => {
+                ({ response, data: report } = await preview.withPreviewRequest(async (signal, progressHeaders) => {
                     const response = await fetchTopologyWrite('/api/cascade/rebuild/preview', { method: 'POST', signal,
-                        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }, sessionToken);
+                        headers: { 'Content-Type': 'application/json', ...progressHeaders }, body: JSON.stringify(payload) }, sessionToken);
                     return { response, data: await response.json().catch(() => null) };
-                }));
+                }, ({ response, data }) => response.status === 200 && typeof data?.allowed === 'boolean' && !Object.hasOwn(data, 'error')));
             } catch (error) {
                 const timeout = preview.previewTimeoutMessage(error);
                 if (!timeout) throw error;
@@ -605,8 +605,22 @@
         return job;
     }
 
-    async function handleDraftMutationResponse(response, expectedKind, expectedLinkId, onKcpRefusal) {
-        const payload = await response.json().catch(() => ({}));
+    const readDraftResponse = async response => ({ response, payload: await response.json().catch(() => ({})) });
+
+    function writeLinkDraft(path, options, sessionToken, expectedLinkId) {
+        const send = async progressHeaders => readDraftResponse(await fetchTopologyWrite(path, {
+            ...options, headers: { ...options.headers, ...progressHeaders },
+        }, sessionToken));
+        const preview = rebuild && window.C3RebuildPreview;
+        if (!preview?.observeRequest) return send();
+        // The legacy Auto path returns its Preview inside the save response.
+        // Monitor that one POST/PUT; do not request another Preview for it.
+        return preview.observeRequest('link-draft', send, ({ response, payload }) => response.ok &&
+            payload?.executionMode === 'rebuild' && payload.desiredSaved === true && !Object.hasOwn(payload, 'error') &&
+            (expectedLinkId ? payload.linkId === expectedLinkId : /^[a-f0-9]{24}(?![\s\S])/i.test(payload.linkId || '')));
+    }
+
+    async function handleDraftMutationResponse({ response, payload }, expectedKind, expectedLinkId, onKcpRefusal) {
         if (rebuild && !response.ok && payload.error?.code === 'REBUILD_DEFAULT_EXIT_AMBIGUOUS') {
             const preview = window.C3RebuildPreview;
             const failure = preview?.describeOperationFailure?.(response.status, payload.error);
@@ -2178,12 +2192,12 @@
                 ? familyOnlyLinkUpdate(form, linkId, data) : data;
             const headers = createRequestHeaders(data, requestScope);
             const sessionToken = csrfToken;
-            const res = await fetchTopologyWrite(linkId ? ('/api/cascade/links/' + linkId) : '/api/cascade/links', {
+            const result = await writeLinkDraft(linkId ? ('/api/cascade/links/' + linkId) : '/api/cascade/links', {
                 method: linkId ? 'PUT' : 'POST',
                 headers,
                 body: JSON.stringify(body),
-            }, sessionToken);
-            const savedSnapshot = await handleDraftMutationResponse(res, linkId ? 'link.apply' : 'link.create', linkId || undefined, () => {
+            }, sessionToken, linkId);
+            const savedSnapshot = await handleDraftMutationResponse(result, linkId ? 'link.apply' : 'link.create', linkId || undefined, () => {
                 if (!rebuild || data.tunnelTransport !== 'kcp' || generation !== linkModalGeneration
                     || form.tunnelTransport.value !== 'kcp' || !document.getElementById('addLinkModal')?.classList.contains('active')) return false;
                 const listenerId = data.mode === 'forward' ? data.bridgeNodeId : data.portalNodeId;
@@ -2617,7 +2631,7 @@
                 headers: createRequestHeaders({ autoDeploy: true, linkId }, scope),
                 body: JSON.stringify({ expectedTopologyRevision: topologyRevision }),
             });
-            const result = await handleDraftMutationResponse(response, 'link.delete', linkId);
+            const result = await handleDraftMutationResponse(await readDraftResponse(response), 'link.delete', linkId);
             if (!result) return;
 
             const job = responseJob(result, 'link.delete', linkId);
@@ -3098,12 +3112,12 @@
         try {
             if(rebuild && data.autoDeploy===true)data.interactivePreview=true;
             const sessionToken = csrfToken;
-            var res = await fetchTopologyWrite('/api/cascade/links', {
+            const result = await writeLinkDraft('/api/cascade/links', {
                 method: 'POST',
                 headers: createRequestHeaders(data, 'quick'),
                 body: JSON.stringify(data),
             }, sessionToken);
-            const createdSnapshot = await handleDraftMutationResponse(res, 'link.create');
+            const createdSnapshot = await handleDraftMutationResponse(result, 'link.create');
             if (!createdSnapshot) return;
             pendingCreateRequests.quick = null;
             closeQuickModal();

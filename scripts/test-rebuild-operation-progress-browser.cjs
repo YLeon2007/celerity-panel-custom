@@ -86,6 +86,12 @@ test('Firefox: node and map Apply, Resolve and ordinary DELETE progress', { time
                     200, 'text/html; charset=utf-8');
             }
             if (req.method === 'GET' && path.startsWith(base)) {
+                const previewId = path.slice(base.length, -'/journal'.length);
+                if (path.endsWith('/journal') && state.previewIds.has(previewId)) {
+                    return send({ operationId: previewId, kind: 'preview', status: 'succeeded', completed: 2, total: 2,
+                        percent: 100, current: { step: 'finish', index: 1, count: 1 }, events: [] });
+                }
+                if (path.endsWith('/journal') && !state.id) return send({}, 404);
                 if (!state.id) return send({}, 404);
                 const detail = path.endsWith('/journal');
                 const suffix = detail ? '/journal' : state.kind === 'delete' ? '/delete' : '';
@@ -110,6 +116,8 @@ test('Firefox: node and map Apply, Resolve and ordinary DELETE progress', { time
                 const current = { step: done ? 'finish' : 'publish', nodeName: done ? null : node.name, index: 1, count: 2 };
                 return send({ operationId: state.mismatch ? marker : state.id, kind: state.kind, percent: done ? 100 : 40,
                     ...(state.resolved && { applyOutcome: 'applied' }),
+                    ...(state.weighted && { work: { stepNumber: done ? 6 : 3, stepCount: 6, percent: done ? 100 : 55,
+                        startedAt: new Date(Date.now() - 7000).toISOString() } }),
                     total: 10, completed: done ? 10 : 4, status, current, events: [{ at, ...current,
                         result: status === 'unknown' ? 'unknown' : done ? 'succeeded' : 'started', error: marker, rawConfig: marker }] });
             }
@@ -169,15 +177,10 @@ test('Firefox: node and map Apply, Resolve and ordinary DELETE progress', { time
                 assert.deepEqual(body, state.kind === 'delete' ? { linkId, remove: true } : state.route ? { linkId } : { nodeId });
                 const optIn = req.headers['x-rebuild-operation-journal'];
                 const id = req.headers['x-rebuild-operation-id'];
-                if (state.route) {
-                    assert.equal(optIn, undefined);
-                    assert.equal(id, undefined);
-                } else {
-                    assert.equal(optIn, '1');
-                    assert.match(id, operationIdPattern);
-                    assert.ok(!state.previewIds.has(id));
-                    state.previewIds.add(id);
-                }
+                assert.equal(optIn, '1');
+                assert.match(id, operationIdPattern);
+                assert.ok(!state.previewIds.has(id));
+                state.previewIds.add(id);
                 return send(state.kind === 'delete' ? { ...report, removal: true } : report);
             }
             assert.equal(path, state.route ?? (state.kind === 'apply' ? deploy : deletePath));
@@ -235,9 +238,12 @@ test('Firefox: node and map Apply, Resolve and ordinary DELETE progress', { time
     try {
         await browser.start(scratch);
         await suite.test('watch live percentage and node, recover on original exact Apply receipt', async () => {
-            await open('apply');
-            await browser.wait(`${boxIs('running')} && ${indicator}.innerText.includes('40%')`);
-            assert.match(await browser.evaluate(`${indicator}.innerText`), /Fixture portal · 1 of 2/);
+            await open('apply', { weighted: true });
+            await browser.wait(`${boxIs('running')} && ${indicator}.innerText.includes('55%')`);
+            const heading = `${indicator}.querySelector('[data-progress-text]').innerText`;
+            assert.equal(await browser.evaluate(heading), `Step 3 of 6 · ${t('network.rebuildProgress.stage.publish', 'en')} · Fixture portal`);
+            assert.match(await browser.evaluate(`${indicator}.querySelector('[data-progress-wait]').innerText`), /^waiting \d+ s$/);
+            assert.equal(await browser.evaluate(`${indicator}.querySelector('progress').value`), 55);
             await browser.click(`${meter} button`);
             assert.equal(await browser.evaluate(`document.querySelector('${journal}').open`), true);
             assert.equal(await browser.evaluate(`document.querySelector('${journal} tbody tr').cells.length`), 5);

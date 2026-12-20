@@ -238,7 +238,7 @@ function needsCutover(links, anchor) {
     });
 }
 
-async function preparePairControllers({links,preimages,candidates,transports,verify,retain}) {
+async function preparePairControllers({links,preimages,candidates,transports,verify,retain,progress}) {
     const priorLinks=links.filter(row=>row.rebuildAppliedPathGroup !== undefined);
     const desired=controllerConfigs(candidates,links);
     // After a failed first install the ordinary writer can already have
@@ -268,15 +268,19 @@ async function preparePairControllers({links,preimages,candidates,transports,ver
         async publish(finish) {
             let settling=false;
             try {
+                progress?.advance?.('controller');
                 await controls.inspect();
                 await controls.apply();
+                progress?.advance?.('wait-paths');
                 await controls.ready();
                 await verify();
                 settling=true;
+                progress?.advance?.('settle');
                 return await finish();
             } catch (error) {
                 let uncertain=error?.remoteOutcomeUncertain===true || settling;
                 if (!uncertain && controls.changed) {
+                    progress?.inverse?.(undefined,1,1);
                     try { await controls.rollback(); await controls.inspect(); }
                     catch { uncertain=true; }
                 }
