@@ -1,13 +1,19 @@
 # Changelog
 
-## v1.6.77 · Подготовка резервного релея / Reserve relay preparation
+## v1.6.77 · Резервный релей для развилки портала / Backup relay for a two-exit portal
 
 ### RU
 
+- Для развилки с выходом по умолчанию и выходом по геоправилам можно выбрать резервный релей (R2) на весь портал. Если пропадает связь между порталом и основным релеем (R1) или между R1 и любым из выходов (A или B), весь трафик портала переключается на R2. Возврат на R1 происходит только после восстановления всех трёх связей. В TEST B перерыв при переключении составлял около 5 с, а от восстановления связи до возврата проходило около 17 с.
+- Чтобы включить резерв, нажмите «Применить» на карточке R2. Затем выберите R2 как резерв для развилки, сохраните выбор, откройте предпросмотр (Preview) и примените изменения (Apply). Чтобы снять резерв, выберите «Без резерва», сохраните выбор и примените снятие через предпросмотр (Remove).
+- L2TP остаётся на R1 и при переключении не переносится на R2. На портал можно назначить только один резервный релей.
 - В карточке релея без связей и состояния L2TP можно подготовить BRIDGE для резерва без флага `C3_REBUILD_REMOVE_UNREACHABLE`. Служба `xray-bridge` не запускается.
 
 ### EN
 
+- A portal with a default exit and an exit selected by geo rules can use a backup relay (R2) for all its traffic. If the link from the portal to the primary relay (R1) or either link from R1 to exit A or B goes down, all portal traffic switches to R2. Traffic returns to R1 only after all three links recover. In TEST B, the switch interrupted traffic for about 5 seconds. Traffic returned about 17 seconds after the link was restored.
+- To enable the backup, click **Apply** on R2’s card. Then select R2 as the backup for the fork, save your choice, open **Preview**, and click **Apply**. To remove the backup, select **No reserve**, save your choice, and apply the removal from **Preview** (Remove).
+- L2TP stays on R1 and does not move to R2 during failover. Each portal can have only one backup relay.
 - Apply on the card of an unlinked relay without L2TP state can prepare BRIDGE for reserve use without `C3_REBUILD_REMOVE_UNREACHABLE`. It does not start `xray-bridge`.
 
 ## v1.6.76 — Компактная страница L2TP / Compact L2TP page
