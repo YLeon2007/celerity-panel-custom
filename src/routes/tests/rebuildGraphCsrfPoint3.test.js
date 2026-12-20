@@ -155,7 +155,7 @@ function mount(view, lang, csrfToken, rebuild, send, { onDialog, confirm = () =>
     };
     if (!useModernMap) tags.get('btnAddLink').parentElement = element();
     const handlers = {}, drawn = [];
-    const emptyEdge = Object.assign([], { filter: () => emptyEdge });
+    const emptyEdge = Object.assign([], { filter: () => emptyEdge, data: () => undefined });
     const cytoscape = () => ({
         on(event, query, cb) { handlers[event + query] = cb; },
         edges: () => emptyEdge, nodes: () => [], getElementById: () => emptyEdge,
