@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
 import json
+from math import floor
 import os
 import re
 import select
@@ -26,6 +27,11 @@ from uuid import uuid4
 
 import r1_ppp as ppp
 from vm_guest import ENV, ssh_argv
+
+
+def bounded_window_seconds(remaining):
+    """Fit the window to both existing absolute budget and guest input limit."""
+    return min(floor(remaining), scaled(ppp.MAX_SECONDS))
 
 
 def ssh_command(source, pin, nonce, boot, dmi, iface, seconds):

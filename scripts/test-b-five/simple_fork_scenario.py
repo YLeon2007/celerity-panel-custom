@@ -7,7 +7,6 @@ file. Neither adapter receives the panel session, cookie or CSRF token.
 """
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from math import ceil
 import re
 import time
 from typing import Callable, Literal, NoReturn, Protocol
@@ -554,7 +553,7 @@ def run(panel: vm_panel.PanelSession, plan: Plan | None = None, *, witness: Witn
     def open_ppp(gate):
         return r1_ppp_runner.window_from_substrate(
             gate, ppp.source, ppp.digest, ppp.substrate, labels=PPP_LABELS,
-            iface=ppp.interface, seconds=ceil(panel.check()))
+            iface=ppp.interface, seconds=r1_ppp_runner.bounded_window_seconds(panel.check()))
 
     try:
         return _run(panel, plan, witness, faults, open_ppp, record)

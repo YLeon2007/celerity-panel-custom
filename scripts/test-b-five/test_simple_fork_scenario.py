@@ -233,6 +233,19 @@ class EOFErrorAsWire(OSError):
 
 
 class BookTests(unittest.TestCase):
+    def test_run_never_gives_ppp_observer_more_than_its_cap_or_panel_time_left(self):
+        lab = Lab(self)
+        ppp = sf.PppInput({}, b'fixture', 'b'*64)
+        def invoke_open(_panel, _plan, _witness, _faults, open_ppp, _record):
+            return open_ppp(self.fail)
+        for factor, left, expected in ((1,1490.125,600),(1,599.875,599),(8,8100,4800)):
+            with self.subTest(factor=factor,left=left), patch.dict(os.environ, TCG_SLOWDOWN=str(factor)):
+                panel = vm_panel.PanelSession(lambda:left, 'fixture-cookie', 'fixture-csrf')
+                with patch.object(sf,'validate'), patch.object(sf,'_run',side_effect=invoke_open), \
+                     patch.object(sf.r1_ppp_runner,'window_from_substrate') as window:
+                    sf.run(panel,lab.plan,witness=lab,faults=lab,ppp=ppp)
+                self.assertEqual(window.call_args.kwargs['seconds'],expected)
+
     def test_missing_witness_refuses_before_panel_mutation(self):
         panel = vm_panel.PanelSession(lambda: 300, 'fixture-cookie', 'fixture-csrf')
         with self.assertRaisesRegex(sf.Hold, 'INPUTS'):
