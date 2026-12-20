@@ -1,4 +1,6 @@
 """Offline seed and authenticated stock app readiness; does not boot or dispatch a VM."""
+import asyncio
+from contextlib import redirect_stdout
 import io
 import json
 import os
@@ -6,6 +8,7 @@ from hashlib import sha256
 from pathlib import Path
 import signal
 import socket
+import ssl
 import subprocess as sp
 import sys
 import tempfile
@@ -21,6 +24,80 @@ import vm_panel as panel
 import vm_panel_seed as seed
 import vm_guest as guest
 import vm_prepare as prep
+
+
+class ControllerProbeDiagnostics(unittest.TestCase):
+    def test_grouped_live_status_carries_only_same_round_reserve_results(self):
+        from types import ModuleType
+        source = (Path(__file__).resolve().parents[2]/'src/services/rebuildPathControllerRuntime.py').read_bytes()
+        anchor = '1'*24
+        group = dict(groupId=anchor, balancerTag='group', returnDelaySec=10, probeHosts=['geo.test','default.test'],
+            paths=[dict(pathId='primary', tag='via-r1', family=4, priority=0, probePorts=[61001,61002]),
+                   dict(pathId='reserve', tag='via-r2', family=4, priority=1, probePorts=[61003,61004])])
+        config = dict(groups=[group], apiPort=61000, version=1)
+        from types import SimpleNamespace
+        class RoundDone(Exception): pass
+
+        def one_round(raw, error_a, error_b):
+            rt = ModuleType('probe_diagnostic_test')
+            exec(compile(raw, 'controller.py', 'exec'), rt.__dict__)
+            seen = []
+            state = []
+            class Api:
+                async def info(self, _): return 'via-r2'
+            async def open_connection(host, port, **kw):
+                self.assertEqual((host, kw['limit'], kw['ssl']), ('127.0.0.1', 1024, 'trust-context'))
+                self.assertEqual(kw['server_hostname'], 'geo.test' if port % 2 else 'default.test')
+                seen.append(port)
+                error = {61003:error_a,61004:error_b}.get(port)
+                if isinstance(error, Exception):
+                    raise error
+                async def readline(): return error or b'HTTP/1.1 200 OK\r\n'
+                async def drain(): pass
+                return SimpleNamespace(readline=readline), SimpleNamespace(write=Mock(),drain=drain,
+                    transport=SimpleNamespace(abort=Mock()))
+            def write_status(path, data, mode):
+                self.assertEqual((path.name,mode), ('status.json',0o600))
+                state.append(json.loads(data)['groups'][anchor])
+                raise RoundDone
+            journal = io.StringIO()
+            with redirect_stdout(journal), patch.object(rt,'RoutingApi',return_value=Api()), patch.object(rt,'probe_tls_context',return_value='trust-context'), \
+                 patch.object(rt,'probe_bindings',return_value={61000+i:[4,5+i] for i in range(1,5)}), \
+                 patch.object(rt.asyncio,'open_connection',side_effect=open_connection), patch.object(rt,'atomic_write',write_status):
+                with self.assertRaises(RoundDone):
+                    asyncio.run(rt.run(config, b'{}', '2'*32))
+            self.assertCountEqual(seen, [61001,61002,61003,61004])
+            return state[0], journal.getvalue().splitlines()
+
+        for failures, kinds in (
+                ((TimeoutError('secret raw exception'), None), ('timeout',None)),
+                ((None, ConnectionRefusedError('do not export')), (None,'connect')),
+                ((ssl.SSLError('do not export'), b'HTTP/1.1 503 test-body\r\n'), ('TLS','HTTP'))):
+            with self.subTest(kinds=kinds):
+                stock, _ = one_round(source,*failures)
+                with tempfile.TemporaryDirectory() as root:
+                    app = Path(root)
+                    controller = app/'src/services/rebuildPathControllerRuntime.py'
+                    controller.parent.mkdir(parents=True)
+                    controller.write_bytes(source)
+                    getattr(panel,'install_controller_trace',lambda _:None)(app)
+                    diagnostic, journal = one_round(controller.read_bytes(),*failures)
+                self.assertFalse(stock['status']['paths'][1]['ok'])
+                self.assertEqual(diagnostic.keys(),stock.keys())
+                self.assertEqual(diagnostic['bindings'],stock['bindings'])
+                for key in ('activePathId','paths','activeFamily','controller'):
+                    self.assertEqual(diagnostic['status'][key],stock['status'][key])
+                prefix = f"testb-reserve-probes {anchor} {diagnostic['status']['observedAt']} {sha256(b'{}').hexdigest()} "
+                lines = [line.removeprefix(prefix) for line in journal if line.startswith(prefix)]
+                self.assertEqual(len(lines), 1)
+                probes = json.loads(lines[0])
+                self.assertEqual(probes.keys(), {'geo','default'})
+                for lane, kind in zip(('geo','default'),kinds):
+                    row = probes[lane]
+                    self.assertEqual(row.keys(), {'error','elapsedMs'})
+                    self.assertEqual(row['error'], kind)
+                    self.assertIs(type(row['elapsedMs']), int)
+                    self.assertGreaterEqual(row['elapsedMs'],0)
 
 
 class PanelHttpDiagnostics(unittest.TestCase):

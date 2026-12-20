@@ -1193,6 +1193,38 @@ def attributed(marks,access,accepted):
     return ('P',relay,exit_role) if access[relay] and access[exit_role] else None
 
 
+def valid_reserve_probes(probes):
+    return (type(probes) is dict and probes.keys() == {'geo','default'} and
+            all(type(row) is dict and row.keys() == {'error','elapsedMs'} and
+                row['error'] in (None,'timeout','connect','TLS','HTTP') and
+                type(row['elapsedMs']) is int and 0 <= row['elapsedMs'] <= 60_000
+                for row in probes.values()))
+
+
+def check_route(proof):
+    from vm_guest import SHA, literal, need as require
+    require(literal(SHA, proof['nativeRpcSha256']), 'PANEL_ACTIVATION_NATIVE_RPC_PIN')
+    probes = proof['reserveProbes']
+    require(probes is None or valid_reserve_probes(probes), 'PANEL_ACTIVATION_PROBE_DIAGNOSTIC')
+
+
+def reserve_probe_diagnostic(group_id, at, config_sha, controller, end):
+    prefix = f'testb-reserve-probes {group_id} {at} {config_sha} '
+    cutoff = min(end, time.monotonic()+.18*scaled(1))
+    try:
+        out = run(['/usr/bin/journalctl','-b','--no-pager','--quiet','-o','cat','-n','2',
+                   '--grep=^'+re.escape(prefix),'_SYSTEMD_UNIT=c3-path-controller.service',
+                   '_SYSTEMD_INVOCATION_ID='+controller['InvocationID'],'_PID='+controller['MainPID']], cutoff).stdout
+        if 0 < len(out) <= 512 and out.startswith(prefix.encode()) and out.count(b'\n') == 1:
+            row = decode(out[len(prefix):])
+            if valid_reserve_probes(row):
+                return row
+    except (OSError, ValueError, Refused, sp.SubprocessError):
+        pass
+    # Missing/late diagnostics must not replace the original recovery HOLD.
+    return None
+
+
 def route_read(rt, group_id,dwell,primary_tag,end):
     portal=service('xray.service',end); pid=int(portal['MainPID']); ep=proc_epoch(pid)
     controller=service('c3-path-controller.service',end); ctrl=int(controller['MainPID']); cp=proc_epoch(ctrl)
@@ -1203,7 +1235,7 @@ def route_read(rt, group_id,dwell,primary_tag,end):
          os.path.samefile(f'/proc/{ctrl}/exe','/usr/bin/python3'), 'CONTROLLER_ARGV')
     program, pm=readfile(CONTROL_PROGRAM,65536)
     raw, cm=readfile(CONTROL_CONFIG,65536)
-    need(digest(program)==CONTROLLER_PIN and all(x.st_uid==0 and not x.st_mode&0o022 for x in (pm,cm)), 'CONTROLLER_PIN')
+    need(digest(program)==rt.testb_runtime_sha and all(x.st_uid==0 and not x.st_mode&0o022 for x in (pm,cm)), 'CONTROLLER_PIN')
     config=rt.config_for(rt.decode(raw)); group,=config['groups']; paths=group['paths']
     need(config['apiPort']==API and group['groupId']==group_id and group['returnDelaySec']==dwell and
          group['balancerTag']=='rebuild-simple-fork-'+group_id and group['probeHosts']==[v[0] for v in LANES.values()] and
@@ -1236,14 +1268,19 @@ def route_read(rt, group_id,dwell,primary_tag,end):
          proc_epoch(pid)==ep and proc_epoch(ctrl)==cp and listeners(pid,{API,*probe_ports})==bindings and
          _version(CONTROL_CONFIG.stat())==_version(cm) and _version(CONTROL_PROGRAM.stat())==_version(pm), 'SELECTOR_EPOCH')
     generation = {'portal':[ep,portal['InvocationID']], 'controller':[cp,controller['InvocationID']],
-                  'configSha256':digest(raw),'listeners':bindings,'runtimeSha256':CONTROLLER_PIN}
-    return generation,status,reply.decode('ascii'),observed,switched
+                  'configSha256':digest(raw),'listeners':bindings,'runtimeSha256':rt.testb_runtime_sha,
+                  'stockRuntimeSha256':CONTROLLER_PIN}
+    probes = None if status['paths'][1]['ok'] else reserve_probe_diagnostic(
+        group_id,status['observedAt'],generation['configSha256'],controller,end)
+    return generation,status,reply.decode('ascii'),observed,switched,probes
 
 
 def load_controller(source):
+    from vm_panel import controller_trace_source
     need(type(source) is bytes and digest(source)==CONTROLLER_PIN,'CONTROLLER_SOURCE')
     mod=ModuleType('stock_path_controller')
     exec(compile(source,'stock_path_controller','exec'),mod.__dict__)
+    mod.testb_runtime_sha = digest(controller_trace_source(source))
     return mod
 
 
@@ -1350,7 +1387,7 @@ class Witness:
         # Retry those reads briefly, never probe, mutate the override or fake status.
         while True:
             try:
-                gen,st,rpc,obs,switched=route_read(self.f.rt,group_id,dwell_seconds,
+                gen,st,rpc,obs,switched,probes=route_read(self.f.rt,group_id,dwell_seconds,
                                           'rebuild-rp-egress-'+group_id[-8:],end)
                 break
             except Refused as exc:
@@ -1358,7 +1395,7 @@ class Witness:
                     raise
                 time.sleep(min(.025,left(end)))
         self.f.keep({'kind':'route','group':group_id,'generation':gen,'status':st,'nativeRpcSha256':digest(rpc.encode('ascii')),
-                     'boot':self.f.rows['P']['boot']},end,repeat=True)
+                     'boot':self.f.rows['P']['boot'],'reserveProbes':probes},end,repeat=True)
         return RouteSample(group_id,digest(encode(gen)),obs,switched,st['activePathId'],
                            st['paths'][0]['ok'],st['paths'][1]['ok'])
 

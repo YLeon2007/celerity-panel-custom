@@ -67,11 +67,20 @@ class AssembleTests(unittest.TestCase):
         witness = runtime.Witness(fixture,SimpleNamespace(plan=SimpleNamespace(anchor=anchor,dwell_seconds=10)),None,
                                   tproxy=runtime.TproxyPolicy('10.255.193.0/24',100,100),wires=[],read_wires=None)
         witness.enrolled = True
-        status = {'activePathId':'reserve','paths':[{'ok':False},{'ok':True}]}
-        with patch.object(runtime,'guest'), patch.object(runtime,'route_read',return_value=({},status,'local fixture read',7,6)):
-            self.assertEqual(witness.route(anchor,10,5).active,'reserve')
+        status = {'activePathId':'reserve','paths':[{'ok':False},{'ok':False}]}
+        probes = {'geo':{'error':'timeout','elapsedMs':552},'default':{'error':None,'elapsedMs':12}}
+        with patch.object(runtime,'guest'), patch.object(runtime,'route_read',return_value=({},status,'local fixture read',7,6,probes)):
+            sample = witness.route(anchor,10,5)
+            self.assertEqual(sample.active,'reserve')
+            self.assertFalse(sample.reserve_healthy)
         self.assertEqual(sent[0]['nativeRpcSha256'],sha256(b'local fixture read').hexdigest())
+        self.assertEqual(sent[0]['reserveProbes'],probes)
         self.assertNotIn('nativeRpcReply',sent[0])
+        for malformed in ({'geo':probes['geo']}, probes | {'default':{'error':'some raw exception','elapsedMs':12}},
+                          probes | {'geo':{'error':'timeout','elapsedMs':True}}):
+            raw = runtime.encode(sent[0] | {'reserveProbes':malformed})
+            with self.assertRaisesRegex(RuntimeError,'PANEL_ACTIVATION_PROBE_DIAGNOSTIC'):
+                g.check_evidence(sha256(raw).hexdigest(),raw)
 
 
 if __name__ == '__main__':

@@ -59,6 +59,8 @@ STAGE_TRACE_MARKER = b'[WARN] [TESTB_REBUILD_STAGE] '
 TRACE_MARKERS = (REBUILD_TRACE_MARKER, STAGE_TRACE_MARKER)
 REBUILD_TRACE_ROUTE = 'src/routes/cascadeRebuild.js'
 STAGE_TRACE_ROUTE = 'src/services/rebuildTransport.js'
+CONTROLLER_TRACE_SOURCE = 'src/services/rebuildPathControllerRuntime.py'
+CONTROLLER_TRACE_BASE_SHA = 'c27fa23866aa4add1a666389c66088c04ffe3d742723bd7157f3efa6ded42222'
 REBUILD_TRACE_ANCHOR = b"        const rawCode=errorField(e,'code');"
 # Inject into the disposable P export only, after the stock archive checks.
 # Keep the original line number and avoid the product's WebSocket log stream.
@@ -250,6 +252,75 @@ def install_rebuild_trace(app):
 def install_stage_trace(app):
     route, raw = read_trace_source(app, STAGE_TRACE_ROUTE)
     route.write_bytes(stage_trace_source(raw))
+
+
+def controller_trace_source(raw):
+    # Only the extracted activation copy is transformed. The stock status
+    # schema, requests, timeout, selection and bindings are left unchanged.
+    need(hashlib.sha256(raw).hexdigest() == CONTROLLER_TRACE_BASE_SHA, 'PANEL_TEST_PROBE_TRACE_PIN')
+    start, stop = raw.index(b'async def probe_https('), raw.index(b'def probe_bindings(')
+    probe = raw[start:stop]
+    edits = (
+        (b'    async def request():\n', b"    start = time.monotonic_ns()\n    stage = 'connect'\n    error = None\n"
+         b'    async def request():\n        nonlocal stage\n'),
+        (b'        try:\n            writer.write', b"        stage = 'HTTP'\n        try:\n            writer.write"),
+        (b'        return await asyncio.wait_for(request(), PROBE_TIMEOUT)\n'
+         b'    except (OSError, asyncio.TimeoutError, ValueError):\n        return False\n', b'''        ok = await asyncio.wait_for(request(), PROBE_TIMEOUT)
+        error = None if ok else 'HTTP'
+        return ok
+    except (OSError, asyncio.TimeoutError, ValueError) as exc:
+        error = stage
+        if isinstance(exc, asyncio.TimeoutError):
+            error = 'timeout'
+        elif isinstance(exc, ssl.SSLError):
+            error = 'TLS'
+        elif stage == 'connect':
+            # CPython first connects the socket, then creates the TLS
+            # transport. EOF/reset during that await need not be SSLError.
+            tb = exc.__traceback__
+            while tb is not None:
+                frame = tb.tb_frame
+                if (frame.f_globals.get('__name__') == 'asyncio.base_events' and
+                        frame.f_code.co_name == '_create_connection_transport'):
+                    error = 'TLS'
+                    break
+                tb = tb.tb_next
+        return False
+    finally:
+        _testb_probes[port] = dict(error=error, elapsedMs=(time.monotonic_ns()-start)//1_000_000)
+'''),
+    )
+    for before, after in edits:
+        need(probe.count(before) == 1, 'PANEL_TEST_PROBE_TRACE_ANCHOR')
+        probe = probe.replace(before, after, 1)
+    raw = raw[:start] + b'_testb_probes = {}\n\n\n' + probe + raw[stop:]
+    before = b'        began = time.monotonic()\n        before = probe_bindings(config)'
+    publish = b"            groups[group['groupId']] = dict(status=row, bindings=bindings)\n"
+    need(raw.count(before) == raw.count(publish) == 1, 'PANEL_TEST_PROBE_TRACE_ANCHOR')
+    raw = raw.replace(before, b'        _testb_probes.clear()\n' + before, 1)
+    raw = raw.replace(publish, publish + b'''            if selection.grouped and row['observedAt'] and row['paths'][1]['ok'] is False:
+                reserve = group['paths'][1]['probePorts']
+                if all(port in _testb_probes for port in reserve):
+                    results = dict(zip(('geo', 'default'), (_testb_probes[port] for port in reserve)))
+                    try:
+                        print('testb-reserve-probes', group['groupId'], row['observedAt'], config_hash,
+                              encode(results).decode().rstrip(), flush=True)
+                    except OSError:
+                        pass  # Journald is not authority for health or selection.
+''', 1)
+    compile(raw, CONTROLLER_TRACE_SOURCE, 'exec')
+    return raw
+
+
+def install_controller_trace(app):
+    source, raw = read_trace_source(app, CONTROLLER_TRACE_SOURCE)
+    source.write_bytes(controller_trace_source(raw))
+
+
+def install_exercise_traces(app):
+    install_rebuild_trace(app)
+    install_stage_trace(app)
+    install_controller_trace(app)
 
 
 def listeners(ports):

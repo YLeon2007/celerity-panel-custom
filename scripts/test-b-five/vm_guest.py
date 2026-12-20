@@ -44,7 +44,7 @@ EVIDENCE_COUNT = 1024
 EVIDENCE_KEYS = {
     'listener': {'kind','challenge','linkId','leg','listener','dialer'},
     'enrollment': {'kind','challenge','roles','marks','nativeApiSha256','noBalancerReply','controllerPin','controllerProbe','originReadiness'},
-    'route': {'kind','group','generation','status','nativeRpcSha256','boot'},
+    'route': {'kind','group','generation','status','nativeRpcSha256','boot','reserveProbes'},
     'subscriber': {'kind','request','origin','tlsSha256','path','target','epoch','access','rawWindowSha256'},
     'r1-provision': {'kind','reason','postimage','diagnostic'},
     'r1-unit-snapshot': {'kind','nodeId','bootId','units','pending','ikeNative','outcome','refusals','ensureUnitSha256',
@@ -233,7 +233,8 @@ def check_evidence(pin, raw):
              (before['boot'],before['dmi']) == (after['boot'],after['dmi']), 'PANEL_RESERVE_CARD_PREPARATION')
         return proof['kind']
     if proof['kind'] == 'route':
-        need(literal(SHA, proof['nativeRpcSha256']), 'PANEL_ACTIVATION_NATIVE_RPC_PIN')
+        from vm_fork_traffic import check_route
+        check_route(proof)
     if proof['kind'] == 'fork-ppp-failure':
         check_lac_failure(proof)
         return proof['kind']
@@ -901,8 +902,7 @@ def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None,
                     st = path.lstat()
                     need(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and stat.S_IMODE(st.st_mode) == 0o444 and
                          [st.st_size, digest(path)] == manifest['files'][name], 'PANEL_ACTIVATION_AGENT_KIT')
-                panel.install_rebuild_trace(Path('/app'))
-                panel.install_stage_trace(Path('/app'))
+                panel.install_exercise_traces(Path('/app'))
                 options['exercise'] = exercise
                 options['exercise_environment'] = {'CC_AGENT_OFFLINE_KIT_DIR': str(AGENT_KIT_ROOT),
                     'C3_REBUILD_L2TP_INSTALL_ENABLED': 'true', 'C3_REBUILD_SIMPLE_FORK_PROBES':
