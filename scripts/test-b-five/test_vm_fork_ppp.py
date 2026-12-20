@@ -498,7 +498,7 @@ class WireTest(unittest.TestCase):
         discovery = {k:v for k,v in self.binding.items() if k != 'machineId'}
         state = dict(node=self.node,machineId=self.binding['machineId'],status='installed',desiredState='installed',
                      routingMode='follow-relay',routingVersion=1,secretRevision=1,owner=True,
-                     local='10.255.40.1',cidr='10.255.40.0/24')
+                     local='10.255.40.1',cidr='10.255.40.0/24',fwmark=115,routeTable=144)
         bootstrap = dict(login='relay-bootstrap',node=self.node,ip='10.255.40.10',enabled=True,synced=True)
         lac = dict(bootstrap,login=ppp.LOGIN,ip='10.255.40.11')
         opening = dict(cards=[self.binding],grants=[],states=[],accounts=[],locks=0,pending=0)
@@ -540,7 +540,11 @@ class WireTest(unittest.TestCase):
                                     self.intents.append,self.password, before_install=lambda: self.events.append('unit-snapshot'))
 
     def test_actual_panel_session_uses_fresh_challenges_and_reads_each_boundary(self):
-        self.assertEqual(self.stock(), ('10.255.40.11','10.255.40.1',self.psk))
+        local, peer, psk, policy = self.stock()
+        self.assertEqual((local,peer,psk),('10.255.40.11','10.255.40.1',self.psk))
+        self.assertEqual((policy.clientCidr,policy.fwmark,policy.routeTable),('10.255.40.0/24',115,144))
+        self.assertEqual(next(r['network'] for r in self.intents if r['kind']=='fork-ppp-install-verified'),
+                         {'clientCidr':'10.255.40.0/24','fwmark':115,'routeTable':144})
         probe, verify, confirm, install, create, reveal = (row[0] for row in self.calls)
         self.assertEqual(self.events, ['majority',probe,verify,confirm,'majority','unit-snapshot',install,'majority',
                                        'native-r1',create,'majority',reveal])
@@ -554,6 +558,18 @@ class WireTest(unittest.TestCase):
             self.stock()
         self.assertNotIn(self.base+'/install', self.events)
         self.assertNotIn('unit-snapshot', self.events)
+
+    def test_missing_install_policy_blocks_account_creation(self):
+        del self.reads[2]['states'][0]['fwmark']
+        with self.assertRaisesRegex(ppp.Hold,'INSTALL_MAJORITY'):
+            self.stock()
+        self.assertNotIn(ppp.ACCOUNT,self.events)
+
+    def test_policy_change_after_install_blocks_reveal(self):
+        self.reads[3]['states'] = [dict(self.reads[2]['states'][0],routeTable=145)]
+        with self.assertRaisesRegex(ppp.Hold,'ACCOUNT_ROSTER'):
+            self.stock()
+        self.assertNotIn(self.base+'/psk/reveal',self.events)
 
     def test_lost_install_ack_never_reveals_or_retries(self):
         install = self.base+'/install'

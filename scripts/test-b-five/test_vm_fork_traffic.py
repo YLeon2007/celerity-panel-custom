@@ -1,6 +1,7 @@
 """TEST witness contracts plus opt-in native controls; no VM launches."""
 import asyncio
 from contextlib import ExitStack
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,8 @@ import sys
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 from uuid import uuid4
 import zipfile
 
@@ -23,6 +26,59 @@ HERE=Path(__file__).resolve().parent
 
 
 class Contracts(unittest.TestCase):
+    installed = {'clientCidr':'10.255.193.0/24','fwmark':115,'routeTable':144}
+
+    def test_private_route_matches_the_current_install_not_the_observed_source(self):
+        route = {'type':'2','dst':'default','dev':'lo','scope':'254','table':'144'}
+        rule = {'priority':10077,'src':'10.255.193.0','srclen':24,'fwmark':'0x73','table':'144'}
+        policy = v.TproxyPolicy(**self.installed)
+        v.check_private_routes('R1','-4',[route],lambda:[rule],tproxy=policy)
+        for drift in ({'src':'10.255.44.0'}, {'fwmark':'0x64'}, {'table':'100'}):
+            with self.subTest(drift=drift), self.assertRaises(v.PrivateRouteHold) as refused:
+                v.check_private_routes('R1','-4',[route],lambda:[dict(rule,**drift)],tproxy=policy)
+            self.assertEqual(refused.exception.detail['rows'][0]['table'],'144')
+            self.assertEqual(refused.exception.detail['rows'][0]['dev'],'lo')
+        with self.assertRaises(v.PrivateRouteHold):
+            v.check_private_routes('R1','-4',[route],lambda:[rule])
+
+    def test_remote_installed_policy_is_r1_only_and_cannot_be_replaced(self):
+        initial = {'op':'mark','ms':10,'tproxy':self.installed}
+        mark = {'op':'mark','ms':10}
+        close = {'op':'close'}
+        def worker(role, requests, refuses=False):
+            row = {'role':role,'boot':'a','dmi':'b'}
+            frame = {'boot':row,'nonce':'a'*32,'lease':30,'materials':None}
+            stdin = SimpleNamespace(buffer=BytesIO(b''.join(v.encode(r) for r in requests)))
+            with patch.object(v.sys,'stdin',stdin), patch.object(v.os,'umask'), \
+                 patch.object(v.signal,'signal'), patch.object(v.signal,'alarm'), \
+                 patch.object(v,'guest') as guest, patch.object(v,'exit_fixture',self.fail), \
+                 patch.object(v,'emit') as emit, patch.object(v,'snapshot',return_value={'offset':7}):
+                if refuses:
+                    with self.assertRaises(SystemExit):
+                        v.remote(frame)
+                    self.assertEqual(emit.call_args.args[0],{'refused':'SIMPLE_FORK_TRAFFIC_TPROXY_WIRE'})
+                else:
+                    v.remote(frame)
+                return [c.kwargs.get('tproxy') for c in guest.call_args_list]
+        accepted = v.TproxyPolicy(**self.installed)
+        self.assertEqual(worker('R1',[initial,mark,close]),[None,accepted,accepted])
+        self.assertEqual(worker('R1',[initial,initial],True),[None,accepted])
+        self.assertEqual(worker('R2',[initial],True),[None])
+
+    def test_witness_sends_install_policy_only_to_r1_on_first_mark(self):
+        policy = v.TproxyPolicy(**self.installed)
+        wires = {role:Mock() for role in v.REMOTE}
+        for wire in wires.values():
+            wire.receive.return_value = {'result':None}
+        witness = v.Witness(SimpleNamespace(wires=wires),None,None,tproxy=policy)
+        end = time.monotonic()+2
+        witness._batch(v.REMOTE,'mark',end)
+        self.assertEqual(wires['R1'].send.call_args.args[0]['tproxy'],self.installed)
+        self.assertTrue(all('tproxy' not in wires[r].send.call_args.args[0] for r in ('R2','A','B')))
+        witness.enrolled = True
+        witness._batch(v.REMOTE,'mark',end)
+        self.assertNotIn('tproxy',wires['R1'].send.call_args.args[0])
+
     def test_private_route_admits_only_the_stock_r1_tproxy_pair(self):
         route = {'type':'local','dst':'default','dev':'lo','scope':'host','table':'100','flags':[]}
         rule = {'priority':10077,'src':'10.255.44.0','srclen':24,'fwmark':'0x64','table':'100'}
@@ -33,7 +89,8 @@ class Contracts(unittest.TestCase):
                            (dict(route, type='2', scope='254'), rule),
                            (route, dict((k,x) for k,x in dict(rule,src='10.255.44.0/24').items() if k != 'srclen'))):
             with self.subTest(local=local, own=own):
-                v.check_private_routes('R1','-4',[connected,local],lambda:[stock[0],own,stock[2]])
+                v.check_private_routes('R1','-4',[connected,local],lambda:[stock[0],own,stock[2]],
+                                       tproxy=v.TproxyPolicy('10.255.44.0/24',100,100))
 
     def test_private_route_tproxy_near_misses_still_hold_and_emit_the_row(self):
         route = {'type':'local','dst':'default','dev':'lo','scope':'host','table':'100','flags':[]}
@@ -60,7 +117,7 @@ class Contracts(unittest.TestCase):
         for role,family,rows,rules in cases:
             with self.subTest(role=role,family=family,rows=rows,rules=rules):
                 with self.assertRaisesRegex(v.PrivateRouteHold,'^SIMPLE_FORK_TRAFFIC_PRIVATE_ROUTE$') as refused:
-                    v.check_private_routes(role,family,rows,lambda:rules)
+                    v.check_private_routes(role,family,rows,lambda:rules,tproxy=v.TproxyPolicy('10.255.44.0/24',100,100))
                 detail = v.refusal_frame(refused.exception)['privateRoute']
                 self.assertTrue(v.valid_private_route(detail))
                 self.assertEqual((detail['role'],detail['family'],detail['count']),
@@ -73,7 +130,8 @@ class Contracts(unittest.TestCase):
         local = {'type':'local','dst':'default','dev':'lo','scope':'host','table':'100'}
         rule = {'priority':10077,'src':'10.255.44.0','srclen':24,'fwmark':'0x64','table':'100'}
         with self.assertRaises(v.PrivateRouteHold) as refused:
-            v.check_private_routes('R1','-4',[local,{'dst':'192.0.2.0/24','dev':'test0','gateway':'10.77.57.2'}],lambda:[rule])
+            v.check_private_routes('R1','-4',[local,{'dst':'192.0.2.0/24','dev':'test0','gateway':'10.77.57.2'}],
+                                   lambda:[rule],tproxy=v.TproxyPolicy('10.255.44.0/24',100,100))
         self.assertEqual(refused.exception.detail['count'],1)
         self.assertEqual(refused.exception.detail['rows'][0]['gateway'],'10.77.57.2')
 

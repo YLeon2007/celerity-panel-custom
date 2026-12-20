@@ -14,7 +14,7 @@ the original owner disposes the guests. No CLI or host dispatch entry point.
 from collections import Counter
 from contextlib import ExitStack, contextmanager
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import base64
 import errno
 import fcntl
@@ -35,7 +35,7 @@ from uuid import uuid4
 import r1_ppp as observer
 import r1_ppp_provision as stock
 import r1_ppp_runner as runner
-from vm_fork_traffic import PrivateRouteHold
+from vm_fork_traffic import PrivateRouteHold, Refused as TrafficRefused, TproxyPolicy
 import vm_guest
 from vm_timing import embed, environment as timing_env, scaled
 
@@ -1165,7 +1165,7 @@ def _r1_receipt(receipt, prep):
 def _state_view(row, binding, previous=None):
     key = {'node': binding['nodeId'], 'machineId': binding['machineId'], 'status': 'installed',
            'desiredState': 'installed', 'routingMode': 'follow-relay', 'routingVersion': 1, 'secretRevision': 1}
-    need(type(row) is dict and set(row) == key.keys() | {'owner', 'local', 'cidr'} and
+    need(type(row) is dict and set(row) == key.keys() | {'owner', 'local', 'cidr', 'fwmark', 'routeTable'} and
          all(type(row[k]) is type(value) and row[k] == value for k,value in key.items()) and
          row['owner'] is True, 'INSTALL_MAJORITY')
     network = ipaddress.IPv4Network(row['cidr'])
@@ -1230,10 +1230,15 @@ def _stock_calls(session, readback, binding, deadline, gate, native, record, pas
     need(installed['grants'] == [binding] and len(installed['states']) == len(installed['accounts']) == 1, 'INSTALL_ROSTER')
     owner = installed['states'][0]
     network = _state_view(owner, binding)
+    try:
+        tproxy = TproxyPolicy(owner['cidr'], owner['fwmark'], owner['routeTable'])
+    except TrafficRefused:
+        raise Hold('FORK_PPP_INSTALL_POLICY') from None
     default = _account(installed['accounts'][0], 'relay-bootstrap', binding, network)
     target = native()
     need(target['machine'] == binding['machineId'], 'R1_INSTALL_IDENTITY')
-    record({'kind': 'fork-ppp-install-verified', 'nodeId': node, 'mainSha256': target['main']})
+    record({'kind': 'fork-ppp-install-verified', 'nodeId': node, 'mainSha256': target['main'],
+            'network': asdict(tproxy)})
     need(post('account', ACCOUNT, {'login': LOGIN, 'password': password}, status=201, cap=70) ==
          {'executionMode':'rebuild','status':'created','login':LOGIN,'relayCount':1}, 'ACCOUNT_ACK')
     accounts = read()
@@ -1246,7 +1251,7 @@ def _stock_calls(session, readback, binding, deadline, gate, native, record, pas
     record({'kind': 'fork-ppp-account-verified', 'nodeId': node})
     reveal = post('psk', base+'/psk/reveal', {})
     need(reveal.keys() == {'secret'} and stock.literal(SECRET, reveal['secret']), 'PSK_ACK')
-    return local, owner['local'], reveal['secret']
+    return local, owner['local'], reveal['secret'], tproxy
 
 
 @contextmanager
@@ -1254,7 +1259,8 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
     """Use the same acknowledged baseline session; hold LAC across the caller's work.
 
     readback must be the independent majority_reader below (separate original
-    mongod owner gate). Caller's reaction to failure is HOLD + guest disposal.
+    mongod owner gate). Yield the LAC checker and the frozen R1 install policy.
+    Caller's reaction to failure is HOLD + guest disposal.
     Secrets stay in local process memory, stock HTTPS/HTTP loopback request or
     guest-only IPC; the R1 installer has its own stock credential store.
     """
@@ -1297,9 +1303,9 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
         binding = {'nodeId':node, 'host':R1, 'port':22, 'username':'root',
                    'sshHostKeySha256':_host_pin(), 'machineId':opening['machine']}
         password = secrets.token_urlsafe(24)
-        local, peer, psk = _stock_calls(session, readback, binding, deadline, gate,
-                                        lambda: _r1_read(prep, deadline, installed=True), record, password,
-                                        before_install=lambda: _r1_unit_snapshot(prep, deadline, binding, retain, record))
+        local, peer, psk, tproxy = _stock_calls(session, readback, binding, deadline, gate,
+                                                lambda: _r1_read(prep, deadline, installed=True), record, password,
+                                                before_install=lambda: _r1_unit_snapshot(prep, deadline, binding, retain, record))
         with ExitStack() as cleanup:
             check = cleanup.enter_context(_dial(prep, gate, deadline, password, psk, local, peer, record, retain))
             del password, psk
@@ -1311,7 +1317,7 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
                 r1.checkpoint('lac-bound')
             record({'kind':'fork-ppp-r1-opening-verified', 'nodeId':node, 'observation':r1.receipt()})
             try:
-                yield check
+                yield check, tproxy
             except Exception as exc:
                 caller_failure = exc
                 raise
@@ -1363,7 +1369,7 @@ const generation = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f
             const cards = await find('hynodes','_id name type cascadeRole active ip ssh.port ssh.username machineId sshHostKeySha256',
                 2,{_id:new ObjectId(node),name:'R1',type:'xray',cascadeRole:'relay',active:true});
             const grants = await find('c3_rebuild_l2tp_relay_grants','nodeId host port username machineId sshHostKeySha256 generation',2);
-            const states = await find('relayl2tpstates','node rebuildMachineId status desiredState routingMode routingVersion secretRevision rebuildInstallToken backupId localAddress clientCidr routeGroup activePathKey',2);
+            const states = await find('relayl2tpstates','node rebuildMachineId status desiredState routingMode routingVersion secretRevision rebuildInstallToken backupId localAddress clientCidr fwmark routeTable routeGroup activePathKey',2);
             const users = await find('l2tpusers','relayNode login ip enabled syncStatus appliedRevision desiredRevision rebuildExit',3);
             const locks = await find('c3_rebuild_locks','_id',1);
             const pending = await find('c3_rebuild_relay_accounts','_id',1,{_id:'pending'});
@@ -1376,7 +1382,7 @@ const generation = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f
                 grants: grants.map(r => hex(r.generation,generation) ? binding(r) : null),
                 states: states.map(r => ({node:String(r.node),machineId:r.rebuildMachineId,status:r.status,
                     desiredState:r.desiredState,routingMode:r.routingMode,routingVersion:r.routingVersion,
-                    secretRevision:r.secretRevision,local:r.localAddress,cidr:r.clientCidr,
+                    secretRevision:r.secretRevision,local:r.localAddress,cidr:r.clientCidr,fwmark:r.fwmark,routeTable:r.routeTable,
                     owner: hex(r.rebuildInstallToken,generation) && hex(r.backupId,/^[a-f0-9]{32}$/) &&
                         r.routeGroup == null && (r.activePathKey == null || r.activePathKey === '')})),
                 accounts: users.map(r => ({node:String(r.relayNode),login:r.login,ip:r.ip,enabled:r.enabled,

@@ -21,6 +21,7 @@ from types import ModuleType, SimpleNamespace
 from vm_timing import embed, scaled
 import calendar
 import concurrent.futures as cf
+import ipaddress
 import json
 import os
 import re
@@ -75,9 +76,29 @@ ROUTE_FIELDS = ('dst','dev','table','gateway','protocol','type','scope')
 RULE_FIELDS = ('table','priority','src','srclen','dst','dstlen','fwmark','fwmask','iif','oif','uidrange','not')
 ROUTE_FORBIDDEN = frozenset(('gateway','via','nhid','nexthops','encap','newdst'))
 ROUTE_DEFAULTS = ('default','0.0.0.0/0','::/0')
-# l2tpSimpleService.js DEFAULT_ROUTE_TABLE / DEFAULT_FWMARK.
-# The TEST exception is pinned to the one operator-approved client CIDR.
-TPROXY_TABLE, TPROXY_MARK, TPROXY_SOURCE = '100', '0x64', '10.255.44.0'
+
+
+@dataclass(frozen=True, slots=True)
+class TproxyPolicy:
+    """Closed projection of this run's independently verified R1 Install."""
+    clientCidr: str
+    fwmark: int
+    routeTable: int
+
+    def __post_init__(self):
+        need(type(self.clientCidr) is str and matches(r'10\.255\.[0-9]{1,3}\.0/24',self.clientCidr) and
+             all(type(n) is int and 1 <= n <= 0x7fffffff for n in (self.fwmark,self.routeTable)) and
+             self.routeTable not in (253,254,255), 'TPROXY_POLICY')
+        try:
+            net = ipaddress.IPv4Network(self.clientCidr)
+        except ValueError:
+            raise Refused('SIMPLE_FORK_TRAFFIC_TPROXY_POLICY') from None
+        need(str(net) == self.clientCidr and 16 <= net.network_address.packed[2] <= 239, 'TPROXY_POLICY')
+
+    @classmethod
+    def from_wire(cls, row):
+        need(type(row) is dict and row.keys() == {'clientCidr','fwmark','routeTable'}, 'TPROXY_WIRE')
+        return cls(**row)
 
 
 class PrivateRouteHold(Refused):
@@ -112,10 +133,12 @@ def route_table_id(value):
     return aliases.get(str(value),str(value))
 
 
-def stock_tproxy_local(routes, rules):
+def stock_tproxy_local(routes, rules, policy):
     """Return the only permitted offending row, or None without a full match."""
-    table_routes = [r for r in routes if route_table_id(r.get('table')) == TPROXY_TABLE]
-    table_rules = [r for r in rules if route_table_id(r.get('table')) == TPROXY_TABLE]
+    table = str(policy.routeTable)
+    source, prefix = policy.clientCidr.split('/')
+    table_routes = [r for r in routes if route_table_id(r.get('table')) == table]
+    table_rules = [r for r in rules if route_table_id(r.get('table')) == table]
     if len(table_routes) != 1 or len(table_rules) != 1:
         return None
     route, rule = table_routes[0], table_rules[0]
@@ -126,14 +149,14 @@ def stock_tproxy_local(routes, rules):
             route.get('dev') == 'lo' and route.get('scope') in ('host','254',254) and
             route.get('flags',[]) == [] and
             rule.keys() <= {'priority','src','srclen','table','fwmark','protocol'} and
-            type(rule.get('priority')) is int and rule.get('fwmark') == TPROXY_MARK and
-            ((rule.get('src') == TPROXY_SOURCE+'/24' and 'srclen' not in rule) or
-             (rule.get('src') == TPROXY_SOURCE and type(rule.get('srclen')) is int and rule['srclen'] == 24))):
+            type(rule.get('priority')) is int and rule.get('fwmark') == hex(policy.fwmark) and
+            ((rule.get('src') == policy.clientCidr and 'srclen' not in rule) or
+             (rule.get('src') == source and type(rule.get('srclen')) is int and rule['srclen'] == int(prefix)))):
         return route
     return None
 
 
-def check_private_routes(role, family, routes, read_rules):
+def check_private_routes(role, family, routes, read_rules, *, tproxy=None):
     blocked_rows = []
     for row in routes:
         blocked = ROUTE_FORBIDDEN.intersection(row)
@@ -152,8 +175,8 @@ def check_private_routes(role, family, routes, read_rules):
             rules = observed
     except (Refused,OSError,ValueError,TypeError,sp.SubprocessError):
         pass
-    if role == 'R1' and family == '-4' and rules is not None:
-        allowed = stock_tproxy_local(routes,rules)
+    if role == 'R1' and family == '-4' and type(tproxy) is TproxyPolicy and rules is not None:
+        allowed = stock_tproxy_local(routes,rules,tproxy)
         blocked_rows = [(row,blocked) for row,blocked in blocked_rows if row is not allowed]
     if not blocked_rows:
         return
@@ -276,7 +299,7 @@ def _verify_read(path, st, data, maximum):
          _version(os.stat(path, follow_symlinks=False)) == _version(st), 'FILE_GENERATION')
 
 
-def guest(row, end):
+def guest(row, end, *, tproxy=None):
     role = row['role']
     need(role in ADDRESSES and os.geteuid() == 0 and
          Path('/proc/1/comm').read_text().strip() == 'systemd' and
@@ -293,7 +316,7 @@ def guest(row, end):
         ip = ['/usr/sbin/ip','-j',*(['-N'] if role == 'R1' and family == '-4' else []),family]
         routes = decode(run([*ip,'route','show','table','all'],end).stdout)
         check_private_routes(role,family,routes,
-                             lambda:decode(run([*ip,'rule','show'],end).stdout))
+                             lambda:decode(run([*ip,'rule','show'],end).stdout),tproxy=tproxy)
 
 
 def service(unit, end):
@@ -724,7 +747,7 @@ def remote(frame):
             origin = (stack.enter_context(exit_fixture(role,materials,min(lease_end,time.monotonic()+scaled(15))))
                       if role in EXIT_ROLES else None)
             emit({'ready':nonce,'role':role,'boot':row['boot'],'dmi':row['dmi']})
-            opening = None
+            opening = tproxy = None
             while True:
                 data = sys.stdin.buffer.readline(4097)
                 if not data:
@@ -736,7 +759,13 @@ def remote(frame):
                 millis = request.get('ms')
                 need(type(millis) is int and 1<=millis<=scaled(20000),'REMOTE_DEADLINE')
                 end = min(lease_end,time.monotonic()+millis/1000)
-                guest(row,end)
+                if 'tproxy' in request:
+                    # This authenticated boot-bound pipe was opened before
+                    # Install. Arm once, with the initial R1 observation only.
+                    need(role == 'R1' and op == 'mark' and opening is None and tproxy is None and
+                         request.keys() == {'op','ms','tproxy'}, 'TPROXY_WIRE')
+                    tproxy = TproxyPolicy.from_wire(request.pop('tproxy'))
+                guest(row,end,tproxy=tproxy)
                 if op == 'mark' and request.keys()=={'op','ms'}:
                     opening = snapshot(role,end); result = opening
                 elif op == 'window' and request.keys()=={'op','ms'} and opening is not None:
@@ -915,14 +944,16 @@ def load_controller(source):
 
 
 class Witness:
-    def __init__(self,fixture,baseline,login):
+    def __init__(self,fixture,baseline,login,*,tproxy):
         self.f,self.baseline,self.login=fixture,baseline,login
+        self.tproxy=tproxy
         self.spent=set(); self.next=sf.ORIGIN_PORTS.start; self.enrolled=False
 
     def _batch(self,roles,op,end,**fields):
         request=dict(op=op,ms=min(scaled(20000),max(1,int(left(end)*1000))),**fields)
         for role in roles:
-            self.f.wires[role].send(request,end)
+            wire_request = dict(request,tproxy=asdict(self.tproxy)) if role=='R1' and op=='mark' and not self.enrolled else request
+            self.f.wires[role].send(wire_request,end)
         result={}
         for role in roles:
             row=self.f.wires[role].receive(end)
@@ -1047,13 +1078,14 @@ class Fixture:
         self.gate(); left(end)
         return pin
 
-    def bind(self,baseline,login):
+    def bind(self,baseline,login,*,tproxy):
         from simple_fork_baseline import Baseline, STOCK_DWELL_SECONDS
         need(not self.bound and type(baseline) is Baseline and baseline.snapshot_verified and type(login) is Login and
+             type(tproxy) is TproxyPolicy and
              baseline.plan.dwell_seconds==STOCK_DWELL_SECONDS and baseline.plan.portal_restart is False and
              (baseline.plan.geo_target,baseline.plan.default_target)==(self.geo_target,self.default_target), 'BIND_SCOPE')
         self.bound=True
-        return Witness(self,baseline,login)
+        return Witness(self,baseline,login,tproxy=tproxy)
 
 
 @contextmanager
