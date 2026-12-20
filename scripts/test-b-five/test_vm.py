@@ -202,6 +202,14 @@ wire.write(serial_frame('PANEL', dict(nonce=nonce, boot=boot, payloadSha256=payl
         with context.faults.cut_carrier(row.dialer,row.listener,row.port,seconds=2) as read:
             assert read()['active'] and read()['active']
         assert not read()['active']
+    unit = 'c3-testb-lac-xl2tpd.service'
+    state = {'LoadState':'loaded','ActiveState':'active','SubState':'running','Result':'success',
+             'MainPID':'42','Job':'','InvocationID':'d'*32,'ControlGroup':'/system.slice/'+unit,
+             'ExecMainCode':'0','ExecMainStatus':'0'}
+    stopped = dict(state, LoadState='not-found', ActiveState='inactive', SubState='dead',
+                   MainPID='0', InvocationID='', ControlGroup='')
+    keep({'kind':'fork-ppp-lac-stop','role':'P','unit':unit,'before':state,'after':stopped,'stopExit':0,
+          'signal':15,'requestedUs':200,'sigtermUs':210,'stoppedUs':220,'observedUs':230})
     context.record({'kind':'hold','phase':'no-native-case','private':'not exported'})
     context.record({'kind':'reserve-change-timing','phase':'add-preview',
                     'operationId':'12345678-1234-4234-8234-123456789abc',
@@ -228,7 +236,7 @@ wire.write(serial_frame('PANEL', dict(nonce=nonce, boot=boot, payloadSha256=payl
           'observer':{'phase':'opening','exc_type':'KeyError','message':repr('ifindex'),
                       'frame':{'file':'r1_ppp.py','function':'kernel_session','line':99}}},
           'cleanup':[{'code':'FORK_PPP_UNIT_STOP_UNVERIFIED','frame':dict(frame,function='stop'),
-                      'unit':'c3-testb-lac-xl2tpd.service','state':{'ActiveState':'failed','Job':''},
+                      'unit':'c3-testb-lac-ipsec.service','state':{'ActiveState':'failed','Job':''},
                       'stop':{'before':{'ActiveState':'active','MainPID':'42'},'exit':0}}]})
     raise RuntimeError('SIMPLE_FORK_BASELINE_TEST_WITHOUT_NATIVE')
 '''
@@ -287,7 +295,12 @@ emit(g.serial_frame('PANEL',{'nonce':nonce,'boot':data['roles']['P']['boot'],
                     self.assertEqual(candidate['reason'], 'SIMPLE_FORK_BASELINE_TEST_WITHOUT_NATIVE')
                     self.assertEqual(len(bridge.receipts), 3)
                     self.assertIsNone(fabric._cut)
-                    self.assertEqual(len(list((root/'native-evidence').iterdir())), 4)
+                    evidence = list((root/'native-evidence').iterdir())
+                    self.assertEqual(len(evidence), 5)
+                    lac, = (p for p in evidence if l.load(p)['kind'] == 'fork-ppp-lac-stop')
+                    self.assertEqual(lac.stem, l.digest(lac))
+                    self.assertEqual(lac.stat().st_mode & 0o777, 0o600)
+                    self.assertEqual(l.load(lac)['after']['Result'], 'success')
                     failure_receipt = root/'fork-ppp-start-unit.json'
                     self.assertEqual(l.load(failure_receipt)['unit'], 'c3-testb-lac-ipsec.service')
                     self.assertEqual(failure_receipt.stat().st_mode & 0o777, 0o600)

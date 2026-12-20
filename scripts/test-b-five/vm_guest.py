@@ -54,6 +54,8 @@ EVIDENCE_KEYS = {
     'fork-ppp-ppp': {'kind','reason','sides'},
     'fork-ppp-fabric': {'kind','reason','boot','tables'},
     'fork-ppp-failure': {'kind','primary','cleanup'},
+    'fork-ppp-lac-stop': {'kind','role','unit','before','after','stopExit','signal',
+                          'requestedUs','sigtermUs','stoppedUs','observedUs'},
     'r2-card-preparation': {'kind','nodeId','previewOperationId','operationId','before','after'},
 }
 BOOT_ID = r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}'
@@ -138,6 +140,34 @@ def literal(pattern, value):
     return type(value) is str and re.fullmatch(pattern, value) is not None
 
 
+def lac_xl_stopped(state, invocation):
+    if (type(state) is not dict or state.keys() != set(LAC_STOP_KEYS) or
+            tuple(state[k] for k in ('ActiveState','SubState','Result','MainPID','Job','ControlGroup')) !=
+            ('inactive','dead','success','0','','')):
+        return False
+    # PID 1 can garbage-collect a clean transient unit before show runs.
+    # Its default not-found row is only usable together with both journal witnesses.
+    terminal = tuple(state[k] for k in ('ExecMainCode','ExecMainStatus','InvocationID'))
+    return ((state['LoadState'] == 'loaded' and terminal in (('1','1',invocation),('1','1',''))) or
+            (state['LoadState'] == 'not-found' and terminal == ('0','0','')))
+
+
+def check_lac_stop(proof):
+    before, after = proof['before'], proof['after']
+    unit = LAC_DIAG_UNITS[1]
+    times = [proof[k] for k in ('requestedUs','sigtermUs','stoppedUs','observedUs')]
+    need(proof['role'] == 'P' and proof['unit'] == unit and type(proof['signal']) is int and proof['signal'] == 15 and
+         type(proof['stopExit']) is int and proof['stopExit'] == 0 and
+         type(before) is dict and before.keys() == set(LAC_STOP_KEYS) and
+         tuple(before[k] for k in ('LoadState','ActiveState','SubState','Result','Job','ControlGroup',
+                                  'ExecMainCode','ExecMainStatus')) ==
+         ('loaded','active','running','success','','/system.slice/'+unit,'0','0') and
+         literal(NONCE,before['InvocationID']) and literal(r'[1-9][0-9]{0,9}',before['MainPID']) and
+         int(before['MainPID']) > 1 and lac_xl_stopped(after,before['InvocationID']) and
+         all(type(n) is int and 0 < n < 1<<63 for n in times) and
+         times[0] <= min(times[1:3]) <= max(times[1:3]) <= times[3], 'PANEL_LAC_STOP')
+
+
 def check_lac_failure(proof):
     cleanup = proof['cleanup']
     need(type(cleanup) is list and len(cleanup) <= 6, 'PANEL_LAC_FAILURE')
@@ -206,6 +236,9 @@ def check_evidence(pin, raw):
         need(literal(SHA, proof['nativeRpcSha256']), 'PANEL_ACTIVATION_NATIVE_RPC_PIN')
     if proof['kind'] == 'fork-ppp-failure':
         check_lac_failure(proof)
+        return proof['kind']
+    if proof['kind'] == 'fork-ppp-lac-stop':
+        check_lac_stop(proof)
         return proof['kind']
     if proof['kind'] == 'fork-ppp-fabric':
         tables = proof['tables']

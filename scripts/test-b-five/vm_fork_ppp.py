@@ -408,7 +408,9 @@ def _systemd_argv(unit, seconds, paths):
                 _LAC_IPSEC_SUPERVISOR, str(scaled(12)))
     # -c selects the request FIFO only. The stock control helper creates its
     # per-command reply FIFO under /var/run/xl2tpd regardless of that option.
+    # Debian xl2tpd 1.3.18-1 exits 1 after its SIGTERM cleanup.
     return (*common, '--service-type=exec', '-p', 'RuntimeDirectory=xl2tpd', '-p', 'RuntimeDirectoryMode=0700',
+            '-p', 'SuccessExitStatus=1',
             '/usr/sbin/xl2tpd', '-D', '-c', paths['xl2tp'],
             '-p', str(WORK/'pid'), '-C', str(WORK/'control'))
 
@@ -693,6 +695,96 @@ def _lac_stop_state(unit, deadline=None):
     return {k:v for k,v in rows.items() if k in vm_guest.LAC_STOP_KEYS and re.fullmatch(r'[A-Za-z0-9_.,/@: -]{0,170}',v)}
 
 
+_UNIT_STOPPED = '9d1aaa27d60140bd96365438aad20286'  # SD_MESSAGE_UNIT_STOPPED
+
+
+def _monotonic_us():
+    return time.monotonic_ns()//1000
+
+
+def _xl_stop_matches(identity):
+    invocation,pid,_ = identity
+    return (f'_SYSTEMD_UNIT={XL_UNIT}',f'_SYSTEMD_INVOCATION_ID={invocation}',f'_PID={pid}',
+            f'MESSAGE=xl2tpd[{pid}]: death_handler: Fatal signal 15 received'), (
+            f'UNIT={XL_UNIT}','_PID=1',f'MESSAGE_ID={_UNIT_STOPPED}')
+
+
+def _xl_stop_journal(raw, identity, requested, observed):
+    daemon,manager = [dict(v.split('=',1) for v in match) for match in _xl_stop_matches(identity)]
+    manager.update(JOB_TYPE='stop',JOB_RESULT='done')
+    rows = raw.splitlines()
+    need(len(rows) <= 2, 'UNIT_STOP_JOURNAL')
+    found = [None,None]
+    for line in rows:
+        try:
+            row = json.loads(line)
+        except (UnicodeError,ValueError):
+            raise Hold('FORK_PPP_UNIT_STOP_JOURNAL') from None
+        need(type(row) is dict and stock.literal(r'[0-9]{1,19}',row.get('__MONOTONIC_TIMESTAMP')),
+             'UNIT_STOP_JOURNAL')
+        at_us = int(row['__MONOTONIC_TIMESTAMP'])
+        need(requested <= at_us <= observed, 'UNIT_STOP_JOURNAL')
+        hit = [i for i,fields in enumerate((daemon,manager)) if all(row.get(k) == v for k,v in fields.items())]
+        need(len(hit) == 1 and found[hit[0]] is None, 'UNIT_STOP_JOURNAL')
+        found[hit[0]] = at_us
+    return tuple(found) if None not in found else None
+
+
+def _observe_xl_stop(cutoff, identity, requested):
+    daemon,manager = _xl_stop_matches(identity)
+    while True:
+        raw = _native(cutoff, 3, '/usr/bin/journalctl', '-b','--no-pager','-q','-o','json','-n','3',
+                      '--output-fields=MESSAGE,_PID,_SYSTEMD_UNIT,_SYSTEMD_INVOCATION_ID,UNIT,MESSAGE_ID,JOB_TYPE,JOB_RESULT',
+                      *daemon,'+',*manager)
+        observed = _monotonic_us()
+        need(time.monotonic() < cutoff, 'UNIT_STOP_JOURNAL')
+        found = _xl_stop_journal(raw, identity, requested, observed)
+        if found is not None:
+            return (*found, observed)
+        left = cutoff-time.monotonic()
+        need(left > .05, 'UNIT_STOP_JOURNAL')
+        time.sleep(.05)
+
+
+def _stop_lac_unit(unit, identity, retain):
+    cutoff = time.monotonic()+scaled(9)
+    trace = {'before':None,'exit':None}
+    try:
+        try:
+            trace['before'] = _lac_stop_state(unit, cutoff)
+        except (Hold,OSError,ValueError):
+            if unit == XL_UNIT:
+                raise Hold('FORK_PPP_UNIT_STOP_PREIMAGE') from None
+        if unit == XL_UNIT:
+            before = trace['before']
+            need(before.keys() == set(vm_guest.LAC_STOP_KEYS) and
+                 tuple(before[k] for k in ('LoadState','ActiveState','SubState','Result','Job','InvocationID',
+                                           'MainPID','ControlGroup','ExecMainCode','ExecMainStatus')) ==
+                 ('loaded','active','running','success','',identity[0],str(identity[1]),identity[2],'0','0'),
+                 'UNIT_STOP_PREIMAGE')
+        else:
+            row = _service(cutoff, unit)
+            need(row['InvocationID'] == identity[0] and row['ControlGroup'] == identity[2], 'UNIT_OWNER_LOST')
+        requested = _monotonic_us()
+        _native(cutoff, 6, SYSTEMCTL, '--no-ask-password', 'stop', unit,
+                observe_exit=lambda rc: trace.update(exit=rc))
+        if unit != XL_UNIT:
+            need(_inactive(cutoff, unit), 'UNIT_STOP_UNVERIFIED')
+            return
+        after = _lac_stop_state(unit, cutoff)
+        need(trace['exit'] == 0 and vm_guest.lac_xl_stopped(after, identity[0]), 'UNIT_STOP_UNVERIFIED')
+        sigterm,stopped,observed = _observe_xl_stop(cutoff, identity, requested)
+        if retain is not None:
+            proof = {'kind':'fork-ppp-lac-stop','role':'P','unit':unit,'before':before,'after':after,
+                     'stopExit':trace['exit'],'signal':15,'requestedUs':requested,'sigtermUs':sigterm,
+                     'stoppedUs':stopped,'observedUs':observed}
+            raw = json.dumps(proof,sort_keys=True,separators=(',',':')).encode()
+            retain(stock.sha(raw),raw)
+    except Hold as exc:
+        exc.stop_trace = trace
+        raise
+
+
 @contextmanager
 def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None):
     gate()
@@ -713,21 +805,7 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None)
     ipsec_files = {}
     in_ppp = False
     def stop(unit, identity):
-        cutoff = time.monotonic()+scaled(9)
-        trace = {'before':None,'exit':None}
-        try:
-            try:
-                trace['before'] = _lac_stop_state(unit, cutoff)
-            except (Hold,OSError,ValueError):
-                pass  # original ownership check and stop still apply
-            row = _service(cutoff, unit)
-            need(row['InvocationID'] == identity[0] and row['ControlGroup'] == identity[2], 'UNIT_OWNER_LOST')
-            _native(cutoff, 6, SYSTEMCTL, '--no-ask-password', 'stop', unit,
-                    observe_exit=lambda rc: trace.update(exit=rc))
-            need(_inactive(cutoff, unit), 'UNIT_STOP_UNVERIFIED')
-        except Hold as exc:
-            exc.stop_trace = trace
-            raise
+        _stop_lac_unit(unit, identity, retain)
 
     def primary_snapshot(item):
         if in_ppp and retain is not None:

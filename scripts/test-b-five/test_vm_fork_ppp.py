@@ -66,6 +66,8 @@ class CompileTest(unittest.TestCase):
             self.assertEqual(xl[-8:], ('/usr/sbin/xl2tpd','-D','-c',paths['xl2tp'],'-p',str(ppp.WORK/'pid'),'-C',str(ppp.WORK/'control')))
             self.assertIn('RuntimeDirectory=xl2tpd', xl)
             self.assertIn('RuntimeDirectoryMode=0700', xl)
+            self.assertIn('SuccessExitStatus=1', xl)
+            self.assertNotIn('SuccessExitStatus=1', ike)
             self.assertNotIn('RuntimeDirectory=xl2tpd', ike)
             for argv in (ike, xl):
                 self.assertIn('KillMode=control-group', argv)
@@ -198,6 +200,73 @@ class CompileTest(unittest.TestCase):
 
 
 class NativeBoundaryTest(unittest.TestCase):
+    xl_identity = ('a'*32, 42, '/system.slice/'+ppp.XL_UNIT)
+    xl_before = {'LoadState':'loaded','ActiveState':'active','SubState':'running','Result':'success',
+                 'MainPID':'42','Job':'','InvocationID':xl_identity[0],'ControlGroup':xl_identity[2],
+                 'ExecMainCode':'0','ExecMainStatus':'0'}
+    xl_dead = {'LoadState':'not-found','ActiveState':'inactive','SubState':'dead','Result':'success',
+               'MainPID':'0','Job':'','InvocationID':'','ControlGroup':'','ExecMainCode':'0','ExecMainStatus':'0'}
+    xl_signal = {'_PID':'42','_SYSTEMD_UNIT':ppp.XL_UNIT,'_SYSTEMD_INVOCATION_ID':xl_identity[0],
+                 'MESSAGE':'xl2tpd[42]: death_handler: Fatal signal 15 received','__MONOTONIC_TIMESTAMP':'210'}
+    xl_done = {'_PID':'1','UNIT':ppp.XL_UNIT,'MESSAGE_ID':'9d1aaa27d60140bd96365438aad20286',
+               'JOB_TYPE':'stop','JOB_RESULT':'done','__MONOTONIC_TIMESTAMP':'220'}
+
+    @staticmethod
+    def _journal(*rows):
+        return b'\n'.join(json.dumps(row).encode() for row in rows)
+
+    def test_lac_stop_rejects_preexisting_exit_without_dispatch(self):
+        with (patch.object(ppp,'_lac_stop_state',return_value=self.xl_dead),
+              patch.object(ppp,'_native') as native, self.assertRaisesRegex(ppp.Hold,'UNIT_STOP_PREIMAGE')):
+            ppp._stop_lac_unit(ppp.XL_UNIT,self.xl_identity,self.fail)
+        native.assert_not_called()
+
+    def test_lac_stop_requires_live_pid_and_publishes_joined_sigterm_only_after_stop(self):
+        traces = []
+        for state in (self.xl_dead, {**self.xl_dead, 'LoadState':'loaded',
+                      'ExecMainCode':'1', 'ExecMainStatus':'1', 'InvocationID':self.xl_identity[0]}):
+            with (patch.object(ppp,'_lac_stop_state',side_effect=[self.xl_before,state]),
+                  patch.object(ppp,'_native',return_value=b'') as native,
+                  patch.object(ppp,'_monotonic_us',return_value=200),
+                  patch.object(ppp,'_observe_xl_stop',return_value=(210,220,230)) as journal):
+                def stop(*args, observe_exit):
+                    self.assertEqual(args[2:], (ppp.SYSTEMCTL,'--no-ask-password','stop',ppp.XL_UNIT))
+                    observe_exit(0)
+                    return b''
+                native.side_effect = stop
+                ppp._stop_lac_unit(ppp.XL_UNIT,self.xl_identity,lambda pin,raw: traces.append((pin,raw)))
+                native.assert_called_once()
+                journal.assert_called_once()
+        self.assertEqual(len(traces),2)
+        for pin,raw in traces:
+            self.assertEqual(vm_guest.check_evidence(pin,raw),'fork-ppp-lac-stop')
+            item=json.loads(raw)
+            self.assertEqual((item['signal'],item['sigtermUs'],item['stoppedUs']), (15,210,220))
+            item['after']['Result']='exit-code'
+            invalid=json.dumps(item).encode()
+            with self.assertRaisesRegex(RuntimeError,'PANEL_LAC_STOP'):
+                vm_guest.check_evidence(hashlib.sha256(invalid).hexdigest(),invalid)
+
+    def test_lac_stop_journal_requires_exact_invocation_and_successful_stop_job(self):
+        parse=lambda *r: ppp._xl_stop_journal(self._journal(*r),self.xl_identity,200,230)
+        self.assertEqual(parse(self.xl_signal,self.xl_done),(210,220))
+        self.assertEqual(parse(self.xl_done,self.xl_signal),(210,220))
+        for rows in ((self.xl_signal,), (self.xl_done,), ()):
+            self.assertIsNone(parse(*rows))
+        for forged in ({**self.xl_signal,'_PID':'41'}, {**self.xl_signal,'_SYSTEMD_INVOCATION_ID':'b'*32},
+                       {**self.xl_signal,'_SYSTEMD_UNIT':ppp.IPSEC_UNIT},
+                       {**self.xl_signal,'__MONOTONIC_TIMESTAMP':'199'},
+                       {**self.xl_signal,'MESSAGE':'xl2tpd[42]: death_handler: Fatal signal 11 received'},
+                       {**self.xl_signal,'__MONOTONIC_TIMESTAMP':'231'}):
+            with self.subTest(forged=forged), self.assertRaisesRegex(ppp.Hold,'UNIT_STOP_JOURNAL'):
+                parse(forged,self.xl_done)
+        for manager in ({**self.xl_done,'_PID':'42'}, {**self.xl_done,'JOB_TYPE':'start'},
+                        {**self.xl_done,'JOB_RESULT':'failed'}, {**self.xl_done,'UNIT':ppp.IPSEC_UNIT}):
+            with self.subTest(manager=manager), self.assertRaisesRegex(ppp.Hold,'UNIT_STOP_JOURNAL'):
+                parse(self.xl_signal,manager)
+        with self.assertRaisesRegex(ppp.Hold,'UNIT_STOP_JOURNAL'):
+            parse(self.xl_signal,self.xl_done,self.xl_signal)
+
     def test_failed_stop_does_not_replace_primary_and_both_are_serialized(self):
         trace, reports = [], []
 
