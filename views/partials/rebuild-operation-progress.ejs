@@ -13,7 +13,8 @@ if (maintenanceMode) {
         'fetch-releases', 'read-updater-status', 'dump', 'archive', 's3', 's3-rotation', 'rotation', 'upload', 'extract-validate', 'restore', 'cleanup',
         'reset-user-traffic', 'reenable-traffic-users', 'invalidate-traffic-cache', 'delete-stat-snapshots', 'invalidate-stats-cache',
         'flush-redis-cache', 'truncate-access-events', 'clear-access-log-spool', 'reset-access-log-counters', 'delete-users',
-        'connect-marzban', 'fetch-users', 'import-users', 'create-nodes', 'prepare-access', 'setup-hysteria', 'setup-xray', 'sync-xray', 'complete-onboarding'];
+        'connect-marzban', 'fetch-users', 'import-users', 'create-nodes', 'prepare-access', 'setup-hysteria', 'setup-xray', 'sync-xray',
+        'stage-cards', 'starter-access', 'verify-access', 'complete-onboarding'];
     for (const step of steps) progressWords.stage[step] = t('network.maintenanceProgress.' + step);
 }
 %>

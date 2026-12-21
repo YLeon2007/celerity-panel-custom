@@ -1948,6 +1948,9 @@
       "setup-hysteria": "配置 Hysteria",
       "setup-xray": "配置 Xray",
       "sync-xray": "同步 Xray",
+      "stage-cards": "保存节点卡片",
+      "starter-access": "配置初始访问",
+      "verify-access": "验证初始访问",
       "complete-onboarding": "完成首次设置"
     },
     "rebuildProgress": {
@@ -3203,6 +3206,7 @@
       "start": "检查 SSH 身份并启动",
       "node": "已保存的节点",
       "refresh": "刷新状态",
+      "retryAccess": "完成初始访问配置",
       "fallback": "如果配置被拒绝，请检查已保存的节点及其级联依赖。不要重复执行结果尚未确认的安装。",
       "openNodes": "打开节点列表",
       "subscription": "订阅链接"

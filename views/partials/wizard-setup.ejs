@@ -12,6 +12,11 @@ const words = Object.fromEntries(['loading', 'awaiting', 'running', 'succeeded',
         <p data-wizard-status role="status"><%= words.loading %></p>
         <ul data-wizard-nodes class="wizard-node-list"></ul>
         <button data-wizard-refresh class="btn btn-secondary" type="button" hidden><%= w('refresh') %></button>
+        <button data-wizard-finish class="btn btn-primary" type="button" hidden><%= w('retryAccess') %></button>
+        <form data-wizard-save-only class="form-actions" method="post" action="/panel/wizard/skip" hidden>
+            <input type="hidden" name="_csrf" value="<%= typeof csrfToken === 'undefined' ? '' : csrfToken %>">
+            <button class="btn btn-secondary" type="submit"><%= t('wizard.saveCards') %></button>
+        </form>
         <p data-wizard-fallback class="onboarding-section-copy" hidden><%= w('fallback') %></p>
         <div data-wizard-finished hidden>
             <a href="/panel/nodes" class="btn btn-primary"><%= w('openNodes') %></a>
@@ -24,4 +29,4 @@ const words = Object.fromEntries(['loading', 'awaiting', 'running', 'succeeded',
     </div>
 </section>
 <%- include('node-form/setup-identity', { setupIdentityWizard: true }) %>
-<script src="/js/wizard-setup.js?v=95cfd8eeea2d2200"></script>
+<script src="/js/wizard-setup.js?v=0ade46f75041ecf1f"></script>

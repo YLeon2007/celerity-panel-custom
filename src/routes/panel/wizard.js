@@ -93,7 +93,7 @@ async function saveCards(nodes, owner) {
 }
 
 async function completeOnboarding(req, profile) {
-    await withNodeWriterFence(async (options, verify) => {
+    const abandoned = await withNodeWriterFence(async (options, verify) => {
         const { completed, setupTask } = await tasks.readDeployment();
         if (completed) return;
         const extra = { 'deployment.completed': true, 'deployment.profile': profile, 'deployment.completedAt': new Date() };
@@ -103,6 +103,7 @@ async function completeOnboarding(req, profile) {
                 || !['staging', 'ready'].includes(setupTask.phase)
                 || setupTask.nodes.some(node => !['awaiting', 'failed'].includes(node.state))) throw tasks.busy();
             await tasks.replace(setupTask, { ...setupTask, phase: 'abandoned' }, extra);
+            return true;
         } else {
             const ack = await Settings.updateOne({ ...tasks.unfinished, [tasks.key]: { $exists: false } }, { $set: extra }, tasks.writing);
             if (ack?.acknowledged !== true || ack.matchedCount !== 1) throw tasks.busy();
@@ -110,6 +111,7 @@ async function completeOnboarding(req, profile) {
     });
     invalidateOnboardingCache();
     logger.info(`[Wizard] Onboarding completed with profile: ${profile}`);
+    return abandoned;
 }
 
 async function resumeTask(req, res) {
@@ -346,8 +348,8 @@ require('./onboardingSetupRoutes').mount(router);
 router.post('/wizard/skip', wizardLimiter, requirePanelCsrf, async (req, res) => {
     if (await redirectIfCompleted(req, res)) return;
     try {
-        await completeOnboarding(req, '');
-        return res.redirect(303, '/panel');
+        const savedWithoutInstall = await completeOnboarding(req, '');
+        return res.redirect(303, savedWithoutInstall ? '/panel/nodes' : '/panel');
     } catch (err) {
         return formError(req, res, err);
     }

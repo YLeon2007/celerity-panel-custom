@@ -1808,6 +1808,9 @@
       "setup-hysteria": "Set up Hysteria",
       "setup-xray": "Set up Xray",
       "sync-xray": "Synchronize Xray",
+      "stage-cards": "Save node cards",
+      "starter-access": "Set up starter access",
+      "verify-access": "Verify starter access",
       "complete-onboarding": "Finish onboarding"
     },
     "rebuildProgress": {
@@ -3148,6 +3151,7 @@
       "start": "Review SSH identity and start",
       "node": "Saved node",
       "refresh": "Refresh status",
+      "retryAccess": "Finish starter access",
       "fallback": "If Setup is blocked, review the saved node and its cascade dependencies before changing anything. Do not repeat an unconfirmed installation.",
       "openNodes": "Open nodes",
       "subscription": "Subscription link"

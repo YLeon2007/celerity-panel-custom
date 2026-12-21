@@ -7,6 +7,7 @@
     const identity = window.C3SetupIdentity;
     const select = attr => root.querySelector(`[data-${attr}]`);
     const status = select('wizard-status'), list = select('wizard-nodes'), refresh = select('wizard-refresh');
+    const finish = select('wizard-finish'), saveOnly = select('wizard-save-only');
     const result = select('wizard-subscription'), subscription = select('subscription');
     const states = new Set(['awaiting', 'running', 'succeeded', 'failed', 'unknown']);
     const nodeId = value => typeof value === 'string' && /^[a-f0-9]{24}(?![\s\S])/.test(value);
@@ -84,6 +85,10 @@
         if (status.textContent !== notice) status.textContent = notice;
         refresh.hidden = !(expired || !reachable || !storageOkay || view === 'unknown');
         refresh.disabled = Boolean(reading || confirming);
+        finish.hidden = !(reachable && view === 'failed' && snapshot.finishRetryAllowed === true && csrf);
+        finish.disabled = sending;
+        saveOnly.hidden = !(reachable && view === 'awaiting' && !pending && !confirming && !sending && csrf &&
+            snapshot.nodes.every(node => ['awaiting', 'failed'].includes(node.state)));
         select('wizard-fallback').hidden = !refusal && !expired && reachable &&
             storageOkay && !['failed', 'unknown'].includes(view) && !snapshot?.nodes.some(node => node.state === 'failed');
         const allDone = reachable && view === 'succeeded' && snapshot.nodes.every(node => node.state === 'succeeded');
@@ -170,10 +175,11 @@
         if (confirming || nextNode()?.id !== node.id) return;
         confirming = true;
         refresh.disabled = true;
+        saveOnly.hidden = true;
         let approval;
         try { approval = await identity.confirm(node.id, { taskId, type: node.type, name: nodeName(node) }); }
         finally { confirming = false; refresh.disabled = false; }
-        if (!approval || paused || nextNode()?.id !== node.id) return;
+        if (!approval || paused || nextNode()?.id !== node.id) { if (!paused) render(); return; }
         if (!saveMarker({ id: node.id, wasFailed: node.state === 'failed', admitted: false })) { render(); return; }
         sending = true;
         refusal = undefined;
@@ -201,6 +207,21 @@
         }
     }
 
+    // This endpoint can only finish starter access on verified installations.
+    // It never calls Setup and only an explicit click can send it.
+    finish.addEventListener('click', async () => {
+        if (finish.hidden || sending || paused) return;
+        sending = true;
+        render();
+        try {
+            const request = wire(`${base}/finish`, { method: 'POST', headers: {
+                'X-CSRF-Token': csrf, 'Content-Type': 'application/json',
+            }, body: '{}', signal: AbortSignal.timeout(12000) });
+            watch();
+            await request;
+        } catch { /* Only the status endpoint can confirm completion. */ }
+        finally { sending = false; if (!paused) watch(); }
+    });
     refresh.addEventListener('click', () => { if (!confirming) watch(); });
     window.addEventListener('pagehide', () => {
         paused = true;

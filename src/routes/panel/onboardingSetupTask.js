@@ -64,7 +64,10 @@ const displayName = (value, fallback) => typeof value === 'string' && value.leng
     ? value : fallback;
 const safeCode = code => typeof code === 'string' && /^(?:SETUP_IDENTITY|REBUILD|WIZARD)_[A-Z0-9_]{1,64}(?![\s\S])/.test(code) ? code : undefined;
 const linksFor = links => Array.isArray(links) ? links.slice(0, 5).filter(link => isSetupNodeId(link?.id))
-    .map(({ id, name }) => ({ id, name: displayName(name, id) })) : undefined;
+    .map(({ id, name }) => ({ id, name: typeof name === 'string' && name.length <= 96 && name.trim() &&
+        !/[<>\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(name) ? name : id })) : undefined;
+const workFor = (status, step, startedAt) => ({ stepNumber: step.index, stepCount: step.count,
+    startedAt, percent: status === 'succeeded' ? 100 : null });
 
 function monitor(task, start = 'snapshot', node) {
     let current, startedAt, events = [], plan;
@@ -77,7 +80,7 @@ function monitor(task, start = 'snapshot', node) {
         events = [...events.slice(-15), { at: startedAt, ...current, result }];
     };
     const runtime = { journal: status => ({ operationId: task.id, kind: 'onboarding-wizard', status, current,
-        work: { startedAt: startedAt ?? started, percent: status === 'succeeded' ? 100 : null }, events }) };
+        work: workFor(status, current, startedAt ?? started), events }) };
     const attempts = active.get(task.id) ?? new Map();
     attempts.set(task.rev, runtime);
     active.set(task.id, attempts);
@@ -115,7 +118,7 @@ function view(task) {
     const latest = exact ?? (completing ? [...attempts.values()].at(-1) : undefined);
     const saved = task.phase === 'ready' || task.phase === 'unknown' ? task.journal : undefined;
     const progress = latest ? latest.journal(status) : { operationId: task.id, kind: 'onboarding-wizard', status, current: saved?.current ?? current,
-        work: { startedAt: task.started, percent: status === 'succeeded' ? 100 : null },
+        work: workFor(status, saved?.current ?? current, task.started),
         events: saved?.events ?? [{ at: task.started, ...current, result: status === 'running' ? 'started' : status }] };
     return { taskId: task.id, state, nodes, progress,
         ...((ready || task.phase === 'publishing') && !completing && { finishRetryAllowed: true }),
