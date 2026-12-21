@@ -15,7 +15,7 @@ class Firefox {
       ['app.update.auto', false], ['browser.safebrowsing.downloads.enabled', false],
     ].map(([k,v]) => `user_pref(${JSON.stringify(k)}, ${JSON.stringify(v)});`).join('\n'));
     this.log = '';
-    this.child = spawn('/usr/bin/firefox-esr', [...(headless ? ['--headless'] : []), '--no-remote', '--profile', this.profile,
+    this.child = spawn(process.env.C3_TEST_FIREFOX || '/usr/bin/firefox-esr', [...(headless ? ['--headless'] : []), '--no-remote', '--profile', this.profile,
       '--remote-debugging-port', '0', 'about:blank'], { env: { ...process.env, MOZ_HEADLESS: headless ? '1' : undefined }, stdio:['ignore','pipe','pipe'] });
     this.startPid = this.child.pid;
     for (const stream of [this.child.stdout,this.child.stderr]) stream.on('data', b => { this.log += b; });

@@ -1,5 +1,6 @@
 <%
 const si = key => t('nodes.setupIdentity.' + key);
+const wizard = typeof setupIdentityWizard !== 'undefined' && setupIdentityWizard === true;
 const states = Object.fromEntries(['loading', 'unavailable', 'unbound', 'pinned', 'review', 'tofu', 'fingerprint']
     .map(key => [key, si(key)]));
 const reasons = Object.fromEntries(['INVALID', 'NOT_FOUND', 'SESSION_REQUIRED', 'APPROVAL_REQUIRED', 'LOCK_REQUIRED', 'LINKED', 'CLASSIC_LINKED',
@@ -17,15 +18,20 @@ const reasons = Object.fromEntries(['INVALID', 'NOT_FOUND', 'SESSION_REQUIRED', 
     #setupIdentityDialog p, #setupIdentityDialog .form-group { margin-block: .8rem; }
     #setupIdentityDialog code, #setupIdentityCard code { overflow-wrap: anywhere; }
 </style>
+<% if (!wizard) { %>
 <div id="setupIdentityCard" class="form-section" data-status="loading"
-     <% if (locals.c3Rebuild && locals.portalIdentityEnabled && locals.csrfToken) { %>hidden<% } %>
-     data-states="<%= JSON.stringify(states) %>" data-reasons="<%= JSON.stringify(reasons) %>">
+     <% if (locals.c3Rebuild && locals.portalIdentityEnabled && locals.csrfToken) { %>hidden<% } %>>
     <strong><%= si('title') %></strong>
     <p data-setup-identity-status role="status"><%= states.loading %></p>
     <p data-setup-identity-pin hidden><code dir="ltr"></code> <span></span></p>
 </div>
-<dialog id="setupIdentityDialog" class="card" aria-labelledby="setupIdentityTitle" aria-describedby="setupIdentityStatus">
-    <h3 id="setupIdentityTitle"><%= t('nodes.autoSetup') %></h3>
+<% } %>
+<dialog id="setupIdentityDialog" class="card" aria-labelledby="setupIdentityTitle" aria-describedby="setupIdentityStatus"
+        data-states="<%= JSON.stringify(states) %>" data-reasons="<%= JSON.stringify(reasons) %>"
+        data-link-label="<%= si('dependentLinks') %>"
+        <% if (wizard) { %>data-scope="wizard" data-xray-effects="<%= t('nodes.autoSetupConfirmXray') %>"
+        data-hysteria-effects="<%= t('nodes.autoSetupConfirm') %>"<% } %>>
+    <h3 id="setupIdentityTitle"><%= t('nodes.autoSetup') %><span data-setup-identity-name></span></h3>
     <p id="setupIdentityStatus" data-setup-identity-status role="status"></p>
     <p data-setup-identity-endpoint hidden>
         <strong><%= si('endpoint') %></strong><br>
@@ -33,7 +39,7 @@ const reasons = Object.fromEntries(['INVALID', 'NOT_FOUND', 'SESSION_REQUIRED', 
         <%= si('username') %>: <code data-username dir="ltr"></code>
     </p>
     <p data-setup-identity-pin hidden><code dir="ltr"></code> <span></span></p>
-    <p data-setup-identity-effects hidden style="white-space: pre-line"><%= t(node.type === 'xray' ? 'nodes.autoSetupConfirmXray' : 'nodes.autoSetupConfirm') %></p>
+    <p data-setup-identity-effects hidden style="white-space: pre-line"><% if (!wizard) { %><%= t(node.type === 'xray' ? 'nodes.autoSetupConfirmXray' : 'nodes.autoSetupConfirm') %><% } %></p>
     <p data-setup-identity-explain hidden><%= si('beforeAuth') %></p>
     <div data-setup-identity-choice hidden>
         <div class="form-group">
@@ -52,4 +58,4 @@ const reasons = Object.fromEntries(['INVALID', 'NOT_FOUND', 'SESSION_REQUIRED', 
         <button class="btn btn-primary" id="setupIdentityStart" type="button" disabled><%= si('start') %></button>
     </div>
 </dialog>
-<script src="/js/node-setup-identity.js?v=f3342639710f3835"></script>
+<script src="/js/node-setup-identity.js?v=2bd05991378e9c4c"></script>

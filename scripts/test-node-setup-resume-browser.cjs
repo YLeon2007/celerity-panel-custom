@@ -106,7 +106,8 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
                 state.intents.push([req.headers['if-match'], raw && JSON.parse(raw)]);
                 if (state.identity === 'pinned') return send(200, { success: true, message: 'Explicit pinned Setup completed' });
                 assert.equal(req.headers['content-type'], 'application/json');
-                if (state.refuse) return send(412, { success: false, code: state.refuse, error: 'raw secret <b>ignored</b>' });
+                if (state.refuse) return send(state.refuseLinks ? 409 : 412, { success: false, code: state.refuse,
+                    error: 'raw secret <b>ignored</b>', links: state.refuseLinks });
                 if (state.uncertainIdentity) {
                     state.identity = 'unavailable';
                     return send(503, { success: false, code: 'SETUP_IDENTITY_OUTCOME_UNKNOWN',
@@ -303,6 +304,22 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
             assert.equal(await browser.evaluate(`${$(submit)}.disabled`), true);
             await dismiss();
             assert.equal(state.posts.length, 1);
+        });
+        await suite.test('show typed cascade names as text on the existing node card', async () => {
+            state = fresh('en');
+            state.reply = 'refused';
+            state.refuse = 'SETUP_IDENTITY_LINKED';
+            const name = '<img src=x onerror=window.fixtureInjected=1>';
+            state.refuseLinks = [{ id: peer, name }];
+            await browser.navigate(page);
+            await openSetup('unbound');
+            await browser.click(consent);
+            await browser.click(submit);
+            const expected = `${t('errors.SETUP_IDENTITY_LINKED', 'en')} ${t('nodes.setupIdentity.dependentLinks', 'en')} ${name}`;
+            await browser.wait(`${$('#setupResult')}.textContent === ${JSON.stringify(expected)}`);
+            assert.equal(await browser.evaluate(`${$('#setupResult')}.querySelector('img') === null && !window.fixtureInjected`), true);
+            assert.equal(state.posts.length, 1);
+            await browser.wait(`${visible('failed')} && !${button}.disabled`);
         });
         await suite.test('review and invalid or unavailable identity cannot submit', async () => {
             for (const [status, shown] of [['review', 'review'], ['invalid-endpoint', 'review'], ['bad-pin', 'unavailable'],

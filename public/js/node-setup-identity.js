@@ -3,10 +3,13 @@
 
     const card = document.getElementById('setupIdentityCard');
     const dialog = document.getElementById('setupIdentityDialog');
-    if (!card || !dialog) return;
+    if (!dialog) return;
 
-    const states = JSON.parse(card.dataset.states);
-    const reasons = JSON.parse(card.dataset.reasons);
+    const wizard = dialog.dataset.scope === 'wizard';
+    const states = JSON.parse(dialog.dataset.states);
+    const reasons = JSON.parse(dialog.dataset.reasons);
+    const nodeIdValid = id => typeof id === 'string' && /^[a-f0-9]{24}(?![\s\S])/.test(id);
+    const taskIdValid = id => typeof id === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\s\S])/.test(id);
     const canonicalFingerprint = value => typeof value === 'string' &&
         /^SHA256:[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048](?![\s\S])/.test(value);
     const hasEndpointText = value => typeof value === 'string' && value.length > 0 && value.length <= 255 &&
@@ -39,12 +42,12 @@
         pin.querySelector('span').textContent = trustSource ? states[trustSource] : '';
     }
 
-    async function refresh(nodeId, signal) {
-        const readRevision = ++revision;
+    async function readIdentity(nodeId, signal, taskId) {
         let model = unavailable;
         try {
-            if (typeof nodeId !== 'string' || !/^[a-f0-9]{24}(?![\s\S])/.test(nodeId)) throw new Error();
-            const url = new URL(`/panel/nodes/${nodeId}/setup-identity`, location.origin).href;
+            if (!nodeIdValid(nodeId) || (wizard && !taskIdValid(taskId))) return model;
+            const path = wizard ? `/panel/wizard/progress/${taskId}/nodes/${nodeId}/identity` : `/panel/nodes/${nodeId}/setup-identity`;
+            const url = new URL(path, location.origin).href;
             const timeout = AbortSignal.timeout(8000);
             const res = await fetch(url, {
                 method: 'GET', mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
@@ -57,6 +60,13 @@
                 else if (data?.code === 'SETUP_IDENTITY_REVIEW') model = { status: 'review' };
             }
         } catch { /* Unavailable is not evidence of an unbound or pinned card. */ }
+        return model;
+    }
+
+    async function refresh(nodeId, signal) {
+        if (wizard || !card) return unavailable;
+        const readRevision = ++revision;
+        const model = await readIdentity(nodeId, signal);
         if (signal?.aborted || readRevision !== revision) return unavailable;
         paint(card, model);
         return model;
@@ -102,16 +112,23 @@
         current.resolve(approval);
     }
 
-    function confirmSetup(nodeId) {
+    function confirmSetup(nodeId, { taskId, type, name } = {}) {
         if (attempt || dialog.open) return null;
+        if (wizard && !['xray', 'hysteria'].includes(type)) return null;
         return new Promise(resolve => {
             const current = { read: new AbortController(), resolve };
             attempt = current;
             fingerprint.value = '';
             tofu.checked = false;
+            if (wizard) {
+                dialog.querySelector('[data-setup-identity-name]').textContent = name ? ` — ${name}` : '';
+                dialog.querySelector('[data-setup-identity-effects]').textContent =
+                    type === 'xray' ? dialog.dataset.xrayEffects : dialog.dataset.hysteriaEffects;
+            }
             paintDialog({ status: 'loading' });
             try { dialog.showModal(); } catch { finish(); return; }
-            void refresh(nodeId, current.read.signal).then(model => {
+            const read = wizard ? readIdentity(nodeId, current.read.signal, taskId) : refresh(nodeId, current.read.signal);
+            void read.then(model => {
                 if (attempt !== current || !dialog.open) return;
                 current.model = model;
                 paintDialog(model);
@@ -126,7 +143,16 @@
     dialog.addEventListener('cancel', event => { event.preventDefault(); finish(); });
     dialog.addEventListener('close', () => { if (!dialog.open) finish(); });
     window.addEventListener('pagehide', () => finish());
-    window.C3SetupIdentity = Object.freeze({ confirm: confirmSetup, refresh,
-        reason: code => typeof code === 'string' && Object.hasOwn(reasons, code) ? reasons[code] : undefined,
-    });
+    function reason(code, details) {
+        if (typeof code !== 'string' || !Object.hasOwn(reasons, code)) return undefined;
+        const base = reasons[code];
+        if (code !== 'SETUP_IDENTITY_LINKED' && code !== 'SETUP_IDENTITY_CLASSIC_LINKED') return base;
+        const links = details?.links ?? details?.error?.links;
+        if (!Array.isArray(links)) return base;
+        const names = [...new Set(links.slice(0, 5).filter(row => nodeIdValid(row?.id)).map(({ id, name }) =>
+            typeof name === 'string' && name.length <= 160 && name.trim() && !/[\p{Cc}\p{Cf}]/u.test(name) ? name.trim() : id))];
+        return names.length ? `${base} ${dialog.dataset.linkLabel} ${names.join(', ')}` : base;
+    }
+
+    window.C3SetupIdentity = Object.freeze({ confirm: confirmSetup, refresh, reason });
 })();

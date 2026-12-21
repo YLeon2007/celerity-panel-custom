@@ -1,0 +1,27 @@
+<%
+const w = key => t('wizard.setupProgress.' + key);
+const words = Object.fromEntries(['loading', 'awaiting', 'running', 'succeeded', 'failed', 'unknown',
+    'unavailable', 'unconfirmed', 'start', 'node'].map(key => [key, w(key)]));
+%>
+<section id="wizard-setup" class="onboarding-stack" aria-labelledby="wizard-setup-title"
+         data-task-id="<%= taskId %>" data-csrf="<%= typeof csrfToken === 'undefined' ? '' : csrfToken %>"
+         data-words="<%= JSON.stringify(words) %>">
+    <div class="onboarding-section">
+        <h2 id="wizard-setup-title" class="onboarding-section-title"><%= w('title') %></h2>
+        <p class="onboarding-section-copy"><%= w('hint') %></p>
+        <p data-wizard-status role="status"><%= words.loading %></p>
+        <ul data-wizard-nodes class="wizard-node-list"></ul>
+        <button data-wizard-refresh class="btn btn-secondary" type="button" hidden><%= w('refresh') %></button>
+        <p data-wizard-fallback class="onboarding-section-copy" hidden><%= w('fallback') %></p>
+        <div data-wizard-finished hidden>
+            <a href="/panel/nodes" class="btn btn-primary"><%= w('openNodes') %></a>
+        </div>
+    </div>
+    <%- include('maintenance-progress') %>
+    <div class="onboarding-section" data-wizard-subscription hidden>
+        <h3 class="onboarding-section-title"><%= w('subscription') %></h3>
+        <a data-subscription target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer"></a>
+    </div>
+</section>
+<%- include('node-form/setup-identity', { setupIdentityWizard: true }) %>
+<script src="/js/wizard-setup.js?v=95cfd8eeea2d2200"></script>

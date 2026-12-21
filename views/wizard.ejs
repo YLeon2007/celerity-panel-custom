@@ -203,6 +203,13 @@
 
         .wizard-skip a:hover { color: var(--text-primary); }
 
+        #wizard-setup [hidden] { display: none; }
+        #wizard-setup .wizard-node-list { display: grid; padding: 0; gap: .75rem; list-style: none; }
+        #wizard-setup .wizard-node { display: grid; gap: .5rem; overflow-wrap: anywhere; }
+        #wizard-setup .wizard-node button { justify-self: start; }
+        #wizard-setup [data-subscription] { overflow-wrap: anywhere; user-select: all; }
+        #wizard-setup #rebuildOperationProgress:not([hidden]) { position: static; width: auto; box-shadow: none; }
+
         @media (max-width: 600px) {
             .scenario-cards { grid-template-columns: 1fr; }
             .protocol-choices { grid-template-columns: 1fr; }
@@ -220,7 +227,7 @@
         <span class="logo-icon">⚡</span>
         <h1>C³ CELERITY</h1>
         <a class="onboarding-brand" href="https://t.me/First_VPN_Click_bot" target="_blank" rel="noopener noreferrer">by Click Connect</a>
-        <p class="onboarding-subtitle"><%= typeof t !== 'undefined' ? t('wizard.subtitle') : 'Choose how to add your first nodes. This wizard does not install services.' %></p>
+        <p class="onboarding-subtitle"><%= typeof t !== 'undefined' ? t('wizard.subtitle') : 'Choose how to add your first nodes.' %></p>
     </div>
 
     <div style="text-align:center;">
@@ -233,10 +240,10 @@
     </div>
 
     <% const canPrepare = typeof canPrepareCards !== 'undefined' && canPrepareCards; %>
-    <% if (canPrepare || step === 'self-host') { %>
+    <% if (canPrepare || step !== 'scenario') { %>
     <div class="wizard-steps">
         <div class="wizard-step-chip <%= step === 'scenario' ? 'active' : 'done' %>"><%= typeof t !== 'undefined' ? t('wizard.stepScenario') : 'Deployment' %></div>
-        <div class="wizard-step-chip <%= step === 'self-host' ? 'active' : '' %>"><%= t('wizard.stepNodes') %></div>
+        <div class="wizard-step-chip <%= step === 'self-host' ? 'active' : step === 'progress' ? 'done' : '' %>"><%= t('wizard.stepNodes') %></div>
     </div>
     <% } %>
 
@@ -315,9 +322,9 @@
         </div>
     </div>
 
-    <form method="POST" action="/panel/wizard/self-host" id="selfhost-form" class="onboarding-stack">
+    <form method="POST" action="/panel/wizard/self-host" id="selfhost-form" class="onboarding-stack"
+          data-no-protocol="<%= typeof t !== 'undefined' ? t('wizard.noProtocolSelected') : 'Please select at least one protocol.' %>">
         <input type="hidden" name="_csrf" value="<%= typeof csrfToken === 'undefined' ? '' : csrfToken %>">
-        <input type="hidden" name="selfHostAction" value="save-cards">
 
         <div class="onboarding-section">
             <div class="onboarding-section-title">
@@ -479,12 +486,19 @@
             <a href="/panel/wizard" class="btn btn-secondary" style="flex: 0 0 auto;">
                 &larr; <%= typeof t !== 'undefined' ? t('common.back') : 'Back' %>
             </a>
-            <button type="submit" class="btn btn-primary" id="save-cards-btn">
+            <button type="submit" name="selfHostAction" value="setup" class="btn btn-primary" id="wizard-setup-btn">
+                <i class="ti ti-settings-cog"></i>
+                <%= t('wizard.setupInWizard') %>
+            </button>
+            <button type="submit" name="selfHostAction" value="save-cards" class="btn btn-secondary" id="save-cards-btn">
                 <i class="ti ti-device-floppy"></i>
                 <%= t('wizard.saveCards') %>
             </button>
         </div>
     </form>
+
+    <% } else if (step === 'progress') { %>
+    <%- include('partials/wizard-setup', { taskId: typeof taskId === 'undefined' ? '' : taskId }) %>
 
     <% } %>
 
@@ -539,7 +553,7 @@
         selfhostForm.addEventListener('submit', function (e) {
             if (chkHy && chkXray && !chkHy.checked && !chkXray.checked) {
                 e.preventDefault();
-                alert('<%= typeof t !== "undefined" ? t("wizard.noProtocolSelected") : "Please select at least one protocol." %>');
+                alert(selfhostForm.dataset.noProtocol);
             }
         });
     }
