@@ -13,17 +13,27 @@ const id = 'a'.repeat(24);
 const operationId = '708b7bd9-57c1-4588-9095-4a1ca0bb0e37';
 const secret = 'fixture-private-host-data';
 const runtime = require('../xraySetupRuntime');
+const { codes: setupLogCodes } = require('../setupOperationLog');
 const identity = require('./helpers/setupIdentityFixture');
 const { classicWriterFixture } = require('./helpers/setupClassicFixture');
 const csrf = 'a'.repeat(43);
 const marker = code => `::celerity-setup:${code}::`;
 const fetchInstaller = 'core-xray-fetch-installer';
 const runInstaller = 'core-xray-run-installer';
+const existingXray = 'core-xray-already-installed';
+const sshStages = ['ssh-opening', 'ssh-ready', 'identity-begin', 'identity-ready'];
+
+test.beforeEach(t => {
+    const panelIp = process.env.PANEL_IP;
+    delete process.env.PANEL_IP;
+    t.after(() => { if (panelIp !== undefined) process.env.PANEL_IP = panelIp; });
+});
 
 function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fail, missing = false, nodeId = id,
-    installer, observer, offline = false, weakSuccess }) {
+    installer, observer, offline = false, weakSuccess, agentTls = false, panelSource = false }) {
     const node = { _id: nodeId, type, cascadeRole: role, name: 'Fixture Node', ip: '127.0.0.2',
-        ...identity.pair, ssh: { password: secret }, xray: { agentToken: secret, agentTls: false, security: 'tls', tlsSource: 'self-signed' } };
+        ...identity.pair, ...(fail === 'identity' && { machineId: 'cd'.repeat(16) }),
+        ssh: { password: secret }, xray: { agentToken: secret, agentTls, security: 'tls', tlsSource: 'self-signed' } };
     const events = [], published = [];
     let plan, terminal, generation, opened = 'snapshot';
     const progress = {
@@ -72,7 +82,7 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
         if (command.includes('systemctl restart hysteria-server')) return 'hysteria-start-and-status';
         if (command.includes('=== [0/5] System diagnostics')) return 'hysteria-core';
         if (command.includes('.config.setup.')) return 'xray-config';
-        if (command.includes('openssl req')) return 'tls';
+        if (command.includes('openssl req')) return command.includes('/etc/cc-agent/') ? 'agent-tls' : 'tls';
         if (command.includes('Opening firewall ports')) return 'firewall';
         if (command.includes('chown -h --from=root hysteria')) return 'hysteria-access';
         if (command.includes('cc-agent.new')) return 'agent-binary';
@@ -122,6 +132,7 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
         destroy() { this.end(); }
         exec(command, callback) {
             assert.ok(identity.readMachine(command, callback), 'Setup EXEC must use the split channel fixture');
+            events.push(['wire', 'machine-id-requested']);
         }
         runCommand(command, stream) {
             let kind;
@@ -141,8 +152,10 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
                     // Unarmed channels cannot publish an Xray installer event.
                     stream.emit('data', `${marker(fetchInstaller)}\n${marker(runInstaller)}\n`);
                 }
-                for (const code of ({ 'agent-start': fail === kind || weakSuccess === kind ? [] : ['agent-start-ready'],
-                    'agent-binary': ['agent-fetch', ...(weakSuccess === kind ? [] : ['agent-binary-ready'])],
+                for (const code of ({ 'agent-start': ['agent-firewall-attempt', 'agent-firewall-skipped', 'agent-start-begin',
+                    ...(fail === kind || weakSuccess === kind ? [] : ['agent-start-ready'])],
+                    'agent-tls': weakSuccess === kind ? [] : ['agent-tls-ready'],
+                    'agent-binary': ['agent-fetch', 'agent-binary-install', ...(weakSuccess === kind ? [] : ['agent-binary-ready'])],
                     'hysteria-core': ['core-hysteria-install'],
                     'hysteria-start-and-status': weakSuccess === kind ? [] : ['service-start-ready'] }[kind] ?? [])) {
                     if (command.includes(marker(code))) stream.emit('data', `${marker(code)}\n`);
@@ -230,7 +243,8 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
             if (leaf === 'logger') return logger;
             if (leaf === 'hyNodeModel') return model;
             if (leaf === 'settingsModel') return { get: async () => ({}), update: async () => {} };
-            if (leaf === 'config') return { SESSION_SECRET: 'fixture', PANEL_DOMAIN: 'fixture.invalid' };
+            if (leaf === 'config') return { SESSION_SECRET: 'fixture', PANEL_DOMAIN: 'fixture.invalid',
+                BASE_URL: panelSource ? 'https://fixture.invalid' : '' };
             if (leaf === 'configGenerator') return {
                 generateXrayConfigWithApi: () => configContent, generateXraySystemdService: () => 'fixture unit',
                 generateNodeConfig: () => secret,
@@ -306,6 +320,14 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
     return { run };
 }
 
+test('every closed Setup log code has explicit copy in all three locales', () => {
+    for (const locale of ['en', 'ru', 'zh-CN']) {
+        const { title, empty, ...words } = require(`../../locales/${locale}.json`).nodes.setupLiveLog;
+        assert.deepEqual(Object.keys(words).sort(), [...setupLogCodes].sort(), locale);
+        assert.ok(Object.values(words).every(value => typeof value === 'string' && value.trim().length > 0), locale);
+    }
+});
+
 test('Xray publishes exact ordered installer sentinels before the exec closes, never remote text', async t => {
     const locks = classicWriterFixture(t);
     const first = marker(fetchInstaller), second = marker(runInstaller);
@@ -313,17 +335,24 @@ test('Xray publishes exact ordered installer sentinels before the exec closes, n
         `${second}\n${marker('verify-ready')}\n${secret}\n ${first}\n${first}\r\n${first}\0\n`,
         `x${'x'.repeat(64 * 1024)}`, `${first}\n`, // not a fresh line across chunks
         first.slice(0, 10), first.slice(10), `\n${first}\n${second.slice(0, 29)}`, second.slice(29), '\n',
-        `${second}\n${first}\n${marker('unknown')}\n`,
+        `${second}\n${first}\n${marker(existingXray)}\n${marker('unknown')}\n`,
     ] }).run();
     assert.equal(result.response[0], 200);
     assert.deepEqual(result.live, [
-        'ssh-opening', 'ssh-ready', 'core-xray-prepare', fetchInstaller, runInstaller, 'core-xray-ready',
-        'node-config-begin', 'node-config-ready', 'service-start-begin', 'service-start-ready',
-        'agent-ssh-opening', 'agent-ssh-ready', 'agent-fetch', 'agent-binary-ready', 'agent-config-begin',
-        'agent-config-ready', 'agent-unit-ready', 'agent-start-begin', 'agent-start-ready', 'verify-begin', 'verify-ready',
+        ...sshStages, 'core-xray-prepare', fetchInstaller, runInstaller, 'core-xray-ready',
+        'node-config-begin', 'node-tls-begin', 'node-tls-ready', 'node-config-ready', 'node-firewall-attempt',
+        'service-start-begin', 'service-start-ready', 'agent-ssh-opening', 'agent-ssh-ready', 'agent-fetch',
+        'agent-binary-install', 'agent-binary-ready', 'agent-config-begin', 'agent-config-ready', 'agent-unit-ready',
+        'agent-firewall-skipped', 'agent-start-begin', 'agent-start-ready', 'verify-begin', 'verify-ready',
     ]);
     assert.ok(result.events.some(([kind]) => kind === 'script-markers'));
     const at = (kind, value) => result.events.findIndex(([k, v]) => k === kind && v === value);
+    assert.ok(at('live', 'identity-begin') < at('wire', 'machine-id-requested'));
+    assert.ok(at('wire', 'machine-id-requested') < at('live', 'identity-ready'));
+    assert.ok(at('live', 'node-tls-begin') < at('effect', 'tls'));
+    assert.ok(at('effect', 'tls') < at('live', 'node-tls-ready'));
+    assert.ok(at('live', 'node-firewall-attempt') < at('effect', 'firewall'));
+    assert.ok(at('effect', 'agent-start') < at('live', 'agent-firewall-skipped'));
     assert.ok(at('live', 'core-xray-prepare') < at('effect', 'xray-core'));
     assert.ok(at('effect', 'xray-core') < at('live', fetchInstaller));
     assert.ok(at('live', runInstaller) < at('wire', 'xray-installer-before-close'));
@@ -336,7 +365,25 @@ test('an installer refusal does not publish core ready or fabricate subsequent e
     const locks = classicWriterFixture(t);
     const result = await fixture({ locks, fail: 'xray-core', installer: [`${marker(fetchInstaller)}\n`, marker(runInstaller)] }).run();
     assert.equal(result.response[0], 500);
-    assert.deepEqual(result.live, ['ssh-opening', 'ssh-ready', 'core-xray-prepare', fetchInstaller]);
+    assert.deepEqual(result.live, [...sshStages, 'core-xray-prepare', fetchInstaller]);
+});
+
+test('SSH authentication is not identity verification: a mismatched machine stops before the installer', async t => {
+    const result = await fixture({ locks: classicWriterFixture(t), fail: 'identity' }).run();
+    assert.equal(result.response[0], 409);
+    assert.deepEqual(result.live, sshStages.slice(0, -1));
+    assert.deepEqual(result.terminal, ['refused', 'identity']);
+    assert.ok(!result.effects.includes('xray-core'));
+});
+
+test('failed agent TLS and best-effort firewall never report successful configuration', async t => {
+    const result = await fixture({ locks: classicWriterFixture(t), agentTls: true, panelSource: true, weakSuccess: 'agent-tls' }).run();
+    assert.equal(result.response[0], 200, 'the legacy best-effort commands do not change the POST contract');
+    assert.deepEqual(result.live.slice(result.live.indexOf('agent-tls-begin'), result.live.indexOf('verify-begin')), [
+        'agent-tls-begin', 'agent-unit-ready', 'agent-firewall-attempt', 'agent-start-begin', 'agent-start-ready',
+    ]);
+    assert.ok(!result.live.includes('agent-tls-ready'));
+    assert.ok(!result.live.some(code => /firewall-.*(?:ready|configured)/.test(code)));
 });
 
 test('offline agent progress starts transfer at native stdin dispatch and stops on failed acknowledgement', async t => {
@@ -434,7 +481,7 @@ test('Bridge seeds an idle profile and prepares access, without explicit MAIN re
     assert.deepEqual(result.stages, result.plan.slice(1));
     assert.deepEqual(result.terminal, ['succeeded', 'finish']);
     assert.deepEqual(result.effects, ['load-node', 'ssh', 'bridge-seed', 'xray-core', 'xray-access', 'node-publication', 'cache', 'ssh-end']);
-    assert.deepEqual(result.live, ['ssh-opening', 'ssh-ready', 'core-xray-prepare', 'core-xray-ready', 'node-config-begin', 'node-config-ready']);
+    assert.deepEqual(result.live, [...sshStages, 'core-xray-prepare', 'core-xray-ready', 'node-config-begin', 'node-config-ready']);
 });
 
 test('Hysteria includes real install, TLS/config/firewall and start steps; REST omits disabled stages', async t => {
@@ -445,13 +492,14 @@ test('Hysteria includes real install, TLS/config/firewall and start steps; REST 
     assert.deepEqual(full.terminal, ['succeeded', 'finish']);
     assert.deepEqual(full.effects, ['load-node', 'ssh', 'hysteria-core', 'tls', 'upload:/etc/hysteria/config.yaml', 'hysteria-access',
         'firewall', 'hysteria-start-and-status', 'node-publication', 'cache', 'ssh-end']);
-    assert.deepEqual(full.live, ['ssh-opening', 'ssh-ready', 'core-hysteria-install', 'core-hysteria-ready', 'node-config-begin',
-        'node-config-ready', 'service-start-begin', 'service-start-ready']);
+    assert.deepEqual(full.live, [...sshStages, 'core-hysteria-install', 'core-hysteria-ready', 'node-config-begin',
+        'node-tls-begin', 'node-tls-ready', 'node-config-ready', 'node-firewall-attempt', 'service-start-begin', 'service-start-ready']);
     const limited = await fixture({ locks, type: 'hysteria', surface: 'api' }).run({ body: { installHysteria: false, restartService: false } });
     assert.deepEqual(limited.plan, ['snapshot', 'ssh-connect', 'identity', 'node-config', 'finish']);
     assert.deepEqual(limited.stages, limited.plan.slice(1));
     assert.ok(!limited.effects.some(value => ['hysteria-core', 'hysteria-start-and-status'].includes(value)));
-    assert.deepEqual(limited.live, ['ssh-opening', 'ssh-ready', 'node-config-begin', 'node-config-ready']);
+    assert.deepEqual(limited.live, [...sshStages, 'node-config-begin', 'node-tls-begin', 'node-tls-ready',
+        'node-config-ready', 'node-firewall-attempt']);
 });
 
 test('Xray without requested restart still installs the agent and performs the existing health check', async t => {

@@ -9,15 +9,12 @@ const { setImmediate: tick } = require('node:timers/promises');
 const { runInNewContext } = require('node:vm');
 const { escapeXML, renderFile } = require('ejs');
 const { t } = require('../../middleware/i18n');
+const { codes: logCodes } = require('../../services/setupOperationLog');
 
 const root = join(__dirname, '../../..');
 const wizard = join(root, 'views/wizard.ejs');
 const taskId = '2ed74f17-6a2c-49ba-924e-8a9bbe1dda18';
 const defaults = { hyPort: 443, hyDomain: 'panel.fixture.invalid', xrayPort: 8443 };
-const logCodes = ('ssh-opening ssh-ready core-xray-prepare core-xray-fetch-installer core-xray-run-installer core-xray-ready ' +
-    'core-hysteria-install core-hysteria-ready node-config-begin node-config-ready service-start-begin service-start-ready ' +
-    'agent-ssh-opening agent-ssh-ready agent-fetch agent-transfer agent-binary-ready agent-config-begin agent-config-ready ' +
-    'agent-unit-ready agent-start-begin agent-start-ready verify-begin verify-ready').split(' ');
 
 for (const lang of ['ru', 'en', 'zh-CN']) test(`shipped wizard entry, scoped progress and cache keys (${lang})`, async () => {
     const words = key => t(key, lang);
@@ -44,6 +41,8 @@ for (const lang of ['ru', 'en', 'zh-CN']) test(`shipped wizard entry, scoped pro
     assert.doesNotMatch(html, /id="setupIdentityCard"|name="ssh\./);
     assert.match(html, /id="rebuildOperationProgress"[^>]*data-maintenance="1"/s);
     assert.ok(html.includes(`<details data-setup-live-log hidden>\n        <summary>${escapeXML(words('nodes.setupLiveLog.title'))}</summary>`));
+    assert.ok(html.includes(`<details data-wizard-node-log>\n                    <summary>${escapeXML(words('nodes.setupLiveLog.title'))}</summary>`));
+    assert.ok(html.includes(`<p data-wizard-node-log-empty>${escapeXML(words('nodes.setupLiveLog.empty'))}</p>`));
     const meterWords = html.match(/id="rebuildOperationProgress"[^>]*data-words="([^"]+)"/s)[1];
     const logWords = JSON.parse(meterWords.replace(/&#34;/g, '"').replace(/&#39;/g, "'")
         .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')).setupLog;
@@ -70,19 +69,32 @@ test('shipped wizard on reload never treats SSE or unverified status as an ackno
     const marker = `c3.wizard.pending:${taskId}`, url = 'https://subscription.fixture.invalid/sub/fake';
     const stored = new Map([[marker, JSON.stringify({ id, wasFailed: false, admitted: true })]]);
     const controls = new Map(), requests = [], painted = [];
-    const element = () => ({ dataset: {}, addEventListener() {}, appendChild() {}, replaceChildren() {}, removeAttribute(key) { delete this[key]; } });
+    const element = () => {
+        const children = new Map();
+        return { dataset: {}, addEventListener() {}, appendChild() {}, replaceChildren() {}, removeAttribute(key) { delete this[key]; },
+            querySelector(selector) {
+                if (selector === '[data-wizard-start]') return null;
+                if (!children.has(selector)) children.set(selector, element());
+                return children.get(selector);
+            } };
+    };
     const meter = { ...element(), dataset: { taskId, csrf: 'fixture-csrf', words: JSON.stringify({ running: 'running', succeeded: 'done' }) },
         querySelector(key) { if (!controls.has(key)) controls.set(key, element()); return controls.get(key); } };
+    meter.querySelector('[data-wizard-node-template]').content = { firstElementChild: { cloneNode: element } };
     const progress = { operationId: taskId, kind: 'onboarding-wizard', status: 'running', current: { step: 'agent-install' }, events: [] };
     const status = state => ({ taskId, state, nodes: [{ id, type: 'xray', state }], progress: { ...progress, status: 'succeeded' },
         subscription: { url } });
-    let receive, closed, poll, get = Promise.withResolvers();
+    let receive, onClosed, closes = 0, connects = 0, poll, get = Promise.withResolvers();
     runInNewContext(readFileSync(join(root, 'public/js/wizard-setup.js'), 'utf8'), {
         AbortController, AbortSignal, URL, location: { origin }, performance: { now: () => 0 },
         clearTimeout() {}, setTimeout(fn) { poll = fn; },
         sessionStorage: { getItem: key => stored.get(key), removeItem: key => stored.delete(key), setItem: (key, value) => stored.set(key, value) },
         window: { addEventListener() {}, C3Maintenance: { paint: row => painted.push(row.status) },
-            C3RebuildProgress: { setupEvents(address, callback) { assert.equal(address, `${path}/events`); receive = callback; return () => { closed = true; }; } } },
+            C3RebuildProgress: { setupEvents(address, callback, disconnected) {
+                assert.equal(address, `${path}/events`); connects++; receive = callback;
+                onClosed = disconnected;
+                return () => { closes++; };
+            } } },
         document: { getElementById: () => meter, createElement: element },
         async fetch(address, { method }) {
             requests.push([method, address]);
@@ -96,11 +108,15 @@ test('shipped wizard on reload never treats SSE or unverified status as an ackno
     receive(progress);
     assert.deepEqual(painted, ['running']);
     assert.ok(stored.has(marker));
+    const stale = receive;
+    assert.equal(typeof onClosed, 'function', 'permanent SSE closure notifies the caller');
+    onClosed();
     get.resolve(status('running'));
     await tick();
     assert.deepEqual(painted, ['running', 'running']);
     assert.equal(meter.querySelector('[data-subscription]').href, undefined);
     assert.ok(stored.has(marker));
+    assert.equal(connects, 2);
     get = Promise.withResolvers();
     poll();
     get.resolve(status('succeeded'));
@@ -108,6 +124,9 @@ test('shipped wizard on reload never treats SSE or unverified status as an ackno
     assert.deepEqual(painted, ['running', 'running', 'succeeded']);
     assert.equal(meter.querySelector('[data-subscription]').href, url);
     assert.equal(stored.has(marker), false);
-    assert.equal(closed, true);
+    assert.equal(closes, 1);
+    stale(progress);
+    receive(progress);
+    assert.deepEqual(painted, ['running', 'running', 'succeeded']);
     assert.deepEqual(requests, Array.from({ length: 2 }, () => ['GET', `${origin}${path}/status`]));
 });

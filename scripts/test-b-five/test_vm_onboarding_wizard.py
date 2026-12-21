@@ -80,7 +80,10 @@ def event_view(codes=(), state='running'):
     progress['events'] = [{'at': AT, **progress['current'], 'result': 'started' if state == 'running' else state}]
     progress['work'] = {'stepNumber': 1, 'stepCount': 1, 'startedAt': AT,
                         'percent': None if state == 'running' else 100}
-    return {**progress, 'setupLog': source(codes)}
+    dto = {**progress, 'setupLog': source(codes)}
+    if state == 'running' and codes:
+        dto['setupNode'] = {'id': MEMBER, 'setupStage': dict(progress['current']), 'setupLog': source(codes)}
+    return dto
 
 
 def sse_frame(dto, cursor=CURSOR, *, name='setup-progress', sep='\n'):
@@ -97,7 +100,8 @@ class WizardStreamParser(unittest.TestCase):
         self.assertEqual(list(wizard.setup_events([sse_frame(dto)[:-1]], TASK)), [])
 
     def test_closed_schema_and_bounds_reject_private_fields_at_each_level(self):
-        for path in ((), ('current',), ('events', 0), ('work',), ('setupLog', 0)):
+        for path in ((), ('current',), ('events', 0), ('work',), ('setupLog', 0),
+                     ('setupNode',), ('setupNode', 'setupStage'), ('setupNode', 'setupLog', 0)):
             dto = event_view(('ssh-opening',))
             row = dto
             for key in path:
@@ -171,7 +175,7 @@ class WizardStreamConnector(unittest.TestCase):
 
         with patch.object(wizard.http.client.HTTPConnection, 'connect', connect):
             try:
-                live = wizard.LiveSetup(wire)
+                live = wizard.LiveSetup(wire, MEMBER)
                 live.observe(2, first=True)
                 self.assertEqual(live.rows, before['setupLog'])
                 with wire.events(timeout=2, anonymous=True, cursor=live.cursor) as denied:
@@ -208,7 +212,7 @@ class WizardStreamConnector(unittest.TestCase):
         before = sse_frame(event_view(wizard.LIVE_CODES[:2]))
         terminal = sse_frame(event_view(wizard.LIVE_CODES, 'succeeded'), 'terminal')
         for middle, failure in ((b'', 'NO_RUNNING_RESUME'),
-                                (sse_frame(event_view(wizard.LIVE_CODES[:-1]), 'after'), 'OFFLINE_SOURCE')):
+                                (sse_frame(event_view(wizard.LIVE_CODES[:-1]), 'after'), 'OFFLINE_SOURCE_MISSING_VERIFY_READY')):
             with self.subTest(failure=failure):
                 batches = iter((before, middle+terminal))
 
@@ -216,7 +220,7 @@ class WizardStreamConnector(unittest.TestCase):
                 def events(*, cursor, timeout):
                     yield wizard.setup_events([next(batches)], TASK)
 
-                live = wizard.LiveSetup(type('Wire', (), {'events': staticmethod(events)})())
+                live = wizard.LiveSetup(type('Wire', (), {'events': staticmethod(events)})(), MEMBER)
                 live.observe(2, first=True)
                 with self.assertRaisesRegex(RuntimeError, '^WIZARD_SSE_'+failure+'$'):
                     live.observe(2)
@@ -434,6 +438,11 @@ class WizardScenario(unittest.TestCase):
             refused = dto({'code': wizard.REFUSAL}, 409)
         terminal_progress = event_view(wizard.LIVE_CODES, 'succeeded')
         terminal = {**view('succeeded'), 'progress': terminal_progress}
+        terminal['nodes'][0]['setupLog'] = terminal_progress['setupLog']
+        running_progress = event_view(wizard.LIVE_CODES[:2])
+        running = {**view('running'), 'progress': running_progress}
+        running['nodes'][0].update(setupStage=running_progress['setupNode']['setupStage'],
+                                  setupLog=running_progress['setupNode']['setupLog'])
         rounds = iter((
             ('GET', wizard.WIZARD, stock(wizard.WIZARD+'/scenario', '<input name="scenario" value="self-host">')),
             ('POST', wizard.WIZARD+'/scenario', redirect(wizard.SELF_HOST)),
@@ -444,7 +453,7 @@ class WizardScenario(unittest.TestCase):
             ('POST', NODE+'/setup', refused), ('GET', BASE+'/status', dto(view('awaiting', wizard.REFUSAL))),
             ('GET', NODE+'/identity', dto({'endpoint': address, 'status': 'unbound', 'cardTag': TAG})),
             ('POST', NODE+'/setup', dto({'taskId': TASK}, 202)), ('GET', BASE, html(progress_html)),
-            ('GET', BASE+'/status', dto(view('running'))), ('GET', BASE+'/status', dto(terminal)),
+            ('GET', BASE+'/status', dto(running)), ('GET', BASE+'/status', dto(terminal)),
             ('GET', BASE+'/status', redirect('/panel/login', 302)),
             ('GET', '/api/files/'+'9'*16+'?format=uri', (200, {'content-type': 'text/plain'}, uri())),
             ('POST', NODE+'/setup', dto({'code': 'WIZARD_SETUP_BUSY'}, 409)),

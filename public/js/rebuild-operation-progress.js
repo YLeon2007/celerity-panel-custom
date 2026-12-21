@@ -65,12 +65,13 @@
     // Both callers supply fixed panel paths built from validated identifiers.
     // The browser reconnects transient failures with Last-Event-ID. The same-ID
     // GET loop stays active independently, including after a fatal HTTP refusal.
-    function setupEvents(path, receive) {
+    function setupEvents(path, receive, onClosed) {
         let source;
         try {
             const url = new URL(path, location.origin);
             if (url.origin === location.origin) source = new EventSource(url.href);
         } catch { /* Read-only polling remains active. */ }
+        if (!source) return;
         const close = () => {
             source?.close();
             source = undefined;
@@ -83,7 +84,10 @@
             receive(detail);
         });
         source?.addEventListener('error', () => {
-            if (source?.readyState === EventSource.CLOSED) close();
+            if (source?.readyState === EventSource.CLOSED) {
+                close();
+                onClosed?.();
+            }
         });
         if (source) window.addEventListener?.('pagehide', close, { once: true });
         return close;
@@ -289,7 +293,7 @@
                             revision++;
                             last = update;
                             show('running', update);
-                        });
+                        }, () => { stopStream = undefined; });
                     }
                 } else if (!seen && performance.now() >= missingDeadline) break;
                 await pause();

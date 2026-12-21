@@ -17,6 +17,21 @@ const active = new Map();
 const path = id => `/panel/wizard/progress/${id}`;
 const ownerFor = req => setupReadSession(req)
     ? sessionBinding(req.sessionID, req.session.adminUsername, SESSION_SECRET, 'onboarding-setup-v1') : null;
+const observers = new Map();
+const observerKey = (id, owner) => `${id}:${owner}`;
+
+function observe(req, listener) {
+    const owner = ownerFor(req), { taskId } = req.params;
+    if (!owner || !operationId(taskId)) return;
+    const key = observerKey(taskId, owner), group = observers.get(key) ?? new Set();
+    if (group.size >= 8 || (!group.size && observers.size >= 128)) return;
+    group.add(listener);
+    observers.set(key, group);
+    return () => {
+        group.delete(listener);
+        if (!group.size && observers.get(key) === group) observers.delete(key);
+    };
+}
 
 async function readDeployment() {
     const row = await primary(Settings.findById('settings').select('deployment.completed +deployment.setupTask')).lean();
@@ -93,7 +108,10 @@ function projectProgress(task, status, journal, fallback, startedAt) {
 
 function monitor(task, start = 'snapshot', node) {
     let current, startedAt, events = [], plan, finished = false;
-    const setupLog = createSetupLog(() => new Date(), task.journal?.setupLog);
+    let logAt;
+    const clock = () => logAt;
+    const setupLog = createSetupLog(clock, task.journal?.setupLog);
+    const nodeLog = node && createSetupLog(clock, node.setupLog);
     const move = (step, result) => {
         if (!stepNames.has(step)) return;
         const index = plan?.indexOf(step) ?? -1;
@@ -102,7 +120,16 @@ function monitor(task, start = 'snapshot', node) {
         events = [...events.slice(-15), { at: startedAt, ...current, result }];
     };
     const snapshot = () => ({ current, events, setupLog: setupLog.snapshot() });
-    const runtime = { owner: task.owner, journal: status => projectProgress(task, status, snapshot(), current, startedAt) };
+    const runtime = { owner: task.owner, journal(status, scopedNode) {
+        const dto = projectProgress(task, status, snapshot(), current, startedAt);
+        if (scopedNode && status === 'running' && isSetupNodeId(node?.id)) dto.setupNode = { id: node.id, ...runtime.nodeProgress() };
+        return dto;
+    },
+        ...(node && { nodeId: node.id, nodeProgress() {
+            const step = current.step;
+            const index = plan?.indexOf(step) ?? -1;
+            return { setupLog: nodeLog.snapshot(), setupStage: { step, ...(index >= 0 && unit(plan.length) && { index: index + 1, count: plan.length }) } };
+        } }) };
     const attempts = active.get(task.id) ?? new Map();
     attempts.set(task.rev, runtime);
     active.set(task.id, attempts);
@@ -115,9 +142,19 @@ function monitor(task, start = 'snapshot', node) {
     return { setPlan(steps) {
         if (Array.isArray(steps) && steps.length && steps.every(step => stepNames.has(step))) plan = steps.slice();
     }, plan(steps) { this.setPlan(steps); }, advance(step) { move(step, 'started'); },
-    log(code) { if (!finished) setupLog.append(code); },
+    log(code) {
+        if (finished) return;
+        logAt = new Date();
+        if (!setupLog.append(code)) return;
+        nodeLog?.append(code);
+        const group = observers.get(observerKey(task.id, task.owner));
+        if (group?.size) {
+            const running = runtime.journal('running', true);
+            for (const listener of group) listener(running);
+        }
+    },
     finish(result) { finished = true; move(current.step, result === 'refused' ? 'failed' : result); },
-    snapshot, close };
+    snapshot, nodeLog: () => nodeLog?.snapshot(), close };
 }
 
 function view(task) {
@@ -126,8 +163,15 @@ function view(task) {
     const runtime = attempts?.get(task.rev);
     const exact = runtime?.owner === task.owner ? runtime : undefined;
     const live = !!exact;
-    const nodes = task.nodes.map(({ id, type, name, state, code, links }) => ({ id, type, name, state: !live && state === 'running' ? 'unknown' : state,
-        ...(safeCode(code) && { code }), ...(links?.length && { links }) }));
+    const nodes = task.nodes.map(({ id, type, name, state, code, links, setupLog }) => {
+        // A completing (previous revision) monitor can keep the aggregate
+        // meter alive, but never supplies another node's history or stage.
+        const observed = state === 'running' && exact?.nodeId === id ? exact.nodeProgress() : undefined;
+        const entries = projectSetupLog(observed?.setupLog ?? setupLog);
+        return { id, type, name, state: !live && state === 'running' ? 'unknown' : state,
+            ...(safeCode(code) && { code }), ...(links?.length && { links }),
+            ...(entries.length && { setupLog: entries }), ...(observed && { setupStage: observed.setupStage }) };
+    });
     const ready = task.phase === 'ready' && nodes.every(node => node.state === 'succeeded');
     // Keep the terminal installer receipt and the start of final publication
     // in one visible running interval. The old progress scope is still active
@@ -143,11 +187,11 @@ function view(task) {
     const current = { step, index: 1, count: 1 };
     const latest = exact ?? (completing ? owned.at(-1) : undefined);
     const saved = task.phase === 'ready' || task.phase === 'unknown' ? task.journal : undefined;
-    const progress = latest ? latest.journal(status) : projectProgress(task, status, saved, current);
+    const progress = latest ? latest.journal(status, latest === exact) : projectProgress(task, status, saved, current);
     return { taskId: task.id, state, nodes, progress,
         ...((ready || task.phase === 'publishing') && !completing && { finishRetryAllowed: true }),
         ...(state === 'succeeded' && { subscription: task.subscription }) };
 }
 
 module.exports = { key, unfinished, writing, primary, ownerFor, lookup, readDeployment, replace, stagingPin, newTask, path, monitor, view,
-    displayName, safeCode, linksFor, unavailable, busy, active };
+    displayName, safeCode, linksFor, unavailable, busy, active, observe };

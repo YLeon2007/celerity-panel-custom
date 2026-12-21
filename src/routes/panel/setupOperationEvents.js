@@ -22,9 +22,9 @@ function setupOperationJournal(read) {
     };
 }
 
-// Poll only the existing read model; no subscribers, history, or install
-// authority. No poll is scheduled while a read or a socket drain is pending.
-function setupOperationEvents(read, { pollMs = 750, heartbeatMs = 15_000, lifetimeMs = 60_000 } = {}) {
+// The scoped read remains authoritative. A source can also wake the stream
+// and retain one running snapshot per connection between durable reads.
+function setupOperationEvents(read, { pollMs = 750, heartbeatMs = 15_000, lifetimeMs = 60_000, subscribe } = {}) {
     return (req, res) => {
         res.set('Cache-Control', 'private, no-store, no-transform');
         res.set('Referrer-Policy', 'no-referrer');
@@ -44,12 +44,15 @@ function setupOperationEvents(read, { pollMs = 750, heartbeatMs = 15_000, lifeti
         }));
         const last = req.get('Last-Event-ID');
         let previous = typeof last === 'string' && last.length === 64 && eventId.test(last) ? last : undefined;
-        let stopped = false, poll, lastWrite = performance.now();
+        let stopped = false, poll, pending, unsubscribe, lastWrite = performance.now();
         const lifetime = setTimeout(() => stop(503), lifetimeMs).unref();
         function cleanup() {
             stopped = true;
             clearTimeout(lifetime);
             clearTimeout(poll);
+            pending = undefined;
+            unsubscribe?.();
+            unsubscribe = undefined;
             res.off('drain', schedule);
             res.off('drain', endTerminal);
         }
@@ -59,12 +62,33 @@ function setupOperationEvents(read, { pollMs = 750, heartbeatMs = 15_000, lifeti
             if (res.writableNeedDrain) res.destroy();
             else end(status);
         }
-        function schedule() {
-            if (!stopped) poll = setTimeout(pollOnce, pollMs).unref();
+        function schedule(now = false) {
+            if (!stopped) poll = setTimeout(pollOnce, pending || now ? 0 : pollMs).unref();
         }
         res.once('close', cleanup);
+        if (req.method !== 'HEAD') unsubscribe = subscribe?.(req, snapshot => {
+            if (stopped || snapshot?.status !== 'running') return;
+            pending = snapshot;
+            if (poll) {
+                clearTimeout(poll);
+                schedule();
+            }
+        });
+        function writeSnapshot(snapshot) {
+            const json = JSON.stringify(snapshot);
+            if (Buffer.byteLength(json) > maxSnapshotBytes) { stop(503); return false; }
+            const id = createHash('sha256').update(json).digest('hex');
+            if (id === previous) return true;
+            previous = id;
+            lastWrite = performance.now();
+            if (res.write(`id: ${id}\nevent: setup-progress\ndata: ${json}\n\n`)) return true;
+            res.once('drain', snapshot.status === 'running' ? schedule : endTerminal);
+            return false;
+        }
         async function pollOnce() {
+            poll = undefined;
             try {
+                const queuedAtRead = pending;
                 const snapshot = await read(req);
                 if (stopped) return;
                 if (!snapshot || !await liveSession()) return stop(404);
@@ -72,28 +96,29 @@ function setupOperationEvents(read, { pollMs = 750, heartbeatMs = 15_000, lifeti
                 if (req.method === 'HEAD') return stop(200);
                 const json = JSON.stringify(snapshot);
                 if (Buffer.byteLength(json) > maxSnapshotBytes) return stop(503);
-                const id = createHash('sha256').update(json).digest('hex');
                 if (!res.headersSent) {
                     // no-transform also disables the root compression middleware.
                     res.set({ 'Content-Type': 'text/event-stream; charset=utf-8', 'X-Accel-Buffering': 'no' });
                     res.flushHeaders();
                 }
-                let frame;
-                if (id !== previous) {
-                    previous = id;
-                    frame = `id: ${id}\nevent: setup-progress\ndata: ${json}\n\n`;
-                } else if (performance.now() - lastWrite >= heartbeatMs) {
-                    frame = ': heartbeat\n\n';
-                }
-                if (frame) {
+                const queued = pending;
+                pending = undefined;
+                if (queued && !writeSnapshot(queued)) return;
+                const before = previous;
+                // The read supersedes updates already queued when it started.
+                // If a source update arrived during the read, refresh once
+                // more before publishing an ambiguous running projection.
+                const raced = !!queued && queued !== queuedAtRead && snapshot.status === 'running';
+                if (!raced && !writeSnapshot(snapshot)) return;
+                if (previous === before && !queued && performance.now() - lastWrite >= heartbeatMs) {
                     lastWrite = performance.now();
-                    if (!res.write(frame)) {
+                    if (!res.write(': heartbeat\n\n')) {
                         res.once('drain', snapshot.status === 'running' ? schedule : endTerminal);
                         return;
                     }
                 }
                 if (snapshot.status !== 'running') return stop(200);
-                schedule();
+                schedule(raced);
             } catch {
                 stop(503);
             }

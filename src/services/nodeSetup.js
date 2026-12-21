@@ -28,32 +28,49 @@ function setupCommandLog(progress) {
     } catch { /* Ignore a broken observer. */ }
 }
 
+async function connectReportedSetupSSH(node, progress, report) {
+    report?.('ssh-opening');
+    const conn = await connectSetupSSH(node, () => {
+        report?.('ssh-ready'); // The SSH handshake and user authentication completed.
+        progress?.advance('identity', node.name);
+        report?.('identity-begin');
+    });
+    report?.('identity-ready'); // Machine identity and the Setup scope have been checked.
+    return conn;
+}
+
 // Only Setup can arm a marker reader for one known command. Existing public
 // exec callers get the same buffered output and have no stdout callback.
 const setupMarkers = Symbol('setupMarkers');
 const setupMarkerLine = code => `::celerity-setup:${code}::`;
 const printSetupMarker = code => `printf '%s\\n' '${setupMarkerLine(code)}' || :`;
 
-function setupMarkerReader(codes, report) {
+function setupMarkerReader(codes, report, alternate) {
     const lines = codes.map(setupMarkerLine);
+    const alternateLine = alternate && setupMarkerLine(alternate);
     const matched = [];
     let pending = '';
     let offset = 0;
+    let done = false;
     return {
         push(chunk) {
             // Compare only the next expected, complete LF-terminated stdout
             // line. Do not retain an oversized line or match its suffix.
-            for (let start = 0; start < chunk.length && matched.length < lines.length;) {
+            for (let start = 0; start < chunk.length && !done;) {
                 const expected = lines[matched.length];
+                // The alternate is a terminal branch, allowed only before the
+                // first step (never after the external installer starts).
+                const alternative = matched.length === 0 ? alternateLine : undefined;
                 const lf = chunk.indexOf('\n', start);
                 const end = lf === -1 ? chunk.length : lf;
-                pending = pending !== null && pending.length + (end - start) <= expected.length
+                pending = pending !== null && pending.length + (end - start) <= Math.max(expected.length, alternative?.length ?? 0)
                     ? pending + chunk.slice(start, end) : null;
                 if (lf === -1) break;
-                if (pending === expected) {
+                const code = pending === expected ? codes[matched.length] : pending === alternative ? alternate : undefined;
+                if (code) {
                     const endOffset = offset + lf + 1;
-                    const code = codes[matched.length];
-                    matched.push([endOffset - expected.length - 1, endOffset]);
+                    matched.push([endOffset - pending.length - 1, endOffset]);
+                    done = code === alternate || matched.length === lines.length;
                     report?.(code);
                 }
                 pending = '';
@@ -61,7 +78,7 @@ function setupMarkerReader(codes, report) {
             }
             offset += chunk.length;
         },
-        complete() { return matched.length === lines.length; },
+        complete() { return done; },
         output(stdout) {
             // Do not add instrumentation lines to the legacy Setup response.
             let clean = '', offset = 0;
@@ -708,9 +725,7 @@ async function setupNodeLocked(node, options) {
     try {
         progress?.advance('ssh-connect', node.name);
         log('Connecting via SSH...');
-        report?.('ssh-opening');
-        conn = await connectSetupSSH(node, () => progress?.advance('identity', node.name));
-        report?.('ssh-ready');
+        conn = await connectReportedSetupSSH(node, progress, report);
         log('SSH connected');
 
         progress?.advance(installHysteria ? 'core-install' : 'node-config', node.name);
@@ -737,6 +752,7 @@ async function setupNodeLocked(node, options) {
         report?.('node-config-begin');
         // Determine TLS mode: same-VPS (copy panel certs), ACME, or self-signed
         // Use improved detection: checks domain match, localhost, and PANEL_IP env
+        report?.('node-tls-begin');
         const isSameVpsSetup = isSameVpsAsPanel(node);
         let useTlsFiles = false;
         
@@ -769,6 +785,7 @@ ls -la /etc/hysteria/*.pem
                 log('Warning: Could not read panel certificates, falling back to self-signed');
                 const certResult = await execSSH(conn, SELF_SIGNED_CERT_SCRIPT);
                 logs.push(certResult.output);
+                if (certResult.success) report?.('node-tls-ready');
                 useTlsFiles = true;
             }
             
@@ -781,6 +798,7 @@ ls -la /etc/hysteria/*.pem
             if (!certResult.success) {
                 throw new Error(`Certificate generation failed: ${certResult.error}`);
             }
+            report?.('node-tls-ready');
             log('Certificate ready (self-signed)');
             useTlsFiles = true;
             
@@ -863,6 +881,7 @@ echo "Note: Make sure DNS for ${node.domain} points to this server's IP!"
         const statsPort = node.statsPort || 9999;
         const mainPort = node.port || 443;
         log(`Opening firewall ports (${mainPort}, ${statsPort})...`);
+        report?.('node-firewall-attempt');
         const firewallResult = await execSSH(conn, `
 echo "=== [5/6] Opening firewall ports ==="
 
@@ -966,6 +985,7 @@ async function getNodeLogs(node, lines = 50) {
 // ==================== XRAY SETUP ====================
 
 const xrayInstallMarkers = ['core-xray-fetch-installer', 'core-xray-run-installer'];
+const xrayAlreadyInstalled = 'core-xray-already-installed';
 const xrayInstallScript = (needsPython, observe) => `#!/bin/bash
 
 echo "=== [1/4] Installing Xray-core ==="
@@ -1005,7 +1025,7 @@ ${observe ? `    ${printSetupMarker(xrayInstallMarkers[1])}\n` : ''}    bash /tm
     fi
     echo "Done: Xray installed ($(xray version | head -1))"
 else
-    echo "Done: Xray already installed ($(xray version | head -1))"
+${observe ? `    ${printSetupMarker(xrayAlreadyInstalled)}\n` : ''}    echo "Done: Xray already installed ($(xray version | head -1))"
 fi
 
 mkdir -p /usr/local/etc/xray
@@ -1177,9 +1197,7 @@ async function setupXrayNodeLocked(node, options) {
     try {
         progress?.advance('ssh-connect', node.name);
         log('Connecting via SSH...');
-        report?.('ssh-opening');
-        conn = await connectSetupSSH(node, () => progress?.advance('identity', node.name));
-        report?.('ssh-ready');
+        conn = await connectReportedSetupSSH(node, progress, report);
         log('SSH connected');
 
         await options.beforeInstall?.();
@@ -1193,7 +1211,7 @@ async function setupXrayNodeLocked(node, options) {
 
         // Install Xray
         log('Installing Xray-core...');
-        const markers = report && setupMarkerReader(xrayInstallMarkers, report);
+        const markers = report && setupMarkerReader(xrayInstallMarkers, report, xrayAlreadyInstalled);
         const installOutput = await checkedExec(exec, xrayInstallScript(exitOnly || ['bridge', 'relay'].includes(node.cascadeRole), markers),
             'Не удалось установить Xray-core.', { timeoutMs: 0, usePhaseCodes: false, [setupMarkers]: markers });
         report?.('core-xray-ready');
@@ -1257,6 +1275,8 @@ async function setupXrayNodeLocked(node, options) {
 
         // Generate and upload config
         log('Generating Xray config...');
+        const inlineTls = xrayCfg.security === 'tls' && ['panel', 'manual'].includes(xrayCfg.tlsSource || 'panel');
+        if (inlineTls) report?.('node-tls-begin');
         const syncService = require('./syncService');
         // Lazy-load manualKey for nodes using tlsSource==='manual' since the
         // private key is select:false at the schema layer.
@@ -1290,7 +1310,9 @@ async function setupXrayNodeLocked(node, options) {
             // not strictly validated) and cap at the X.509 64-char CN limit.
             const rawCn = String(node.domain || node.sni || node.ip || 'xray');
             const cn = (rawCn.replace(/[^A-Za-z0-9.\-:]/g, '').slice(0, 64)) || 'xray';
+            report?.('node-tls-begin');
             await checkedExec(exec, selfSignedCommand(gid, cn), 'Не удалось подготовить самоподписанный сертификат Xray.');
+            report?.('node-tls-ready');
         } else if (xrayCfg.security === 'tls' && xrayCfg.tlsSource === 'acme') {
             const domain = String(node.domain || '').trim();
             const email = (String(xrayCfg.acmeEmail || '').trim()) ||
@@ -1303,7 +1325,9 @@ async function setupXrayNodeLocked(node, options) {
             }
             log(`TLS source: acme — installing acme.sh and issuing LE cert for ${domain}...`);
             const acmeScript = buildAcmeSetupScript({ domain, email, nodeIp: node.ip, gid });
+            report?.('node-tls-begin');
             await checkedExec(exec, acmeScript, 'Не удалось настроить сертификат ACME для Xray.', { timeoutMs: 0 });
+            report?.('node-tls-ready');
             log('ACME cert installed and auto-renewal cron registered on the node.');
         } else if (xrayCfg.security === 'tls') {
             log(`TLS source: ${xrayCfg.tlsSource || 'panel'} — certificate inlined in config.json (no on-node openssl)`);
@@ -1313,6 +1337,7 @@ async function setupXrayNodeLocked(node, options) {
         // only once the complete upload and private permissions are in place.
         await checkedExec(exec, writeConfigCommand(gid, Buffer.byteLength(configContent)),
             'Не удалось безопасно записать config.json для Xray.', { stdin: configContent });
+        if (inlineTls) report?.('node-tls-ready');
         report?.('node-config-ready');
         log(`Config uploaded to ${CONFIG_PATH} (${users.length} users)`);
 
@@ -1333,6 +1358,7 @@ async function setupXrayNodeLocked(node, options) {
     ufw allow ${p}/tcp 2>/dev/null || true
     ufw allow ${p}/udp 2>/dev/null || true`).join('');
 
+        report?.('node-firewall-attempt');
         await execSSH(conn, `
 echo "=== Opening firewall ports ==="
 if command -v iptables &> /dev/null; then${portRules}
@@ -1541,8 +1567,8 @@ fi`;
 
     // Step 1: The offline branch cannot enter the GitHub downloader, even on failure.
     log(kit ? 'Installing cc-agent from verified MAIN kit...' : 'Downloading cc-agent binary...');
-    const binaryMarkers = !kit && report && setupMarkerReader(['agent-fetch', 'agent-binary-ready'], code => {
-        if (code === 'agent-fetch') report(code);
+    const binaryMarkers = !kit && report && setupMarkerReader(['agent-fetch', 'agent-binary-install', 'agent-binary-ready'], code => {
+        if (code !== 'agent-binary-ready') report(code);
     });
     const downloadResult = kit
         ? await offlineAgentKit.installSelectedKit(kit, (cmd, opts) => {
@@ -1585,7 +1611,7 @@ if [ -z "$EXPECTED" ] || [ "$ACTUAL" != "$EXPECTED" ]; then
     echo "ERROR: SHA-256 verification failed; existing cc-agent was preserved"
     exit 1
 fi
-chmod +x "$TMP"
+${binaryMarkers ? `${printSetupMarker('agent-binary-install')}\n` : ''}chmod +x "$TMP"
 ${binaryMarkers ? 'cc_setup_chmod_status=$?\n' : ''}mv -f "$TMP" /usr/local/bin/cc-agent
 ${binaryMarkers ? `if [ "$?" -eq 0 ] && [ "$cc_setup_chmod_status" -eq 0 ]; then ${printSetupMarker('agent-binary-ready')}; fi\n` : ''}rm -f "$SUMS"
 echo "OK: cc-agent binary ready (sha256: $ACTUAL)"
@@ -1612,14 +1638,17 @@ ls -la /usr/local/bin/cc-agent
     // Step 3: Generate TLS cert if needed
     if (useTls) {
         log('Generating TLS certificate...');
-        await execSSH(conn, `
+        const tlsMarkers = report && setupMarkerReader(['agent-tls-ready']);
+        report?.('agent-tls-begin');
+        const tlsResult = await execSSH(conn, `
 openssl req -x509 -nodes -newkey rsa:2048 \
     -keyout /etc/cc-agent/key.pem \
     -out /etc/cc-agent/cert.pem \
     -subj "/CN=cc-agent" -days 36500 2>&1
-chmod 600 /etc/cc-agent/key.pem /etc/cc-agent/cert.pem
-echo "OK: TLS cert generated"
-`);
+${tlsMarkers ? 'cc_setup_openssl_status=$?\n' : ''}chmod 600 /etc/cc-agent/key.pem /etc/cc-agent/cert.pem
+${tlsMarkers ? `if [ "$?" -eq 0 ] && [ "$cc_setup_openssl_status" -eq 0 ]; then ${printSetupMarker('agent-tls-ready')}; fi\n` : ''}echo "OK: TLS cert generated"
+`, { [setupMarkers]: tlsMarkers });
+        if (tlsResult.success && tlsMarkers?.complete()) report('agent-tls-ready');
         log('TLS certificate ready');
     }
 
@@ -1646,13 +1675,15 @@ WantedBy=multi-user.target
 
     // Step 5: Firewall + start service
     log('Configuring firewall and starting service...');
-    const startMarkers = report && setupMarkerReader(['agent-start-ready']);
-    report?.('agent-start-begin');
+    const firewallStage = sameVps || panelSource ? 'agent-firewall-attempt' : 'agent-firewall-skipped';
+    const startMarkers = report && setupMarkerReader([firewallStage, 'agent-start-begin', 'agent-start-ready'], code => {
+        if (code !== 'agent-start-ready') report(code);
+    });
     const startResult = await execSSH(conn, `
-${firewallRules}
+${startMarkers ? `${printSetupMarker(firewallStage)}\n` : ''}${firewallRules}
 systemctl daemon-reload
 systemctl enable cc-agent
-systemctl restart cc-agent
+${startMarkers ? `${printSetupMarker('agent-start-begin')}\n` : ''}systemctl restart cc-agent
 ${startMarkers ? 'cc_setup_restart_status=$?\n' : ''}sleep 2
 if systemctl is-active cc-agent > /dev/null 2>&1; then
     echo "OK: cc-agent running"

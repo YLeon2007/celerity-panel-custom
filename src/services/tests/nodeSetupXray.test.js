@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const { spawn, spawnSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -47,7 +48,7 @@ async function fixture(t, options = {}) {
     fs.writeFileSync(journal, '');
     const bin = at('bin');
     fs.mkdirSync(bin);
-    const writeTool = (name, body) => fs.writeFileSync(path.join(bin, name), '#!/bin/bash\nset -eu\n' + body, { mode: 0o755 });
+    const writeTool = (name, body, tools = bin) => fs.writeFileSync(path.join(tools, name), '#!/bin/bash\nset -eu\n' + body, { mode: 0o755 });
     writeTool('getent', `
 case "$*" in
     'group xray') [[ "$FIXTURE_NO_XRAY" == 0 ]] || exit 2; echo 'xray:x:401:' ;;
@@ -203,6 +204,10 @@ ${waitFor(installerStages[1])}
 printf '#!/bin/bash\\necho "Xray 26.11.9 (fixture)"\\n' > "$FIXTURE_RELEASES/bin/xray"
 chmod +x "$FIXTURE_RELEASES/bin/xray"
 FIXTURE`);
+        if (options.nativeInstaller === 'existing') {
+            writeTool('xray', 'echo "Xray 26.11.9 (fixture)"');
+            writeTool('curl', 'printf "unexpected-installer-download\\n" >> "$FIXTURE_CALLS"; exit 99');
+        }
         writeTool('modprobe', 'exit 1'); // Never reach sysctl or module-persistence writes.
         writeTool('sysctl', 'exit 99');
         for (const tool of ['bash', 'cat', 'grep', 'cut', 'uname', 'chmod', 'rm', 'head', 'mkdir']) {
@@ -218,9 +223,46 @@ FIXTURE`);
     const locks = classicWriterFixture(t);
     const agentConfig = at('/etc/cc-agent/config.json');
     const agentUnit = at('/etc/systemd/system/cc-agent.service');
+    const agentBin = at('cc-agent');
+    const agentTools = at('agent-tools');
+    if (options.nativeAgent) {
+        fs.mkdirSync(agentTools);
+        const tool = (name, body) => writeTool(name, body, agentTools);
+        const asset = '#!/bin/bash\necho cc-agent: v1.2.3\n';
+        env.FIXTURE_AGENT_ASSET = at('agent-asset');
+        env.FIXTURE_AGENT_SUMS = at('agent-sums');
+        env.FIXTURE_AGENT_DIR = path.dirname(agentConfig);
+        fs.writeFileSync(env.FIXTURE_AGENT_ASSET, asset);
+        const digest = createHash('sha256').update(asset).digest('hex');
+        fs.writeFileSync(env.FIXTURE_AGENT_SUMS, `${digest}  cc-agent-linux-amd64\n${digest}  cc-agent-linux-arm64\n`);
+        tool('curl', `
+while [[ "$1" != https:* ]]; do shift; done
+[[ "$2" == -o ]]
+case "$1" in
+    */cc-agent-linux-amd64|*/cc-agent-linux-arm64) cp "$FIXTURE_AGENT_ASSET" "$3" ;;
+    */SHA256SUMS) cp "$FIXTURE_AGENT_SUMS" "$3" ;;
+    *) exit 99 ;;
+esac`);
+        tool('openssl', `
+[[ "$1" == req ]]
+echo '${secret}' >&2
+[[ "$FIXTURE_MODE" != agent-cert-fails ]] || exit 1
+printf fixture-key > "$FIXTURE_AGENT_DIR/key.pem"
+printf fixture-cert > "$FIXTURE_AGENT_DIR/cert.pem"`);
+        // Keep the outer production shell and its status masking; substitute only host tools.
+        tool('iptables', 'echo agent-firewall-refused >> "$FIXTURE_CALLS"; exit 1');
+        tool('ufw', 'exit 1');
+        tool('netfilter-persistent', 'exit 1');
+        tool('systemctl', `
+case "$*" in
+    'daemon-reload'|'enable cc-agent'|'is-active cc-agent') exit 0 ;;
+    'restart cc-agent') echo agent-restart >> "$FIXTURE_CALLS"; exit 0 ;;
+    *) exit 99 ;;
+esac`);
+    }
     const files = new Map([[unitPath, { path: unit, mode: 0o644 }]]);
     if (options.withAgent) {
-        // Model the download result here; the offline suite checks exact binary bytes.
+        // Exercise the online path without loading the selected offline kit.
         t.mock.method(require('../offlineAgentKit'), 'loadSelectedKit', async () => undefined);
         fs.mkdirSync(path.dirname(agentConfig), { recursive: true });
         for (const [target, file, mode] of [
@@ -240,7 +282,13 @@ FIXTURE`);
             execCount++;
             assert.equal(command.includes(secret), false, 'secrets must not appear in SSH argv');
             let local = command;
-            if (options.withAgent && (command.includes('cc-agent.new') || command === 'mkdir -p /etc/cc-agent /var/lib/cc-agent')) {
+            if (options.nativeAgent && ['cc-agent.new', 'openssl req', 'systemctl restart cc-agent'].some(part => command.includes(part))) {
+                // All writes of these three commands stay in the fixture tree.
+                const script = command.replaceAll('/etc/cc-agent', path.dirname(agentConfig))
+                    .replaceAll('/usr/local/bin/cc-agent', agentBin).replaceAll('/tmp/cc-agent-SHA256SUMS.', at('sums.'))
+                    .replaceAll('/etc/debian_version', at('no-debian-version')).replaceAll('/etc/iptables', at('iptables'));
+                return { child: spawn('/bin/bash', ['-c', script], { env: { ...env, PATH: `${agentTools}:${env.PATH}` }, cwd: root }) };
+            } else if (options.withAgent && (command.includes('cc-agent.new') || command === 'mkdir -p /etc/cc-agent /var/lib/cc-agent')) {
                 local = ':';
             } else if (options.withAgent && command === 'chmod 600 /etc/cc-agent/config.json') {
                 local = `chmod 600 '${agentConfig}'`;
@@ -270,10 +318,15 @@ FIXTURE`);
     const source = require.resolve('../nodeSetup');
     let card;
     const run = (operation, options) => { card = { _id: id, type: 'xray', ...remote, ...options }; return operation(card); };
-    unlinkedSetupCard(t, id => card?._id === id ? card : null);
+    const Node = unlinkedSetupCard(t, id => card?._id === id ? card : null);
+    if (options.nativeAgent) t.mock.method(Node, 'updateOne', async (query, update) => {
+        assert.deepEqual(query, { _id: id });
+        assert.deepEqual(update, { $set: { 'xray.agentToken': 'fixture', agentVersion: 'v1.2.3', agentStatus: 'unknown' } });
+        return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
+    });
     Module._load = function (id, parent, isMain) {
         if (parent?.filename === source) {
-            if (id === '../../config') return { PANEL_DOMAIN: 'panel.invalid' };
+            if (id === '../../config') return { PANEL_DOMAIN: 'panel.invalid', ...(options.nativeAgent && { BASE_URL: 'https://panel.invalid' }) };
             if (id === '../utils/logger') return { info: line => logs.push(line), error: line => logs.push(line), debug() {} };
             if (id === '../models/settingsModel') return {};
             if (id === './syncService') return { _getUsersForNode: async () => [] };
@@ -294,7 +347,7 @@ FIXTURE`);
         releaseInstaller(code) { if (installerStages.includes(code)) fs.writeFileSync(at(code), ''); },
         calls: () => fs.readFileSync(journal, 'utf8').trim().split('\n'),
         fullSetup: opts => run(row => setup.setupXrayNodeWithAgent(row, opts), { port: 8443,
-            name: 'fixture', xray: { security: 'none', agentToken: 'fixture', agentTls: false } }),
+            name: 'fixture', xray: { security: 'none', agentToken: 'fixture', agentTls: Boolean(options.nativeAgent) } }),
         run: (opts, xray = { security: 'none' }) => run(row => setup.setupXrayNode(row, opts), { name: 'fixture', port: 8443,
             domain: options.acme ? 'node.invalid' : undefined, xray }) };
 }
@@ -311,11 +364,45 @@ test('actual Xray installer shell publishes both progress markers through SSH be
         f.releaseInstaller(code);
     } } });
     assert.equal(result.success, true, result.error);
-    assert.deepEqual(live, ['ssh-opening', 'ssh-ready', 'core-xray-prepare', 'core-xray-fetch-installer',
-        'core-xray-run-installer', 'core-xray-ready', 'node-config-begin', 'node-config-ready']);
+    assert.deepEqual(live, ['ssh-opening', 'ssh-ready', 'identity-begin', 'identity-ready', 'core-xray-prepare', 'core-xray-fetch-installer',
+        'core-xray-run-installer', 'core-xray-ready', 'node-config-begin', 'node-config-ready', 'node-firewall-attempt']);
     assert.ok(result.logs.some(line => line.includes('⚠ Xray 26.11.x')));
     assert.doesNotMatch(JSON.stringify([result.logs, f.logs]), /::celerity-setup:|Xray 26\.11\.9 \(fixture\)/);
 });
+
+test('actual Xray installer shell observes an existing binary without a download or installer run', async t => {
+    const f = await fixture(t, { nativeInstaller: 'existing' });
+    const live = [];
+    const result = await f.run({ restartService: false, progress: { advance() {}, log(code) { live.push(code); } } });
+    assert.equal(result.success, true, result.error);
+    assert.deepEqual(live.filter(code => code.startsWith('core-xray-')), [
+        'core-xray-prepare', 'core-xray-already-installed', 'core-xray-ready',
+    ]);
+    assert.ok(!f.calls().includes('unexpected-installer-download'));
+    assert.doesNotMatch(JSON.stringify([result.logs, f.logs, live]), /::celerity-setup:|Xray 26\.11\.9 \(fixture\)/);
+});
+
+for (const scenario of ['agent-cert-fails', 'agent-cert-passes']) {
+    test(`actual agent shell reports installation, TLS and firewall honestly: ${scenario}`, async t => {
+        const f = await fixture(t, { nativeAgent: true, withAgent: true, scenario });
+        const cert = path.join(path.dirname(f.agentConfig), 'cert.pem');
+        fs.writeFileSync(cert, 'old fixture certificate');
+        fs.writeFileSync(path.join(path.dirname(f.agentConfig), 'key.pem'), 'old fixture key');
+        const live = [];
+        const result = await f.fullSetup({ restartService: false, progress: { advance() {}, log(code) { live.push(code); } } });
+        assert.equal(result.success, true, result.error);
+        assert.deepEqual(live.filter(code => code.startsWith('agent-')), [
+            'agent-ssh-opening', 'agent-ssh-ready', 'agent-fetch', 'agent-binary-install', 'agent-binary-ready',
+            'agent-config-begin', 'agent-config-ready', 'agent-tls-begin',
+            ...(scenario === 'agent-cert-passes' ? ['agent-tls-ready'] : []),
+            'agent-unit-ready', 'agent-firewall-attempt', 'agent-start-begin', 'agent-start-ready',
+        ]);
+        assert.deepEqual(f.calls().filter(value => value.startsWith('agent-')), ['agent-firewall-refused', 'agent-restart']);
+        assert.equal(fs.readFileSync(cert, 'utf8'), scenario === 'agent-cert-passes' ? 'fixture-cert' : 'old fixture certificate');
+        noSecrets(f, result);
+        assert.doesNotMatch(JSON.stringify([result.logs, f.logs, live]), /::celerity-setup:/);
+    });
+}
 
 const installed = (version, already = false) =>
     `Done: Xray ${already ? 'already ' : ''}installed (Xray ${version} (Xray, Penetrates Everything.) 676eaf6 (go1.27.3 linux/amd64))`;

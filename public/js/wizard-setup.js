@@ -7,8 +7,15 @@
     const identity = window.C3SetupIdentity;
     const select = attr => root.querySelector(`[data-${attr}]`);
     const status = select('wizard-status'), list = select('wizard-nodes'), refresh = select('wizard-refresh');
+    const nodeTemplate = select('wizard-node-template');
     const finish = select('wizard-finish'), saveOnly = select('wizard-save-only');
     const result = select('wizard-subscription'), subscription = select('subscription');
+    const meter = document.getElementById('rebuildOperationProgress');
+    const progressWords = JSON.parse(meter?.dataset.words ?? '{}');
+    const dateFormat = new Intl.DateTimeFormat(meter?.lang || 'en', { dateStyle: 'short', timeStyle: 'medium' });
+    const isoTime = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z(?![\s\S])/;
+    const label = (dict, code) => dict && typeof code === 'string' && Object.hasOwn(dict, code) ? dict[code] : '';
+    const nodeRows = new Map();
     const states = new Set(['awaiting', 'running', 'succeeded', 'failed', 'unknown']);
     const nodeId = value => typeof value === 'string' && /^[a-f0-9]{24}(?![\s\S])/.test(value);
     const preEffect = new Set(['INVALID', 'NOT_FOUND', 'SESSION_REQUIRED', 'APPROVAL_REQUIRED', 'LOCK_REQUIRED',
@@ -20,7 +27,7 @@
     const base = `/panel/wizard/progress/${taskId}`;
     const marker = `c3.wizard.pending:${taskId}`;
     let pending, snapshot, refusal, reading, timer, stopAt, outageAt;
-    let closeEvents, streamRevision = 0;
+    let closeEvents, streamNode, streamEpoch = 0, streamRevision = 0;
     let reachable = false, confirming = false, sending = false, paused = false, storageOkay = true, expired = false;
 
     // Keep only an indeterminate node receipt, never the approval, tag, or result link.
@@ -62,18 +69,30 @@
         typeof row.current?.step === 'string' && Array.isArray(row.events) && row.events.length <= 32;
 
     function disconnectEvents() {
+        streamEpoch++;
         closeEvents?.();
         closeEvents = undefined;
     }
 
     function connectEvents() {
         if (closeEvents || paused) return;
+        const epoch = ++streamEpoch;
         closeEvents = window.C3RebuildProgress?.setupEvents?.(`${base}/events`, progress => {
             // Setup actions, terminal status, navigation and the subscription
             // are driven exclusively by the scoped status GET and explicit clicks.
-            if (paused || !scopedProgress(progress) || progress.status !== 'running') return;
+            if (paused || epoch !== streamEpoch || !scopedProgress(progress) || progress.status !== 'running') return;
             streamRevision++;
             window.C3Maintenance?.paint(progress);
+            const update = progress.setupNode;
+            const member = nodeId(update?.id) && snapshot?.nodes.find(node => node.id === update.id);
+            if (!member || member.state === 'succeeded' || (member.state !== 'running' && pending?.id !== member.id)) return;
+            streamNode = update;
+            const row = nodeRows.get(member.id);
+            if (row) renderNodeProgress(row, member);
+        }, () => {
+            if (epoch !== streamEpoch) return;
+            streamEpoch++;
+            closeEvents = undefined;
         });
     }
 
@@ -90,6 +109,40 @@
         element.textContent = text;
         parent.appendChild(element);
         return element;
+    }
+
+    const setText = (element, text) => { if (element.textContent !== text) element.textContent = text; };
+
+    function renderNodeProgress(row, node) {
+        const live = streamNode?.id === node.id && (node.state === 'running' || pending?.id === node.id) ? streamNode : null;
+        const { step, index, count } = live?.setupStage ?? (node.state === 'running' ? node.setupStage ?? {} : {});
+        const phase = label(progressWords.stage, step);
+        const ordinal = phase && Number.isSafeInteger(index) && Number.isSafeInteger(count) && index > 0 && index <= count
+            ? progressWords.ordinal?.replace('{index}', String(index)).replace('{count}', String(count)) : '';
+        const stage = row.querySelector('[data-wizard-node-stage]');
+        stage.hidden = !phase;
+        setText(stage, [ordinal, phase].filter(Boolean).join(' · '));
+
+        const log = live?.setupLog ?? node.setupLog;
+        const lines = (Array.isArray(log) ? log.slice(-64) : []).flatMap(entry => {
+            const text = label(progressWords.setupLog, entry?.code);
+            if (!text || typeof entry.at !== 'string' || !isoTime.test(entry.at)) return [];
+            const at = new Date(entry.at);
+            return Number.isFinite(+at) && at.toISOString() === entry.at ? [`${dateFormat.format(at)} · ${text}`] : [];
+        });
+        const items = row.querySelector('ol');
+        const key = JSON.stringify(lines);
+        if (items.dataset.rendered === key) return;
+        items.dataset.rendered = key;
+        const scroll = items.scrollTop;
+        items.replaceChildren(...lines.map(text => {
+            const item = document.createElement('li');
+            item.textContent = text;
+            return item;
+        }));
+        items.hidden = !lines.length;
+        items.scrollTop = scroll;
+        row.querySelector('[data-wizard-node-log-empty]').hidden = !!lines.length;
     }
 
     function clearLink() {
@@ -127,24 +180,43 @@
                 result.hidden = false;
             } catch { /* No unsafe or malformed result link. */ }
         }
-        list.replaceChildren();
-        for (const node of snapshot?.nodes ?? []) {
-            const row = append(list, 'li', '');
-            row.className = 'onboarding-section wizard-node';
-            row.dataset.nodeId = node.id;
+        const nodes = snapshot?.nodes ?? [];
+        // Keep the native disclosure and its focus/scroll position while the
+        // same task is polled; a fresh document reads history with GET again.
+        const rendered = [...nodeRows.keys()];
+        if (rendered.length !== nodes.length || nodes.some((node, i) => node.id !== rendered[i])) {
+            nodeRows.clear();
+            list.replaceChildren(...nodes.map(node => {
+                const row = nodeTemplate.content.firstElementChild.cloneNode(true);
+                row.dataset.nodeId = node.id;
+                nodeRows.set(node.id, row);
+                return row;
+            }));
+        }
+        for (const node of nodes) {
+            const row = nodeRows.get(node.id);
             row.dataset.state = node.state;
-            append(row, 'strong', `${nodeName(node)} · ${node.type === 'xray' ? 'Xray' : 'Hysteria 2'}`);
-            append(row, 'span', words[node.state]);
+            setText(row.querySelector('[data-wizard-node-name]'), `${nodeName(node)} · ${node.type === 'xray' ? 'Xray' : 'Hysteria 2'}`);
+            setText(row.querySelector('[data-wizard-node-state]'), words[node.state]);
             const failure = node.id === refusal?.id ? refusal.reason : node.state === 'failed' || node.state === 'unknown'
                 ? (identity?.reason(node.code, node) ?? words[node.state]) : null;
-            if (failure) append(row, 'p', failure).className = 'alert alert-error';
+            const error = row.querySelector('[data-wizard-node-error]');
+            error.hidden = !failure;
+            setText(error, failure ?? '');
+            renderNodeProgress(row, node);
+            const existing = row.querySelector('[data-wizard-start]');
             if (node.id === next?.id) {
-                const button = append(row, 'button', words.start);
-                button.type = 'button';
-                button.className = 'btn btn-primary';
-                button.dataset.wizardStart = '';
-                button.addEventListener('click', () => void start(node));
-            }
+                if (!existing) {
+                    const button = append(row, 'button', words.start);
+                    button.type = 'button';
+                    button.className = 'btn btn-primary';
+                    button.dataset.wizardStart = '';
+                    button.addEventListener('click', () => {
+                        const current = nextNode();
+                        if (current?.id === node.id) void start(current);
+                    });
+                }
+            } else existing?.remove();
         }
     }
 
@@ -166,6 +238,12 @@
         if (reachable) {
             snapshot = response.data;
             outageAt = null;
+            const settled = ['succeeded', 'failed', 'unknown'].includes(snapshot.state);
+            if (settled) disconnectEvents();
+            if (streamNode && (settled || streamAtRead === streamRevision ||
+                !snapshot.nodes.some(node => node.id === streamNode.id && (node.state === 'running' || pending?.id === node.id)))) {
+                streamNode = undefined;
+            }
             const progress = snapshot.progress;
             if (scopedProgress(progress) && (snapshot.state !== 'running' || progress.status !== 'running' || streamAtRead === streamRevision)) {
                 const verified = snapshot.state === 'succeeded' && snapshot.nodes.every(node => node.state === 'succeeded');
@@ -185,7 +263,7 @@
         expired = needsPoll && (now >= stopAt || (outageAt != null && now - outageAt >= 20000));
         render();
         if (needsPoll && !expired) {
-            if (pending || snapshot?.state === 'running') connectEvents();
+            if (reachable && (snapshot.state === 'running' || (snapshot.state === 'awaiting' && pending))) connectEvents();
             timer = setTimeout(() => void observe(), 1500);
         } else disconnectEvents();
     }
@@ -259,6 +337,7 @@
         reading?.abort();
         reading = undefined;
         snapshot = undefined;
+        streamNode = undefined;
         clearLink();
     });
     window.addEventListener('pageshow', event => {

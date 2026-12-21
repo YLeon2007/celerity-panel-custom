@@ -91,8 +91,10 @@ async function mount(t, { rebuild, modeledInstaller = false, mongo }) {
         assert.ok(underFence);
         state.installs.push(node._id);
         state.ssh++;
+        progress.plan(['snapshot', 'ssh-connect', 'core-install', 'finish']);
         progress.advance('core-install', node.name);
         progress.log?.(node.type === 'hysteria' ? 'core-hysteria-install' : 'core-xray-fetch-installer');
+        for (const code of state.extraLog?.[node._id] ?? []) progress.log?.(code);
         progress.log?.('fixture-private installer output');
         await state.installGate;
         return state.failInstall ? { success: false, error: 'fixture-private' } : { success: true, useTlsFiles: true,
@@ -432,6 +434,8 @@ test('dual-protocol Setup is sequential, verifies starter credentials and retrie
     assert.ok(event);
     assert.deepEqual(JSON.parse(event[1]), (await settled(request, location, 'running')).progress);
     assert.deepEqual(JSON.parse(event[1]).setupLog.map(entry => entry.code), ['core-hysteria-install']);
+    assert.deepEqual(JSON.parse(event[1]).setupNode, { id: hyId,
+        setupStage: { step: 'core-install', index: 3, count: 4 }, setupLog: JSON.parse(event[1]).setupLog });
     releaseInstall();
     const first = await settled(request, location, 'awaiting');
     assert.deepEqual(first.nodes.map(row => row.state), ['succeeded', 'awaiting']);
@@ -464,6 +468,59 @@ test('dual-protocol Setup is sequential, verifies starter credentials and retrie
     assert.equal((await request(events, null, { lastEventId: terminalEvent[1] })).text, '');
     assert.equal(state.group.name, 'Celerity Primary Access');
     assert.equal((await request(`${location}/status`, null, { sid: 'foreign' })).status, 404);
+});
+
+test('same-task wizard GET keeps bounded independent setup journals through sequential setup and completion', async t => {
+    const { request, state, id, hyId, csrf } = await mount(t, { rebuild: true, modeledInstaller: true });
+    const { location } = await request(wizard, { ...submission, installHysteria: 'on', _csrf: csrf });
+    const taskId = location.split('/').at(-1);
+    const consent = { identity: { trustOnFirstUse: true } };
+    const post = async node => {
+        const { route, options } = await approval(request, location, node, csrf);
+        assert.equal((await request(route, consent, options)).status, 202);
+    };
+    const codes = row => row.setupLog?.map(entry => entry.code);
+    state.extraLog = { [hyId]: Array(68).fill('core-hysteria-ready'), [id]: Array(69).fill('core-xray-ready') };
+
+    const hyGate = Promise.withResolvers();
+    t.after(hyGate.resolve);
+    state.installGate = hyGate.promise;
+    await post(hyId);
+    const duringHy = await settled(request, location, 'running');
+    assert.equal(duringHy.taskId, taskId);
+    assert.deepEqual(duringHy.nodes[0].setupStage, { step: 'core-install', index: 3, count: 4 });
+    assert.deepEqual(codes(duringHy.nodes[0]), Array(64).fill('core-hysteria-ready'));
+    assert.equal(duringHy.nodes[1].setupLog, undefined);
+    assert.deepEqual(duringHy.progress.setupLog, duringHy.nodes[0].setupLog);
+    assert.match((await request(location)).text, new RegExp(`data-task-id="${taskId}"`));
+    assert.deepEqual((await settled(request, location, 'running')).nodes, duringHy.nodes);
+    assert.deepEqual(state.installs, [hyId]);
+    hyGate.resolve();
+    const afterHy = await settled(request, location, 'awaiting');
+    assert.deepEqual(afterHy.nodes[0].setupLog, duringHy.nodes[0].setupLog);
+    assert.equal(afterHy.nodes[0].setupStage, undefined);
+
+    const xrGate = Promise.withResolvers();
+    t.after(xrGate.resolve);
+    state.installGate = xrGate.promise;
+    await post(id);
+    const duringXr = await settled(request, location, 'running');
+    assert.deepEqual(duringXr.nodes[0].setupLog, afterHy.nodes[0].setupLog);
+    assert.deepEqual(codes(duringXr.nodes[1]), Array(64).fill('core-xray-ready'));
+    assert.deepEqual(duringXr.progress.setupLog, duringXr.nodes[1].setupLog);
+    xrGate.resolve();
+    const final = await settled(request, location, 'succeeded');
+    assert.deepEqual(final.nodes.map(row => row.setupLog), duringXr.nodes.map(row => row.setupLog));
+    assert.deepEqual(final.progress.setupLog, duringXr.progress.setupLog);
+    assert.deepEqual(state.installs, [hyId, id]);
+
+    const [saved] = state.deployment.setupTask.nodes;
+    const { at, code } = saved.setupLog[0];
+    saved.setupLog = [{ at, code, stdout: 'fixture-private' }, { at, code: 'fixture-private' }, { at: 'invalid', code }];
+    const reloaded = await request(`${location}/status`);
+    assert.equal(reloaded.status, 200);
+    assert.doesNotMatch(reloaded.text, /fixture-private|stdout/);
+    assert.deepEqual(JSON.parse(reloaded.text).nodes[0].setupLog, [{ at, code }]);
 });
 
 test('an unconfirmed Hysteria restart cannot finish Setup or publish wizard access', async t => {

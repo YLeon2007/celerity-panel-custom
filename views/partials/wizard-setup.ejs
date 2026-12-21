@@ -11,6 +11,19 @@ const words = Object.fromEntries(['loading', 'awaiting', 'running', 'succeeded',
         <p class="onboarding-section-copy"><%= w('hint') %></p>
         <p data-wizard-status role="status"><%= words.loading %></p>
         <ul data-wizard-nodes class="wizard-node-list"></ul>
+        <template data-wizard-node-template>
+            <li class="onboarding-section wizard-node">
+                <strong data-wizard-node-name></strong>
+                <span data-wizard-node-state></span>
+                <p data-wizard-node-error class="alert alert-error" hidden></p>
+                <p data-wizard-node-stage hidden></p>
+                <details data-wizard-node-log>
+                    <summary><%= t('nodes.setupLiveLog.title') %></summary>
+                    <p data-wizard-node-log-empty><%= t('nodes.setupLiveLog.empty') %></p>
+                    <ol hidden tabindex="0" aria-label="<%= t('nodes.setupLiveLog.title') %>" style="max-height:min(12rem, 35vh);overflow:auto;margin-bottom:0"></ol>
+                </details>
+            </li>
+        </template>
         <button data-wizard-refresh class="btn btn-secondary" type="button" hidden><%= w('refresh') %></button>
         <button data-wizard-finish class="btn btn-primary" type="button" hidden><%= w('retryAccess') %></button>
         <form data-wizard-save-only class="form-actions" method="post" action="/panel/wizard/skip" hidden>
@@ -29,4 +42,4 @@ const words = Object.fromEntries(['loading', 'awaiting', 'running', 'succeeded',
     </div>
 </section>
 <%- include('node-form/setup-identity', { setupIdentityWizard: true }) %>
-<script src="/js/wizard-setup.js?v=0c126bc35e2a52bd"></script>
+<script src="/js/wizard-setup.js?v=bbec8f956ee662cb"></script>

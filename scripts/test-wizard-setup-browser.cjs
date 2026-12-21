@@ -32,6 +32,8 @@ const start = key => `${row(key)} [data-wizard-start]`;
 const dialog = $('#setupIdentityDialog'), approve = '#setupIdentityStart', tofu = '#setupIdentityTofu';
 const meter = $('#rebuildOperationProgress'), sub = $('[data-subscription]');
 const log = $('[data-setup-live-log]'), logItems = $('[data-setup-live-log] ol');
+const nodeLog = id => `${row(id)} [data-wizard-node-log]`;
+const nodeItems = id => $(`${nodeLog(id)} ol`);
 const fresh = lang => ({ lang, ledger: [], intents: [], writes: 0, form: [], tag: firstTag, port: 22,
     state: 'awaiting', progressState: 'running', stage: 'prepare-access', mode: 'lost',
     nodes: [{ id: hy, name: hyName, type: 'hysteria', state: 'awaiting' },
@@ -106,6 +108,8 @@ test('Firefox wizard: trusted consent, native F5, one POST after dropped body, s
                 const frame = { operationId: id, kind: 'onboarding-wizard', status: 'running',
                     current: { step: 'setup-hysteria', index: 1, count: 2 }, work: { percent: 66 }, events: [],
                     setupLog: [{ at, code: 'core-hysteria-install', stdout: hiddenLine }, { at, code: hiddenLine }],
+                    setupNode: { id: hy, setupStage: { step: 'core-install', index: 3, count: 4 },
+                        setupLog: [{ at, code: 'core-hysteria-install', stdout: hiddenLine }, { at, code: hiddenLine }] },
                 };
                 const push = detail => res.write(`event: setup-progress\ndata: ${JSON.stringify(detail)}\n\n`);
                 state.pushTerminal = () => push({ ...frame, status: 'succeeded', work: { percent: 100 }, subscription: { url } });
@@ -144,7 +148,11 @@ test('Firefox wizard: trusted consent, native F5, one POST after dropped body, s
                 }
                 state.writes++;
                 state.state = 'running';
-                state.nodes.find(item => item.id === node).state = 'running';
+                Object.assign(state.nodes.find(item => item.id === node), { state: 'running',
+                    setupStage: { step: 'core-install', index: 3, count: 4 },
+                    setupLog: [{ at, code: node === hy ? 'core-hysteria-install' : 'core-xray-fetch-installer', stdout: hiddenLine },
+                        { at, code: hiddenLine }, { at: 'invalid', code: 'agent-start-ready' }],
+                });
                 state.stage = node === hy ? 'setup-hysteria' : 'setup-xray';
                 if (state.mode === 'lost') {
                     // Headers prove delivery started; an incomplete body is not an acknowledgement.
@@ -232,6 +240,8 @@ test('Firefox wizard: trusted consent, native F5, one POST after dropped body, s
             await browser.wait(`${log}.open && ${logItems}.innerText.includes(${JSON.stringify(t('nodes.setupLiveLog.core-hysteria-install', 'en'))})`);
             assert.equal(await browser.evaluate(`${logItems}.childElementCount`), 1);
             assert.equal(await browser.evaluate(`${log}.textContent.includes(${JSON.stringify(hiddenLine)})`), false);
+            await browser.wait(`${nodeItems(hy)}?.textContent.includes(${JSON.stringify(t('nodes.setupLiveLog.core-hysteria-install', 'en'))})`, 3000);
+            assert.deepEqual(await browser.evaluate(`[${nodeItems(hy)}.childElementCount, ${nodeItems(xray)}.childElementCount]`), [1, 0]);
             state.pushTerminal();
             await sleep(200);
             assert.equal(await browser.evaluate(`${meter}.innerText.includes('66%') && !${sub}.hasAttribute('href')`), true);
@@ -251,6 +261,18 @@ test('Firefox wizard: trusted consent, native F5, one POST after dropped body, s
             state.stale = false;
             await waitStage('setup-hysteria');
             assert.equal(postCount(), 1);
+            await browser.wait(`${nodeItems(hy)}?.textContent.includes(${JSON.stringify(t('nodes.setupLiveLog.core-hysteria-install', 'en'))})`, 3000);
+            assert.equal(await browser.evaluate(`${$(`${row(hy)} [data-wizard-node-stage]`)}.textContent`),
+                'Step 3 of 4 · Install core');
+            assert.deepEqual(await browser.evaluate(`[${nodeItems(hy)}.childElementCount, ${nodeItems(xray)}.childElementCount]`), [1, 0]);
+            assert.equal(await browser.evaluate(`${$(nodeLog(hy))}.textContent.includes(${JSON.stringify(hiddenLine)})`), false);
+            assert.equal(await browser.evaluate(`${$(nodeLog(hy))}.open`), false);
+            await browser.click(`${nodeLog(hy)} summary`);
+            await browser.wait(`${$(nodeLog(hy))}.open`);
+            await browser.evaluate(`void (window.fixtureOpenLog = ${$(nodeLog(hy))})`);
+            state.nodes[0].setupLog.push({ at, code: 'node-config-ready' });
+            await browser.wait(`${nodeItems(hy)}.innerText.includes(${JSON.stringify(t('nodes.setupLiveLog.node-config-ready', 'en'))})`, 3000);
+            assert.equal(await browser.evaluate(`${$(nodeLog(hy))} === window.fixtureOpenLog && window.fixtureOpenLog.open && !${$(nodeLog(xray))}.open`), true);
             assert.equal(await browser.evaluate(`Boolean(${$('[data-wizard-start]')})`), false);
             const marker = await browser.evaluate('JSON.stringify(sessionStorage)');
             for (const forbidden of [url, freshTag.slice(1, -1), 'trustOnFirstUse', csrf]) assert.ok(!marker.includes(forbidden));
@@ -273,6 +295,9 @@ test('Firefox wizard: trusted consent, native F5, one POST after dropped body, s
             await reload();
             await waitStage('complete-onboarding', 'succeeded');
             assert.deepEqual(await browser.evaluate(`[${sub}.textContent, ${sub}.href, sessionStorage.length]`), [url, url, 0]);
+            await browser.wait(`${nodeItems(hy)}.textContent.includes(${JSON.stringify(t('nodes.setupLiveLog.node-config-ready', 'en'))}) &&
+                ${nodeItems(xray)}.textContent.includes(${JSON.stringify(t('nodes.setupLiveLog.core-xray-fetch-installer', 'en'))})`);
+            assert.deepEqual(await browser.evaluate(`[${nodeItems(hy)}.childElementCount, ${nodeItems(xray)}.childElementCount]`), [2, 1]);
             const terminalReads = state.ledger.length;
             await sleep(1700);
             assert.equal(state.ledger.length, terminalReads, 'terminal status stops the polling loop');

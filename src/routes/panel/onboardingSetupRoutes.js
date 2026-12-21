@@ -93,7 +93,7 @@ async function setup(req, res, task) {
         const links = tasks.linksFor(result.body.links ?? result.body.detail?.links);
         progress.finish(success ? 'succeeded' : result.outcome === 'refused' ? 'refused' : 'unknown');
         const settled = await tasks.replace(admitted, { ...admitted, journal: progress.snapshot(), nodes: rowWith(admitted, { state, code, links,
-            ...(success && { receipt }) }) });
+            setupLog: progress.nodeLog(), ...(success && { receipt }) }) });
         if (!res.headersSent && code === 'SETUP_IDENTITY_APPROVAL_REQUIRED') return res.status(result.status).json({ code, error: result.body.error });
         accept();
         if (success && waitForFinish(settled)) await finish(settled);
@@ -133,7 +133,7 @@ function mountEvents(router) {
         if (!isRebuildEnabled()) return null;
         const task = await tasks.lookup(req);
         return task ? tasks.view(task).progress : null;
-    }));
+    }, { subscribe: tasks.observe }));
 }
 
 module.exports = { mount, mountEvents };

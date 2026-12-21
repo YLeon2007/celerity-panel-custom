@@ -68,3 +68,52 @@ test('lifetime destroys a stalled writer and revokes its queued drain callback',
     await keepAlive;
     assert.equal(reads, 1);
 });
+
+test('a source update between polls is sent before the authoritative terminal snapshot', async () => {
+    let receive, subscriptions = 0;
+    let snapshot = { status: 'running', setupLog: [] };
+    const { res, start } = stream(() => snapshot, {
+        pollMs: 20_000, lifetimeMs: 800,
+        subscribe(_req, listener) {
+            receive = listener;
+            subscriptions++;
+            return () => { subscriptions--; };
+        },
+    });
+    const keepAlive = delay(900);
+    const opened = once(res, 'frame');
+    const closed = once(res, 'close');
+    start();
+    try {
+        await opened;
+        const lastRunning = { status: 'running', setupLog: [{ code: 'verify-ready' }] };
+        assert.ok(receive, 'source subscriber');
+        receive(lastRunning);
+        snapshot = { ...lastRunning, status: 'succeeded' };
+        await closed;
+        assert.deepEqual(res.frames.map(frame => JSON.parse(frame.split('\ndata: ')[1])), [
+            { status: 'running', setupLog: [] }, lastRunning, snapshot,
+        ]);
+        assert.equal(subscriptions, 0);
+    } finally { res.emit('close'); await keepAlive; }
+});
+
+test('a queued running snapshot does not suppress a newer scoped read', async () => {
+    let receive;
+    let snapshot = { status: 'running', current: 'verify' };
+    const { res, start } = stream(() => snapshot, { pollMs: 20_000, lifetimeMs: 600,
+        subscribe(_req, listener) { receive = listener; },
+    });
+    const seen = [];
+    res.on('frame', frame => seen.push(JSON.parse(frame.split('\ndata: ')[1]).current));
+    const opened = once(res, 'frame');
+    const keepAlive = delay(620);
+    start();
+    try {
+        await opened;
+        receive({ status: 'running', current: 'finish' });
+        snapshot = { status: 'running', current: 'starter-access' };
+        await delay(70);
+        assert.deepEqual(seen, ['verify', 'finish', 'starter-access']);
+    } finally { res.emit('close'); await keepAlive; }
+});

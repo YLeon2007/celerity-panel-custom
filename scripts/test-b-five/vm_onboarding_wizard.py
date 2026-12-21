@@ -42,12 +42,14 @@ WITNESSES = tuple((ROLE, phase) for phase in ('opening', 'awaiting', 'refused', 
 REFUSAL = 'SETUP_IDENTITY_APPROVAL_REQUIRED'
 STEPS = frozenset(('snapshot', 'ssh-connect', 'identity', 'core-install', 'node-config', 'service-start',
                    'agent-install', 'verify', 'finish', 'stage-cards', 'starter-access', 'verify-access', 'complete-onboarding'))
-LIVE_CODES = ('ssh-opening', 'ssh-ready', 'core-xray-prepare', 'core-xray-ready',
-              'agent-ssh-opening', 'agent-ssh-ready', 'agent-transfer', 'agent-binary-ready', 'agent-config-begin',
-              'agent-config-ready', 'agent-unit-ready', 'agent-start-begin', 'agent-start-ready', 'verify-begin', 'verify-ready')
+LIVE_CODES = ('ssh-opening', 'ssh-ready', 'identity-begin', 'identity-ready',
+              'core-xray-prepare', 'core-xray-already-installed', 'core-xray-ready',
+              'node-config-begin', 'node-config-ready', 'node-firewall-attempt', 'service-start-begin', 'service-start-ready',
+              'agent-ssh-opening', 'agent-ssh-ready', 'agent-transfer', 'agent-binary-ready', 'agent-config-begin', 'agent-config-ready',
+              'agent-tls-begin', 'agent-tls-ready', 'agent-unit-ready', 'agent-firewall-attempt',
+              'agent-start-begin', 'agent-start-ready', 'verify-begin', 'verify-ready')
 SETUP_CODES = (*LIVE_CODES, 'core-xray-fetch-installer', 'core-xray-run-installer', 'core-hysteria-install',
-               'core-hysteria-ready', 'node-config-begin', 'node-config-ready', 'service-start-begin',
-               'service-start-ready', 'agent-fetch')
+               'core-hysteria-ready', 'node-tls-begin', 'node-tls-ready', 'agent-fetch', 'agent-binary-install', 'agent-firewall-skipped')
 SSE_FRAME_LIMIT = 16384
 SSE_CONNECTIONS = 16
 SSE_STATES = ('running', 'succeeded', 'failed', 'unknown')
@@ -78,6 +80,13 @@ def setup_log(rows):
          all(a['at'] <= b['at'] for a, b in zip(rows, rows[1:])), 'SSE_SETUP_LOG')
 
 
+def setup_stage(stage, where):
+    need(type(stage) is dict and stage.keys() in ({'step'}, {'step', 'index', 'count'}) and
+         type(stage['step']) is str and stage['step'] in STEPS and
+         ('index' not in stage or type(stage['index']) is type(stage['count']) is int and
+          1 <= stage['index'] <= stage['count'] <= 16), where + '_SETUP_STAGE')
+
+
 def sse_progress(raw, task):
     def object_pairs(pairs):
         row = dict(pairs)
@@ -88,7 +97,8 @@ def sse_progress(raw, task):
         dto = json.loads(raw.decode('utf-8'), object_pairs_hook=object_pairs)
     except (ValueError, RecursionError):
         raise RuntimeError('WIZARD_SSE_JSON') from None
-    need(type(dto) is dict and dto.keys() == {'operationId', 'kind', 'status', 'current', 'work', 'events', 'setupLog'}
+    keys = {'operationId', 'kind', 'status', 'current', 'work', 'events', 'setupLog'}
+    need(type(dto) is dict and keys <= dto.keys() <= keys | {'setupNode'}
          and dto['operationId'] == task and dto['kind'] == 'onboarding-wizard' and dto['status'] in SSE_STATES, 'SSE_DTO')
     current, events, work = (dto[k] for k in ('current', 'events', 'work'))
     need(type(events) is list and 1 <= len(events) <= 16, 'SSE_EVENTS')
@@ -106,6 +116,12 @@ def sse_progress(raw, task):
          iso_time(work['startedAt']) and (type(work['percent']) is int and work['percent'] == 100
          if dto['status'] == 'succeeded' else work['percent'] is None), 'SSE_WORK')
     setup_log(dto['setupLog'])
+    if 'setupNode' in dto:
+        node = dto['setupNode']
+        need(dto['status'] == 'running' and type(node) is dict and node.keys() == {'id', 'setupStage', 'setupLog'} and
+             native.hexd(node['id'], 24), 'SSE_SETUP_NODE')
+        setup_stage(node['setupStage'], 'SSE')
+        setup_log(node['setupLog'])
     return dto
 
 
@@ -323,8 +339,9 @@ class _SSEInterrupted(RuntimeError):
 
 class LiveSetup:
     """Accumulate real running snapshots; terminal-only log rows do not count."""
-    def __init__(self, wire):
+    def __init__(self, wire, member):
         self.wire = wire
+        self.member = member
         self.cursor = None
         self.rows = []
         self.seen = set()
@@ -347,10 +364,14 @@ class LiveSetup:
                             need(not first and 0 < cut < len(self.rows), 'SSE_NO_RUNNING_RESUME')
                             check_live_codes(self.rows)
                             return dto
-                        for row in dto['setupLog']:
+                        node = dto.get('setupNode')
+                        if node is None:
+                            continue  # Aggregate-only snapshots cannot qualify the node log.
+                        need(node['id'] == self.member and node['setupLog'] == dto['setupLog'], 'SSE_SETUP_NODE_BINDING')
+                        for row in node['setupLog']:
                             key = row['at'], row['code']
                             if row['code'] in LIVE_CODES and key not in self.seen:
-                                need(len(self.rows) < len(LIVE_CODES), 'SSE_OFFLINE_SOURCE')
+                                need(len(self.rows) < len(LIVE_CODES), 'SSE_OFFLINE_SOURCE_OVERFLOW')
                                 self.rows.append(row)
                                 self.seen.add(key)
                         if first and self.rows:
@@ -363,7 +384,10 @@ class LiveSetup:
 
 def check_live_codes(rows):
     setup_log(rows)
-    need(tuple(row['code'] for row in rows) == LIVE_CODES, 'SSE_OFFLINE_SOURCE')
+    seen = tuple(row['code'] for row in rows)
+    for code in LIVE_CODES:
+        need(code in seen, 'SSE_OFFLINE_SOURCE_MISSING_'+code.upper().replace('-', '_'))
+    need(seen == LIVE_CODES, 'SSE_OFFLINE_SOURCE_ORDER')
 
 
 def scenario_fields(csrf):
@@ -419,10 +443,16 @@ def status_view(raw, task, member=None):
          {'taskId', 'state', 'nodes', 'progress', 'subscription', 'finishRetryAllowed'} and view['taskId'] == task and
          view['state'] in states and type(view['nodes']) is list and len(view['nodes']) == 1, 'STATUS')
     node = view['nodes'][0]
-    need(type(node) is dict and {'id', 'name', 'type', 'state'} <= node.keys() <= {'id', 'name', 'type', 'state', 'code'} and
+    need(type(node) is dict and {'id', 'name', 'type', 'state'} <= node.keys() <=
+         {'id', 'name', 'type', 'state', 'code', 'setupStage', 'setupLog'} and
          native.hexd(node['id'], 24) and member in (None, node['id']) and node['name'] == NODE_NAME and
          node['type'] == 'xray' and node['state'] in states and
          ('code' not in node or native.matches(node['code'], r'(?:SETUP_IDENTITY|REBUILD|WIZARD)_[A-Z0-9_]{1,64}')), 'STATUS_NODE')
+    if 'setupStage' in node:
+        need(node['state'] == 'running', 'STATUS_SETUP_STAGE')
+        setup_stage(node['setupStage'], 'STATUS')
+    if 'setupLog' in node:
+        setup_log(node['setupLog'])
     progress = view['progress']
     need(type(progress) is dict and progress.get('operationId') == task and progress.get('kind') == 'onboarding-wizard' and
          progress.get('status') == ('running' if view['state'] == 'awaiting' else view['state']), 'STATUS_PROGRESS')
@@ -433,6 +463,9 @@ def status_view(raw, task, member=None):
              type(row.get('index')) is int and type(row.get('count')) is int and
              1 <= row['index'] <= row['count'] <= 16, 'STATUS_STEP')
     need(events[-1]['step'] == current['step'], 'STATUS_CURRENT')
+    if 'setupNode' in progress:
+        need(node['state'] == 'running' and progress['setupNode'] ==
+             {'id': node['id'], 'setupStage': node.get('setupStage'), 'setupLog': node.get('setupLog', [])}, 'STATUS_SETUP_NODE')
     if view['state'] == 'succeeded':
         sub = view.get('subscription')
         need(node['state'] == 'succeeded' and type(sub) is dict and sub.keys() == {'userId', 'url'} and
@@ -1018,7 +1051,7 @@ def run(session, context):
          'START_ACK')
     live_deadline = time.monotonic() + left(190)
     wire = session._wizard_wire
-    live = LiveSetup(wire)
+    live = LiveSetup(wire, member)
     live.observe(left(25), first=True)
     cut = len(live.rows)
     record('sse-running', proof=live.rows[:cut])
@@ -1027,6 +1060,7 @@ def run(session, context):
     shell = progress_shell()
     running = status()
     need(running['state'] == running['nodes'][0]['state'] == 'running', 'F5_NOT_RUNNING')
+    need(all(row in running['nodes'][0].get('setupLog', ()) for row in live.rows), 'F5_SETUP_LOG')
     mid = {'shell': shell, 'status': 200, 'step': running['progress']['current']['step'],
            'state': running['state'], 'nodeState': running['nodes'][0]['state']}
     record('f5-running')
@@ -1040,6 +1074,8 @@ def run(session, context):
     reason = outcome_hold(final)
     need(reason is None, reason or 'SSE_TERMINAL_JOIN')
     need(final['state'] == 'succeeded' and final['progress'] == terminal_event, 'SSE_TERMINAL_JOIN')
+    need(final['nodes'][0].get('setupLog') == terminal_event['setupLog'] and
+         all(row in terminal_event['setupLog'] for row in live.rows), 'TERMINAL_SETUP_LOG')
     sub = final['subscription']
     installed = witness('terminal')
     native.check_transition(ROLE, 'expected', installed['native'], initial['native'])

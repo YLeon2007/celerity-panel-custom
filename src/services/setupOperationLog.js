@@ -1,10 +1,13 @@
 'use strict';
 
 const codes = Object.freeze([
-    'ssh-opening', 'ssh-ready', 'core-xray-prepare', 'core-xray-fetch-installer', 'core-xray-run-installer', 'core-xray-ready',
-    'core-hysteria-install', 'core-hysteria-ready', 'node-config-begin', 'node-config-ready', 'service-start-begin', 'service-start-ready',
-    'agent-ssh-opening', 'agent-ssh-ready', 'agent-fetch', 'agent-transfer', 'agent-binary-ready', 'agent-config-begin', 'agent-config-ready',
-    'agent-unit-ready', 'agent-start-begin', 'agent-start-ready', 'verify-begin', 'verify-ready',
+    'ssh-opening', 'ssh-ready', 'identity-begin', 'identity-ready',
+    'core-xray-prepare', 'core-xray-fetch-installer', 'core-xray-run-installer', 'core-xray-already-installed', 'core-xray-ready',
+    'core-hysteria-install', 'core-hysteria-ready', 'node-config-begin', 'node-tls-begin', 'node-tls-ready', 'node-config-ready',
+    'node-firewall-attempt', 'service-start-begin', 'service-start-ready',
+    'agent-ssh-opening', 'agent-ssh-ready', 'agent-fetch', 'agent-transfer', 'agent-binary-install', 'agent-binary-ready',
+    'agent-config-begin', 'agent-config-ready', 'agent-tls-begin', 'agent-tls-ready', 'agent-unit-ready',
+    'agent-firewall-attempt', 'agent-firewall-skipped', 'agent-start-begin', 'agent-start-ready', 'verify-begin', 'verify-ready',
 ]);
 const allowed = new Set(codes);
 const maxSetupLog = 64;
