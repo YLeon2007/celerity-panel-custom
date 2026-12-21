@@ -447,6 +447,7 @@ const i18n = {
     autoSetupConfirm: <%- JSON.stringify(t("nodes.autoSetupConfirm")) %>,
     autoSetupConfirmXray: <%- JSON.stringify(t("nodes.autoSetupConfirmXray")) %>,
     setupRunning: <%- JSON.stringify(t("nodes.setupRunning")) %>,
+    setupObservationUnavailable: <%- JSON.stringify(t("nodes.setupObservationUnavailable")) %>,
     loadingLogs: <%- JSON.stringify(t("nodes.loadingLogs")) %>,
     checking: <%- JSON.stringify(t("nodes.checking")) %>,
     resettingStatus: <%- JSON.stringify(t("nodes.resettingStatus")) %>,
@@ -1451,25 +1452,61 @@ function clearLogs() {
     document.getElementById('logsOutput').innerHTML = '';
 }
 
+const setupButton = document.getElementById('btnSetup');
+const setupDisabled = setupButton?.disabled;
+const setupProgress = window.C3RebuildProgress;
+const { setupNode: setupNodeId, setupScope } = setupButton?.dataset ?? {};
+const setupMarker = /^[a-f0-9]{24}(?![\s\S])/.test(setupNodeId) && /^[a-f0-9]{64}(?![\s\S])/.test(setupScope)
+    ? `c3.rebuild.pendingSetup:${setupScope}:${setupNodeId}` : null;
+let setupPending, setupSending = false;
+
+function updateSetupButton() {
+    setupButton.disabled = setupDisabled || setupSending || !!setupPending;
+}
+
+function observeSetup(id) {
+    return setupProgress.watchSetup(id, setupNodeId, () => {
+        if (setupPending !== id) return;
+        try { if (sessionStorage.getItem(setupMarker) === id) sessionStorage.removeItem(setupMarker); }
+        catch { /* Storage is local only. */ }
+        setupPending = null;
+        updateSetupButton();
+    }, () => setupSending);
+}
+
+if (setupMarker && setupProgress?.watchSetup) {
+    let id;
+    try { id = sessionStorage.getItem(setupMarker); } catch { /* No recoverable local marker. */ }
+    if (setupProgress.headers(id)['X-Rebuild-Operation-Id']) {
+        setupPending = id;
+        updateSetupButton();
+        observeSetup(id);
+    }
+}
+
 async function setupNode() {
+    if (!setupButton || setupButton.disabled || setupSending || setupPending) return;
     const confirmMsg = nodeType === 'xray' ? i18n.autoSetupConfirmXray : i18n.autoSetupConfirm;
     if (!confirm(confirmMsg)) return;
-    const btn = document.getElementById('btnSetup');
-    btn.disabled = true;
-    btn.innerHTML = '<span class="action-icon"><i class="ti ti-loader-2"></i></span><span>...</span>';
+    const id = setupProgress?.newId();
+    const headers = id && setupProgress.headers(id);
+    try {
+        if (!setupMarker || !setupProgress?.watchSetup || !headers?.['X-Rebuild-Operation-Id']) throw new Error();
+        sessionStorage.setItem(setupMarker, id);
+    } catch {
+        document.getElementById('setupResult').textContent = i18n.setupObservationUnavailable;
+        return;
+    }
+    setupPending = id;
+    setupSending = true;
+    updateSetupButton();
+    setupButton.innerHTML = '<span class="action-icon"><i class="ti ti-loader-2"></i></span><span>...</span>';
     document.getElementById('setupResult').innerHTML = '<div class="alert">' + i18n.setupRunning + '</div>';
     try {
-        const progress = window.C3RebuildProgress;
-        const id = progress?.newId?.();
-        const send = async () => {
-            const res = await fetch('/panel/nodes/<%= node._id %>/setup', {
-                method: 'POST', ...(id && { headers: progress.headers(id) }),
-            });
-            return { res, data: await res.json() };
-        };
-        const { res, data } = id
-            ? await progress.observe(id, 'node-setup', send, ({ res, data }) => res.ok && data?.success === true)
-            : await send();
+        const acknowledge = observeSetup(id);
+        const res = await fetch('/panel/nodes/<%= node._id %>/setup', { method: 'POST', headers });
+        const data = await res.json();
+        if (res.ok && data?.success === true) acknowledge();
         if (data.logs) showLogs(data.logs);
         if (res.ok && data.success && data.warning) {
             const alert = document.createElement('div');
@@ -1484,8 +1521,9 @@ async function setupNode() {
     } catch (err) {
         document.getElementById('setupResult').innerHTML = '<div class="alert alert-error"><i class="ti ti-x"></i> ' + err.message + '</div>';
     } finally {
-        btn.disabled = false;
-        btn.innerHTML = '<span class="action-icon"><i class="ti ti-settings"></i></span><span>' + i18n.autoSetup + '</span>';
+        setupSending = false;
+        updateSetupButton();
+        setupButton.innerHTML = '<span class="action-icon"><i class="ti ti-settings"></i></span><span>' + i18n.autoSetup + '</span>';
     }
 }
 

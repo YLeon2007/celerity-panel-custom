@@ -1,6 +1,7 @@
 'use strict';
 
-const { createProgress, initial, kinds, errors, maxEvents, projectStage, projectWork, results, statuses, unit } = require('./rebuildOperationProgress');
+const { createProgress, initial, kinds, errors, maxEvents, projectStage, projectWork, results, statuses, unit,
+    isSetupNodeId } = require('./rebuildOperationProgress');
 const { projectOperationTransitRefusal } = require('./rebuildOrdinaryScopedRefusals');
 const { projectObservation } = require('./rebuildOrdinaryApplyObservation');
 const { projectTiming } = require('./rebuildOperationTiming');
@@ -39,15 +40,16 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
         ] }] }, write);
     }
     return {
-        track(id, binding, kind, { firstStep } = {}) {
+        track(id, binding, kind, { firstStep, nodeId } = {}) {
             let finished = false, heartbeat, ordinaryObservation;
+            const setupTarget = kind === 'node-setup' && isSetupNodeId(nodeId) ? { nodeId } : {};
             // Exactly one original insert owns this advisory stream. A missing
             // ACK or duplicate disables this stream, never the business write.
             const opened = Promise.resolve().then(async () => {
                 const { db, collection } = connect();
                 const at = now(), current = initial(firstStep);
                 const ack = await db.command({ insert: collection.collectionName, ordered: true,
-                    documents: [{ _id: id, binding, kind, status: 'running', current: { ...current, startedAt: at }, completed: 0, total: 0, work: { stepNumber: 1 },
+                    documents: [{ _id: id, binding, kind, ...setupTarget, status: 'running', current: { ...current, startedAt: at }, completed: 0, total: 0, work: { stepNumber: 1 },
                         events: [{ at, ...current, result: 'started' }], revision: 0, updatedAt: at, expiresAt: expiry(at) }],
                     writeConcern: write.writeConcern }, opts);
                 if (ack?.ok === 1 && ack.n === 1 && !ack.writeConcernError && !ack.writeConcernErrors?.length && !ack.writeErrors?.length) {
@@ -88,7 +90,7 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
         async get(id, binding) {
             const { collection } = connect();
             const row = await collection.findOne({ _id: id, binding }, { ...read, projection: { _id: 0, kind: 1, status: 1, current: 1,
-                error: 1, transitRefusal: 1, updatedAt: 1, expiresAt: 1, completed: 1, total: 1, work: 1, events: 1 } });
+                error: 1, transitRefusal: 1, updatedAt: 1, expiresAt: 1, completed: 1, total: 1, work: 1, events: 1, nodeId: 1 } });
             const at = now();
             if (!row || !kinds.includes(row.kind)) return null;
             const expiresAt = date(row.expiresAt) ? row.expiresAt : date(row.updatedAt) ? expiry(row.updatedAt) : null;
@@ -112,6 +114,7 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
                     ...(['failed', 'unknown'].includes(event.result) && { error: projectError(event.error) }) }];
             });
             return { operationId: id, kind: row.kind, status, completed, total, percent: total ? Math.floor(100 * completed / total) : 0,
+                ...(row.kind === 'node-setup' && isSetupNodeId(row.nodeId) && { nodeId: row.nodeId }),
                 current: projectStage(row.current) || initial(), events,
                 ...(row.work && { work: { ...projectWork({ ...row, status }),
                     ...(date(row.current?.startedAt) && { startedAt: row.current.startedAt.toISOString() }) } }),

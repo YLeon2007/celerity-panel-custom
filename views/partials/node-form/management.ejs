@@ -221,7 +221,9 @@
         </div>
         <% } %>
         <div class="actions-grid">
-            <button class="action-btn" onclick="setupNode()" id="btnSetup" <%= !node.ssh?.password && !node.ssh?.privateKey ? 'disabled title="Configure SSH first"' : '' %>>
+            <button class="action-btn" onclick="setupNode()" id="btnSetup" autocomplete="off"
+                    data-setup-node="<%= node._id %>" data-setup-scope="<%= locals.setupTabScope || '' %>"
+                    <%= !node.ssh?.password && !node.ssh?.privateKey ? 'disabled title="Configure SSH first"' : '' %>>
                 <span class="action-icon"><i class="ti ti-settings"></i></span>
                 <span><%= t('nodes.autoSetup') %></span>
             </button>

@@ -7,7 +7,7 @@ const {removalRefusalForError}=require('../services/rebuildRemovalPlan');
 const {deletionApplied}=require('../services/rebuildDeletionReceipt');
 const {noDispatchHandedBack}=require('../services/rebuildLocks');
 const {componentFor,previewForError,deleteRefusedBeforeDispatch,liveScopedTransitionUnavailable,guardedTransitRefusal,
-    isOrdinaryScopedPreview,defaultExitRefusedBeforeDispatch}=require('../services/rebuildCoordinator');
+    isOrdinaryScopedPreview,defaultExitRefusedBeforeDispatch,incidentLinkHintForError,exactScopedPreview}=require('../services/rebuildCoordinator');
 const {formatDefaultExitRefusal}=require('../modules/relay-l2tp/domain/rebuildDefaultExit');
 const {isOrdinaryScopedRefusal,portalIdentityRequired,peerIdentityRequired,pythonStdlibMissing,projectNativeTransitRefusal,projectTransitRefusal,
     projectOperationTransitRefusal,activationRefusalCode,scopedUnknownCode,scopedUnknownRefusalForError}=require('../services/rebuildOrdinaryScopedRefusals');
@@ -18,7 +18,7 @@ const {neighborRefusalForError,componentSshUnavailable}=require('../services/reb
 const {operationRefusalForError}=require('../services/rebuildKcpAdmission');
 const {operationSshFailureForError,publicOperationErrorCode,operationErrorMessage}=require('../services/rebuildOperationErrors');
 const {reserveSnapshotRefusalFor,reserveSnapshotMissing,snapshotProfileMismatch,snapshotAccountState,
-    isSnapshotWriteUnknown}=require('../services/rebuildShortLinkScope');
+    isSnapshotWriteUnknown,shortLinkScopeReason,predecessorProfileMismatch}=require('../services/rebuildShortLinkScope');
 const snapshotMessages = Object.freeze({
     [reserveSnapshotMissing]: 'network.relayReserve.snapshotRequired',
     [snapshotProfileMismatch]: 'network.relayReserve.snapshotProfileMismatch',
@@ -448,6 +448,18 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
             }
         }
         if(removalRefusal)error={code,removalRefusal};
+        // Advisory fields are confined to this read-only Preview route. Neither
+        // an error's raw properties nor any request-supplied hint can mint one.
+        if(outcome.preview&&!outcome.removal&&req.path==='/rebuild/preview'){
+            if(code==='REBUILD_NODE_SELECTION_DISABLED'){
+                const hint=incidentLinkHintForError(e);
+                if(hint&&objectId(req.body?.nodeId)&&hint.nodeId===req.body.nodeId.toLowerCase()&&objectId(hint.linkId))
+                    error={...error,previewGuidance:{kind:'incident-link',nodeId:hint.nodeId,linkId:hint.linkId}};
+            }else if(code==='REBUILD_SHORT_LINK_SCOPE_UNPROVED'&&shortLinkScopeReason(e)===predecessorProfileMismatch){
+                error={...error,previewGuidance:{kind:'short-link-scope',reason:predecessorProfileMismatch},
+                    message:t(`network.rebuildPreview.previewGuidance.shortLinkReasons.${predecessorProfileMismatch}`,lang)};
+            }
+        }
         // Track local validation separately from errors thrown by the writer.
         // Node-selected and consented Apply can recheck mKCP after staging or
         // preparation; the diagnostic's type alone does not prove its phase.
@@ -787,20 +799,31 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
  }));
  router.post('/rebuild/preview',...write,wrap(async(req,outcome)=>{
     outcome.preview=true;
-    watch(req,outcome,'preview',req.get('X-Rebuild-Operation-Id'));
+    const body=req.body;
+    const incident=body?.intent==='incident-link-observation';
+    if(!incident)watch(req,outcome,'preview',req.get('X-Rebuild-Operation-Id'));
     const remove=req.body?.remove;
     outcome.removal=remove===true;
     if(req.get('Content-Type')&&!req.is('application/json'))throw fail('REBUILD_INVALID_REQUEST');
     if(remove!==undefined&&typeof remove!=='boolean')throw fail('REBUILD_INVALID_REQUEST');
     let result;
-    if(outcome.removal){
+    if(incident){
+        // Ordinary and older servers still reject the paired selector;
+        // only this explicit read-only intent may carry both IDs.
+        if(!req.is('application/json')||Object.getPrototypeOf(body)!==Object.prototype||Object.keys(body).length!==3||
+            !objectId(body.nodeId)||!objectId(body.linkId))throw fail('REBUILD_INVALID_REQUEST');
+        result=await timed(outcome,()=>service.execute({linkId:body.linkId.toLowerCase(),incidentNodeId:body.nodeId.toLowerCase(),preview:true}));
+    }else if(outcome.removal){
         const input=removalInput(req,true);
         outcome.removalLinkId=input.linkId;
         if(outcome.progress)input.progress=outcome.progress;
         result=removalReport(await timed(outcome,()=>service.execute(input)),input.linkId);
     }else result=await timed(outcome,()=>run(req,true,false,true,false,outcome));
     record(outcome,result.allowed===true?'succeeded':'refused',result.transitRefusal);
-    return result;
+    if(!outcome.removal&&exactScopedPreview(result))result={...result,previewGuidance:{kind:'no-changes'}};
+    if(!incident)return result;
+    const {previewId,clientChangesConfirmable,acceptClientChanges,survivorPreview,...report}=result;
+    return report;
  }));
  for(const p of ['/topology/deploy','/links/:id/deploy','/chain/deploy'])router.post(p,...write,wrap(async (req,outcome)=>{
     outcome.portalRestartRoute=p==='/topology/deploy';

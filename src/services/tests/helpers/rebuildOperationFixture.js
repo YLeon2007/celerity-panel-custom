@@ -63,7 +63,8 @@ function persistence(monotonicNow) {
             assert.equal(options.readConcern.level, 'majority');
             assert.equal(options.readPreference, 'primary');
             const row = rows.get(match._id);
-            return row?.binding === match.binding ? structuredClone(row) : null;
+            return row?.binding === match.binding
+                ? structuredClone(Object.fromEntries(Object.entries(row).filter(([field]) => options.projection[field] === 1))) : null;
         },
         find(match) {
             return { sort(order) { this.by = Object.keys(order)[0]; return this; }, skip(n) { this.offset = n; return this; }, limit(n) { this.count = n; return this; },

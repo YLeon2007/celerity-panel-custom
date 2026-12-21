@@ -165,6 +165,62 @@
         }
         if (epoch === generation) render('unknown', last);
     }
+
+    const setupNodeId = id => typeof id === 'string' && /^[a-f0-9]{24}(?![\s\S])/.test(id);
+    const setupSteps = new Set(['snapshot', 'ssh-connect', 'core-install', 'node-config', 'service-start', 'agent-install', 'verify', 'finish']);
+    const setupStage = value => setupSteps.has(value?.step) && integer(value.index) && integer(value.count) &&
+        value.index >= 1 && value.index <= value.count;
+    const setupWork = value => value && (value.stepNumber === null || integer(value.stepNumber)) &&
+        (value.stepCount === null || integer(value.stepCount)) &&
+        (value.percent === null || integer(value.percent) && value.percent <= 100);
+
+    // A matching Setup journal can settle the tab fence, but it cannot replay
+    // Setup or stand in for the original POST's logs/warnings. Missing reads do
+    // not supersede a confirmed stage, and unknown is never a terminal result.
+    function watchSetup(id, nodeId, onTerminal, sending = () => false) {
+        if (!uuid(id) || !setupNodeId(nodeId)) return;
+        const epoch = ++generation;
+        const show = (status, detail) => { if (epoch === generation) render(status, detail); };
+        const deadline = performance.now() + 15 * 60 * 1000;
+        const missingDeadline = performance.now() + 15_000;
+        let done = false, seen = false;
+        const settle = (status, detail) => {
+            if (done) return;
+            done = true;
+            show(status, detail);
+            onTerminal(status);
+        };
+        async function lookup() {
+            const detail = await readJournal(id, 'node-setup');
+            if (detail?.nodeId !== nodeId || !setupStage(detail.current) ||
+                detail.work !== undefined && !setupWork(detail.work) ||
+                !detail.events.every(event => setupStage(event) && typeof event.at === 'string' &&
+                    Number.isFinite(Date.parse(event.at)) && ['started', 'succeeded', 'failed', 'unknown'].includes(event.result)) ||
+                detail.status === 'succeeded' && detail.current.step !== 'finish' ||
+                detail.status === 'failed' && detail.error !== 'refused') return;
+            return detail;
+        }
+        show('unknown');
+        void (async () => {
+            while (!done && performance.now() < deadline) {
+                const detail = await lookup();
+                if (done) return;
+                if (detail) {
+                    seen = true;
+                    if (detail.status === 'succeeded' && sending()) show('running', detail);
+                    else if (detail.status === 'succeeded' || detail.status === 'failed') return settle(detail.status, detail);
+                    else show(detail.status, detail);
+                } else if (!seen && performance.now() >= missingDeadline) return;
+                await pause();
+            }
+        })();
+        return () => {
+            if (done) return;
+            settle('succeeded');
+            void lookup().then(detail => { if (detail?.status === 'succeeded') show('succeeded', detail); });
+        };
+    }
+
     function waiting(dialog) {
         const epoch = ++generation;
         const previous = root.dataset.status, detail = lastDetail;
@@ -303,5 +359,5 @@
         generation++;
         render(status, detail);
     }
-    window.C3RebuildProgress = Object.freeze({ track, restore, resolvedApplyStatus, resolutionStatus, watchResolution, newId, headers, observe, resume, waiting, paintMaintenance });
+    window.C3RebuildProgress = Object.freeze({ track, restore, resolvedApplyStatus, resolutionStatus, watchResolution, newId, headers, observe, resume, watchSetup, waiting, paintMaintenance });
 })();

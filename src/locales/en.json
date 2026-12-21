@@ -487,6 +487,7 @@
     "autoSetupConfirm": "Setup node automatically via SSH?\n\nThis will:\n• Install Hysteria (if not installed)\n• Generate certificate\n• Upload configuration\n• Setup port hopping\n• Restart service",
     "autoSetupConfirmXray": "Setup node automatically via SSH?\n\nThis will:\n• Install Xray-core (latest version)\n• Generate Reality keys (if needed)\n• Install CC Agent (no-SSH management)\n• Configure firewall\n• Start services",
     "setupRunning": "Setup in progress... This may take 1-2 minutes.",
+    "setupObservationUnavailable": "Setup was not sent because this tab could not save its operation ID.",
     "terminal": "SSH Terminal",
     "broadcastTerminal": "Broadcast",
     "viewLogs": "View Logs",
@@ -2280,6 +2281,18 @@
         "REBUILD_ORDINARY_SCOPED_INSPECTION": "No dedicated route verification result was available."
       },
       "scopedNoChanges": "The node profiles already match the desired configuration, including the dedicated multi-relay channel. Confirming will not rewrite profiles, restart services, or update applied link records.",
+      "previewGuidance": {
+        "noChangesTitle": "No changes",
+        "noChangesDetail": "The node profiles and routes already match the requested configuration. Nothing needs to be applied.",
+        "chooseLink": "This rebuild cannot be previewed from the node alone. Select the intended link on the map and open its preview.",
+        "incidentLink": "This rebuild cannot be previewed from the node alone. You can open a read-only preview of its only verified link.",
+        "openLink": "Preview link #{id}",
+        "linkPreviewTitle": "Link preview (read-only)",
+        "shortLinkUnproved": "The scope of this link change could not be verified. Review the link configuration and the applied state before proceeding.",
+        "shortLinkReasons": {
+          "predecessor-profile-mismatch": "The applied profile recorded for this link does not match the reconstructed previous profile. Check the applied profiles before proceeding."
+        }
+      },
       "mainCutover": {
         "title": "Rebuild outcome unknown",
         "unknown": "The MAIN cutover could not be confirmed. Nodes may have changed; neither successful application nor rollback was confirmed. Do not retry. Check node and link status before any further action.",

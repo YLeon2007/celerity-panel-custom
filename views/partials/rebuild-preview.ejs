@@ -16,6 +16,13 @@ const previewKeys = [
     'resolveManualWarning', 'resolveManualConfirm', 'resolveManualCleared',
 ];
 const previewLabels = Object.fromEntries(previewKeys.map(key => [key, t('network.rebuildPreview.' + key)]));
+const guidanceKey = 'network.rebuildPreview.previewGuidance.';
+previewLabels.previewGuidance = Object.fromEntries([
+    'noChangesTitle', 'noChangesDetail', 'chooseLink', 'incidentLink', 'openLink', 'linkPreviewTitle', 'shortLinkUnproved',
+].map(key => [key, t(guidanceKey + key)]));
+previewLabels.previewGuidance.shortLinkReasons = {
+    'predecessor-profile-mismatch': t(guidanceKey + 'shortLinkReasons.predecessor-profile-mismatch'),
+};
 previewLabels.extraInboundExitInherit = t('nodes.xrayExtraInboundExitInherit');
 const linkRemovalKey = 'network.rebuildPreview.linkRemoval.';
 previewLabels.linkRemoval = Object.fromEntries([
@@ -211,9 +218,7 @@ if (locals.canEditRelayReserve) {
         <button type="button" class="btn btn-outline" id="rebuildPreviewLookup" hidden></button>
         <button type="button" class="btn btn-primary" id="rebuildPreviewResolve" hidden></button>
         <button type="button" class="btn btn-outline" id="rebuildPreviewManual" hidden></button>
-        <% if (locals.canRemoveUnreachable === true) { %>
         <button type="button" class="btn btn-primary" id="rebuildPreviewFollowup" hidden></button>
-        <% } %>
     </div>
 </dialog>
 <dialog class="rebuild-editor" id="rebuildPathGroup" aria-labelledby="rebuildPathGroupTitle">
@@ -265,4 +270,4 @@ if (locals.canEditRelayReserve) {
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
 <%- include('rebuild-operation-progress') %>
-<script src="/js/rebuild-preview.js?v=134d64a45ca581d5"></script>
+<script src="/js/rebuild-preview.js?v=1bfab1e0baaea339"></script>

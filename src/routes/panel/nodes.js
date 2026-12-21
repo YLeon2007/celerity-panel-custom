@@ -14,7 +14,7 @@ const cryptoService = require('../../services/cryptoService');
 const syncService = require('../../services/syncService');
 const configGenerator = require('../../services/configGenerator');
 const nodeSetup = require('../../services/nodeSetup');
-const { observePanelOperation } = require('../../services/panelOperationObserver');
+const { nodeSetupTabScope, observePanelOperation } = require('../../services/panelOperationObserver');
 const { isSameVpsAsPanel } = nodeSetup;
 const { isXrayBridge, setupXrayForRole } = require('../../services/xrayNodeAutoSetup');
 const NodeSSH = require('../../services/nodeSSH');
@@ -705,7 +705,8 @@ router.get('/nodes/:id', async (req, res) => {
             { vlessEncryption: true }, node.xrayVersion, node.name);
         if (node.$isDefault?.('cascadeRole')) delete renderNode.cascadeRole;
         const preview = canPreviewRemoval(req);
-        if (preview || rebuild) res.set('Cache-Control', 'no-store');
+        const setupTabScope = node.type !== 'virtual' ? nodeSetupTabScope(req, config.SESSION_SECRET) : undefined;
+        if (preview || rebuild || setupTabScope) res.set('Cache-Control', 'no-store');
         let reviewIdentity = false, unconfirmedRemoval = false, runtimeBlock = null;
         let accountExitAssigned = false;
         const roleBlock = isRebuildEnabled() && node.cascadeRole === 'relay'
@@ -749,6 +750,7 @@ router.get('/nodes/:id', async (req, res) => {
             title: `${res.locals.t('nodes.editNode')}: ${node.name}`,
             page: 'nodes',
             node: renderNode,
+            setupTabScope,
             portalIdentityEnabled: rebuild && portalIdentity.eligible(exitPortal),
             pathControllerEnabled: rebuild && pathControllerCandidate(exitPortal),
             realityGuardView: realityGuardView(guardEnabled, guardRows),

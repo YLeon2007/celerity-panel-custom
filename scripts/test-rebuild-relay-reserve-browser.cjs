@@ -49,6 +49,10 @@ for (const lang of ['en', 'ru', 'zh-CN']) test(`${lang} relay reserve controls a
     assert.doesNotMatch(html, /data-reserve-snapshot/);
     assert.equal(getLocale(lang).network.rebuildProgress.stage[snapshotStage], snapshotLabel[lang]);
     assert.ok(html.includes(snapshotLabel[lang]), 'shared meter serializes the new stage');
+    const labels = JSON.parse(html.match(/window\._networkRebuildPreviewI18n = (.+);/)[1]);
+    const guidance = getLocale(lang).network.rebuildPreview.previewGuidance;
+    assert.deepEqual(labels.previewGuidance, guidance);
+    assert.match(labels.previewGuidance.openLink, /\{id\}/);
     for (const file of ['js/rebuild-preview.js', 'js/network/dist/index.js', 'css/network-map.css']) {
         assert.ok(html.includes(`/${file}?v=${sha16(readFileSync(join(root, 'public', file)))}'`)
             || html.includes(`/${file}?v=${sha16(readFileSync(join(root, 'public', file)))}"`), file);
@@ -67,6 +71,7 @@ test('Firefox keeps chain drafts, anchor Preview and map reserve state separate'
     const browser = new Firefox();
     const requests = [], errors = [], receipts = [];
     let desired = null, applied = prior, refuse = true, refusePreview = true, rollback = true, pendingSaveAck = false;
+    let guidanceMode;
     const gates = { save: Promise.withResolvers(), reservePreview: Promise.withResolvers(), ordinaryPreview: Promise.withResolvers() };
     const journals = new Map();
     const observed = {};
@@ -110,8 +115,10 @@ test('Firefox keeps chain drafts, anchor Preview and map reserve state separate'
                 // The ordinary node card's stock link-selected control shares this Preview script.
                 const ordinary = `<div class="cascade-link-actions"><button type="button" data-deploy-rebuild-link="${ordinaryLink}">
                     ${ejs.escapeXML(t('network.relayReserve.preview', lang))}</button><div data-link-deploy-status role="status"></div></div>`;
+                const node = `<div data-node-settings-action><button type="button" data-apply-node-settings="${portal}">Portal</button>
+                    <div data-node-settings-status role="status"></div></div>`;
                 return send(`<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/css/style.min.css">
-                    ${ordinary}${await page(lang, true, url.searchParams.has('map'))}`, 200, 'text/html');
+                    ${ordinary}${node}${await page(lang, true, url.searchParams.has('map'))}`, 200, 'text/html');
             }
             if (path.startsWith('/api/')) {
                 let body;
@@ -138,8 +145,25 @@ test('Firefox keeps chain drafts, anchor Preview and map reserve state separate'
                 }
                 if (path === '/api/cascade/topology' && req.method === 'GET') return send(topology());
                 if (path === '/api/cascade/rebuild/preview' && req.method === 'POST') {
+                    if (guidanceMode && body.nodeId === portal && !body.linkId) {
+                        assert.deepEqual(body, { nodeId: portal });
+                        return send({ error: { code: 'REBUILD_NODE_SELECTION_DISABLED', ...(guidanceMode === 'unique' && {
+                            previewGuidance: { kind: 'incident-link', nodeId: portal, linkId: ordinaryLink },
+                        }) } }, 409);
+                    }
                     if (body.linkId === ordinaryLink) {
+                        if (guidanceMode === 'unique') {
+                            assert.deepEqual(body, { nodeId: portal, linkId: ordinaryLink, intent: 'incident-link-observation' });
+                            return send({ allowed: true, nodes: report.nodes });
+                        }
                         assert.deepEqual(body, { linkId: ordinaryLink });
+                        if (guidanceMode === 'unchanged') return send({ ...report, allowed: false, transitBlocked: true,
+                            transitRefusal: 'REBUILD_ORDINARY_SCOPED_EXACT_PROFILES', previewGuidance: { kind: 'no-changes' },
+                            nodes: [{ nodeId: relay, profiles: [{ profile: 'main', change: 'unchanged', protectedChanged: false, sections: [] }] }],
+                        });
+                        if (guidanceMode === 'scope') return send({ error: { code: 'REBUILD_SHORT_LINK_SCOPE_UNPROVED',
+                            message: '<private fixture error>', previewGuidance: { kind: 'short-link-scope', reason: 'predecessor-profile-mismatch' },
+                        } }, 409);
                         await capture(req, 'preview', 'ordinaryPreview');
                         return send({ error: { code: 'REBUILD_APPLIED_SNAPSHOT_PROFILE_MISMATCH', message: mismatch } }, 409);
                     }
@@ -283,6 +307,54 @@ test('Firefox keeps chain drafts, anchor Preview and map reserve state separate'
         assert.deepEqual(requests.slice(ordinaryStart).filter(([method]) => method !== 'GET'),
             [['POST', '/api/cascade/rebuild/preview', { linkId: ordinaryLink }]]);
         assert.equal(requests.some(([, path]) => path === snapshotRoute), false);
+
+        const guidance = getLocale(lang).network.rebuildPreview.previewGuidance;
+        const nodeButton = `[data-apply-node-settings="${portal}"]`, linkButton = `[data-deploy-rebuild-link="${ordinaryLink}"]`;
+        const apply = '#rebuildPreviewApply', followup = '#rebuildPreviewFollowup', title = '#rebuildPreviewTitle';
+        const modal = valueOf('#rebuildPreview');
+        const hear = (selector, text) => browser.wait(`${modal}.open && ${textOf(selector)} === ${quote(text)}`);
+        const dismiss = async opener => {
+            await browser.click('#rebuildPreviewCancel');
+            await browser.wait(`!${modal}.open && !${valueOf(opener)}.disabled`);
+        };
+        const guidanceStart = requests.length;
+        guidanceMode = 'unique';
+        await browser.click(nodeButton);
+        await hear(warning, guidance.incidentLink);
+        assert.equal(await visible(followup), true);
+        assert.equal(await visible(apply), false);
+        assert.equal(await browser.evaluate(textOf(followup)), guidance.openLink.replace('{id}', ordinaryLink));
+        assert.deepEqual(requests.slice(guidanceStart).filter(([method]) => method !== 'GET'),
+            [['POST', '/api/cascade/rebuild/preview', { nodeId: portal }]]);
+        await browser.click(followup);
+        await hear(title, guidance.linkPreviewTitle);
+        assert.equal(await visible(apply), false, 'the follow-up remains read-only for an allowed link report');
+        await dismiss(nodeButton);
+
+        guidanceMode = 'ambiguous';
+        await browser.click(nodeButton);
+        await hear(warning, guidance.chooseLink);
+        assert.equal(await visible(followup), false);
+        await dismiss(nodeButton);
+
+        guidanceMode = 'unchanged';
+        await browser.click(linkButton);
+        await hear(title, 'Нет изменений');
+        assert.equal(await visible(apply), false);
+        assert.equal(await visible(followup), false);
+        await dismiss(linkButton);
+
+        guidanceMode = 'scope';
+        await browser.click(linkButton);
+        await hear(warning, guidance.shortLinkReasons['predecessor-profile-mismatch']);
+        assert.equal(await visible(warning), true);
+        assert.equal(await visible(apply), false);
+        await dismiss(linkButton);
+        assert.deepEqual(requests.slice(guidanceStart).filter(([method]) => method !== 'GET'),
+            [{ nodeId: portal }, { nodeId: portal, linkId: ordinaryLink, intent: 'incident-link-observation' },
+                { nodeId: portal }, { linkId: ordinaryLink }, { linkId: ordinaryLink }]
+                .map(selector => ['POST', '/api/cascade/rebuild/preview', selector]));
+
         await browser.send('browsingContext.navigate', { context: browser.context, url: url + '?map=1', wait: 'complete' });
         await browser.wait(`${valueOf(`.nmc-card[data-node="${reserve}"] .nm-reserve.applied`)}?.textContent === 'R'`);
         assert.equal(await browser.evaluate(`!!${valueOf(`.nmc-card[data-node="${prior}"] .nm-reserve`)}`), false);

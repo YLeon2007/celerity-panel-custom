@@ -6,7 +6,7 @@ const { spawn } = require('node:child_process');
 const { once } = require('node:events');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 class Firefox {
-  async start(root) {
+  async start(root, { headless = true } = {}) {
     this.profile = fs.mkdtempSync(path.join(root, 'firefox-wave8-'));
     fs.writeFileSync(path.join(this.profile, 'user.js'), [
       ['browser.shell.checkDefaultBrowser', false], ['browser.startup.homepage_override.mstone', 'ignore'],
@@ -15,8 +15,8 @@ class Firefox {
       ['app.update.auto', false], ['browser.safebrowsing.downloads.enabled', false],
     ].map(([k,v]) => `user_pref(${JSON.stringify(k)}, ${JSON.stringify(v)});`).join('\n'));
     this.log = '';
-    this.child = spawn('/usr/bin/firefox-esr', ['--headless', '--no-remote', '--profile', this.profile,
-      '--remote-debugging-port', '0', 'about:blank'], { env: { ...process.env, MOZ_HEADLESS: '1' }, stdio:['ignore','pipe','pipe'] });
+    this.child = spawn('/usr/bin/firefox-esr', [...(headless ? ['--headless'] : []), '--no-remote', '--profile', this.profile,
+      '--remote-debugging-port', '0', 'about:blank'], { env: { ...process.env, MOZ_HEADLESS: headless ? '1' : undefined }, stdio:['ignore','pipe','pipe'] });
     this.startPid = this.child.pid;
     for (const stream of [this.child.stdout,this.child.stderr]) stream.on('data', b => { this.log += b; });
     for (let i=0;i<200 && !/WebDriver BiDi listening on (ws:\/\/[^\s]+)/.test(this.log);i++) {

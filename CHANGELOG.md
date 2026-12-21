@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.6.83 · Подсказки Rebuild и статус Auto Setup / Rebuild guidance and Auto Setup status
+
+### RU
+
+- При отказе Rebuild по узлу предпросмотр предлагает перейти к связи, только если она однозначно определена. Если профили совпадают и менять маршруты не нужно, панель показывает «Нет изменений» без подтверждения и Apply. При неподтверждённой области изменений панель показывает конкретную причину, если смогла её установить. При неизвестном исходе можно проверить статус по ID исходной операции без её повтора.
+- Auto Setup сохраняет ID запуска и узел до отправки запроса. После F5 та же вкладка читает журнал этого запуска для той же карточки и сессии. Ошибка чтения не заменяет подтверждённый статус, а обновление страницы не запускает установку повторно.
+
+### EN
+
+- When Rebuild refuses a node selection, Preview offers to open the link only if it can identify a single match. If the profiles match and no route changes are needed, the panel shows “No changes” without confirmation or Apply. When the change scope cannot be proved, the panel shows the specific reason if it can verify one. An unknown outcome can be checked by the original operation ID without replaying it.
+- Auto Setup saves the run ID and node before sending the request. After a reload, the same tab reads that run's journal for the same node card and session. A failed read does not replace a confirmed status, and reloading does not start Setup again.
+
+### zh-CN
+
+- 按节点执行 Rebuild 被拒绝时，仅在能唯一确定关联链路的情况下，预览才提供跳转入口。如果配置一致且无需更改路由，面板显示「无变更」，无需确认，也不会提供应用操作。无法验证变更范围时，面板会显示已确认的具体原因。结果未知时，可以按原操作 ID 查询状态，不会重复执行。
+- Auto Setup 在发送请求前保存任务 ID 和节点。刷新后，同一标签页仅在原节点页面和原会话中查询该任务的日志。读取失败不会覆盖已确认的状态，刷新也不会重新开始安装。
+
 ## v1.6.82 · Автоматический снимок профилей / Automatic applied-profile snapshot
 
 ### RU

@@ -394,7 +394,7 @@ test('the packaged receiver resolves the exact artifacts installed by supported 
         [60, 63, '37647cc744a45bf8f9242609462c44e28480eaa4cc1812bc32c03c25df937f8f', oldUnit],
         [64, 65, '603f8c3be52489860231ee2935fbedd0477e489dd8bfcd1e6b73fc686acb1248', newUnit],
         [66, 76, '074fc10c15053562fcda338bb43bf88a030d96bc6b17a2fef5e94b4416ef07c7', newUnit],
-        [77, 81, 'c27fa23866aa4add1a666389c66088c04ffe3d742723bd7157f3efa6ded42222', newUnit],
+        [77, 82, 'c27fa23866aa4add1a666389c66088c04ffe3d742723bd7157f3efa6ded42222', newUnit],
     ];
     const expected = Object.fromEntries(pairs.flatMap(([first, last, runtime, unit]) =>
         Array.from({ length: last - first + 1 }, (_, i) => [`1.6.${first + i}`, [runtime, unit]])));

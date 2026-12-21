@@ -1008,6 +1008,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         const reserveConfirmation = isRelayReservePreview(req);
         let reserveCommitted = false;
         const nodeSelected=!retire&&req.nodeSelection===true;
+        const incidentPreview=req.incidentNodeId!==undefined;
         const exactRemoval=!retire&&exactRemovalRequest(req);
         const publicationConfirmed=!retire&&!req.preview&&isCascadePublicationPreview(req);
         let cascadePlan, publicationEffects=false, publicationCommitted=false;
@@ -1183,7 +1184,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 throw Object.assign(outcome,{remoteOutcomeUncertain:!publicationCommitted,retryAllowed:false});
             }
         },reserveConfirmation?{reclaimHealthOrphan:false,allowStaleUnlock:false,ordinaryMembership:true}:
-            req.ordinaryObservation||captureAppliedProfileScope?{reclaimHealthOrphan:false,allowStaleUnlock:false}:(publicationConfirmed||membershipConfirmed||scopedConfirmed||exactRemoval&&!req.preview)?{allowStaleUnlock:false,ordinaryMembership:true}:
+            req.ordinaryObservation||captureAppliedProfileScope||incidentPreview?{reclaimHealthOrphan:false,allowStaleUnlock:false}:(publicationConfirmed||membershipConfirmed||scopedConfirmed||exactRemoval&&!req.preview)?{allowStaleUnlock:false,ordinaryMembership:true}:
             (serialEligible&&!req.preview)||ordinaryConfirmed?{allowStaleUnlock:false}:undefined),withNodes:(ids,fn)=>withNodes(ids,()=>
             usingTransports(ordinaryTransports,()=>usingTransports(transports,fn))),
             ...(!req.preview&&Link.db?.db?.collection&&{protectChainDraftsFromCancellation: rows =>
@@ -1658,7 +1659,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     anchor.mode==='reverse'&&roles.get(String(anchor.bridgeNode))==='bridge'&&
                     links.every(row=>!isKcp(row)&&row.tunnelSecurity!=='tls');
                 if(linkSnapshotCandidate){
-                    const {linkScopeCompositionHints,priorLinkScopeComposition,planShortLinkScope}=require('./rebuildShortLinkScope');
+                    const {linkScopeCompositionHints,priorLinkScopeComposition,planShortLinkScope,shortLinkScopeReason}=require('./rebuildShortLinkScope');
                     const linkId = String(anchor._id);
                     let snapshot=await linkSnapshots.read({nodes,links});
                     // Missing sparse evidence only supports the independently
@@ -1666,6 +1667,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     // live predecessor lane; they cannot seed a snapshot here.
                     if (snapshot === null && req.preview === true && !req.ordinaryObservation && !captureAppliedProfileScope && !plan?.changes.length &&
                         anchor.rebuildApplied?.port != null && anchor.rebuildApplied.port !== anchor.tunnelPort) {
+                        // A navigation hint cannot authorize Preview's legacy
+                        // insert-only predecessor capture. Leave it untouched.
+                        if(incidentPreview)throw fail('REBUILD_SHORT_LINK_SCOPE_UNPROVED');
                         snapshot = await captureMissingStock({ nodes, links, verify: verifyLock, check: checkCapture,
                             progress: req.progress, priorPortLinkId: linkId, async qualify({ candidate, composition: previous, candidates: before }) {
                                 const { links: prepared } = previous;
@@ -1711,7 +1715,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                             // Keep controller-only maintenance on its existing path.
                             // A profile edit with an unproven snapshot stops before host reads.
                             if(!['REBUILD_SHORT_LINK_SCOPE_UNPROVED','REBUILD_PATH_GROUP_INVALID','REBUILD_PREVIEW_CHANGED'].includes(error?.code))throw error;
-                            if(changesProfiles)throw fail('REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+                            if(changesProfiles)throw shortLinkScopeReason(error)?error:fail('REBUILD_SHORT_LINK_SCOPE_UNPROVED');
                         }
                     }
                 }
@@ -2818,11 +2822,11 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     // read/compared above and must pass the host's strict
                     // under-flock reattestation; keep checks on every peer.
                     if(settledRelay?.id===id)continue;
-                    // Node and consent previews have no repair authority.
+                    // Node, incident-link and consent previews have no repair authority.
                     // Preserve legacy repair for unrelated eligible link previews.
                     try{await preflight(id,()=>transports.get(id).checkActivation?.({
                         readOnly:!!req.preview||exactRemoval||nodeSelected||clientAccepted||!!kcpAdmission||!!ipv6Admission,
-                        reattestRuntime:!req.ordinaryObservation&&!exactRemoval&&!nodeSelected&&!clientConsentPreview&&!clientAccepted&&!settledRelay&&!kcpAdmission&&!ipv6Admission&&!transitBlocked&&!accountExitPreviewOnly,
+                        reattestRuntime:!incidentPreview&&!req.ordinaryObservation&&!exactRemoval&&!nodeSelected&&!clientConsentPreview&&!clientAccepted&&!settledRelay&&!kcpAdmission&&!ipv6Admission&&!transitBlocked&&!accountExitPreviewOnly,
                     }));}
                     catch(error){
                         if(req.preview&&(!retire||id!==req.nodeId)&&inventoryNames.has(id)){
@@ -3004,7 +3008,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 catch(error){if(retire)throw fail('REBUILD_GRAPH_COMMITTED_CLEANUP_FAILED');throw error;}
             }
         },req);
-        if(completedPreviewRoute&&result.transitBlocked!==true&&(result.allowed===true||result.clientChangesConfirmable===true)&&
+        if(!incidentPreview&&completedPreviewRoute&&result.transitBlocked!==true&&(result.allowed===true||result.clientChangesConfirmable===true)&&
             isOrdinaryScopedPreview({...req,expectedPreview:result.previewId},completedPreviewRoute.naming)){
             const {previewId}=result;
             scopedPreviewRoutes.delete(previewId);

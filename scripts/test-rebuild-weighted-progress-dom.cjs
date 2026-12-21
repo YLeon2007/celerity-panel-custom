@@ -29,16 +29,19 @@ async function setup(lang = 'ru') {
             '[data-progress-percent]': percent, '[data-progress-wait]': wait })[k] ?? element() };
     const journal = { querySelector: k => k === 'tbody' ? { replaceChildren() {}, closest: () => element() } : element() };
     const window = { crypto: { randomUUID } }, urls = [], timers = new Map();
-    let detail, next = 0;
-    const sandbox = { window, AbortSignal, URL, performance, location: { origin: 'http://fixture.invalid' },
+    let detail, responseStatus, unreadable, elapsed = 0, next = 0;
+    const sandbox = { window, AbortSignal, URL, performance: { now: () => elapsed }, location: { origin: 'http://fixture.invalid' },
         setTimeout: (fn, ms) => { const id = ++next; timers.set(id, { fn, ms }); return id; },
         clearTimeout: id => timers.delete(id),
         document: { getElementById: k => k === 'rebuildOperationProgress' ? meter : journal },
         fetch(url, options) {
             assert.equal(options.method, 'GET');
             urls.push(url);
-            return Promise.resolve({ status: detail ? 200 : 404, url, redirected: false,
-                headers: { get: () => 'application/json' }, json: async () => structuredClone(detail) });
+            return Promise.resolve({ status: responseStatus ?? (detail ? 200 : 404), url, redirected: false,
+                headers: { get: () => 'application/json' }, json: async () => {
+                    if (unreadable) throw new SyntaxError('truncated journal');
+                    return structuredClone(detail);
+                } });
         },
     };
     vm.runInNewContext(asset(file), sandbox, { filename: file });
@@ -48,11 +51,13 @@ async function setup(lang = 'ru') {
             completed: 1, total: 5, percent: 20, work: { stepNumber: n, stepCount: count, percent: pct,
                 startedAt: new Date(Date.now() - 8000).toISOString() } };
     }
-    const advance = async () => {
+    const advance = async (ms = 750) => {
+        elapsed += ms;
         for (const [id, timer] of timers) if (timer.ms === 750) { timers.delete(id); timer.fn(); }
         await tick();
     };
-    return { meter, bar, status, stage, percent, wait, progress, state, advance, urls };
+    const respond = (body, status, badJson = false) => { detail = body; responseStatus = status; unreadable = badJson; };
+    return { meter, bar, status, stage, percent, wait, progress, state, advance, respond, urls };
 }
 
 test('one rendered widget follows draft, Preview, manual approval and Apply without replay', async () => {
@@ -131,4 +136,79 @@ test('an unknown denominator shows a stage without a percentage in Chinese', asy
     assert.equal(p.bar.value,undefined);
     ack.resolve({ status:'checked' });
     await job;
+});
+
+test('Setup journal retains matching progress and cannot settle on missing, foreign or malformed replies', async () => {
+    const p = await setup('en'), id = randomUUID(), nodeId = 'a'.repeat(24);
+    const detail = { operationId: id, kind: 'node-setup', nodeId, status: 'running', percent: 40, completed: 2, total: 5,
+        current: { step: 'core-install', index: 1, count: 1, nodeName: 'Fixture node' }, events: [] };
+    const success = { ...detail, status: 'succeeded', percent: 100, completed: 5, current: { step: 'finish', index: 1, count: 1 } };
+    const settled = [];
+    p.respond(detail);
+    p.progress.watchSetup(id, nodeId, status => settled.push(status));
+    await tick();
+    assert.match(p.stage.textContent, /Install core · Fixture node/);
+    for (const args of [[undefined], [undefined, 503], [undefined, 200, true],
+        [{ ...success, operationId: randomUUID() }], [{ ...success, kind: 'apply' }],
+        [{ ...success, nodeId: 'b'.repeat(24) }], [{ ...success, nodeId: undefined }],
+        [{ ...success, current: {} }], [{ ...success, work: { percent: '100' } }],
+        [{ ...success, status: 'failed', error: 'unconfirmed' }], [{ ...success, status: 'not-dispatched' }]]) {
+        p.respond(...args);
+        await p.advance();
+        assert.equal(p.meter.dataset.status, 'running');
+        assert.equal(p.percent.textContent, '40%');
+        assert.deepEqual(settled, []);
+    }
+    p.respond({ ...detail, status: 'unknown' });
+    await p.advance();
+    assert.equal(p.meter.dataset.status, 'unknown');
+    assert.deepEqual(settled, []);
+    p.respond(success);
+    await p.advance();
+    assert.deepEqual(settled, ['succeeded']);
+    assert.equal(p.meter.dataset.status, 'succeeded');
+    assert.equal(p.percent.textContent, '100%');
+    assert.equal(p.urls.length, 14);
+    assert.ok(p.urls.every(url => url.endsWith(`/${id}/journal`)));
+});
+
+test('Setup observer exhaustion leaves the last confirmed stage and does not permit another launch', async () => {
+    const p = await setup(), id = randomUUID(), nodeId = 'a'.repeat(24);
+    const settled = [];
+    p.respond({ operationId: id, kind: 'node-setup', nodeId, status: 'running', percent: 40, completed: 2, total: 5,
+        current: { step: 'core-install', index: 1, count: 1 }, events: [] });
+    p.progress.watchSetup(id, nodeId, status => settled.push(status));
+    await tick();
+    p.respond(undefined, 503);
+    await p.advance(15 * 60 * 1000);
+    await p.advance();
+    assert.equal(p.meter.dataset.status, 'running');
+    assert.equal(p.percent.textContent, '40%');
+    assert.deepEqual(settled, []);
+});
+
+test('Setup visually waits for a live POST, then accepts the exact journal if the reply was lost', async () => {
+    const p = await setup(), id = randomUUID(), nodeId = 'a'.repeat(24), settled = [];
+    let sending = true;
+    p.respond({ operationId: id, kind: 'node-setup', nodeId, status: 'succeeded', percent: 100, completed: 5, total: 5,
+        current: { step: 'finish', index: 1, count: 1 }, events: [] });
+    p.progress.watchSetup(id, nodeId, status => settled.push(status), () => sending);
+    await tick();
+    assert.equal(p.meter.dataset.status, 'running');
+    assert.equal(p.percent.textContent, '99%');
+    assert.deepEqual(settled, []);
+    sending = false;
+    await p.advance();
+    assert.deepEqual(settled, ['succeeded']);
+    assert.equal(p.percent.textContent, '100%');
+});
+
+test('Setup can clear the fence only after a matching refused journal', async () => {
+    const p = await setup(), id = randomUUID(), nodeId = 'a'.repeat(24), settled = [];
+    p.respond({ operationId: id, kind: 'node-setup', nodeId, status: 'failed', error: 'refused', percent: 0, completed: 0, total: 0,
+        current: { step: 'snapshot', index: 1, count: 1 }, events: [] });
+    p.progress.watchSetup(id, nodeId, status => settled.push(status));
+    await tick();
+    assert.deepEqual(settled, ['failed']);
+    assert.equal(p.meter.dataset.status, 'failed');
 });

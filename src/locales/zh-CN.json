@@ -623,6 +623,7 @@
     "autoSetupConfirm": "通过 SSH 自动设置节点？\n\n这将：\n• 安装 Hysteria（如果尚未安装）\n• 生成证书\n• 上传配置\n• 设置端口跳跃\n• 重启服务",
     "autoSetupConfirmXray": "通过 SSH 自动设置节点？\n\n这将：\n• 安装 Xray-core（最新版本）\n• 生成 Reality 密钥（如需要）\n• 安装 CC Agent（无 SSH 管理）\n• 配置防火墙\n• 启动服务",
     "setupRunning": "正在设置... 这可能需要 1-2 分钟。",
+    "setupObservationUnavailable": "未发送设置请求：当前标签页无法保存操作 ID。",
     "terminal": "SSH 终端",
     "broadcastTerminal": "广播",
     "viewLogs": "查看日志",
@@ -2393,6 +2394,18 @@
         "REBUILD_ORDINARY_SCOPED_INSPECTION": "无法获得专用路由的检查结果。"
       },
       "scopedNoChanges": "节点配置已与目标配置一致，包括专用的多级中继通道。确认后不会重写配置、重启服务或更新已应用的链路记录。",
+      "previewGuidance": {
+        "noChangesTitle": "没有变更",
+        "noChangesDetail": "节点配置和路由已与目标配置一致，无需应用任何变更。",
+        "chooseLink": "无法仅按节点预览此重建。请在地图上选择目标链路并打开其预览。",
+        "incidentLink": "无法仅按节点预览此重建。您可以打开该节点唯一已核实链路的只读预览。",
+        "openLink": "预览链路 #{id}",
+        "linkPreviewTitle": "链路预览（只读）",
+        "shortLinkUnproved": "无法验证此链路的变更范围。请先检查链路设置和已应用的配置。",
+        "shortLinkReasons": {
+          "predecessor-profile-mismatch": "此链路记录的已应用配置与重建出的先前配置不一致。请先检查已应用的配置。"
+        }
+      },
       "mainCutover": {
         "title": "重建结果未知",
         "unknown": "无法确认 MAIN 切换结果。节点状态可能已改变，无法确认应用成功或回滚。请勿重试；在执行其他操作前请检查节点和链路状态。",

@@ -24,9 +24,11 @@ const maxEvents = 2048;
 const unit = n => Number.isSafeInteger(n) && n >= 0 && n <= 1_000_000;
 const initial = step => projectStage({ step: steps.includes(step) ? step : 'snapshot', index: 1, count: 1 });
 
-function sessionBinding(sessionId, actor, secret) {
-    return createHmac('sha256', secret).update(JSON.stringify(['rebuild-journal-v1', sessionId, actor])).digest('hex');
+function sessionBinding(sessionId, actor, secret, purpose = 'rebuild-journal-v1') {
+    return createHmac('sha256', secret).update(JSON.stringify([purpose, sessionId, actor])).digest('hex');
 }
+
+const isSetupNodeId = id => typeof id === 'string' && /^[a-f0-9]{24}(?![\s\S])/.test(id);
 
 // Use only real inventory labels, never a fallback to a selector or endpoint.
 // Drop an unsafe label whole; replacing punctuation can turn paths into names.
@@ -174,4 +176,4 @@ function createProgress(save, now, { timed = false, monotonicNow, firstStep } = 
 }
 
 module.exports = { mainSteps, resolveSteps, steps, kinds, statuses, results, errors, maxEvents, unit, initial,
-    projectStage, projectWork, sessionBinding, createProgress };
+    projectStage, projectWork, sessionBinding, isSetupNodeId, createProgress };

@@ -61,6 +61,10 @@ function previewRefusal(code, preview) {
     return error;
 }
 const previewForError = error => publicPreviews.get(error);
+const incidentLinkHints = new WeakMap();
+const incidentLinkHintForError = error => incidentLinkHints.get(error);
+const exactScopedPreviews = new WeakSet();
+const exactScopedPreview = report => exactScopedPreviews.has(report);
 // The same error codes can also escape after publishing or settling DELETE.
 // Only these coordinator branches can attest the phase for this exact input.
 const deleteRefusals = new WeakMap();
@@ -89,6 +93,14 @@ const id = obj => String(obj?._id ?? obj);
 const ends = row => [id(row.portalNode), id(row.bridgeNode)];
 const incidentTo = (row, nodeId) => [...ends(row), ...[row.source,row.target,row.rebuildApplied?.listener]
     .filter(value=>value!=null).map(id)].includes(nodeId);
+function uniqueIncidentLink(rows, nodeId) {
+    const incident = rows.filter(row => incidentTo(row, nodeId));
+    if (incident.length !== 1) return;
+    const [link] = incident, [source, target] = ends(link);
+    if (link.active !== true || link.rebuildDelete || link.lifecycle || source === target ||
+        ![source, target].includes(nodeId) || ![id(link), source, target].every(value => /^[a-f0-9]{24}$/.test(value))) return;
+    return link;
+}
 const mentionsRelay = (row, nodeId) => incidentTo(row,nodeId) || [row.rebuildRelayReserve?.nodeId,
     row.rebuildAppliedRelayReserve?.nodeId,row.rebuildExit?.nodeId,row.rebuildAppliedExit?.nodeId].some(value=>value!=null&&id(value)===nodeId);
 const idleBridge = {log:{loglevel:'warning',access:'none'},inbounds:[],outbounds:[{tag:'block',protocol:'blackhole'}],
@@ -302,6 +314,14 @@ async function runGraph(d, req, retire = false) {
     const progressNodeName = d.progressNodeName ?? d.nodeName;
     // The public node selector is narrower than the trusted internal node seed.
     const nodeSelected=!retire&&req.nodeSelection===true;
+    const incidentNodeId=req.incidentNodeId;
+    if(incidentNodeId!==undefined&&(req.preview!==true||retire||req.remove||nodeSelected||!req.linkId))
+        throw fail('REBUILD_INVALID_REQUEST');
+    const checkIncident = rows => {
+        if(incidentNodeId===undefined)return;
+        const link=uniqueIncidentLink(rows,incidentNodeId);
+        if(!link||id(link)!==req.linkId)throw fail('REBUILD_LINK_CHANGED');
+    };
     if(nodeSelected&&(!req.nodeId||req.linkId!==undefined||req.remove))throw fail('REBUILD_INVALID_REQUEST');
     if(nodeSelected&&!req.preview&&req.expectedPreview?.length!==128)throw fail('REBUILD_PREVIEW_REQUIRED');
     const accepts=Object.hasOwn(req,'acceptClientChanges');
@@ -315,6 +335,7 @@ async function runGraph(d, req, retire = false) {
         !/^[a-f0-9]{64}(?![\s\S])/.test(req.acceptClientChanges)))throw beforeDeleteDispatch(fail('REBUILD_INVALID_REQUEST'));
     try { return await d.global(async(verify = async()=>{})=>{
         const inventory=await d.links(), explicitAnchor=inventory.find(row=>id(row)===req.linkId);
+        checkIncident(inventory);
         const reserve = await reserveSelection(d, req, inventory, explicitAnchor, verify, retire);
         if (reserve !== undefined) return reserve;
         if (Object.hasOwn(req, 'acceptPortalRestart')) throw fail('REBUILD_INVALID_REQUEST');
@@ -805,6 +826,7 @@ async function runGraph(d, req, retire = false) {
             if(d.nodeRole&&!scopedNoOp&&(req.preview||!result.allowed||stale))addExitImpacts(report,links,observedMain,candidates,d.nodeRole,d.nodeName,!!req.remove,transit);
             async function checkGraphSnapshot(session, capture=false){
                 const fresh=await d.links(session,needsIpv6,capture);
+                checkIncident(fresh);
                 if(idleRelayProof&&fresh.some(row=>mentionsRelay(row,req.nodeId)))throw fail('REBUILD_LINK_CHANGED');
                 checkInactive(fresh,capture);
                 const freshRetirement=retire?retirementScope(fresh,req.nodeId):null;
@@ -816,7 +838,7 @@ async function runGraph(d, req, retire = false) {
                 return rows;
             }
             async function checkSnapshot(scopedRead=false,session){
-                if(!exactRemoval&&!scopedRead&&!nodeSelected&&!kcpVersions?.length&&!clientAccepted)return;
+                if(!exactRemoval&&!scopedRead&&!nodeSelected&&incidentNodeId===undefined&&!kcpVersions?.length&&!clientAccepted)return;
                 const rows=await checkGraphSnapshot(session);
                 if(publicationChanged)await cascadePublication.recheck(session,rows.filter(row=>row.active!==false&&!row.rebuildDelete));
                 if(kcpVersions?.length)await d.checkKcpAdmission();
@@ -841,7 +863,21 @@ async function runGraph(d, req, retire = false) {
                 await verify();
             }
             if(req.preview){
-                if(nodeSelectionDisabled)throw fail('REBUILD_NODE_SELECTION_DISABLED');
+                if(nodeSelectionDisabled){
+                    const refusal=fail('REBUILD_NODE_SELECTION_DISABLED');
+                    // This is only navigation. Never reuse the component's
+                    // internal (first sorted) anchor as an incident link.
+                    const link=uniqueIncidentLink(inventory,req.nodeId);
+                    if(link)try{
+                        if(await verify()!==false){
+                            const rows=await d.links(), fresh=uniqueIncidentLink(rows,req.nodeId);
+                            if(fresh&&fingerprintLinks([link])===fingerprintLinks([fresh])&&
+                                equal(scopeFor(rows,false),lockedNodes)&&fingerprintLinks(inputs(rows))===linkVersion&&await verify()!==false)
+                                incidentLinkHints.set(refusal,{nodeId:req.nodeId,linkId:id(link)});
+                        }
+                    }catch{/* A failed advisory read leaves the original refusal unchanged. */}
+                    throw refusal;
+                }
                 progress?.advance?.('recheck');
                 progress?.plan?.(['recheck','finish']);
                 await checkSnapshot(publicationChanged);
@@ -852,6 +888,17 @@ async function runGraph(d, req, retire = false) {
                 await checkIpv6Fresh();
                 await checkIdleRelayPreparation();
                 if(scopedNoOp)await verify();
+                if(scopedRefusal===scopedReason.EXACT_PROFILES&&exactProfiles&&!pathScope&&!shortLinkScope&&
+                    result.transitRefusal===scopedRefusal&&result.transitBlocked===true&&result.allowed===false&&
+                    !protectedChanged&&!publicationChanged&&preimages.length&&
+                    preimages.every(({config})=>config&&typeof config==='object'&&!Array.isArray(config)))try{
+                    // Missing or drifted evidence suppresses just the verdict,
+                    // not the original transit refusal or its HTTP disposition.
+                    if(await verify()!==false){
+                        await checkGraphSnapshot();
+                        if(await verify()!==false)exactScopedPreviews.add(result);
+                    }
+                }catch{/* Keep the original refusal. */}
                 if(result.allowed===true)progress?.advance?.('finish');
                 return result;
             }
@@ -1122,4 +1169,4 @@ async function runGraph(d, req, retire = false) {
         throw beforeDeleteDispatch(error);
     }
 }
-module.exports={runRebuild,runRetireGraph,retirementScope,fingerprintLinks,componentFor,profilePreview,hasProtectedClientInbound,previewForError,deleteRefusedBeforeDispatch,defaultExitRefusedBeforeDispatch,exactRemovalRequest,liveScopedTransitionUnavailable,guardedTransitRefusal,portalIdentityRequired,peerIdentityRequired,isOrdinaryMembershipConsent,isOrdinaryScopedPreview,isCascadePublicationPreview,isRelayReservePreview};
+module.exports={runRebuild,runRetireGraph,retirementScope,fingerprintLinks,componentFor,profilePreview,hasProtectedClientInbound,previewForError,deleteRefusedBeforeDispatch,defaultExitRefusedBeforeDispatch,exactRemovalRequest,liveScopedTransitionUnavailable,guardedTransitRefusal,portalIdentityRequired,peerIdentityRequired,isOrdinaryMembershipConsent,isOrdinaryScopedPreview,isCascadePublicationPreview,isRelayReservePreview,incidentLinkHintForError,exactScopedPreview};

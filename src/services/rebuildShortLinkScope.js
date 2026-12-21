@@ -14,6 +14,8 @@ const reserveSnapshotMissing = 'REBUILD_RESERVE_SNAPSHOT_MISSING';
 const snapshotProfileMismatch = 'REBUILD_APPLIED_SNAPSHOT_PROFILE_MISMATCH';
 const snapshotAccountState = 'REBUILD_APPLIED_SNAPSHOT_ACCOUNT_STATE';
 const reserveRefusals = new WeakMap();
+const scopeRefusals = new WeakMap();
+const predecessorProfileMismatch = 'predecessor-profile-mismatch';
 const snapshotUnknowns = new WeakSet();
 const PROFILES = ['main', 'bridge'];
 const MAX = 128;
@@ -25,6 +27,7 @@ const EDIT_FIELDS = ['ipVersion', 'tunnelPort', 'dualStack', 'pathGroup', 'retur
     'realityDest', 'realitySni', 'realityShortIds', 'realityFingerprint'];
 const fail = () => Object.assign(new Error(UNPROVED), { code: UNPROVED });
 const need = condition => { if (!condition) throw fail(); };
+const shortLinkScopeReason = error => scopeRefusals.get(error);
 const digest = value => createHash('sha256').update(value).digest('hex');
 const hex = (value, length) => typeof value === 'string' && value.length === length && /^[a-f0-9]+$/.test(value);
 const rowId = row => String(row?._id);
@@ -415,7 +418,12 @@ function planShortLinkScope({ nodes, links, linkId, previous, current, before, a
                 retainedRawProfiles[key] = row.sha256;
                 continue;
             }
-            need(a && b && digest(json(a)) === row.sha256);
+            need(a && b);
+            if (digest(json(a)) !== row.sha256) {
+                const error = fail();
+                scopeRefusals.set(error, predecessorProfileMismatch);
+                throw error;
+            }
             const sha256 = digest(json(b));
             if (sha256 === row.sha256) continue;
             if (transition) need(transition.familyRestarts.some(step => slot(step) === key));
@@ -430,7 +438,8 @@ function planShortLinkScope({ nodes, links, linkId, previous, current, before, a
         const binding = fingerprint({ version: VERSION, linkId, snapshot, targets });
         return Object.freeze({ nodeIds: Object.freeze(nodeIds), changedProfiles: Object.freeze(changedProfiles),
             retainedRawProfiles: Object.freeze(retainedRawProfiles), binding });
-    } catch {
+    } catch (error) {
+        if (shortLinkScopeReason(error)) throw error;
         throw fail();
     }
 }
@@ -496,4 +505,4 @@ function createLinkScopeSnapshotStore({ Link }) {
 module.exports = { createAppliedLinkScopeSnapshot, createLinkScopeSnapshotStore, linkScopeCompositionHints,
     priorLinkScopeComposition, planShortLinkScope, reserveIdentityRefusal, reserveSnapshotRefusalFor, reserveSnapshotMissing,
     snapshotProfileMismatch, snapshotAccountState, snapshotRefusal, snapshotWriteUnknown, isSnapshotWriteUnknown, appliedPortPredecessor,
-    COLLECTION, UNPROVED };
+    shortLinkScopeReason, predecessorProfileMismatch, COLLECTION, UNPROVED };

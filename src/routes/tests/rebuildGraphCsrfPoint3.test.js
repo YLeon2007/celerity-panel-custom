@@ -892,7 +892,7 @@ test('a scoped runtime journal refusal is only shown after a matching terminal A
         } } };
     const storage = new Map([['c3.rebuild.pendingApply', operationId]]);
     let status = 'unknown';
-    const ui = mount('network', lang, 'fixture', true, call => {
+    const ui = mount('network', lang, 'A'.repeat(43), true, call => {
         assert.equal(call.method, 'GET');
         if (call.pathname === statusPath) return response(call.url, { operationId, status });
         assert.equal(call.pathname, `${statusPath}/journal`);
@@ -913,6 +913,7 @@ test('a scoped runtime journal refusal is only shown after a matching terminal A
     assert.equal(ui.get('Warning').textContent, labels.applyUnknownWarning);
     assert.equal(ui.get('Apply').hidden, true);
     assert.equal(storage.get('c3.rebuild.pendingApply'), operationId);
+    assert.deepEqual(ui.requests.map(call => call.pathname), [statusPath]);
     status = 'not-dispatched';
     await ui.get('Lookup').onclick();
     const diagnostic = runtime.diagnostic.replace('{node}', `#${nodeId}`).replace('{checkId}', 'runtime-unit')
@@ -922,7 +923,7 @@ test('a scoped runtime journal refusal is only shown after a matching terminal A
     assert.equal(ui.get('Warning').hidden, false);
     assert.equal(ui.get('Apply').hidden, true);
     assert.equal(storage.size, 0);
-    assert.deepEqual(ui.requests.map(call => call.pathname), [statusPath, `${statusPath}/journal`, statusPath, `${statusPath}/journal`]);
+    assert.deepEqual(ui.requests.map(call => call.pathname), [statusPath, statusPath, `${statusPath}/journal`]);
     ui.get('Cancel').onclick();
 });
 

@@ -247,32 +247,38 @@ test('REST setup keeps API-key scope and does not attach a session journal to au
     assert.equal(allowed.terminal, undefined);
 });
 
-function browser({ track = true, data, networkError } = {}) {
+function browser({ track = true, data, networkError, storageError } = {}) {
     const partial = fs.readFileSync(path.join(root, 'views/partials/node-form/scripts.ejs'), 'utf8');
-    const source = partial.slice(partial.indexOf('async function setupNode()'), partial.indexOf('async function getNodeLogs()'))
+    const source = partial.slice(partial.indexOf('const setupButton ='), partial.indexOf('async function getNodeLogs()'))
         .replaceAll('<%= node._id %>', id);
-    const btn = {}, result = {}, posts = [], observations = [], logs = [];
+    const scope = 'a'.repeat(64), storage = new Map(), key = `c3.rebuild.pendingSetup:${scope}:${id}`;
+    const btn = { disabled: false, dataset: { setupNode: id, setupScope: scope } }, result = {};
+    const posts = [], observations = [], logs = [];
     const window = track ? { C3RebuildProgress: {
         newId: () => operationId,
-        headers(id) { assert.equal(id, operationId); return { 'X-Rebuild-Operation-Id': id, 'X-Rebuild-Operation-Journal': '1' }; },
-        async observe(id, kind, send, acknowledge) {
-            observations.push([id, kind]);
-            const value = await send();
-            observations.at(-1).push(acknowledge(value));
-            return value;
+        headers(value) { return value === operationId ? { 'X-Rebuild-Operation-Id': value, 'X-Rebuild-Operation-Journal': '1' } : {}; },
+        watchSetup(operation, node, onTerminal) {
+            observations.push([operation, node]);
+            return () => { observations.at(-1).push('succeeded'); onTerminal('succeeded'); };
         },
     } } : {};
-    const run = () => vm.runInNewContext(source + '\nsetupNode()', {
-        nodeType: 'xray', i18n: {}, window, confirm: () => true,
+    const context = vm.createContext({
+        nodeType: 'xray', i18n: { setupObservationUnavailable: 'Cannot store Setup ID' }, window, confirm: () => true,
         document: { getElementById: id => ({ btnSetup: btn, setupResult: result })[id] },
+        sessionStorage: { getItem: key => storage.get(key), removeItem: key => storage.delete(key), setItem(key, value) {
+            if (storageError) throw new Error('Storage unavailable');
+            storage.set(key, value);
+        } },
         showLogs: value => logs.push(value),
         async fetch(url, options) {
+            assert.deepEqual([...storage], [[key, operationId]], 'persist the exact UUID before the sole POST');
             posts.push([url, JSON.parse(JSON.stringify(options))]);
             if (networkError) throw networkError;
             return { ok: true, json: async () => data };
         },
     });
-    return { run, posts, observations, logs, btn, result };
+    vm.runInContext(source, context);
+    return { run: () => vm.runInContext('setupNode()', context), posts, observations, logs, btn, result, storage };
 }
 
 test('Setup click attaches one POST and acknowledges body success, not merely HTTP 2xx', async () => {
@@ -283,23 +289,31 @@ test('Setup click attaches one POST and acknowledges body success, not merely HT
         assert.deepEqual(page.posts, [[`/panel/nodes/${id}/setup`, { method: 'POST', headers: {
             'X-Rebuild-Operation-Id': operationId, 'X-Rebuild-Operation-Journal': '1',
         } }]]);
-        assert.deepEqual(page.observations, [[operationId, 'node-setup', success]]);
+        assert.deepEqual(page.observations, [[operationId, id, ...(success ? ['succeeded'] : [])]]);
         assert.deepEqual(page.logs, [data.logs]);
-        assert.equal(page.btn.disabled, false);
+        assert.equal(page.btn.disabled, !success);
+        assert.equal(page.storage.size, success ? 0 : 1);
         assert.match(page.result.innerHTML, success ? /ordinary setup message/ : /ordinary setup error/);
     }
 });
 
-test('Setup preserves its original error path without retry and still works without progress UI', async () => {
+test('Setup preserves the original error and cannot send twice after transport loss', async () => {
     const failed = browser({ networkError: new Error('lost setup response') });
     await failed.run();
-    assert.deepEqual(failed.observations, [[operationId, 'node-setup']]);
+    await failed.run();
+    assert.deepEqual(failed.observations, [[operationId, id]]);
     assert.equal(failed.posts.length, 1);
-    assert.equal(failed.btn.disabled, false);
+    assert.equal(failed.btn.disabled, true);
     assert.match(failed.result.innerHTML, /lost setup response/);
-    const bare = browser({ track: false, data: { success: true, message: 'legacy success' } });
-    await bare.run();
-    assert.deepEqual(bare.posts, [[`/panel/nodes/${id}/setup`, { method: 'POST' }]]);
-    assert.deepEqual(bare.observations, []);
-    assert.match(bare.result.innerHTML, /legacy success/);
+});
+
+test('Setup refuses to dispatch when it cannot persist and observe the original ID', async () => {
+    for (const unavailable of [{ track: false }, { storageError: true }]) {
+        const page = browser(unavailable);
+        await page.run();
+        assert.deepEqual(page.posts, []);
+        assert.deepEqual(page.observations, []);
+        assert.equal(page.result.textContent, 'Cannot store Setup ID');
+        assert.equal(page.btn.disabled, false);
+    }
 });

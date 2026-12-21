@@ -110,8 +110,14 @@ test('Firefox: node and map Apply, Resolve and ordinary DELETE progress', { time
                     return send({ operationId, kind: 'apply', recovery: 'resolve', status: 'running',
                         current: { step: state.recoveryStatus, index: 2, count: 3 } });
                 }
-                if (!detail) return state.kind === 'apply' ? send({ operationId: state.id,
-                    status: state.phase === 'succeeded' && !state.noReceipt ? 'succeeded' : 'unknown' }) : send({}, 404);
+                if (!detail) {
+                    if (state.kind === 'delete') return state.phase === 'succeeded' && !state.mismatch
+                        ? send({ operationId: state.id, kind: 'delete', status: 'succeeded' }) : send({}, 404);
+                    if (state.resolved && !state.mismatch) return send({ operationId: state.id, kind: 'apply',
+                        recovery: 'resolve', status: 'succeeded', applyOutcome: 'applied' });
+                    return send({ operationId: state.id,
+                        status: state.phase === 'succeeded' && !state.noReceipt ? 'succeeded' : 'unknown' });
+                }
                 const status = state.resolved ? 'succeeded' : state.phase, done = status === 'succeeded';
                 const current = { step: done ? 'finish' : 'publish', nodeName: done ? null : node.name, index: 1, count: 2 };
                 return send({ operationId: state.mismatch ? marker : state.id, kind: state.kind, percent: done ? 100 : 40,
@@ -262,8 +268,10 @@ test('Firefox: node and map Apply, Resolve and ordinary DELETE progress', { time
             await browser.wait(`${boxIs('unknown')} && document.querySelector('#rebuildPreviewLookup').offsetWidth > 0`);
             assert.equal(await browser.evaluate(`document.querySelector('#rebuildPreviewTitle').textContent`), t('network.rebuildPreview.applyUnknownTitle','en'));
             assert.equal(await browser.evaluate(`getComputedStyle(${indicator}).backgroundColor`), 'rgb(127, 29, 29)');
+            const lookups = state.polls.length;
             await browser.click('#rebuildPreviewLookup');
             await browser.wait(`${boxIs('unknown')} && !document.querySelector('#rebuildPreviewLookup').disabled`);
+            assert.deepEqual(state.polls.slice(lookups), ['receipt'], 'no journal fallback for an unknown receipt');
             await browser.click(resolveApply);
             const unconfirmed = t('network.rebuildPreview.resolveUnconfirmed', 'en');
             await browser.wait(`document.querySelector('#rebuildPreviewResolution').textContent === ${JSON.stringify(unconfirmed)}`);
@@ -298,7 +306,7 @@ test('Firefox: node and map Apply, Resolve and ordinary DELETE progress', { time
             assert.deepEqual(state.mutations, [state.id]);
             assert.deepEqual(state.resolutions, [state.id, state.id]);
         });
-        await suite.test('Lost Resolve acknowledgement reads the matching durable journal without replay', async () => {
+        await suite.test('Lost Resolve acknowledgement reads the exact terminal status without replay', async () => {
             await openUnknown({ loseResolveAck: true });
             const loads = state.pageLoads;
             state.mismatch = true;

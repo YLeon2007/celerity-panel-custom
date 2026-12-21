@@ -371,6 +371,7 @@
         if (followup) {
             followup.textContent = followupLabel || '';
             followup.hidden = !followupLabel;
+            followup.onclick = null;
         }
         previewDialogPending = true;
         let cancelled = false, cleanup;
@@ -387,7 +388,7 @@
                     dialog.close();
                 };
                 if (followupLabel && followup) followup.onclick = () => {
-                    if (!dialog.open) return;
+                    if (!dialog.open || followup.hidden) return;
                     accepted = true;
                     dialog.close();
                 };
@@ -921,7 +922,7 @@
 
     async function confirmPreview(options, onStop, consentKind) {
         const labels = window._networkRebuildPreviewI18n;
-        const { report, removing, lookupNode, linkId, onCancel, cancelWarning, requireReserveRestart } = options ?? {};
+        const { report, removing, lookupNode, linkId, onCancel, cancelWarning, requireReserveRestart, readOnly } = options ?? {};
         const stop = message => { onStop?.(message); return null; };
         if (!labels || typeof removing !== 'boolean' || typeof lookupNode !== 'function') {
             return stop(labels?.unavailable);
@@ -931,6 +932,21 @@
         if (!validReportShape(report)) {
             if (removalRefused) await showRefusal(refusal?.message || labels.unavailable, refusal?.title);
             return stop(removalRefused ? labels.refused : labels.unavailable);
+        }
+        const guidance = report.previewGuidance;
+        const noChangeCopy = labels.previewGuidance;
+        if (!removing && report.removal !== true && !Object.hasOwn(report, 'error') && report.allowed === false &&
+            report.transitBlocked === true && report.transitRefusal === 'REBUILD_ORDINARY_SCOPED_EXACT_PROFILES' &&
+            exactFields(guidance, ['kind']) && guidance.kind === 'no-changes' && noChangeCopy?.noChangesTitle &&
+            report.nodes.length && report.nodes.every(node => node.profiles.every(profile =>
+                profile.change === 'unchanged' && profile.protectedChanged === false))) {
+            if (applyAttempt) {
+                await showApplyUnknown();
+                return stop(labels.applyUnknownTitle);
+            }
+            await showRebuildPreview({ title: noChangeCopy.noChangesTitle, details: noChangeCopy.noChangesDetail,
+                allowed: false }, labels);
+            return stop(noChangeCopy.noChangesTitle);
         }
         const { previewId, acceptClientChanges } = report;
         const copy = labels.clientChanges;
@@ -1013,7 +1029,7 @@
             !Object.hasOwn(report, 'acceptClientChanges') && !Object.hasOwn(report, 'acceptPortalRestart') &&
             !(portalOffered && reserveOffered) && copy?.review && restartCopy?.warning && restartCopy?.confirmTitle &&
             restartCopy?.confirm && (reserveOffered ? reserveRestartOffer(report, restartCopy, lookupNode) : portalRestartOffer(report));
-        const allowed = !blocked && (restartOffered ? !!restart : optIn || report.allowed && !hasClientChanges);
+        const allowed = !readOnly && !blocked && (restartOffered ? !!restart : optIn || report.allowed && !hasClientChanges);
         if (restartOffered) {
             const name = restart?.nodeId && oneLine(lookupNode(restart.nodeId)?.label);
             const node = restart?.nodeId && (name ? `${name} (#${restart.nodeId})` : `#${restart.nodeId}`);
@@ -1027,7 +1043,8 @@
             await showApplyUnknown();
             return stop(labels.applyUnknownTitle);
         }
-        const title = allowed ? (removing ? labels.removeTitle : labels.deployTitle) : labels.refused;
+        const title = readOnly && report.allowed && !blocked && labels.previewGuidance?.linkPreviewTitle
+            || (allowed ? (removing ? labels.removeTitle : labels.deployTitle) : labels.refused);
         if (clientLines) {
             const fields = report.clientChanges.flatMap(row => row.inbounds.flatMap(inbound => inbound.changes.map(change => change.field)));
             const namingOnly = fields.every(field => namingFields.includes(field));
@@ -1229,7 +1246,7 @@
         data.recovery === 'resolve' && data.status === 'unknown' && data.applyOutcome === 'unknown' &&
         data.reason === 'ordinary-unconfirmed' && Object.keys(data).length === 6;
 
-    async function readOperationReceipt(attempt, stillCurrent, observeJournal) {
+    async function readOperationReceipt(attempt, stillCurrent, observeJournal, statusOnly = false) {
         const removing = attempt.kind === 'delete';
         let reply;
         try { reply = await cascadeJson(`/rebuild/operations/${attempt.id}${removing ? '/delete' : ''}`, { timeout: 5000 }); }
@@ -1242,6 +1259,17 @@
         const receipt = resolved ?? (reply?.status === 200 && data?.operationId === attempt.id && (removing
             ? data.kind === 'delete' && ['succeeded', 'not-dispatched'].includes(data.status) && Object.keys(data).length === 3
             : Object.keys(data).length === 2) ? data.status : undefined);
+        if (statusOnly) {
+            if (reply?.status !== 200 || data?.operationId !== attempt.id ||
+                removing && data.kind !== 'delete' || !removing && Object.hasOwn(data, 'kind') && data.kind !== 'apply') return;
+            // Unknown/missing/mismatched status does not fall back to the
+            // advisory journal. Restore its display only on a terminal receipt.
+            const detail = ['succeeded', 'not-dispatched', 'rolled-back'].includes(receipt)
+                ? await progress?.restore(attempt.id, attempt.kind, stillCurrent, receipt) : undefined;
+            if (!stillCurrent()) return;
+            observeJournal?.(data, detail);
+            return receipt;
+        }
         const detail = await progress?.restore(attempt.id, attempt.kind, stillCurrent, receipt);
         if (!stillCurrent()) return;
         if (!removing) observeJournal?.(reply?.status === 200 ? data : undefined, detail);
@@ -1360,7 +1388,8 @@
             details: `${labels.operationId}: ${attempt.id}`, allowed: false, resolution, lookup: async current => {
                 const csrf = window._networkCsrfToken;
                 const stillCurrent = () => current() && applyAttempt === attempt && window._networkCsrfToken === csrf;
-                if (removing && attempt.csrf && attempt.csrf !== csrf) return { message: labels.clientChanges.sessionChanged };
+                if (!stillCurrent() || !panelToken(csrf) || attempt.csrf && attempt.csrf !== csrf)
+                    return { message: labels.clientChanges.sessionChanged };
                 let diagnostic;
                 const runtimeCopy = labels.mainCutover?.runtimeRead;
                 const status = await readOperationReceipt(attempt, stillCurrent, (receipt, journal) => {
@@ -1368,7 +1397,7 @@
                         runtimeJournalText(runtimeCopy, journal, attempt.id, false);
                     if (unknown) attempt.runtimeJournalDetail = unknown;
                     diagnostic = runtimeJournalText(runtimeCopy, journal, attempt.id, true);
-                });
+                }, true);
                 if (!stillCurrent()) return;
                 if (status === 'not-dispatched' && diagnostic) {
                     const title = showOperationReceipt(attempt, status, labels);
@@ -2054,9 +2083,50 @@
             !/[\p{Cc}\p{Bidi_Control}]/u.test(message) ? message : '';
     }
 
-    function describePreviewFailure(status, error) {
-        const message = captureRefusalText(status, error, true);
-        return message ? { message, title: window._networkRebuildPreviewI18n?.operationErrorTitle } : null;
+    function describePreviewFailure(status, error, reserve = true) {
+        const labels = window._networkRebuildPreviewI18n, copy = labels?.previewGuidance;
+        if (status === 409 && copy) {
+            if (error?.code === 'REBUILD_NODE_SELECTION_DISABLED')
+                return { message: copy.chooseLink, title: labels.operationErrorTitle };
+            if (error?.code === 'REBUILD_SHORT_LINK_SCOPE_UNPROVED') {
+                const hint = error.previewGuidance;
+                const reason = exactFields(hint, ['kind', 'reason']) && hint.kind === 'short-link-scope' &&
+                    hint.reason === 'predecessor-profile-mismatch' && copy.shortLinkReasons[hint.reason];
+                return { message: reason || copy.shortLinkUnproved, title: labels.operationErrorTitle };
+            }
+        }
+        const message = captureRefusalText(status, error, reserve);
+        return message ? { message, title: labels?.operationErrorTitle } : null;
+    }
+
+    async function showNodePreviewRefusal(status, error, nodeId, csrf, lookupNode) {
+        const labels = window._networkRebuildPreviewI18n, copy = labels?.previewGuidance;
+        const hint = error?.previewGuidance;
+        if (status !== 409 || error?.code !== 'REBUILD_NODE_SELECTION_DISABLED' || !copy?.openLink ||
+            !exactFields(hint, ['kind', 'nodeId', 'linkId']) || hint.kind !== 'incident-link' ||
+            !publicId(nodeId) || hint.nodeId !== nodeId.toLowerCase() || !publicId(hint.linkId)) return false;
+        const linkId = hint.linkId;
+        const chosen = await showRebuildPreview({ title: labels.operationErrorTitle, warning: copy.incidentLink,
+            details: '', allowed: false, followupLabel: copy.openLink.replace('{id}', linkId) }, labels);
+        if (!chosen) return true;
+        if (csrf !== window._networkCsrfToken) { await showRefusal(labels.clientChanges.sessionChanged); return true; }
+        if (applyAttempt) { await showApplyUnknown(); return true; }
+        try {
+            const reply = await previewDeadline(signal => cascadeJson('/rebuild/preview', {
+                method: 'POST', csrf, body: { nodeId, linkId, intent: 'incident-link-observation' }, signal, timeout: null,
+            }), {});
+            if (csrf !== window._networkCsrfToken || csrfRejected(reply.status, reply.data)) {
+                await showRefusal(labels.clientChanges.sessionChanged);
+            } else if (reply.status === 200 && validReportShape(reply.data) && !Object.hasOwn(reply.data, 'error') &&
+                reply.data.nodes.length > 0 && !Object.hasOwn(reply.data, 'previewId')) {
+                await confirmPreview({ report: reply.data, removing: false, lookupNode, readOnly: true });
+            } else {
+                const failure = describePreviewFailure(reply.status, reply.data?.error);
+                const stale = reply.status === 409 && reply.data?.error?.code === 'REBUILD_LINK_CHANGED';
+                await showRefusal(failure?.message || (stale ? copy.chooseLink : labels.unavailable), failure?.title);
+            }
+        } catch (error) { await showRefusal(previewTimeoutMessage(error) || labels.unavailable); }
+        return true;
     }
 
     let openChainRelayReserve;
@@ -2319,7 +2389,9 @@
                 if (status !== 200 || !matchesTarget(report) || !isPreviewId(report.previewId) || (!linkId && report.previewId.length !== 128)) {
                     const prerequisite = captureRefusalText(status, report?.error, Boolean(reserve));
                     if (prerequisite) return await showRefusal(prerequisite, labels.operationErrorTitle);
-                    const failure = describeOperationFailure(status, report?.error, lookupNode);
+                    if (!linkId && await showNodePreviewRefusal(status, report?.error, nodeId, csrf, lookupNode)) return;
+                    const failure = describePreviewFailure(status, report?.error, Boolean(reserve)) ||
+                        describeOperationFailure(status, report?.error, lookupNode);
                     const publicationError = publicationCodes.has(report?.error?.code) && operationErrorText(report.error);
                     await showRefusal(failure?.message || publicationError || unavailable, failure?.title || (linkId ? undefined : copy.title));
                     return;

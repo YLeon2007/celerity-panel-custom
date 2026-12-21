@@ -6,6 +6,8 @@ const { setImmediate: tick } = require('node:timers/promises');
 const test = require('node:test');
 const { runRebuild } = require('../../services/rebuildCoordinator');
 const { createRebuildOperationStore } = require('../../services/rebuildOperationStore');
+const { observePanelOperation, nodeSetupTabScope } = require('../../services/panelOperationObserver');
+const { sessionBinding } = require('../../services/rebuildOperationProgress');
 const { base, pathFor, mount, persistence } = require('../../services/tests/helpers/rebuildOperationFixture');
 
 const portal = '1'.repeat(24), relay = '2'.repeat(24), linkId = 'a'.repeat(24);
@@ -25,6 +27,45 @@ async function resolveStatus(app, id) {
     }
     assert.fail('Resolve did not settle');
 }
+
+test('Setup journal projects only the exact request card and remains session-owned', async t => {
+    const id = randomUUID(), malformed = randomUUID(), otherKind = randomUUID();
+    const store = persistence();
+    const secret = 'fixture-private-signing-secret';
+    const binding = req => sessionBinding(req.sessionID, req.session.adminUsername, secret);
+    const app = await mount(t, {}, store.newStore(), {}, {}, expressApp => {
+        // The writer body is not involved: mount the same observer the stock Setup calls.
+        expressApp.post('/fixture/setup/:id', async (req, res) => {
+            const kind = req.params.id === relay ? 'preview' : 'node-setup';
+            await observePanelOperation(req, kind, { operations: store.operations, binding, firstStep: 'snapshot' }).finish('succeeded');
+            res.sendStatus(204);
+        });
+    });
+    const publish = (node, id) => app.send(`/fixture/setup/${encodeURIComponent(node)}`, { method: 'POST', id }).result;
+    const req = { sessionID: 'fixture-private-session-same', session: { authenticated: true, adminUsername: 'fixture-private-actor' } };
+    const scope = nodeSetupTabScope(req, secret);
+    assert.match(scope, /^[a-f0-9]{64}$/);
+    assert.notEqual(scope, binding(req)); // The private journal binding is not sent to the tab.
+    assert.equal(nodeSetupTabScope(structuredClone(req), secret), scope);
+    assert.notEqual(nodeSetupTabScope({ ...req, sessionID: 'fixture-private-session-other' }, secret), scope);
+    assert.equal(nodeSetupTabScope({ ...req, session: null }, secret), undefined);
+    assert.equal((await publish(portal, id)).status, 204);
+    assert.equal((await publish(portal + '\n', malformed)).status, 204);
+    assert.equal((await publish(relay, otherKind)).status, 204);
+    assert.equal((await app.poll(id, 'other')).status, 404);
+    assert.equal((await app.poll(id, 'actor')).status, 404);
+    assert.equal((await app.poll(id, 'api')).status, 403);
+    const success = await app.poll(id);
+    assert.equal(success.headers['cache-control'], 'no-store');
+    assert.equal(success.status, 200);
+    assert.equal(success.body.operationId, id);
+    assert.equal(success.body.kind, 'node-setup');
+    assert.equal(success.body.status, 'succeeded');
+    assert.equal(success.body.nodeId, portal, 'the journal must bind success to the exact Setup card');
+    assert.equal(success.body.binding, undefined);
+    assert.equal((await app.poll(malformed)).body.nodeId, undefined);
+    assert.equal((await app.poll(otherKind)).body.nodeId, undefined);
+});
 
 test('mounted membership Resolve uses the original operation and exposes settlement on a fresh router', async t => {
     const id = randomUUID();

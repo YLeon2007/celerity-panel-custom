@@ -578,12 +578,12 @@ for (const intent of ['cancel', 'escape', 'refused', 'busy dialog', 'apply', 'fo
     });
 }
 
-async function reserveDialogFixture(route) {
+async function reserveDialogFixture(route, { lang = 'en', nodeSelection = false, restore = async () => {} } = {}) {
     const { t } = require('../src/middleware/i18n');
-    const copy = key => t(`network.relayReserve.${key}`, 'en');
+    const copy = key => t(`network.relayReserve.${key}`, lang);
     const root = join(__dirname, '..');
     const html = await require('ejs').renderFile(join(root, 'views/partials/rebuild-preview.ejs'), {
-        lang: 'en', locales: strings, t: key => t(key, 'en'), canEditRelayReserve: true,
+        lang, locales: require(`../src/locales/${lang}.json`), t: key => t(key, lang), canEditRelayReserve: true,
     });
     const parts = html.match(/<script src="(\/js\/rebuild-preview\.js)\?v=([0-9a-f]{16})"><\/script>/);
     assert.ok(parts, 'the shared partial selects one cache-versioned Preview script');
@@ -607,10 +607,12 @@ async function reserveDialogFixture(route) {
     dialog.append = child => { child.remove(); appendToDialog(child); };
     frame.insertBefore = (child, before) => { child.remove(); frame.children.splice(frame.children.indexOf(before), 0, child); child.parent = frame; };
     const linkButton = new Element('button');
-    linkButton.dataset.deployRebuildLink = B;
+    if (nodeSelection) linkButton.dataset.applyNodeSettings = R;
+    else linkButton.dataset.deployRebuildLink = B;
     linkButton.closest = () => null;
     const preview = new Element(), close = new Element();
-    const elements = new Map(['Title', 'Details', 'Warning', 'Apply', 'Cancel', 'Body'].map(key => [`rebuildPreview${key}`, new Element()]));
+    const elements = new Map(['Title', 'Details', 'Warning', 'Apply', 'Cancel', 'Body', 'Lookup', 'Resolve', 'Resolution', 'Followup']
+        .map(key => [`rebuildPreview${key}`, new Element()]));
     elements.set('rebuildPreview', preview);
     elements.set('rebuildRelayReserve', dialog);
     elements.set('rebuildRelayReserveStatus', status);
@@ -621,11 +623,12 @@ async function reserveDialogFixture(route) {
     dialog.querySelector = selector => dialogNodes[selector.slice('[data-reserve-'.length, -1)];
     const document = { getElementById: id => elements.get(id),
         querySelectorAll: selector => selector === '[data-relay-reserve]' ? [opener]
-            : selector === '[data-deploy-rebuild-link]' ? [linkButton] : [],
+            : selector === (nodeSelection ? '[data-apply-node-settings]' : '[data-deploy-rebuild-link]') ? [linkButton] : [],
         createElement: tag => new Element(tag) };
     const calls = [], observed = [], csrf = 'a'.repeat(43), origin = 'https://panel.invalid';
-    const window = { location: { origin }, _networkCsrfToken: csrf, C3RebuildProgress: {
+    const window = { location: { origin }, crypto: webcrypto, _networkCsrfToken: csrf, C3RebuildProgress: {
         newId: randomUUID, headers: id => ({ 'X-Rebuild-Operation-Id': id, 'X-Rebuild-Operation-Journal': '1' }),
+        restore, resolutionStatus: () => undefined,
         async observe(id, kind, send, acknowledge) {
             const entry = { id, kind, acknowledged: false };
             observed.push(entry);
@@ -646,6 +649,142 @@ async function reserveDialogFixture(route) {
     return { opener, linkButton, dialog, close, status, calls, observed, origin, csrf, copy, preview, window, elements, meter, frame, marker,
         form: id => list.children.find(form => form.dataset.reserveChain === id) };
 }
+
+const deployedTicket = 'a'.repeat(128);
+const guidancePreviewPath = '/api/cascade/rebuild/preview';
+const guidanceProfile = { profile: 'main', change: 'unchanged', sections: [], protectedChanged: false };
+const previewPart = (fixture, key) => fixture.elements.get(`rebuildPreview${key}`);
+const wire = fixture => fixture.calls.map(({ method, url, body }) => [method, new URL(url).pathname, body ? JSON.parse(body) : undefined]);
+
+for (const lang of ['en', 'ru', 'zh-CN']) test(`shipped scoped Preview shows a close-only no-change verdict (${lang})`, async () => {
+    const f = await reserveDialogFixture(() => assert.fail('unexpected HTTP request'), { lang });
+    const report = { allowed: false, transitBlocked: true, transitRefusal: 'REBUILD_ORDINARY_SCOPED_EXACT_PROFILES',
+        previewGuidance: { kind: 'no-changes' }, previewId: deployedTicket, nodes: [{ nodeId: R, profiles: [guidanceProfile] }] };
+    let cancelled = 0;
+    const opening = f.window.C3RebuildPreview.confirmReport({ report, removing: false, lookupNode: () => null, onCancel: () => { cancelled++; } });
+    assert.equal(previewPart(f, 'Title').textContent, { en: 'No changes', ru: 'Нет изменений', 'zh-CN': '没有变更' }[lang]);
+    assert.equal(previewPart(f, 'Apply').hidden, true);
+    assert.equal(previewPart(f, 'Followup').hidden, true);
+    await previewPart(f, 'Cancel').fire('click');
+    assert.equal(await opening, null);
+    assert.equal(cancelled, 0, 'a no-change verdict cannot cancel a saved Build draft');
+    assert.deepEqual(wire(f), []);
+});
+
+for (const scenario of ['no proof', 'profile drift', 'path refusal']) test(`shipped scoped Preview still refuses: ${scenario}`, async () => {
+    const f = await reserveDialogFixture(() => assert.fail('unexpected HTTP request'));
+    const report = { allowed: false, transitBlocked: true, transitRefusal: scenario === 'path refusal'
+        ? 'REBUILD_ORDINARY_SCOPED_PATH_READINESS' : 'REBUILD_ORDINARY_SCOPED_EXACT_PROFILES', previewId: deployedTicket,
+        nodes: [{ nodeId: R, profiles: [{ ...guidanceProfile, change: scenario === 'profile drift' ? 'replace' : 'unchanged' }] }],
+        ...(scenario !== 'no proof' && { previewGuidance: { kind: 'no-changes' } }),
+    };
+    const opening = f.window.C3RebuildPreview.confirmReport({ report, removing: false, lookupNode: () => null });
+    assert.equal(previewPart(f, 'Title').textContent, f.window._networkRebuildPreviewI18n.refused);
+    assert.equal(previewPart(f, 'Apply').hidden, true);
+    await previewPart(f, 'Cancel').fire('click');
+    assert.equal(await opening, null);
+    assert.deepEqual(wire(f), []);
+});
+
+for (const scenario of ['unique', 'ambiguous', 'wrong selector']) test(`shipped node Preview guidance: ${scenario}`, async () => {
+    const error = { code: 'REBUILD_NODE_SELECTION_DISABLED' };
+    if (scenario !== 'ambiguous') error.previewGuidance = { kind: 'incident-link', nodeId: scenario === 'unique' ? R : P, linkId: A };
+    const f = await reserveDialogFixture((method, path, body) => {
+        assert.equal(method, 'POST');
+        assert.equal(path, guidancePreviewPath);
+        if (body.nodeId === R && !body.linkId) return [{ error }, 409];
+        assert.deepEqual(body, { nodeId: R, linkId: A, intent: 'incident-link-observation' });
+        return [{ allowed: true, nodes: [{ nodeId: R, profiles: [guidanceProfile] }] }];
+    }, { nodeSelection: true });
+    const pending = f.linkButton.fire('click');
+    await tick();
+    assert.equal(f.preview.open, true);
+    assert.equal(previewPart(f, 'Apply').hidden, true);
+    assert.deepEqual(wire(f), [['POST', guidancePreviewPath, { nodeId: R }]]);
+    const choice = previewPart(f, 'Followup');
+    if (scenario === 'unique') {
+        assert.equal(choice.hidden, false);
+        assert.ok(choice.textContent.includes(A));
+        await choice.fire('click');
+        await tick();
+        assert.equal(f.preview.open, true);
+        assert.equal(previewPart(f, 'Apply').hidden, true, 'following the link is read-only even with an allowed report');
+        assert.deepEqual(wire(f), [['POST', guidancePreviewPath, { nodeId: R }],
+            ['POST', guidancePreviewPath, { nodeId: R, linkId: A, intent: 'incident-link-observation' }]]);
+    } else assert.equal(choice.hidden, true);
+    await previewPart(f, 'Cancel').fire('click');
+    await pending;
+    assert.ok(f.calls.every(({ url }) => new URL(url).pathname === guidancePreviewPath));
+});
+
+for (const reason of ['predecessor-profile-mismatch', 'private-host-details']) test(`shipped maps get bounded scope guidance: ${reason}`, async () => {
+    const f = await reserveDialogFixture(() => assert.fail('unexpected HTTP request'));
+    const error = { code: 'REBUILD_SHORT_LINK_SCOPE_UNPROVED', message: 'private raw error',
+        previewGuidance: { kind: 'short-link-scope', reason } };
+    const failure = f.window.C3RebuildPreview.describePreviewFailure(409, error);
+    assert.ok(failure, 'both maps use the shared Preview refusal formatter');
+    const copy = f.window._networkRebuildPreviewI18n.previewGuidance;
+    assert.equal(failure.message, reason.startsWith('predecessor') ? copy.shortLinkReasons[reason] : copy.shortLinkUnproved);
+    assert.doesNotMatch(failure.message, /private|https?:/);
+    assert.equal(f.window.C3RebuildPreview.describePreviewFailure(400, error), null);
+});
+
+test('shipped Apply unknown lookup stays read-only for the original session and ID', async () => {
+    let journalReads = 0;
+    const f = await reserveDialogFixture((method, path) => {
+        assert.equal(method, 'GET');
+        assert.equal(path, `/api/cascade/rebuild/operations/${operationId}`);
+        return [{ operationId: randomUUID(), status: 'succeeded' }];
+    }, { async restore() { journalReads++; } });
+    const shared = f.window.C3RebuildPreview;
+    const operationId = shared.beginApply();
+    const pending = shared.showApplyUnknown(operationId);
+    const lookup = previewPart(f, 'Lookup');
+    assert.deepEqual(wire(f), [], 'no automatic status request or Resolve');
+    assert.equal(lookup.hidden, false);
+    assert.equal(previewPart(f, 'Resolve').hidden, false, 'explicit Resolve remains available');
+    await lookup.fire('click');
+    assert.equal(shared.applyPending(), true, 'a mismatched ID must stay unknown');
+    f.window._networkCsrfToken = 'b'.repeat(43);
+    await lookup.fire('click');
+    assert.equal(f.calls.length, 1, 'do not issue a status request for the prior session');
+    assert.equal(journalReads, 0, 'do not fall back to a journal on a mismatched ID');
+    assert.equal(shared.applyPending(), true);
+    await previewPart(f, 'Cancel').fire('click');
+    await pending;
+});
+
+for (const kind of ['apply', 'delete']) test(`shipped ${kind} lookup treats only an exact terminal receipt as confirmed`, async () => {
+    let state = 'missing', journalReads = 0;
+    const f = await reserveDialogFixture((method, path) => {
+        assert.equal(method, 'GET');
+        assert.equal(path, `/api/cascade/rebuild/operations/${operationId}${kind === 'delete' ? '/delete' : ''}`);
+        if (state === 'missing') return [{}, 404];
+        if (state === 'wrong kind') return [{ operationId, kind: kind === 'apply' ? 'delete' : 'apply', status: 'succeeded' }];
+        return [{ operationId, ...(kind === 'delete' && { kind }), status: state }];
+    }, { async restore() { journalReads++; } });
+    const shared = f.window.C3RebuildPreview;
+    const operationId = shared.beginApply(kind);
+    const statuses = [];
+    const pending = shared.showApplyUnknown(operationId, undefined, status => statuses.push(status));
+    const lookup = previewPart(f, 'Lookup');
+    assert.deepEqual(wire(f), []);
+    for (state of ['missing', 'wrong kind', 'unknown']) {
+        await lookup.fire('click');
+        assert.equal(shared.applyPending(), true);
+        assert.equal(journalReads, 0);
+        assert.deepEqual(statuses, []);
+    }
+    state = 'succeeded';
+    await lookup.fire('click');
+    await tick();
+    assert.equal(shared.applyPending(), false);
+    assert.deepEqual(statuses, ['succeeded']);
+    assert.equal(f.calls.length, 4);
+    assert.equal(journalReads, 1, 'only the exact terminal status may restore progress display');
+    await previewPart(f, 'Cancel').fire('click');
+    await pending;
+});
 
 const reserveGet = `/api/cascade/rebuild/relay-reserve/${R}`;
 const reserveRow = (linkId, fields) => ({ linkId, gatewayId: G, gatewayName: 'Gateway',

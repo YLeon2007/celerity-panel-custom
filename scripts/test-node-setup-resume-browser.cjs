@@ -1,0 +1,206 @@
+'use strict';
+
+// Private loopback only; actual node form, CSS and asset bytes in stock Firefox.
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const { createHash, createHmac, randomUUID } = require('node:crypto');
+const { once } = require('node:events');
+const { mkdtempSync, readFileSync, rmSync } = require('node:fs');
+const { createServer } = require('node:http');
+const { networkInterfaces } = require('node:os');
+const { join } = require('node:path');
+const { test } = require('node:test');
+const ejs = require('ejs');
+const { Firefox, sleep } = require('../browser-assets-wave8/firefox-bidi.cjs');
+const { t, getLocale } = require('../src/middleware/i18n');
+
+const root = join(__dirname, '..');
+const nodeId = '1'.repeat(24), peer = '2'.repeat(24), csrf = 'A'.repeat(43);
+const pathFor = id => `/panel/nodes/${id}`, base = '/api/cascade/rebuild/operations/';
+const secret = 'fixture-session-signing-key';
+const tabScope = who => createHmac('sha256', secret)
+    .update(JSON.stringify(['node-setup-tab-v1', who, 'fixture-admin'])).digest('hex');
+const ownerKey = `c3.rebuild.pendingSetup:${tabScope('owner')}:${nodeId}`;
+const asset = '/js/rebuild-operation-progress.js', code = readFileSync(join(root, 'public', asset));
+const version = createHash('sha256').update(code).digest('hex').slice(0, 16);
+const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const $ = s => `document.querySelector(${JSON.stringify(s)})`;
+const meter = $('#rebuildOperationProgress'), button = $('#btnSetup');
+const visible = status => `!${meter}.hidden && ${meter}.dataset.status === '${status}'`;
+
+test('Firefox: Auto Setup reload observes only the original session and card', { timeout: 55000 }, async suite => {
+    assert.deepEqual(Object.keys(networkInterfaces()), ['lo']);
+    const scratch = mkdtempSync(join(process.env.TMPDIR, 'setup-browser-'));
+    const browser = new Firefox(), errors = [];
+    let state;
+    const server = createServer(async (req, res) => {
+        const { pathname, search } = new URL(req.url, 'http://fixture.invalid');
+        const who = /(?:^|; )fixture=foreign(?:;|$)/.test(req.headers.cookie ?? '') ? 'foreign' : 'owner';
+        const send = (status, body, type = 'application/json') => {
+            res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store' });
+            res.end(type === 'application/json' && typeof body !== 'string' ? JSON.stringify(body) : body);
+        };
+        try {
+            if (req.method === 'GET' && [pathFor(nodeId), pathFor(peer)].includes(pathname)) {
+                const selected = pathname.slice(-24), { lang } = state;
+                const html = await ejs.renderFile(join(root, 'views/node-form.ejs'), {
+                    lang, t: key => t(key, lang), locales: getLocale(lang), csrfToken: csrf, setupTabScope: tabScope(who),
+                    node: { _id: selected, name: 'Fixture portal', type: 'xray', active: true, groups: [],
+                        cascadeRole: 'portal', ssh: { password: 'fixture-placeholder' } },
+                    groups: [], cascadeLinks: [], candidateNodes: [], error: null, panelDomain: '', panelAcmeEmail: '', lastInitScript: '', baseUrl: '',
+                });
+                assert.ok(html.includes(`${asset}?v=${version}"`));
+                state.pages.push([who, selected]);
+                res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:");
+                return send(200, `<!doctype html><link rel="stylesheet" href="/css/style.min.css">${html}`, 'text/html; charset=utf-8');
+            }
+            if (req.method === 'GET' && pathname === asset) {
+                assert.equal(search, `?v=${version}`);
+                return send(200, code, 'text/javascript');
+            }
+            if (req.method === 'GET' && /^\/(css|js|img)\//.test(pathname)) {
+                const type = pathname.endsWith('.js') ? 'text/javascript' : pathname.endsWith('.css') ? 'text/css' : 'image/svg+xml';
+                try { return send(200, readFileSync(join(root, 'public', pathname)), type); } catch { return send(404, {}); }
+            }
+            if (req.method === 'POST') {
+                assert.equal(pathname, `${pathFor(nodeId)}/setup`);
+                assert.equal(who, 'owner');
+                assert.equal(req.headers['x-rebuild-operation-journal'], '1');
+                assert.match(req.headers['x-rebuild-operation-id'], uuid);
+                for await (const chunk of req) assert.equal(chunk.length, 0);
+                state.id = req.headers['x-rebuild-operation-id'];
+                state.posts.push(state.id);
+                if (state.posts.length > 1) return send(200, { success: true, message: 'Explicit second Setup completed' });
+                res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': 100 });
+                res.write('{');
+                await state.gate.promise;
+                return res.destroy();
+            }
+            if (req.method === 'GET' && pathname.startsWith(base)) {
+                const mode = state.reply, id = pathname.slice(base.length, -'/journal'.length);
+                assert.equal(pathname, base + id + '/journal');
+                assert.match(id, uuid);
+                state.reads.push([who, id, mode]);
+                if (id !== state.id || who !== 'owner' || mode === 'missing') return send(404, {});
+                if (mode === 'unavailable') return send(503, {});
+                if (mode === 'malformed') return send(200, '{');
+                const done = ['wrong-id', 'wrong-node', 'wrong-kind', 'success'].includes(mode);
+                const current = { step: done ? 'finish' : 'core-install', index: 1, count: 1, nodeName: 'Fixture portal' };
+                return send(200, { operationId: mode === 'wrong-id' ? randomUUID() : id,
+                    nodeId: mode === 'wrong-node' ? peer : nodeId, kind: mode === 'wrong-kind' ? 'apply' : 'node-setup',
+                    status: done ? 'succeeded' : mode === 'unknown' ? 'unknown' : 'running',
+                    completed: done ? 5 : 2, percent: done ? 100 : 40, total: 5,
+                    current, events: [{ at: '2026-12-01T12:00:00Z', ...current, result: done ? 'succeeded' : 'started' }],
+                });
+            }
+            return send(404, {});
+        } catch (err) { errors.push(err.message); if (!res.headersSent) send(500, {}); else res.destroy(); }
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const page = origin + pathFor(nodeId);
+    const blocked = async id => {
+        assert.equal(await browser.evaluate(`${button}.disabled`), true);
+        await browser.evaluate('void setupNode()');
+        assert.deepEqual(state.posts, [id]);
+    };
+    const waitRead = async mode => {
+        for (let i = 0; i < 90; i++) {
+            if (state.reads.some(([who, id, value]) => who === 'owner' && id === state.id && value === mode)) return;
+            await sleep(25);
+        }
+        assert.fail(`No Setup journal GET for ${mode}: ${JSON.stringify(state.reads)}`);
+    };
+    // BiDi key actions target the page and do not trigger Firefox chrome F5.
+    // CI can use the native reload command; xvfb-run exercises the real key.
+    const useF5 = Boolean(process.env.DISPLAY);
+    const reload = async () => {
+        const count = state.pages.length;
+        await browser.evaluate('void (window.fixtureBeforeReload = true)');
+        if (useF5) {
+            execFileSync('xdotool', ['search', '--sync', '--onlyvisible', '--pid', String(browser.child.pid),
+                '--limit', '1', '--class', 'firefox', 'windowfocus', '--sync', 'key', 'F5'], { timeout: 3000 });
+        } else {
+            await browser.send('browsingContext.reload', { context: browser.context, wait: 'complete' });
+        }
+        await browser.wait(`!window.fixtureBeforeReload && document.readyState === 'complete' &&
+            performance.getEntriesByType('navigation')[0].type === 'reload'`, 5000);
+        assert.equal(state.pages.length, count + 1);
+    };
+    try {
+        await browser.start(scratch, { headless: !useF5 });
+        for (const lang of ['en', 'ru', 'zh-CN']) await suite.test(lang, async () => {
+            state = { lang, reply: 'running', gate: Promise.withResolvers(), posts: [], reads: [], pages: [] };
+            try {
+                await browser.navigate(page);
+                await browser.evaluate(`(document.cookie = 'fixture=owner;path=/', sessionStorage.clear(), true)`);
+                await browser.navigate(page);
+                await browser.evaluate('(window.confirm = () => true, true)');
+                await browser.click('#btnSetup');
+                await browser.wait(`${visible('running')} && ${meter}.innerText.includes('40%')`, 5000);
+                const id = state.id, oldReads = state.reads.length;
+                assert.deepEqual(state.posts, [id]);
+                await reload();
+                state.gate.resolve();
+                const stage = t('network.rebuildProgress.stage.core-install', lang);
+                assert.ok(stage);
+                await browser.wait(`${visible('running')} && ${meter}.innerText.includes('40%') && ${meter}.innerText.includes(${JSON.stringify(stage)})`, 4000);
+                assert.equal(await browser.evaluate(`sessionStorage.getItem(${JSON.stringify(ownerKey)})`), id);
+                assert.ok(state.reads.length > oldReads);
+                await blocked(id);
+                for (const mode of ['missing', 'unavailable', 'malformed', 'wrong-id', 'wrong-node', 'wrong-kind']) {
+                    state.reply = mode;
+                    await waitRead(mode);
+                    await browser.wait(`${visible('running')} && ${meter}.innerText.includes('40%')`);
+                    await blocked(id);
+                }
+                state.reply = 'unknown';
+                await browser.wait(visible('unknown'));
+                await blocked(id);
+                state.reply = 'success';
+                await browser.wait(`${visible('succeeded')} && !${button}.disabled`);
+                assert.equal(await browser.evaluate(`sessionStorage.getItem(${JSON.stringify(ownerKey)})`), null);
+                assert.ok(state.reads.every(([who, got]) => who === 'owner' && got === id));
+                console.log(JSON.stringify({ lang, operationId: id, initialPosts: state.posts.length,
+                    readModes: state.reads.map(([, , mode]) => mode), reload: useF5 ? 'F5' : 'BiDi', assetVersion: version }));
+
+                await reload();
+                assert.equal(await browser.evaluate(`${meter}.hidden && !${button}.disabled`), true);
+                await browser.evaluate('(window.confirm = () => true, true)');
+                await browser.click('#btnSetup');
+                await browser.wait(`${$('#setupResult')}.textContent.includes('Explicit second Setup completed')`);
+                const secondId = state.posts[1];
+                assert.match(secondId, uuid);
+                assert.notEqual(secondId, id);
+                assert.deepEqual(state.posts, [id, secondId]);
+
+                state.id = id; // Leave the original successful receipt available to its owner.
+                const reads = state.reads.length;
+                await browser.evaluate(`void sessionStorage.setItem(${JSON.stringify(ownerKey)}, ${JSON.stringify(id)})`);
+                await browser.navigate(origin + pathFor(peer));
+                assert.equal(await browser.evaluate(`${meter}.hidden && !${button}.disabled`), true);
+                await browser.evaluate(`void (document.cookie = 'fixture=foreign;path=/')`);
+                await browser.navigate(page);
+                assert.equal(await browser.evaluate(`${meter}.hidden && !${button}.disabled`), true);
+                assert.equal(state.reads.length, reads);
+                assert.equal(await browser.evaluate(`(await fetch(${JSON.stringify(base + id + '/journal')})).status`), 404);
+                assert.deepEqual(state.posts, [id, secondId]);
+                assert.deepEqual(errors, []);
+                console.log(JSON.stringify({ lang, finalPosts: state.posts.length, foreignSessionStatus: 404,
+                    otherCardReads: 0, staleStatusOnReopen: false }));
+            } finally { state.gate.resolve(); }
+        });
+    } finally {
+        if (browser.socket?.readyState === 1) {
+            await browser.send('browser.close').catch(() => {});
+            browser.socket.close();
+            if (browser.child.exitCode === null) await Promise.race([once(browser.child, 'exit'), sleep(3500)]);
+        }
+        const ended = await browser.close();
+        server.closeAllConnections();
+        await new Promise(resolve => server.close(resolve));
+        rmSync(scratch, { recursive: true, force: true });
+        assert.deepEqual([ended.exitCode, ended.signalCode, ended.profileRemoved], [0, null, true]);
+    }
+});

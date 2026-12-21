@@ -122,6 +122,73 @@ for (const [prior, next, nodeSelected] of [[undefined, EAST, false], [EAST, THIR
     });
 }
 
+for (const scenario of ['unique', 'unique non-anchor', 'ambiguous', 'drifted']) test(`mounted node Preview guidance: ${scenario} incident link`, async t => {
+    const active = { _id: FIRST, portalNode: P, bridgeNode: R, active: true };
+    const sibling = { _id: MIDDLE, portalNode: R, bridgeNode: EAST, active: true };
+    const links = [active, sibling];
+    let reads = 0;
+    const noEffect = () => assert.fail('guidance must not dispatch');
+    const service = { execute: input => runRebuild({
+        global: fn => fn(async () => true), withNodes: (_ids, fn) => fn(),
+        async links() {
+            return scenario === 'drifted' && ++reads > 1 ? [...links, { ...active, _id: GEO_EDGE }] : links;
+        },
+        async build(ids) {
+            return { candidates: ids.flatMap(nodeId => ['main', 'bridge'].map(profile => ({
+                nodeId, profile, config: { inbounds: [], outbounds: [], routing: { rules: [] } },
+            }))) };
+        },
+        read: async () => ({ inbounds: [], outbounds: [], routing: { rules: [] } }),
+        stagePair: noEffect, putPair: noEffect, persistKeys: noEffect, finish: noEffect,
+    }, input) };
+    const app = await mount(t, service, persistence().operations, {}, { C3_REBUILD_ENABLED: 'true' });
+    const nodeId = scenario === 'ambiguous' ? R : scenario === 'unique non-anchor' ? EAST : P;
+    const response = await app.send(`${base}/rebuild/preview`, { method: 'POST', body: { nodeId } }).result;
+    assert.equal(response.status, 409);
+    assert.equal(response.body.error.code, 'REBUILD_NODE_SELECTION_DISABLED');
+    if (scenario.startsWith('unique')) {
+        const linkId = nodeId === EAST ? MIDDLE : FIRST;
+        assert.deepEqual(response.body.error.previewGuidance, { kind: 'incident-link', nodeId, linkId });
+        const paired = await app.send(`${base}/rebuild/preview`, { method: 'POST', body: { nodeId, linkId } }).result;
+        assert.deepEqual([paired.status, paired.body.error.code], [400, 'REBUILD_INVALID_REQUEST']);
+        const observation = { nodeId, linkId, intent: 'incident-link-observation' };
+        const next = await app.send(`${base}/rebuild/preview`, { method: 'POST', body: observation }).result;
+        assert.equal(next.status, 200);
+        assert.equal(next.body.previewId, undefined, 'advisory Preview cannot issue a confirmation ticket');
+        const changed = await app.send(`${base}/rebuild/preview`, { method: 'POST', body: { ...observation, linkId: GEO_EDGE } }).result;
+        assert.deepEqual([changed.status, changed.body.error.code], [409, 'REBUILD_LINK_CHANGED']);
+        const forgeApply = await app.send(`${base}/topology/deploy`, { method: 'POST', body: { ...observation, expectedPreview: 'a'.repeat(128) } }).result;
+        assert.deepEqual([forgeApply.status, forgeApply.body.error.code], [400, 'REBUILD_INVALID_REQUEST']);
+    } else assert.equal(response.body.error.previewGuidance, undefined);
+});
+
+for (const drift of [false, true]) test(`mounted scoped Preview guidance: ${drift ? 'profile drift' : 'unchanged profiles'}`, async t => {
+    const f = stockFixture(EAST, EAST);
+    const candidates = f.target.map(({ nodeId, profile, bytes }) => ({ nodeId, profile, config: JSON.parse(bytes) }));
+    const installed = f.current.map(({ nodeId, profile, bytes }) => ({ nodeId, profile, config: JSON.parse(bytes) }));
+    if (drift) installed[0].config.log = { loglevel: 'debug' };
+    const noEffect = () => assert.fail('guidance must not dispatch');
+    const service = { execute: input => runRebuild({
+        global: fn => fn(async () => true), withNodes: (_ids, fn) => fn(),
+        links: async () => f.links,
+        build: async () => ({ candidates, extraRelayScoped: true }),
+        read: async (nodeId, profile) => installed.find(row => row.nodeId === nodeId && row.profile === profile).config,
+        stagePair: noEffect, putPair: noEffect, persistKeys: noEffect, finish: noEffect,
+    }, input) };
+    const app = await mount(t, service, persistence().operations, {}, { C3_REBUILD_ENABLED: 'true' });
+    const response = await app.send(`${base}/rebuild/preview`, { method: 'POST', body: { linkId: FIRST } }).result;
+    assert.equal(response.status, 200);
+    assert.equal(response.body.allowed, false);
+    assert.equal(response.body.transitBlocked, true);
+    assert.equal(response.body.transitRefusal, drift ? ordinaryScopedReasons.INSPECTION : ordinaryScopedReasons.EXACT_PROFILES);
+    assert.equal(response.body.acceptClientChanges, undefined);
+    assert.deepEqual(response.body.previewGuidance, drift ? undefined : { kind: 'no-changes' });
+    const confirm = await app.send(`${base}/links/${FIRST}/deploy`, { method: 'POST', body: { expectedPreview: response.body.previewId } }).result;
+    assert.equal(confirm.status, 409);
+    assert.equal(confirm.body.preview.transitBlocked, true);
+    assert.equal(confirm.body.preview.previewGuidance, undefined);
+});
+
 async function mountStockScoped(t, prepareNative, { business = false, hostWindow, panelSave = false, faults = {}, fixture } = {}) {
     const previousMode = process.env.NODE_ENV;
     const previousFlag = process.env.C3_REBUILD_CHAIN_APPLY;
@@ -241,7 +308,11 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
                 if (id === P && faults.profile === 'mismatch') return Buffer.from('{}');
                 return Buffer.from(row(profile).bytes);
             },
-            async checkActivation(options) { assert.equal(options.readOnly, true); assert.equal(options.reattestRuntime, false); },
+            async checkActivation(options) {
+                assert.equal(options.readOnly, true);
+                if (faults.activationChecks) faults.activationChecks.push(options);
+                else assert.equal(options.reattestRuntime, false);
+            },
             stagePair: noEffect, putPair: noEffect,
             ...(fixture && {
                 pathController: options => fixture.controller(id, options),
@@ -284,7 +355,10 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
         if (parent?.filename.endsWith('/rebuildService.js')) {
             if (name === './rebuildTransport') return { ...stockTransport, createMainApplyTransport: modelTransport,
                 ...(faults.state && { createBoundRelayTransport: modelTransport }),
-                createTransport: async node => { events.push('legacy-read'); return { ...modelTransport(node), checkActivation: undefined }; },
+                createTransport: async node => {
+                    events.push('legacy-read');
+                    return { ...modelTransport(node), ...(!faults.activationChecks && { checkActivation: undefined }) };
+                },
                 prepareOrdinaryScopedNative: faults.noNativeReader ? undefined : async input => {
                     candidate = input;
                     events.push('native-readiness');
@@ -378,6 +452,35 @@ async function mountStockScoped(t, prepareNative, { business = false, hostWindow
     return { env, f, bySlot, events, send, app, privateRoot, PATHS, snapshot, store, journal, service,
         get candidate() { return candidate; }, get owner() { return store ? store.owner : owner; } };
 }
+
+test('mounted incident link Preview does not authorize legacy runtime repair', async t => {
+    const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
+    const { appliedLink } = require('../../services/rebuildAppliedLink');
+    const nodes = [P, R].map((id, i) => ({ _id: id, name: `fixture-${i}`, cascadeRole: i ? 'bridge' : 'portal',
+        active: true, type: 'xray', ip: `192.0.2.${i + 1}`, port: 12000 + i,
+        xray: { inboundTag: `main-${i}`, transport: 'tcp', security: 'none' } }));
+    const desired = { _id: FIRST, portalNode: P, bridgeNode: R, mode: 'reverse', active: true, status: 'deployed',
+        priority: 1, tunnelPort: 15001, tunnelTransport: 'tcp', tunnelSecurity: 'none', tunnelEncryption: 'none',
+        tunnelUuid: '00000000-0000-4000-8000-000000000042' };
+    const composition = { nodes, links: [desired], usersByNode: {}, followRelayStates: [], controlPlaneAddresses: ['panel.invalid'] };
+    const current = composeRebuildProfiles(composition).map(({ config, ...row }) => ({ ...row, bytes: Buffer.from(JSON.stringify(config)) }));
+    const link = { ...desired, rebuildApplied: appliedLink(desired) };
+    const activationChecks = [];
+    const mounted = await mountStockScoped(t, () => assert.fail('no candidate write'), {
+        fixture: { composition, current, links: [link] }, faults: { activationChecks },
+    });
+    const before = mounted.snapshot();
+    const ordinary = await mounted.send('/rebuild/preview', { linkId: FIRST });
+    assert.equal(ordinary.status, 200, ordinary.body.error?.code);
+    assert.ok(activationChecks.length > 0 && activationChecks.every(check => check.reattestRuntime === true));
+    const calls = activationChecks.length;
+    const incident = await mounted.send('/rebuild/preview', { nodeId: P, linkId: FIRST, intent: 'incident-link-observation' });
+    assert.equal(incident.status, 200, incident.body.error?.code);
+    assert.equal(incident.body.previewId, undefined);
+    assert.deepEqual(activationChecks.slice(calls), Array(calls).fill({ readOnly: true, reattestRuntime: false }));
+    assert.deepEqual(mounted.snapshot(), before);
+    assert.equal(mounted.owner, undefined);
+});
 
 // The panel and Rebuild handlers use the same BSON store and writer lock.
 function mountPortalSave(t, store) {
@@ -1655,6 +1758,22 @@ for (const entrance of ['pinned extra', 'unpinned extra', 'ordinary']) test(`mou
     profileReads.length = 0;
     const snapshots = mounted.store.current[COLLECTION];
     const [[scopeId, settledSnapshot]] = [...snapshots];
+    if (ordinary) await t.test('scoped Preview distinguishes a proved predecessor profile mismatch without exposing pins', async () => {
+        const badDigest = 'e'.repeat(64);
+        const profiles = settledSnapshot.profiles.map((slot, i) => i ? slot : { ...slot, sha256: badDigest });
+        snapshots.set(scopeId, { ...settledSnapshot, profiles });
+        let denied;
+        try { denied = await mounted.send('/rebuild/preview', { linkId }); }
+        finally { snapshots.set(scopeId, settledSnapshot); }
+        assert.equal(denied.status, 409);
+        assert.equal(denied.body.error.code, 'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+        assert.deepEqual(denied.body.error.previewGuidance, { kind: 'short-link-scope', reason: 'predecessor-profile-mismatch' });
+        assert.doesNotMatch(JSON.stringify(denied.body), new RegExp(badDigest));
+        assert.deepEqual(attestOptions, []);
+        assert.deepEqual(profileReads, []);
+        assert.deepEqual([...mounted.bySlot.values()].map(row => [row.sha256, ...row.native]), baseline);
+        assert.equal(mounted.owner, undefined);
+    });
     const [relayEvidence] = settledSnapshot.followRelayStates;
     const stale = { ...settledSnapshot, followRelayStates: [{ ...relayEvidence,
         tproxyPort: new BSON.Int32(Number(relayEvidence.tproxyPort) + 1) }] };
