@@ -76,7 +76,7 @@ test('Firefox wizard: trusted consent, native F5, one POST after dropped body, s
                 if (!exactOwner) return reply(404, {});
                 const lang = state.lang, panelDomain = 'panel.fixture.invalid';
                 return reply(200, await renderFile(join(root, 'views/wizard.ejs'), {
-                    step: pathname === base ? 'self-host' : 'progress', taskId: id, panelDomain, lang,
+                    step: pathname === base ? 'self-host' : 'progress', taskId: id, panelDomain, lang, canPrepareCards: true,
                     csrfToken: csrf, t: key => t(key, lang), defaults: { hyPort: 443, hyDomain: panelDomain, xrayPort: 8443 },
                 }), 'text/html');
             }
@@ -167,6 +167,7 @@ test('Firefox wizard: trusted consent, native F5, one POST after dropped body, s
         await browser.start(scratch, { headless: false });
         await suite.test('default native form, fresh consent across F5, lost reply and sequential terminal link', async () => {
             await browser.navigate(origin + base);
+            assert.equal(await browser.evaluate(`${$('#wizard-setup-btn')}?.value`), 'setup', 'Rebuild must render the default Setup submitter');
             await browser.click('#chk-xray');
             assert.deepEqual(state.form, []);
             // Enter on a native text control selects the first submitter.

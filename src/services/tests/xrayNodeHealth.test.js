@@ -502,7 +502,7 @@ test('panel Setup verifies Xray under the shared writer without a detached link 
     assert.ok(f.wire.requests.every(request => request.startsWith('GET ')));
 });
 
-test('save-only wizard cannot start or resume the retired Xray Setup stream', async t => {
+test('wizard rejects the retired unscoped Xray Setup action and progress stream', async t => {
     const f = await fixture(t, { ssh: 'pinned' });
     const mode = process.env.C3_REBUILD_ENABLED;
     process.env.C3_REBUILD_ENABLED = 'true';
@@ -527,9 +527,13 @@ test('save-only wizard cannot start or resume the retired Xray Setup stream', as
     });
     assert.equal(retired.status, 302);
     assert.match(decodeURIComponent(retired.headers.get('location')), /This wizard action is unavailable/);
-    const progress = await fetch(`${base}/progress/fixture`, { redirect: 'manual', signal: AbortSignal.timeout(3000) });
-    assert.equal(progress.status, 303);
-    assert.equal(progress.headers.get('location'), '/panel/wizard');
+    for (const taskId of ['fixture', '2ed74f17-6a2c-49ba-924e-8a9bbe1dda18']) {
+        const progress = await fetch(`${base}/progress/${taskId}`, { redirect: 'manual', signal: AbortSignal.timeout(3000) });
+        assert.equal(progress.status, 404);
+        assert.equal(progress.headers.get('cache-control'), 'no-store');
+        assert.equal(progress.headers.get('location'), null);
+        assert.deepEqual(await progress.json(), { code: 'SETUP_IDENTITY_NOT_FOUND' });
+    }
     const stream = await fetch(`${base}/progress/fixture/stream`, { signal: AbortSignal.timeout(3000) });
     assert.equal(stream.status, 404);
     assert.doesNotMatch(stream.headers.get('content-type'), /text\/event-stream/);
