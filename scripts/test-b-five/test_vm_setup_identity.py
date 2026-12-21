@@ -22,6 +22,17 @@ from native import ASSETS
 
 
 class SetupIdentityWire(unittest.TestCase):
+    def test_unbound_card_accepts_stock_health_tick_but_no_identity_or_online_agent(self):
+        clean = {'status': 'offline', 'agentStatus': 'unknown'}
+        identity.check_unbound_card(clean)
+        identity.check_unbound_card(dict(clean, status='unknown'))
+        for field in ('machineId', 'sshHostKeySha256', 'setupIdentityTrustSource'):
+            with self.assertRaisesRegex(RuntimeError, 'MONGO_UNBOUND_IDENTITY'):
+                identity.check_unbound_card(dict(clean, **{field: None}))
+        for row in (dict(clean, status='online'), dict(clean, status='error'), dict(clean, agentStatus='online')):
+            with self.assertRaisesRegex(RuntimeError, 'MONGO_UNBOUND_HEALTH'):
+                identity.check_unbound_card(row)
+
     def test_vm_only_and_distinct_harness_roster(self):
         exercise = 'setup-identity'
         self.assertEqual(launcher.exercise_modules({}, exercise), ('vm_setup_identity.py',))

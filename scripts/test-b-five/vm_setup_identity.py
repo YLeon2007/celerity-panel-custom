@@ -240,6 +240,15 @@ def operation_readback(journal, operations, ids):
     return len(seen) == len(expected) and all(row['status'] != 'running' for row in journal)
 
 
+def check_unbound_card(row):
+    fields = {'sshHostKeySha256', 'machineId', 'setupIdentityTrustSource'}
+    need(not row.keys() & fields, 'MONGO_UNBOUND_IDENTITY')
+    # The stock minute health sweep marks active Xray cards without an agent
+    # token unknown without contacting the node. Native SSH and file witnesses
+    # independently enforce zero Setup effects on unbound cards.
+    need(row.get('status') in ('offline', 'unknown') and row.get('agentStatus') == 'unknown', 'MONGO_UNBOUND_HEALTH')
+
+
 def run(session, context):
     from vm_guest import RUN
     from vm_timing import scaled
@@ -296,7 +305,7 @@ def run(session, context):
                 need(tuple(r[k] for k in fields) == pinned[name] and r['status'] == r['agentStatus'] == 'online' and
                      r['agentVersion'] == '1.5.1', 'MONGO_PINNED')
             else:
-                need(not r.keys() & set(fields) and r['status'] == 'offline', 'MONGO_UNBOUND')
+                check_unbound_card(r)
         return public
 
     def setup(role, phase, tag, body, *, bound=None):
