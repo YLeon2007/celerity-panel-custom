@@ -372,7 +372,11 @@ def run(session, context):
     setup('R2', 'expected', initial['cardTag'], {'identity': {'fingerprint': fingerprint(approved[0])}}, bound=approved)
     need(read('R2')['cardTag'] != initial['cardTag'], 'R2_TAG')
     witness('R2', 'expected', second)
-    same('B', unbound)
+    # B never received a Setup request. Its original tag served as the foreign
+    # stale operand above, but the stock health tick can advance updatedAt and
+    # hence the closing tag. Revalidate the unbound card, exact journal and
+    # endpoint; keep exact tag equality for the actual refusal checks.
+    read('B')
     witness('B', 'control-close', control)
     return {'schema': SCHEMA, 'cards': ids, 'operations': operations, 'pins': {k: list(v) for k, v in pinned.items()},
             'runtimeBoundary': 'sshd-connections-and-auth-outcomes-plus-native-state',
