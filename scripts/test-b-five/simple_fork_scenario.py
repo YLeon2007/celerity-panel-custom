@@ -531,7 +531,7 @@ class _Book:
                      'primarySwitchedNs': current.switched_ns})
 
 
-def _run(panel, plan, witness, faults, open_ppp, record, *, clock=time):
+def _run(panel, plan, witness, faults, open_ppp, record, *, clock=time, prepare_add=None):
     events = []
 
     def keep(row):
@@ -547,6 +547,8 @@ def _run(panel, plan, witness, faults, open_ppp, record, *, clock=time):
         book.check_fabric()
         book.traffic('baseline', 'R1')
         ppp.checkpoint('baseline')
+        if prepare_add is not None:
+            prepare_add()
         need(panel.check() >= limits.remaining_after_baseline, 'PANEL_BUDGET_BEFORE_ADD')
         add = book.change(True, ppp)
         # Preserve a separate post-Add read/traffic gate before any fault.
@@ -570,6 +572,7 @@ def _run(panel, plan, witness, faults, open_ppp, record, *, clock=time):
 
 def run(panel: vm_panel.PanelSession, plan: Plan | None = None, *, witness: Witness | None = None,
         faults: Faults | None = None, ppp: PppInput | None = None,
+        prepare_add: Callable[[], None] | None = None,
         record: Callable[[dict], None] = lambda _: None):
     """Run once inside the original P callback. Persist result in the caller.
 
@@ -579,7 +582,7 @@ def run(panel: vm_panel.PanelSession, plan: Plan | None = None, *, witness: Witn
     acknowledgement. The original owner remains responsible for out-of-band
     cleanup and reading any retained uncertain deployment.
     """
-    if (not isinstance(panel, vm_panel.PanelSession) or not callable(record) or
+    if (not isinstance(panel, vm_panel.PanelSession) or not callable(record) or not callable(prepare_add) or
             any(value is None for value in (plan, witness, faults, ppp))):
         refuse('INPUTS')
     assert plan is not None and witness is not None and faults is not None and ppp is not None
@@ -591,7 +594,7 @@ def run(panel: vm_panel.PanelSession, plan: Plan | None = None, *, witness: Witn
             iface=ppp.interface, seconds=r1_ppp_runner.bounded_window_seconds(panel.check()))
 
     try:
-        return _run(panel, plan, witness, faults, open_ppp, record)
+        return _run(panel, plan, witness, faults, open_ppp, record, prepare_add=prepare_add)
     except Hold as exc:
         reason = str(exc)
         record({'kind': 'hold', 'reason': reason if re.fullmatch(r'SIMPLE_FORK_[A-Z_]{1,40}', reason)

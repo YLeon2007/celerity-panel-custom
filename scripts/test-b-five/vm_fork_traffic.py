@@ -484,6 +484,30 @@ def reserve_profile_sample(row, stage, end, before=None):
                   'bridgeSha256':bridge_sha, 'mainChange':change, 'bridgeInactive':True}
 
 
+def primary_preparation_sample(row, end):
+    """Read only: bind spinning R1 MAIN and both profile generations around R2 Apply."""
+    need(row['role'] == 'R1', 'RESERVE_PRIMARY_ROLE')
+    state = service('xray.service', end)
+    pid = int(state['MainPID'])
+    need(state['ActiveState'] == 'active' and state['SubState'] == 'running' and pid > 1 and
+         matches(sf.NONCE, state['InvocationID']) and state['InvocationID'] != '0'*32, 'RESERVE_PRIMARY_UNIT')
+    epoch = proc_epoch(pid)
+    cap = 4*1024*1024
+    main, meta = readfile(RESERVE_MAIN, cap)
+    try:
+        bridge, bridge_meta = readfile(RESERVE_BRIDGE, cap)
+    except FileNotFoundError:
+        reserve_bridge_absent()
+        bridge_pin = None
+    else:
+        _verify_read(RESERVE_BRIDGE, bridge_meta, bridge, cap)
+        bridge_pin = [digest(bridge), _version(bridge_meta)]
+    _verify_read(RESERVE_MAIN, meta, main, cap)
+    need(service('xray.service', end) == state and proc_epoch(pid) == epoch, 'RESERVE_PRIMARY_UNIT')
+    return {'role':'R1', 'boot':row['boot'], 'dmi':row['dmi'], 'mainSha256':digest(main),
+            'generationSha256':digest(encode([epoch,state,_version(meta),bridge_pin]))}
+
+
 def proc_epoch(pid):
     row = Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()
     need(row[0] != 'Z' and row[19].isdigit(), 'PROCESS_EPOCH')
@@ -1053,12 +1077,17 @@ def remote(frame):
                          request.keys() == {'op','ms','wires','tproxy'}, 'TPROXY_WIRE')
                     tproxy = TproxyPolicy.from_wire(request.pop('tproxy'))
                 guest(row,end,tproxy=tproxy)
-                if role == 'R2' and op == 'reserve-profile' and request.keys() == {'op','ms','stage'}:
+                if role in ('R1','R2') and op == 'reserve-profile' and request.keys() == {'op','ms','stage'}:
                     stage = request['stage']
-                    need(reserve_phase == stage and stage in ('before','after') and opening is None,
+                    need(reserve_phase == stage and stage in ('before','after'),
                          'RESERVE_PROFILE_SEQUENCE')
-                    profile, result = reserve_profile_sample(row, stage, end, reserve_main)
-                    reserve_main, reserve_phase = (profile, 'after') if stage == 'before' else (None, 'done')
+                    if role == 'R1':
+                        need(opening is not None and tproxy is not None, 'RESERVE_PROFILE_SEQUENCE')
+                        result = primary_preparation_sample(row, end)
+                    else:
+                        profile, result = reserve_profile_sample(row, stage, end, reserve_main)
+                        reserve_main = profile if stage == 'before' else None
+                    reserve_phase = 'after' if stage == 'before' else 'done'
                 elif op == 'mark' and request.keys()=={'op','ms','wires'}:
                     opening_wires = request['wires']
                     opening = snapshot(role,end,wires=opening_wires); result = opening
@@ -1541,14 +1570,18 @@ class Fixture:
         return pin
 
     @clean
-    def reserve_profile(self, stage, timeout):
-        need(not self.bound and stage in ('before','after'), 'RESERVE_PROFILE_INPUT')
+    def reserve_profile(self, stage, timeout, *, role='R2'):
+        need(self.bound and role in ('R1','R2') and stage in ('before','after'), 'RESERVE_PROFILE_INPUT')
         end = self.deadline(timeout)
-        wire = self.wires['R2']
+        wire = self.wires[role]
         wire.send({'op':'reserve-profile', 'stage':stage, 'ms':max(1, int(left(end)*1000))}, end)
         row = wire.receive(end)
         need(type(row) is dict and row.keys() == {'result'}, 'SSH_RESULT')
-        return row['result']
+        result = row['result']
+        trusted = self.rows[role]
+        need(type(result) is dict and (result.get('role'), result.get('boot'), result.get('dmi')) ==
+             (role, trusted['boot'], trusted['dmi']), 'RESERVE_PROFILE_IDENTITY')
+        return result
 
     def bind(self,baseline,login,*,tproxy,read_wires):
         from simple_fork_baseline import Baseline, STOCK_DWELL_SECONDS

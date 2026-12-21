@@ -384,7 +384,9 @@ def scope_run(work, owner, cg):
             result.update(exercise=exercise, caseSha256=l.digest(case_path),
                           witnessSha256=l.digest(output/'setup-identity-witness.json'))
         else:
-            check_case(joined['case'], ledger, output/'native-evidence', r2=runtime['ssh']['R2'])
+            progress = [json.loads(line) for line in (output/'activation-progress.jsonl').read_text().splitlines()]
+            errors = [json.loads(line) for line in (output/'panel-http-errors.jsonl').read_text().splitlines()]
+            check_case(joined['case'], ledger, output/'native-evidence', progress, errors, roles=runtime['ssh'])
             result.update(caseSha256=joined['case']['caseSha256'], r2PreparationSha256=joined['case']['r2PreparationSha256'])
         l.save(work/'vm-joined.json', result)
         return
@@ -800,7 +802,40 @@ def check_listener_evidence(carrier, root):
         raise l.Hold('VM_FAULT_LISTENER_EVIDENCE') from None
 
 
-def check_case(case, ledger, evidence_root, *, r2):
+def check_reserve_preparation(reserve, case, carriers, progress, errors, roles):
+    from simple_fork_baseline import RESERVE_BRIDGE_MISSING
+    from simple_fork_scenario import PREVIEW
+    baseline_op, observation, preview, apply = (reserve[k] for k in
+        ('baselineOperationId','observationOperationId','previewOperationId','operationId'))
+    add, remove = case['addOperationId'], case['removeOperationId']
+    l.need(len({baseline_op, observation, preview, apply, add, remove}) == 6 and carriers and
+           reserve['anchorLinkId'] == carriers[0]['linkId'] and all(
+               (row['boot'],row['dmi']) == (roles[role]['boot'],roles[role]['dmi'])
+               for role,row in (('R1',reserve['r1']),('R2',reserve['before']),('R2',reserve['after']))),
+           'VM_RESERVE_CARD_PREPARATION')
+    order = ('baseline-settled','profile-snapshot-verified','baseline','r2-observation-intent','r2-observation-refused',
+             'r2-card-preview-intent','r2-card-preview-verified','r2-card-apply-intent','r2-card-apply-ack',
+             'r2-card-prepared','add-draft','add-preview','add-apply','add','remove-apply','remove')
+    rows = [r for r in progress if r.get('phase') in order and
+            (r['phase'] not in ('baseline','add-draft','add-preview','add-apply','add','remove-apply','remove') or
+             r.get('kind') == ({'baseline':'traffic','add':'settled','remove':'settled'}.get(r['phase'],'intent')))]
+    add_preview = rows[11].get('operationId') if len(rows) == len(order) else None
+    l.need(tuple(r['phase'] for r in rows) == order and
+           tuple(r.get('operationId') for r in rows) == (baseline_op,baseline_op,None,observation,observation,
+                preview,preview,apply,apply,apply,None,add_preview,add,add,remove,remove) and
+           type(add_preview) is str and re.fullmatch(panel_runtime.OPERATION_ID, add_preview) and
+           add_preview not in {baseline_op, observation, preview, apply, add, remove}, 'VM_RESERVE_CARD_PHASE_ORDER')
+    prepared = {'phase':'r2-card-prepared','operationId':apply,'evidenceSha256':case['r2PreparationSha256']}
+    l.need(rows[9]['sha256'] == hashlib.sha256(json.dumps(prepared,sort_keys=True,separators=(',',':')).encode()).hexdigest(),
+           'VM_RESERVE_CARD_PHASE_EVIDENCE')
+    refusals = [r for r in errors if r.get('operationId') == observation]
+    l.need(len(refusals) == 1 and (refusal := refusals[0]).get('phase') == 'EXERCISE' and
+           (refusal['method'],refusal['path'],refusal['status'],refusal['error']['code']) ==
+           ('POST',PREVIEW,409,RESERVE_BRIDGE_MISSING) and rows[3]['atNs'] < refusal['atNs'] < rows[4]['atNs'],
+           'VM_RESERVE_CARD_OBSERVATION')
+
+
+def check_case(case, ledger, evidence_root, progress, errors, *, roles):
     from simple_fork_scenario import FAULT_LABELS, PPP_LABELS, _Book
     from simple_fork_baseline import STOCK_DWELL_SECONDS
     from types import SimpleNamespace
@@ -813,10 +848,7 @@ def check_case(case, ledger, evidence_root, *, r2):
            case['addOperationId'] != case['removeOperationId'] and
            case['settled'] == {'add': case['addOperationId'], 'remove': case['removeOperationId']}, 'VM_NATIVE_CASE')
     reserve = read_evidence(evidence_root, case['r2PreparationSha256'], 'r2-card-preparation')
-    l.need(len({case['addOperationId'],case['removeOperationId'],reserve['previewOperationId'],
-                reserve['operationId']}) == 4 and all(
-                (reserve[stage]['boot'], reserve[stage]['dmi']) == (r2['boot'], r2['dmi'])
-                for stage in ('before','after')), 'VM_RESERVE_CARD_PREPARATION')
+    check_reserve_preparation(reserve, case, ledger['carriers'], progress, errors, roles)
     phases = {'baseline', 'added', 'removed', *(f'{leg}-{phase}' for leg in FAULT_LABELS for phase in ('cut','returned'))}
     traffic = case['traffic']
     l.need(type(traffic) is dict and traffic.keys() == phases and
@@ -833,6 +865,9 @@ def check_case(case, ledger, evidence_root, *, r2):
            tuple((r['dialer'], r['listener'], r['port']) for r in ledger['carriers']) == carrier_roster(), 'VM_NATIVE_RESTORES')
     for label, carrier, restored, child in zip(FAULT_LABELS, ledger['carriers'], ledger['restores'], case['restores']):
         check_listener_evidence(carrier, evidence_root)
+        if carrier['listener'] == 'R1':
+            listener = read_evidence(evidence_root, carrier['listenerProofSha256'], 'listener')['listener']
+            l.need(listener['profile'] == reserve['r1']['mainSha256'], 'VM_RESERVE_PRIMARY_MAIN_PIN')
         _Book.cut_receipt(lambda: restored, SimpleNamespace(**carrier), active=False)
         sha = hashlib.sha256(json.dumps(restored, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         clocks = ('reserveSwitchedNs', 'dwellLowerBoundNs', 'primaryHealthyOnReserveNs', 'primarySwitchedNs')

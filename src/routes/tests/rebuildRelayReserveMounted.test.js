@@ -450,6 +450,7 @@ const reserveEstate = f => ({
 const reserveDraftRequest = (f, options) => f.send(`/rebuild/relay-reserve/${ANCHOR}`, { nodeId:R }, undefined,
     { ...options, method:'PUT' });
 const reserveDraftList = (f, options) => f.send(`/rebuild/relay-reserve/${M}`, undefined, undefined, options);
+const observation = { intent:'reserve-add-observation', linkId:ANCHOR, reserveNodeId:R };
 function detachDraft(f) {
     const rows = f.store.current.links;
     const saved = [rows.get(INGRESS), rows.get(EGRESS)];
@@ -461,6 +462,62 @@ function detachDraft(f) {
         rows.get(ANCHOR).rebuildRelayReserve = marker;
     };
 }
+
+for (const [name, missing, hasSnapshot] of [
+    ['missing BRIDGE without a snapshot', true, false],
+    ['missing BRIDGE with a snapshot', true, true],
+    ['prepared BRIDGE without a snapshot', false, false],
+]) test(`reserve preparation observation is read-only: ${name}`, async t => {
+    const fault = {autoStock:true, ...(missing && {pinReadFailure:'profile-pins-bridge-missing'})};
+    const f = await fixture(t, fault);
+    detachDraft(f);
+    if (!hasSnapshot) f.store.current[COLLECTION].clear();
+    const before = reserveEstate(f);
+    const result = await f.send('/rebuild/preview', observation);
+    if (missing) {
+        assert.equal(result.status,409);
+        assert.equal(result.body.error?.code,'REBUILD_RELAY_RESERVE_BRIDGE_MISSING');
+        assert.deepEqual(Object.keys(result.body),['error']);
+    } else {
+        assert.deepEqual(result,{status:200,body:{allowed:true,reserveNodeId:R}});
+    }
+    assert.ok(f.contacts.includes(R));
+    assert.deepEqual(reserveEstate(f),before);
+    assert.deepEqual([f.effects,f.dispatches,f.publications,f.store.commits],[[],[],[],[]]);
+    assert.equal(f.store.owner,undefined);
+});
+
+test('reserve observation cannot reuse a saved selection or become an Apply', async t => {
+    const f = await fixture(t);
+    const before = reserveEstate(f);
+    const ignored = await f.send('/rebuild/preview', observation);
+    assert.equal(ignored.status,409);
+    assert.notEqual(ignored.body.error?.code,'REBUILD_RELAY_RESERVE_BRIDGE_MISSING');
+    assert.deepEqual(f.contacts,[]);
+    const expectedPreview = allowed(await f.preview());
+    const result = await f.send('/topology/deploy', {...observation,expectedPreview},randomUUID());
+    assert.equal(result.status,400);
+    assert.equal(result.body.error?.code,'REBUILD_INVALID_REQUEST');
+    assert.deepEqual(reserveEstate(f),before);
+    assert.deepEqual([f.effects,f.dispatches,f.publications,f.store.commits],[[],[],[],[]]);
+});
+
+test('reserve preparation observation refuses a grant and a link added during its pin read', async t => {
+    for (const grant of [true,false]) await t.test(grant ? 'grant' : 'link drift', async t => {
+        const fault = {autoStock:true, reserveGrant:grant, pinReadFailure:'profile-pins-bridge-missing'};
+        const f = await fixture(t, fault);
+        const restoreDraft = detachDraft(f);
+        const before = reserveEstate(f);
+        if (!grant) fault.onPinRead = node => { if (node === R) restoreDraft(); };
+        const result = await f.send('/rebuild/preview', observation);
+        assert.equal(result.status,409);
+        assert.equal(result.body.error?.code,grant ? 'REBUILD_RELAY_RESERVE_L2TP_GRANT_PRESENT' : 'REBUILD_PREVIEW_CHANGED');
+        const after = reserveEstate(f);
+        assert.deepEqual(after,{ ...before, ...(!grant && {links:after.links}) });
+        assert.deepEqual([f.effects,f.dispatches,f.publications,f.store.commits],[[],[],[],[]]);
+        assert.equal(f.store.owner,undefined);
+    });
+});
 
 test('reserve diagnostic: Save and Preview identify only missing pinned stock cards in every locale', async t => {
     const f = await fixture(t);
@@ -1397,6 +1454,7 @@ async function openReservePreviewDialog(f, lang) {
     formFields.set('[data-reserve-preview]', control);
     formFields.set('[data-reserve-live]', { replaceChildren() {} });
     reserveFields.set('[data-reserve-chains]', { replaceChildren() {}, append() {} });
+    reserveFields.set('[data-reserve-preparation]', { querySelector:from(new Map()) });
     reserveFields.set('[data-reserve-row]', { content:{ firstElementChild:{ cloneNode: () => ({
         dataset:{}, elements:{ nodeId:{ replaceChildren() {} } }, querySelector:from(formFields),
     }) } } });
@@ -1435,7 +1493,7 @@ async function openReservePreviewDialog(f, lang) {
 
 for (const [label, fault, code, russian] of [
     ['a valid L2TP grant', { reserveGrant:true }, 'REBUILD_RELAY_RESERVE_L2TP_GRANT_PRESENT', /есть L2TP-допуск.*Снимите/],
-    ['a missing reserve BRIDGE', { pinReadFailure:'profile-pins-bridge-missing' }, 'REBUILD_RELAY_RESERVE_BRIDGE_MISSING', /Нажмите «Применить» на его карточке/],
+    ['a missing reserve BRIDGE', { pinReadFailure:'profile-pins-bridge-missing' }, 'REBUILD_RELAY_RESERVE_BRIDGE_MISSING', /свободный релей.*черновик/],
 ]) test(`mounted reserve Preview gives manual guidance for ${label}`, async t => {
     const f = await fixture(t, fault);
     const before = reserveEstate(f);

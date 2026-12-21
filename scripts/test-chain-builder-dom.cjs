@@ -16,6 +16,8 @@ const batchId = '5b578adf-d853-42d1-bac3-2c717efddbc0';
 const strings = require('../src/locales/en.json');
 const words = strings.network.map.chainBuilder;
 const i18nEl = { textContent: JSON.stringify(strings.network) };
+const proposalBody = { intent: 'reserve-add-observation', linkId: A, reserveNodeId: RES };
+const readyReserve = { allowed: true, reserveNodeId: RES };
 
 const inventory = () => new Map([[P, 'portal'], [R, 'relay'], [S, 'relay'], [G, 'bridge'], [H, 'bridge'], [RES, 'relay']]
     .map(([id, cascadeRole]) => [id, { id, type: 'xray', label: `${cascadeRole}-${id.slice(-1)}`, cascadeRole }]));
@@ -519,7 +521,10 @@ for (const intent of ['cancel', 'escape', 'refused', 'busy dialog', 'apply', 'fo
                 if (intent === 'lost save') throw Error('lost save reply');
                 reply = saved;
             }
-            else if (route === '/rebuild/preview') {
+            else if (route === '/rebuild/preview' && data.intent === 'reserve-add-observation') {
+                assert.deepEqual(data, proposalBody);
+                reply = readyReserve;
+            } else if (route === '/rebuild/preview') {
                 const reserve = calls.some(([, path]) => path === `${reservePath}${A}`);
                 if (reserve && fork) {
                     reserveRound++;
@@ -648,14 +653,15 @@ for (const intent of ['cancel', 'escape', 'refused', 'busy dialog', 'apply', 'fo
             apply.onclick();
             await next;
             assert.deepEqual(calls.slice(7).map(([method, path, body]) => [method, path, body]), [
+                ['POST', '/rebuild/preview', proposalBody],
                 ['PUT', reservePath + A, { nodeId: RES }], ['GET', reservePath + R, undefined],
                 ['POST', '/rebuild/preview', { linkId: A }], ['POST', '/rebuild/preview', { linkId: A }],
                 ['POST', '/topology/deploy', { linkId: A, expectedPreview: '2'.repeat(128), acceptPortalRestart: '2'.repeat(64) }],
                 ['GET', reservePath + R, undefined],
             ]);
-            const stages = calls.slice(7, 12).filter(([method]) => method !== 'GET').map(call => call[3]['X-Rebuild-Operation-Id']);
+            const stages = calls.slice(7).filter(([method]) => method !== 'GET').map(call => call[3]['X-Rebuild-Operation-Id']);
             assert.ok(stages.every(Boolean));
-            assert.equal(new Set(stages).size, 4, 'save, each Preview and Apply have distinct UUIDs');
+            assert.equal(new Set(stages).size, 5, 'observation, Save, each Preview and Apply have distinct UUIDs');
             const live = rowElements.get('[data-reserve-live]');
             await live.children[0].fire('click');
             await tick();
@@ -719,6 +725,7 @@ for (const intent of ['cancel', 'escape', 'refused', 'busy dialog', 'apply', 'fo
             await tick();
             assert.equal(rowElements.get('[data-reserve-preview]').getAttribute('aria-disabled'), 'false');
             assert.deepEqual(calls.slice(5).map(([method, path, body]) => [method, path, body]), [
+                ['POST', '/rebuild/preview', proposalBody],
                 ['PUT', reservePath + A, { nodeId: RES }], ['GET', reservePath + R, undefined],
             ]);
             const reserveAttempt = rowElements.get('[data-reserve-preview]').fire('click');
@@ -728,7 +735,7 @@ for (const intent of ['cancel', 'escape', 'refused', 'busy dialog', 'apply', 'fo
             assert.deepEqual(calls.at(-1)[2], { linkId: A });
             elements.get('rebuildPreviewApply').onclick();
             await reserveAttempt;
-            assert.deepEqual(calls.slice(8).map(([method, path, body]) => [method, path, body]), [
+            assert.deepEqual(calls.slice(9).map(([method, path, body]) => [method, path, body]), [
                 ['POST', '/topology/deploy', { linkId: A, expectedPreview: reserveTicket }], ['GET', reservePath + R, undefined],
             ]);
             assert.equal(reserveApplied, RES);
@@ -777,8 +784,12 @@ async function reserveDialogFixture(route, { lang = 'en', nodeSelection = false,
     elements.set('rebuildRelayReserveStatus', status);
     elements.set('rebuildOperationProgress', meter);
     opener.dataset = { relayReserve: R, nodeName: 'Primary relay', snapshotMissing: 'true' };
+    const preparation = new Element('section');
+    preparation.hidden = true;
+    const prep = Object.fromEntries(['cancel', 'confirm', 'summary', 'warning'].map(key => [key, new Element()]));
+    preparation.querySelector = selector => prep[selector.slice('[data-reserve-prepare-'.length, -1)];
     const dialogNodes = { close, relay: new Element(), chains: list,
-        row: { content: { firstElementChild: { cloneNode: row } } } };
+        row: { content: { firstElementChild: { cloneNode: row } } }, preparation };
     dialog.querySelector = selector => dialogNodes[selector.slice('[data-reserve-'.length, -1)];
     const document = { getElementById: id => elements.get(id),
         querySelectorAll: selector => selector === '[data-relay-reserve]' ? [opener]
@@ -805,7 +816,7 @@ async function reserveDialogFixture(route, { lang = 'en', nodeSelection = false,
         Option: function (label, value) { this.textContent = label; this.value = value; } });
     vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], context);
     vm.runInContext(script.toString(), context);
-    return { opener, linkButton, dialog, close, status, calls, observed, origin, csrf, copy, preview, window, elements, meter, frame, marker,
+    return { opener, linkButton, dialog, close, status, calls, observed, origin, csrf, copy, preview, window, elements, meter, frame, marker, preparation, prep,
         form: id => list.children.find(form => form.dataset.reserveChain === id) };
 }
 
@@ -950,6 +961,110 @@ const reserveRow = (linkId, fields) => ({ linkId, gatewayId: G, gatewayName: 'Ga
     reserveNodeId: null, appliedReserveNodeId: null, options: [{ nodeId: RES, name: 'Cold relay' }], ...fields });
 const reserveButton = (form, action) => form.querySelector(`[data-reserve-${action}]`);
 
+for (const scenario of ['observation refused', 'wrong observed reserve', 'extra node', 'protected MAIN', 'escape', 'wrong Apply proof', 'scope changed on refresh']) {
+    test(`R2 reserve preparation stops on ${scenario}`, async () => {
+        const deploy = '/api/cascade/topology/deploy';
+        const bridgeMissing = 'REBUILD_RELAY_RESERVE_BRIDGE_MISSING';
+        const localized = strings.network.rebuildPreview.operationErrors[bridgeMissing];
+        const nodes = [{ nodeId: RES, profiles: [guidanceProfile,
+            { profile: 'bridge', change: 'create', protectedChanged: false, sections: ['inbounds', 'outbounds', 'routing'] }] }];
+        const report = { allowed: true, nodes, previewId: deployedTicket, idleRelayPreparation: { nodeId: RES, mainRestart: true } };
+        const before = [['GET', reserveGet, undefined], ['POST', guidancePreviewPath, proposalBody]];
+        const selected = ['POST', guidancePreviewPath, { nodeId: RES }];
+        const applied = ['POST', deploy, { nodeId: RES, expectedPreview: deployedTicket }];
+        let reads = 0;
+        const f = await reserveDialogFixture((method, path, body) => {
+            if (method === 'GET' && path === reserveGet) {
+                return [{ chains: [reserveRow(A, ++reads > 1 ? { gatewayId: H } : {})] }];
+            }
+            if (path === guidancePreviewPath && body.intent === proposalBody.intent) {
+                assert.deepEqual(body, proposalBody);
+                if (scenario === 'wrong observed reserve') return [{ allowed: true, reserveNodeId: S }];
+                if (scenario === 'observation refused') return [{ error: {
+                    code: 'REBUILD_APPLIED_SNAPSHOT_PROFILE_MISMATCH', message: f.copy('snapshotProfileMismatch'),
+                } }, 409];
+                return [{ error: { code: bridgeMissing, message: localized } }, 409];
+            }
+            if (path === guidancePreviewPath) {
+                assert.deepEqual(body, { nodeId: RES });
+                if (scenario === 'extra node') return [{ ...report, nodes: [...nodes, { nodeId: S, profiles: [guidanceProfile] }] }];
+                if (scenario === 'protected MAIN') {
+                    return [{ ...report, nodes: [{ nodeId: RES, profiles: [{ ...guidanceProfile, protectedChanged: true }, nodes[0].profiles[1]] }] }];
+                }
+                return [report];
+            }
+            assert.deepEqual([method, path, body], applied);
+            const operationId = f.calls.at(-1).headers['X-Rebuild-Operation-Id'];
+            return [{ executionMode: 'rebuild', status: 'succeeded', ...report, operationId,
+                ...(scenario === 'wrong Apply proof' && { idleRelayPreparation: { nodeId: S, mainRestart: true } }) }];
+        });
+        await f.opener.fire('click');
+        const row = f.form(A);
+        row.elements.nodeId.value = RES;
+        await row.fire('submit');
+        await tick();
+        if (scenario === 'observation refused' || scenario === 'wrong observed reserve') {
+            assert.deepEqual(wire(f), before);
+            assert.equal(f.status.textContent, f.copy(scenario === 'observation refused' ? 'snapshotProfileMismatch' : 'prepareRefused'));
+        } else if (scenario === 'extra node' || scenario === 'protected MAIN') {
+            assert.deepEqual(wire(f), [...before, selected]);
+            assert.equal(f.status.textContent, localized);
+        } else {
+            assert.equal(f.dialog.open, true);
+            assert.equal(f.preparation.hidden, false);
+            assert.equal(f.prep.warning.textContent, f.copy('prepareWarning'));
+            assert.deepEqual(wire(f), [...before, selected]);
+            if (scenario === 'escape') {
+                let prevented = false;
+                await f.dialog.fire('cancel', { preventDefault() { prevented = true; } });
+                await tick();
+                assert.equal(prevented, true);
+                assert.equal(f.dialog.open, true);
+                assert.equal(f.status.textContent, f.copy('prepareCancelled'));
+                assert.deepEqual(wire(f), [...before, selected]);
+            } else {
+                await f.prep.confirm.fire('click');
+                await tick();
+                const fenced = scenario === 'wrong Apply proof';
+                assert.deepEqual(wire(f), [...before, selected, applied, ...(fenced ? [] : [before[0]])]);
+                assert.equal(f.status.textContent, f.copy(fenced ? 'prepareUnconfirmed' : 'preparedRefreshRequired'));
+                assert.equal(f.observed.at(-1).acknowledged, !fenced);
+                assert.equal(f.window.C3RebuildPreview.applyPending(), fenced);
+                if (fenced) {
+                    await row.fire('submit');
+                    await f.close.fire('click');
+                    await f.opener.fire('click');
+                    assert.deepEqual(wire(f), [...before, selected, applied]);
+                }
+            }
+        }
+        assert.equal(f.preparation.hidden, true);
+        assert.equal(f.preview.open, undefined);
+        assert.deepEqual(f.frame.children, [f.meter, f.marker]);
+    });
+}
+
+test('a saved reserve with missing BRIDGE shows clear-and-save guidance, not preparation', async () => {
+    const code = 'REBUILD_RELAY_RESERVE_BRIDGE_MISSING';
+    const f = await reserveDialogFixture((method, path, body) => {
+        if (method === 'GET') return [{ chains: [reserveRow(A, { reserveNodeId: RES })] }];
+        assert.deepEqual([method, path, body], ['POST', guidancePreviewPath, { linkId: A }]);
+        return [{ error: { code, message: 'private fixture diagnostic' } }, 409];
+    });
+    await f.opener.fire('click');
+    const pending = reserveButton(f.form(A), 'preview').fire('click');
+    await tick();
+    const message = previewPart(f, 'Warning').textContent;
+    assert.equal(message, strings.network.rebuildPreview.operationErrors[code]);
+    assert.match(message, /clear the reserve selection and save/);
+    assert.doesNotMatch(message, /node card|private fixture diagnostic/i);
+    assert.equal(previewPart(f, 'Apply').hidden, true);
+    assert.equal(f.preparation.hidden, true);
+    await previewPart(f, 'Cancel').fire('click');
+    await pending;
+    assert.deepEqual(wire(f), [['GET', reserveGet, undefined], ['POST', guidancePreviewPath, { linkId: A }]]);
+});
+
 test('a manual reserve Save observes the original PUT inside the dialog, then enables a separate Preview', async () => {
     const ack = Promise.withResolvers();
     const savePath = `/api/cascade/rebuild/relay-reserve/${A}`;
@@ -958,6 +1073,10 @@ test('a manual reserve Save observes the original PUT inside the dialog, then en
         if (method === 'GET' && path === reserveGet) return [{ snapshotMissing: true, chains: [
             reserveRow(A, { reserveNodeId: desired, snapshotMissing: true }), reserveRow(B, { snapshotMissing: 'true' }),
         ] }];
+        if (method === 'POST' && path === guidancePreviewPath) {
+            assert.deepEqual(body, proposalBody);
+            return [readyReserve];
+        }
         assert.deepEqual([method, path, body], ['PUT', savePath, { nodeId: RES }]);
         await ack.promise;
         desired = RES;
@@ -969,13 +1088,14 @@ test('a manual reserve Save observes the original PUT inside the dialog, then en
         row.elements.nodeId.value = RES;
         await row.elements.nodeId.fire('change');
         await row.fire('submit');
+        await tick();
         assert.equal(f.meter.parentNode, f.dialog, 'original PUT meter is in the native modal');
         assert.equal(reserveButton(row, 'snapshot'), undefined, 'even an old positive advisory does not expose an action');
         assert.equal(reserveButton(f.form(B), 'snapshot'), undefined);
         await row.fire('submit');
         await reserveButton(row, 'preview').fire('click');
-        assert.deepEqual(f.calls.map(call => call.method), ['GET', 'PUT']);
-        const { url, mode, credentials, headers, body } = f.calls[1];
+        assert.deepEqual(f.calls.map(call => call.method), ['GET', 'POST', 'PUT']);
+        const { url, mode, credentials, headers, body } = f.calls[2];
         assert.equal(url, f.origin + savePath);
         assert.deepEqual(JSON.parse(body), { nodeId: RES });
         assert.equal(mode, 'same-origin');
@@ -983,16 +1103,19 @@ test('a manual reserve Save observes the original PUT inside the dialog, then en
         assert.equal(headers['Content-Type'], 'application/json');
         assert.equal(headers['x-csrf-token'], f.csrf);
         assert.equal(headers['X-Rebuild-Operation-Journal'], '1');
-        assert.deepEqual(f.observed, [{ id: headers['X-Rebuild-Operation-Id'], kind: 'reserve-draft', acknowledged: false }]);
+        assert.deepEqual(f.observed, [
+            { id: f.calls[1].headers['X-Rebuild-Operation-Id'], kind: 'preview', acknowledged: true },
+            { id: headers['X-Rebuild-Operation-Id'], kind: 'reserve-draft', acknowledged: false },
+        ]);
     } finally {
         ack.resolve();
         await tick();
     }
-    assert.equal(f.observed[0].acknowledged, true);
+    assert.equal(f.observed[1].acknowledged, true);
     assert.deepEqual(f.frame.children, [f.meter, f.marker]);
     assert.equal(f.status.textContent, f.copy('saved'));
     assert.equal(reserveButton(row, 'preview').getAttribute('aria-disabled'), 'false');
-    assert.deepEqual(f.calls.map(call => call.method), ['GET', 'PUT', 'GET']);
+    assert.deepEqual(f.calls.map(call => call.method), ['GET', 'POST', 'PUT', 'GET']);
     assert.equal(f.preview.open, undefined);
 });
 
@@ -1003,6 +1126,10 @@ for (const readbackCommits of [false, true]) {
         let desired = null;
         const f = await reserveDialogFixture(async (method, path, body) => {
             if (method === 'GET' && path === reserveGet) return [{ chains: [reserveRow(A, { reserveNodeId: desired })] }];
+            if (method === 'POST' && path === guidancePreviewPath) {
+                assert.deepEqual(body, proposalBody);
+                return [readyReserve];
+            }
             assert.deepEqual([method, path, body], ['PUT', savePath, { nodeId: RES }]);
             await ack.promise;
             if (readbackCommits) desired = RES;
@@ -1013,20 +1140,21 @@ for (const readbackCommits of [false, true]) {
         await open();
         try {
             await f.form(A).fire('submit');
+            await tick();
             await f.form(A).fire('submit');
-            assert.deepEqual(f.calls.map(call => call.method), ['GET', 'PUT']);
+            assert.deepEqual(f.calls.map(call => call.method), ['GET', 'POST', 'PUT']);
         } finally {
             ack.resolve();
             await tick();
         }
         assert.equal(f.status.textContent, f.copy(readbackCommits ? 'saved' : 'saveUnconfirmed'));
         assert.deepEqual(f.frame.children, [f.meter, f.marker]);
-        assert.equal(f.observed[0].acknowledged, false, 'GET cannot acknowledge the lost original PUT');
+        assert.equal(f.observed[1].acknowledged, false, 'GET cannot acknowledge the lost original PUT');
         await f.close.fire('click');
         await open();
         await f.form(A).fire('submit');
         assert.deepEqual(f.calls.map(call => [call.method, new URL(call.url).pathname]), [
-            ['GET', reserveGet], ['PUT', savePath], ['GET', reserveGet], ['GET', reserveGet],
+            ['GET', reserveGet], ['POST', guidancePreviewPath], ['PUT', savePath], ['GET', reserveGet], ['GET', reserveGet],
         ]);
     });
 }
@@ -1043,6 +1171,10 @@ for (const [code, key] of snapshotRefusals) {
         let error, status;
         const f = await reserveDialogFixture((method, path, body) => {
             if (method === 'GET' && path === reserveGet) return [{ chains: [reserveRow(A, { snapshotMissing: true }), reserveRow(B, { reserveNodeId: RES })] }];
+            if (method === 'POST' && path === previewPath && body.intent === 'reserve-add-observation') {
+                assert.deepEqual(body, proposalBody);
+                return [readyReserve];
+            }
             assert.ok(path === savePath || path === previewPath);
             assert.deepEqual([method, body], path === savePath ? ['PUT', { nodeId: RES }] : ['POST', { linkId: B }]);
             return [{ error }, status];
@@ -1088,7 +1220,7 @@ for (const [code, key] of snapshotRefusals) {
                 'unrelated Apply and DELETE do not interpret these Preview/Save errors');
         }
         assert.deepEqual(f.calls.filter(call => call.method !== 'GET').map(call => new URL(call.url).pathname),
-            Array.from({ length: 8 }, () => [savePath, previewPath, previewPath]).flat());
+            Array.from({ length: 8 }, () => [previewPath, savePath, previewPath, previewPath]).flat());
     });
 }
 
@@ -1101,6 +1233,10 @@ for (const [code, key] of [...snapshotRefusals, ['REBUILD_RESERVE_IDENTITY_UNPIN
                 reserveRow(A, { gatewayId, reserveNodeId: desired, snapshotMissing: true }),
                 reserveRow(B, { snapshotMissing: true }),
             ] }];
+            if (method === 'POST' && path === guidancePreviewPath) {
+                assert.deepEqual(body, proposalBody);
+                return [readyReserve];
+            }
             assert.deepEqual([method, path, body], ['PUT', savePath, { nodeId: RES }]);
             if (++attempts === 1) return [{ error: { code, message: f.copy(key) } }, 409];
             desired = RES;
@@ -1125,8 +1261,9 @@ for (const [code, key] of [...snapshotRefusals, ['REBUILD_RESERVE_IDENTITY_UNPIN
         await row.fire('submit');
         await tick();
         assert.equal(f.status.textContent, f.copy('saved'));
-        assert.notEqual(f.observed[0].id, f.observed[1].id);
-        assert.deepEqual(f.calls.filter(call => call.method !== 'GET').map(call => new URL(call.url).pathname), [savePath, savePath]);
+        assert.notEqual(f.observed[1].id, f.observed[3].id);
+        assert.deepEqual(f.calls.filter(call => call.method !== 'GET').map(call => new URL(call.url).pathname),
+            [guidancePreviewPath, savePath, guidancePreviewPath, savePath]);
     });
 }
 

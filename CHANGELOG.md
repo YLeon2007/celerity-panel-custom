@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.6.88 · Подготовка R2 в окне резерва / Prepare R2 in the reserve dialog
+
+### RU
+
+- Если у свободного R2 нет BRIDGE, окно резерва предлагает подготовить узел до сохранения черновика. Панель показывает возможный рестарт MAIN и ждёт согласия. BRIDGE остаётся неактивным, клиентские входы не меняются.
+- После подтверждённой подготовки панель сохраняет выбранный черновик и заново запрашивает предпросмотр резерва. Подключение резерва требует отдельного согласия. При неясном результате подготовка не повторяется и сценарий останавливается.
+
+### EN
+
+- When an unused R2 has no BRIDGE profile, the reserve dialog offers to prepare it before saving the draft. The panel warns that MAIN may restart and waits for approval. BRIDGE stays inactive and client inbounds are preserved.
+- After confirmed preparation, the panel saves the selected draft and fetches a fresh reserve Preview. Connecting the reserve requires separate approval. An unconfirmed preparation stops the flow without retrying the write.
+
+### zh-CN
+
+- 未使用的 R2 缺少 BRIDGE 配置时，备用窗口会在保存草稿前提供准备操作。面板提示 MAIN 可能重启并等待确认。BRIDGE 保持停用，客户端入站不变。
+- 确认准备完成后，面板保存选定的草稿并重新预览备用配置。接入备用节点需要单独确认。准备结果无法确认时，流程停止，不会重复写入。
+
 ## v1.6.87 · Живой журнал Auto Setup / Live Auto Setup log
 
 ### RU

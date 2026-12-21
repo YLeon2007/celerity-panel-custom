@@ -127,7 +127,7 @@ function isRelayReservePreview(req) {
         token.slice(0, 64) === reservePreviewTag(req.linkId, token.slice(64));
 }
 
-async function reserveSelection(d, req, inventory, explicitAnchor, verify, retire) {
+async function reserveSelection(d, req, inventory, explicitAnchor, verify, retire, originalInventory) {
     const knownPreview = isRelayReservePreview(req);
     const seeds = explicitAnchor ? ends(explicitAnchor) : req.nodeId ? [req.nodeId] : [];
     const ids = componentFor(inventory, seeds);
@@ -138,14 +138,18 @@ async function reserveSelection(d, req, inventory, explicitAnchor, verify, retir
     const unproved = 'REBUILD_SHORT_LINK_SCOPE_UNPROVED';
     if (!d.relayReserve || retire || req.nodeId !== undefined || req.nodeSelection !== undefined ||
         req.remove !== undefined && req.remove !== false || typeof req.preview !== 'boolean' ||
-        Reflect.ownKeys(req).some(key => !['linkId', 'preview', 'remove', 'expectedPreview', 'acceptPortalRestart', 'progress'].includes(key)) ||
+        Reflect.ownKeys(req).some(key => !['linkId', 'preview', 'remove', 'expectedPreview', 'acceptPortalRestart', 'progress', 'reserveProposal'].includes(key)) ||
         req.preview === true && (req.expectedPreview !== undefined || Object.hasOwn(req, 'acceptPortalRestart')) || !explicitAnchor ||
         (explicitAnchor.rebuildRelayReserve == null) === (explicitAnchor.rebuildAppliedRelayReserve == null)) {
         throw fail(knownPreview ? 'REBUILD_PREVIEW_CHANGED' : unproved);
     }
     if (!req.preview && !knownPreview) throw fail('REBUILD_PREVIEW_REQUIRED');
     return d.withNodes(ids, async () => {
-        const lane = await d.relayReserve({ rows, ids, req, verify });
+        const lane = await d.relayReserve({ rows, ids, req, verify, originalInventory });
+        if (originalInventory) {
+            req.progress?.advance?.('finish');
+            return { allowed: true, reserveNodeId: req.reserveProposal };
+        }
         const tail = createHmac('sha256', previewKey).update(linkSnapshotBytes({ linkId: req.linkId, binding: lane.binding })).digest('hex');
         const previewId = reservePreviewTag(req.linkId, tail) + tail;
         const result = { allowed: true, nodes: lane.nodes, previewId };
@@ -334,10 +338,16 @@ async function runGraph(d, req, retire = false) {
         (!nodeSelected&&!req.linkId)||typeof req.acceptClientChanges!=='string'||
         !/^[a-f0-9]{64}(?![\s\S])/.test(req.acceptClientChanges)))throw beforeDeleteDispatch(fail('REBUILD_INVALID_REQUEST'));
     try { return await d.global(async(verify = async()=>{})=>{
-        const inventory=await d.links(), explicitAnchor=inventory.find(row=>id(row)===req.linkId);
+        const original=await d.links();
+        const proposed=req.reserveProposal!==undefined;
+        if(proposed&&(!d.proposeRelayReserve||req.preview!==true||!req.linkId||req.nodeId!==undefined||req.remove))
+            throw fail('REBUILD_INVALID_REQUEST');
+        const inventory=proposed?await d.proposeRelayReserve(original,req.linkId,req.reserveProposal):original;
+        const explicitAnchor=inventory.find(row=>id(row)===req.linkId);
         checkIncident(inventory);
-        const reserve = await reserveSelection(d, req, inventory, explicitAnchor, verify, retire);
+        const reserve = await reserveSelection(d, req, inventory, explicitAnchor, verify, retire, proposed?original:undefined);
         if (reserve !== undefined) return reserve;
+        if(proposed)throw fail('REBUILD_SHORT_LINK_SCOPE_UNPROVED');
         if (Object.hasOwn(req, 'acceptPortalRestart')) throw fail('REBUILD_INVALID_REQUEST');
         const confirmedLinks=!req.preview && req.expectedPreview?.length===128;
         if (!explicitAnchor && !req.nodeId) {
@@ -887,6 +897,7 @@ async function runGraph(d, req, retire = false) {
                 await checkSnapshot(publicationChanged);
                 await checkIpv6Fresh();
                 await checkIdleRelayPreparation();
+                if(idleRelayProof&&result.allowed)result.idleRelayPreparation={nodeId:req.nodeId,mainRestart:true};
                 if(scopedNoOp)await verify();
                 if(scopedRefusal===scopedReason.EXACT_PROFILES&&exactProfiles&&!pathScope&&!shortLinkScope&&
                     result.transitRefusal===scopedRefusal&&result.transitBlocked===true&&result.allowed===false&&
@@ -1158,6 +1169,7 @@ async function runGraph(d, req, retire = false) {
                 ...(publicationChanged&&{publicationAccepted:true,checkPublicationSnapshot:session=>checkSnapshot(true,session)})});
             if(pairControllers)await pairControllers.publish(finish);
             else await finish();
+            if(idleRelayProof)result.idleRelayPreparation={nodeId:req.nodeId,mainRestart:true};
             progress?.advance?.('finish');
             return result;
         });

@@ -59,7 +59,8 @@ EVIDENCE_KEYS = {
     'fork-ppp-failure': {'kind','primary','cleanup'},
     'fork-ppp-lac-stop': {'kind','role','unit','invocationId','before','after','stopExit','signal',
                           'requestedUs','sigtermUs','stoppedUs','observedUs','failure','snapshots'},
-    'r2-card-preparation': {'kind','nodeId','previewOperationId','operationId','before','after'},
+    'r2-card-preparation': {'kind','nodeId','anchorLinkId','baselineOperationId','observationOperationId',
+                            'previewOperationId','operationId','before','after','r1'},
 }
 BOOT_ID = r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}'
 NONCE = r'[a-f0-9]{32}'
@@ -203,12 +204,21 @@ def check_lac_failure(proof):
             need(item['code'] == REVERSE_INBOUND and valid_reverse_inbound(item['reverseInbound']), 'PANEL_REVERSE_INBOUND_TRACE')
 
 
+EMPTY_BRIDGE_SHA256 = '3f76dce9030ac8ad74b85986721910a1b95f11e499f7694c7dc22c3d499d5d8c'
+
+
 def valid_r2_profile_sample(row, stage):
     return (type(row) is dict and row.keys() == {'role','boot','dmi','mainSha256','bridgeSha256',
             'mainChange','bridgeInactive'} and row['role'] == 'R2' and literal(BOOT_ID,row['boot']) and
             literal(BOOT_ID,row['dmi']) and literal(SHA,row['mainSha256']) and row['bridgeInactive'] is True and
             (row['bridgeSha256'] is None and row['mainChange'] is None if stage == 'before' else
-             literal(SHA,row['bridgeSha256']) and row['mainChange'] in ('unchanged','replace')))
+             row['bridgeSha256'] == EMPTY_BRIDGE_SHA256 and row['mainChange'] in ('unchanged','replace')))
+
+
+def valid_r1_preparation_sample(row):
+    return (type(row) is dict and row.keys() == {'role','boot','dmi','mainSha256','generationSha256'} and
+            row['role'] == 'R1' and all(literal(BOOT_ID,row[k]) for k in ('boot','dmi')) and
+            all(literal(SHA,row[k]) for k in ('mainSha256','generationSha256')))
 
 
 def check_evidence(pin, raw):
@@ -219,10 +229,11 @@ def check_evidence(pin, raw):
          proof.keys() == EVIDENCE_KEYS[proof['kind']], 'PANEL_ACTIVATION_EVIDENCE_SHAPE')
     if proof['kind'] == 'r2-card-preparation':
         before, after = proof['before'], proof['after']
-        need(literal(r'[a-f0-9]{24}',proof['nodeId']) and
-             all(literal(BOOT_ID,proof[k]) for k in ('operationId','previewOperationId')) and
-             proof['operationId'] != proof['previewOperationId'] and
+        ops = [proof[k] for k in ('baselineOperationId','observationOperationId','previewOperationId','operationId')]
+        need(all(literal(r'[a-f0-9]{24}',proof[k]) for k in ('nodeId','anchorLinkId')) and
+             all(literal(BOOT_ID,op) for op in ops) and len(set(ops)) == 4 and valid_r1_preparation_sample(proof['r1']) and
              valid_r2_profile_sample(before, 'before') and valid_r2_profile_sample(after, 'after') and
+             (after['mainChange'] != 'replace' or before['mainSha256'] != after['mainSha256']) and
              (before['boot'],before['dmi']) == (after['boot'],after['dmi']), 'PANEL_RESERVE_CARD_PREPARATION')
         return proof['kind']
     if proof['kind'] == 'route':

@@ -3,13 +3,15 @@
 // The later reserve controller, draft and journal backing store are modeled.
 'use strict';
 const assert = require('node:assert/strict');
-const { readlinkSync } = require('node:fs');
+const { readlinkSync, readFileSync, mkdirSync, writeFileSync, statfsSync } = require('node:fs');
+const { spawnSync } = require('node:child_process');
 const { networkInterfaces } = require('node:os');
 const express = require('express');
 const auth = require('../../src/middleware/auth');
 const { requirePanelCsrf } = require('../../src/routes/panel/csrf');
 const { routerForRebuild } = require('../../src/routes/cascadeRebuild');
 const { runRebuild } = require('../../src/services/rebuildCoordinator');
+const { readReserveProfilePins } = require('../../src/services/rebuildRelayReserveActivation');
 const { generateXrayConfigWithApi } = require('../../src/services/configGenerator');
 const { composeRebuildProfiles } = require('../../src/modules/relay-l2tp/services/rebuildTopologyComposer');
 const { createHash } = require('node:crypto');
@@ -17,6 +19,8 @@ const { createHash } = require('node:crypto');
 assert.match(process.env.C3_FORK_HTTP_PARENT_NS, /^net:\[\d+\]$/);
 assert.notEqual(process.env.C3_FORK_HTTP_PARENT_NS, readlinkSync('/proc/self/ns/net'));
 assert.deepEqual(Object.keys(networkInterfaces()), ['lo']);
+assert.equal(process.getuid(), 0);
+assert.equal(statfsSync('/usr/local').type, 0x01021994); // Disposable fixture tmpfs only.
 const id = n => n.toString(16).padStart(24, '0');
 const [anchor, portal, primary, reserve, geo, fallback] = [1, 2, 3, 4, 5, 6].map(id);
 const main = node => [node, 'main'];
@@ -33,7 +37,23 @@ const card = {_id: reserve, cascadeRole: 'relay', type: 'xray', active: true, ip
 const compose = composeRebuildProfiles({nodes: [card], links: [], usersByNode: {[reserve]: []}});
 const setupMain = generateXrayConfigWithApi(card, []);
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
-let cardPreview, modeledBridge = null, modeledMain = JSON.parse(setupMain);
+let cardPreview, primarySettled = false, modeledBridge = null, modeledMain = JSON.parse(setupMain);
+const link = (_id, portalNode, bridgeNode) => ({_id, portalNode, bridgeNode, active:true});
+const primaryRows = [link(anchor,portal,primary), link('8'.repeat(24),primary,geo),
+    link('9'.repeat(24),primary,fallback)];
+const mainPath = '/usr/local/etc/xray/config.json';
+const bridgePath = '/usr/local/etc/xray-bridge/config.json';
+for (const path of [mainPath, bridgePath]) mkdirSync(require('node:path').dirname(path), { recursive: true });
+writeFileSync(mainPath, setupMain, { mode: 0o600, flag: 'wx' });
+const nativePins = () => readReserveProfilePins(new Map([[reserve, {
+    verifyMainConnection: async () => true,
+    async observeMain(command) {
+        assert(command.endsWith(` ${mainPath} ${bridgePath}`));
+        const proc = spawnSync('/usr/bin/sh', ['-c', command], { encoding:'utf8', timeout:4000 });
+        assert(!proc.error && !proc.signal);
+        return {code:proc.status, stdout:proc.stdout, stderr:proc.stderr};
+    },
+}]]), new Map([[reserve, 'reserve']]), { needsIdlePins:true, preview:true });
 let held = false;
 const cardDeps = {
     async global(work) {
@@ -43,10 +63,27 @@ const cardDeps = {
     },
     async withNodes(ids, work) {
         assert(held);
-        assert.deepEqual(ids, [reserve]);
+        if (ids.length === 1) assert.deepEqual(ids, [reserve]);
+        else assert.deepEqual([...ids].sort(), [portal,primary,reserve,geo,fallback].sort());
         return work(async () => assert(held));
     },
-    links: async () => [],
+    links: async () => structuredClone(primaryRows),
+    async proposeRelayReserve(rows, linkId, nodeId) {
+        assert(held && primarySettled && draft === null && applied === null);
+        assert.deepEqual(rows, primaryRows);
+        assert.equal(linkId, anchor);
+        assert.equal(nodeId, reserve);
+        return [{...rows[0], rebuildRelayReserve:{nodeId}}, ...rows.slice(1),
+            link(id(10),portal,reserve), link(id(11),reserve,geo), link(id(12),reserve,fallback)];
+    },
+    async relayReserve({rows, req, originalInventory, verify}) {
+        assert(held && rows.length === 6 && req.preview === true);
+        assert.deepEqual(originalInventory, primaryRows);
+        await verify();
+        calls.push(['reserve-observation']);
+        await nativePins(); // Real paired observer: valid MAIN, then native ENOENT on BRIDGE.
+        assert.fail('unprepared reserve unexpectedly passed paired pins');
+    },
     nodeRole: () => 'relay',
     build: async (ids, links) => {
         assert.deepEqual(ids, [reserve]);
@@ -67,6 +104,8 @@ const cardDeps = {
         assert.equal(modeledBridge, null);
         modeledMain = pair.find(row => row.profile === 'main').config;
         modeledBridge = pair.find(row => row.profile === 'bridge').config;
+        writeFileSync(mainPath, JSON.stringify(modeledMain));
+        writeFileSync(bridgePath, JSON.stringify(modeledBridge), { mode: 0o600, flag: 'wx' });
         calls.push(['card-put']);
     },
     async checkIdleRelayBridgeInactive(id) {
@@ -76,8 +115,8 @@ const cardDeps = {
     },
     finish: async () => assert(held),
 };
-const cardState = () => ({mainSha256: sha(modeledBridge === null ? setupMain : JSON.stringify(modeledMain)),
-    bridgeSha256: modeledBridge === null ? null : sha(JSON.stringify(modeledBridge))});
+const cardState = () => ({mainSha256: sha(readFileSync(mainPath)),
+    bridgeSha256: modeledBridge === null ? null : sha(readFileSync(bridgePath))});
 const project = () => ({linkId: anchor, gatewayId: fallback, geoGatewayId: geo, options: [{nodeId: reserve}],
     reserveNodeId: draft, appliedReserveNodeId: applied});
 const report = () => {
@@ -90,7 +129,15 @@ const report = () => {
 };
 const service = {
     async execute(input) {
+        if (input.reserveProposal !== undefined) {
+            assert.equal(input.linkId, anchor);
+            assert.equal(input.reserveProposal, reserve);
+            assert.equal(input.preview, true);
+            assert(primarySettled && draft === null && applied === null);
+            return runRebuild(cardDeps, input);
+        }
         if (input.nodeSelection === true) {
+            assert(primarySettled && draft === null && applied === null);
             assert.equal(input.nodeId, reserve);
             assert.equal(input.clientConfirmationOnly, true);
             assert.equal(input.linkId, undefined);
@@ -103,8 +150,13 @@ const service = {
         }
         assert.equal(input.linkId, anchor);
         assert.equal(input.remove, false, 'reserve removal must never preview deleting the anchor');
-        if (input.preview && calls.length === 3) {
-            calls.push(['baseline-preview']);
+        if (!primarySettled) {
+            if (!input.preview) {
+                assert.equal(input.expectedPreview, 'f'.repeat(128));
+                primarySettled = true;
+                assert.equal(modeledBridge, null);
+            }
+            calls.push([input.preview ? 'baseline-preview' : 'baseline-apply']);
             return {allowed: true, previewId: 'f'.repeat(128)};
         }
         const adding = draft !== null;
@@ -143,7 +195,9 @@ app.use(express.json(), (req, _res, next) => {
 app.get('/fixture/r2', auth, (_req, res) => res.json(cardState()));
 // A real draft/store is already covered by the separately mounted Mongo test.
 app.get(reservePath + primary, auth, (_req, res) => res.json({chains: [project()]}));
-app.put(reservePath + anchor, auth, requirePanelCsrf, (req, res) => {
+app.put(reservePath + anchor, auth, requirePanelCsrf, async (req, res) => {
+    const pins = await nativePins();
+    assert.deepEqual(pins.map(pin => pin.sha256), [cardState().mainSha256, cardState().bridgeSha256]);
     assert.deepEqual(req.body, {nodeId: applied === null ? reserve : null});
     assert.equal(req.get('X-Rebuild-Operation-Id'), undefined);
     draft = req.body.nodeId;
@@ -152,12 +206,15 @@ app.put(reservePath + anchor, auth, requirePanelCsrf, (req, res) => {
 });
 app.use((req, _res, next) => {
     if (req.path === prefix + '/rebuild/preview') {
-        const expected = calls.length === 0 ? {nodeId: reserve} : calls.length === 3 ? {linkId: anchor}
+        const expected = calls.length === 0 ? {linkId: anchor}
+            : calls.length === 2 ? {intent:'reserve-add-observation',linkId:anchor,reserveNodeId:reserve}
+            : calls.length === 3 ? {nodeId: reserve}
             : draft ? {domainLinkId: anchor} : {linkId: anchor, remove: false};
         assert.deepEqual(req.body, expected);
     }
     if (req.path === prefix + '/topology/deploy') {
-        if (calls.length === 1) assert.deepEqual(req.body, {nodeId: reserve, expectedPreview: cardPreview});
+        if (calls.length === 1) assert.deepEqual(req.body, {linkId: anchor, expectedPreview: 'f'.repeat(128)});
+        else if (calls.length === 4) assert.deepEqual(req.body, {nodeId: reserve, expectedPreview: cardPreview});
         else {
             const expected = report();
             assert.deepEqual(req.body, {linkId: anchor, expectedPreview: expected.previewId,
@@ -166,18 +223,18 @@ app.use((req, _res, next) => {
     }
     next();
 });
-app.use(prefix, auth, routerForRebuild({env: {}, service, Link: {}, Node: {}, State: {}, operations,
+app.use(prefix, auth, routerForRebuild({env: { C3_REBUILD_ENABLED:'true', C3_REBUILD_RELAY_RESERVE:'1' }, service, Link: {}, Node: {}, State: {}, operations,
     operationSessionSecret: 'owned-fixture-session-store'}));
 const server = app.listen(0, '127.0.0.1', () => console.log(server.address().port));
 process.stdin.on('end', () => server.close(() => {
-    assert.deepEqual(calls, [['card-preview'], ['card-apply'], ['card-put'], ['baseline-preview'],
+    assert.deepEqual(calls, [['baseline-preview'], ['baseline-apply'], ['reserve-observation'], ['card-preview'], ['card-apply'], ['card-put'],
         ['draft', true], ['preview', true], ['apply', true],
         ['draft', false], ['preview', false], ['apply', false]]);
     assert.equal(draft, null);
     assert.equal(applied, null);
     assert.deepEqual([...tracked.values()].map(({row}) => [row.kind, row.status]),
-        [['preview', 'succeeded'], ['apply', 'succeeded'], ['preview', 'succeeded'],
+        [['preview', 'succeeded'], ['apply', 'succeeded'], ['preview','refused'], ['preview', 'succeeded'], ['apply', 'succeeded'],
             ['preview', 'succeeded'], ['apply', 'succeeded'], ['preview', 'succeeded'], ['apply', 'succeeded']]);
-    console.log('stock preview/apply/status routes: R2 card preparation, baseline Preview and two confirmed changes');
+    console.log('primary Apply, paired refusal, signed R2 preparation, and separate reserve Add/Remove');
 }));
 process.stdin.resume();

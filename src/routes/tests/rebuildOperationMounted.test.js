@@ -406,6 +406,7 @@ test('mounted relay card prepares BRIDGE without the removal flag, only after a 
     const seen=await preview(relay);
     assert.equal(seen.status,200,JSON.stringify(seen.body));
     assert.equal(seen.body.allowed,true);
+    assert.deepEqual(seen.body.idleRelayPreparation,{nodeId:relay,mainRestart:true});
     assert.deepEqual(seen.body.nodes.map(n=>[n.nodeId,n.profiles.map(({profile,change})=>[profile,change])]),
         [[relay,[['main','unchanged'],['bridge','create']]]]);
     assert.equal((await preview(portal)).body.error.code,'REBUILD_NODE_SELECTION_DISABLED');

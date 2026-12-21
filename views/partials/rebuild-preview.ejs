@@ -118,6 +118,8 @@ if (locals.canEditRelayReserve) {
     previewLabels.relayReserve = Object.fromEntries([
         'loading', 'noChains', 'unavailable', 'none', 'appliedChoice', 'pending', 'anchor',
         'saved', 'saveRefused', 'saveUnconfirmed', 'refreshUnavailable',
+        'prepareWarning', 'prepareRequired', 'prepareCancelled', 'preparing', 'prepareRefused', 'prepareUnconfirmed',
+        'prepared', 'preparedRefreshRequired',
     ].map(key => [key, t('network.relayReserve.' + key)]));
 }
 %>
@@ -250,6 +252,14 @@ if (locals.canEditRelayReserve) {
     <p class="form-hint"><%= t('network.relayReserve.hint') %></p>
     <div data-reserve-chains></div>
     <div id="rebuildRelayReserveStatus" role="status"></div>
+    <section data-reserve-preparation hidden>
+        <p data-reserve-prepare-warning></p>
+        <p data-reserve-prepare-summary style="white-space: pre-line"></p>
+        <div class="rebuild-preview-actions">
+            <button type="button" class="btn btn-outline" data-reserve-prepare-cancel><%= t('common.cancel') %></button>
+            <button type="button" class="btn btn-primary" data-reserve-prepare-confirm><%= t('network.relayReserve.prepare') %></button>
+        </div>
+    </section>
     <div class="rebuild-preview-actions">
         <button type="button" class="btn btn-outline" data-reserve-close autofocus><%= t('common.close') %></button>
     </div>
@@ -270,4 +280,4 @@ if (locals.canEditRelayReserve) {
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
 <%- include('rebuild-operation-progress') %>
-<script src="/js/rebuild-preview.js?v=1bfab1e0baaea339"></script>
+<script src="/js/rebuild-preview.js?v=f739d3509724bbe4"></script>

@@ -1180,10 +1180,10 @@
         if (!publicId(portalId) || !panelToken(csrf) || csrf !== window._networkCsrfToken) throw new Error('Invalid publication request');
         return cascadeJson(`/rebuild/portals/${portalId}/publication`, { method: body ? 'PUT' : 'GET', csrf, body });
     }
-    function requestPreview(body, csrf) {
+    function requestPreview(body, csrf, acknowledge = ({ status, data }) => status === 200 && validReportShape(data) && !Object.hasOwn(data, 'error')) {
         return withPreviewRequest((signal, progressHeaders) => cascadeJson('/rebuild/preview', {
             method: 'POST', csrf, body, signal, timeout: null, progressHeaders,
-        }), ({ status, data }) => status === 200 && validReportShape(data) && !Object.hasOwn(data, 'error'));
+        }), acknowledge);
     }
     const pendingApplyKey = 'c3.rebuild.pendingApply';
     const isOperationId = id => typeof id === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\s\S])/.test(id);
@@ -2131,6 +2131,17 @@
 
     let openChainRelayReserve;
     const chainReserveSaves = new WeakSet();
+    const reserveBridgeMissing = 'REBUILD_RELAY_RESERVE_BRIDGE_MISSING';
+    function idleRelayPreparation(report, nodeId) {
+        const preparation = report?.idleRelayPreparation;
+        if (!exactFields(preparation, ['nodeId', 'mainRestart']) || preparation.nodeId !== nodeId || preparation.mainRestart !== true ||
+            report.allowed !== true || !validReportShape(report) || Object.hasOwn(report, 'error') || report.nodes.length !== 1 ||
+            report.nodes[0].nodeId !== nodeId) return false;
+        const profiles = report.nodes[0].profiles;
+        return profiles.length === 2 && profiles.every(profile => profile.protectedChanged === false) &&
+            profiles.some(profile => profile.profile === 'main' && ['unchanged', 'replace'].includes(profile.change)) &&
+            profiles.some(profile => profile.profile === 'bridge' && profile.change === 'create');
+    }
     function installRelayReserve(runCardApply) {
         const labels = window._networkRebuildPreviewI18n;
         const copy = labels?.relayReserve;
@@ -2142,12 +2153,20 @@
         const list = dialog.querySelector('[data-reserve-chains]');
         const template = dialog.querySelector('[data-reserve-row]');
         const close = dialog.querySelector('[data-reserve-close]');
+        const preparation = dialog.querySelector('[data-reserve-preparation]');
+        const prepareConfirm = preparation?.querySelector('[data-reserve-prepare-confirm]');
+        const prepareCancel = preparation?.querySelector('[data-reserve-prepare-cancel]');
+        let cancelPreparation;
         const setStatus = message => { status.textContent = message; };
         const path = id => `/rebuild/relay-reserve/${id}`;
         let busy = false;
         let active = false;
         close.onclick = () => { if (!busy) dialog.close(); };
-        dialog.addEventListener('cancel', event => { if (busy) event.preventDefault(); });
+        dialog.addEventListener('cancel', event => {
+            if (!busy) return;
+            event.preventDefault();
+            cancelPreparation?.();
+        });
         async function open(opener, intent) {
             const relayId = opener.dataset.relayReserve;
             const csrf = window._networkCsrfToken;
@@ -2158,6 +2177,7 @@
             const current = () => dialog.open && !scope.signal.aborted;
             const sameSession = () => window._networkCsrfToken === csrf;
             dialog.addEventListener('close', () => {
+                cancelPreparation?.();
                 active = false;
                 scope.abort();
                 if (!dialog.open && opener.isConnected) opener.focus();
@@ -2248,14 +2268,95 @@
                 }
             }
 
+            function askPreparation(row, nodeId, report) {
+                if (!preparation || !prepareConfirm || !prepareCancel) return false;
+                const lookup = () => ({ label: row.chain.options.get(nodeId), role: 'relay' });
+                preparation.querySelector('[data-reserve-prepare-summary]').textContent =
+                    rebuildPreviewText(report.nodes, false, lookup, labels, true, new Map(), new Map()).details;
+                preparation.querySelector('[data-reserve-prepare-warning]').textContent = copy.prepareWarning;
+                preparation.hidden = false;
+                const stopWaiting = window.C3RebuildProgress?.waiting?.(dialog);
+                return new Promise(resolve => {
+                    const answer = value => {
+                        cancelPreparation = prepareCancel.onclick = prepareConfirm.onclick = null;
+                        preparation.hidden = true;
+                        if (typeof stopWaiting === 'function') stopWaiting();
+                        resolve(value);
+                    };
+                    cancelPreparation = prepareCancel.onclick = () => answer(false);
+                    prepareConfirm.onclick = () => answer(true);
+                    prepareCancel.focus();
+                });
+            }
+
+            async function prepareSelected(row, nodeId) {
+                const { linkId } = row.chain;
+                const sameChoice = () => current() && sameSession() && !removingUnreachable && !previewDialogPending &&
+                    row.chain.linkId === linkId && row.chain.reserveNodeId === null && choice(row) === nodeId;
+                const refused = ({ status, data }) => describePreviewFailure(status, data?.error)?.message ||
+                    describeOperationFailure(status, data?.error)?.message || copy.prepareRefused;
+                const ready = ({ status, data }) => status === 200 && exactFields(data, ['allowed', 'reserveNodeId']) &&
+                    data.allowed === true && data.reserveNodeId === nodeId;
+                const proposal = await withModalProgress(dialog, () => requestPreview({
+                    intent: 'reserve-add-observation', linkId, reserveNodeId: nodeId,
+                }, csrf, ready));
+                if (!sameChoice() || csrfRejected(proposal.status, proposal.data)) return setStatus(labels.clientChanges.sessionChanged);
+                if (ready(proposal)) return 'ready';
+                if (proposal.status !== 409 || proposal.data?.error?.code !== reserveBridgeMissing) return setStatus(refused(proposal));
+
+                const selected = await withModalProgress(dialog, () => requestPreview({ nodeId }, csrf));
+                if (!sameChoice() || csrfRejected(selected.status, selected.data)) return setStatus(labels.clientChanges.sessionChanged);
+                const report = selected.data;
+                if (selected.status !== 200 || !idleRelayPreparation(report, nodeId) || !isPreviewId(report.previewId) || report.previewId.length !== 128) {
+                    return setStatus(operationErrorText(proposal.data.error) || copy.prepareRefused);
+                }
+                setStatus(copy.prepareRequired);
+                if (!await askPreparation(row, nodeId, report)) return setStatus(copy.prepareCancelled);
+                if (!sameChoice()) return setStatus(labels.clientChanges.sessionChanged);
+                const operationId = beginApply();
+                if (!operationId) return setStatus(copy.prepareUnconfirmed);
+                const confirmed = ({ status, data }) => status === 200 && applySucceeded(data, operationId, report.previewId) && idleRelayPreparation(data, nodeId);
+                setStatus(copy.preparing);
+                let result;
+                try {
+                    const send = () => cascadeJson('/topology/deploy', { method: 'POST', csrf,
+                        body: { nodeId, expectedPreview: report.previewId }, operationId, timeout: 120000 });
+                    result = await withModalProgress(dialog, () => window.C3RebuildProgress?.observe(operationId, 'apply', send, confirmed) ?? send());
+                } catch (_) { return setStatus(copy.prepareUnconfirmed); }
+                if (csrfRejected(result.status, result.data) || applyRefused(result.status, result.data, operationId)) {
+                    finishApply(operationId);
+                    return setStatus(csrfRejected(result.status, result.data) ? labels.clientChanges.sessionChanged : refused(result));
+                }
+                // A generic status/journal entry, even succeeded, cannot
+                // supply the original node-and-preview-bound preparation proof.
+                if (!confirmed(result)) return setStatus(copy.prepareUnconfirmed);
+                finishApply(operationId);
+                setStatus(copy.prepared);
+                let updated;
+                try { updated = (await read()).get(linkId); }
+                catch (_) { return setStatus(copy.preparedRefreshRequired); }
+                if (!sameChoice() || !updated || updated.reserveNodeId !== null || updated.appliedReserveNodeId !== null ||
+                    updated.gatewayId !== row.chain.gatewayId || updated.geoGatewayId !== row.chain.geoGatewayId || !updated.options.has(nodeId)) {
+                    return setStatus(copy.preparedRefreshRequired);
+                }
+                return 'prepared';
+            }
+
             async function save(row) {
                 const { linkId, options, reserveNodeId } = row.chain;
                 const nodeId = choice(row);
                 if (!canEdit() || nodeId === reserveNodeId || nodeId !== null && !options.has(nodeId)) return;
                 if (intent && (chainReserveSaves.has(intent) || nodeId !== intent.reserveId)) return;
-                if (intent) chainReserveSaves.add(intent);
                 await duringAction(async () => {
                     setStatus(copy.loading);
+                    let preparation;
+                    if (nodeId !== null && reserveNodeId === null && row.chain.appliedReserveNodeId === null) {
+                        try { preparation = await prepareSelected(row, nodeId); }
+                        catch (error) { return setStatus(previewTimeoutMessage(error) || copy.prepareRefused); }
+                        if (!preparation) return;
+                    }
+                    if (!current() || !sameSession() || applyAttempt || removingUnreachable || choice(row) !== nodeId) return;
+                    if (intent) chainReserveSaves.add(intent);
                     let acknowledged = false;
                     let refused, prerequisite;
                     const savedReply = ({ status, data }) => status === 204 ||
@@ -2279,6 +2380,9 @@
                         const saved = chains.get(linkId)?.reserveNodeId === nodeId;
                         render(chains, saved && !prerequisite ? linkId : undefined);
                         setStatus(prerequisite || (saved ? copy.saved : refused || copy.saveUnconfirmed));
+                        if (preparation === 'prepared' && acknowledged && saved && !prerequisite) {
+                            return await reservePreview(rows.get(linkId));
+                        }
                         if (intent && !prerequisite && !acknowledged && !saved) readable = false;
                     } catch (_) {
                         if (!current()) return;
@@ -2290,9 +2394,13 @@
             }
 
             async function preview(row) {
-                const { linkId, reserveNodeId, appliedReserveNodeId, geoGatewayId } = row.chain;
+                const { reserveNodeId, appliedReserveNodeId } = row.chain;
                 if (!canEdit() || choice(row) !== reserveNodeId || appliedReserveNodeId === reserveNodeId) return;
-                await duringAction(() => runCardApply(row.preview, {
+                await duringAction(() => reservePreview(row));
+            }
+            async function reservePreview(row) {
+                const { linkId, geoGatewayId } = row.chain;
+                return runCardApply(row.preview, {
                     linkId, setStatus, dialog, requireReserveRestart: Boolean(geoGatewayId),
                     lookupNode: id => ({ label: id === relayId ? opener.dataset.nodeName : id === row.chain.gatewayId ? row.chain.gatewayName
                         : id === geoGatewayId ? row.chain.geoGatewayName : row.chain.options.get(id) }),
@@ -2305,7 +2413,7 @@
                             setStatus(message);
                         } catch (_) { if (current()) { readable = false; setStatus(`${message} ${copy.refreshUnavailable}`); } }
                     },
-                }));
+                });
             }
 
             try {

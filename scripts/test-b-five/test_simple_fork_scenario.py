@@ -9,6 +9,7 @@ import select
 import shutil
 import socket
 import subprocess
+import time
 import unittest
 from unittest.mock import patch
 from uuid import UUID, uuid4
@@ -263,14 +264,14 @@ class BookTests(unittest.TestCase):
     def test_run_never_gives_ppp_observer_more_than_its_cap_or_panel_time_left(self):
         lab = Lab(self)
         ppp = sf.PppInput({}, b'fixture', 'b'*64)
-        def invoke_open(_panel, _plan, _witness, _faults, open_ppp, _record):
+        def invoke_open(_panel, _plan, _witness, _faults, open_ppp, _record, *, prepare_add):
             return open_ppp(self.fail)
         for factor, left, expected in ((1,1490.125,600),(1,599.875,599),(8,8100,4800)):
             with self.subTest(factor=factor,left=left), patch.dict(os.environ, TCG_SLOWDOWN=str(factor)):
                 panel = vm_panel.PanelSession(lambda:left, 'fixture-cookie', 'fixture-csrf')
                 with patch.object(sf,'validate'), patch.object(sf,'_run',side_effect=invoke_open), \
                      patch.object(sf.r1_ppp_runner,'window_from_substrate') as window:
-                    sf.run(panel,lab.plan,witness=lab,faults=lab,ppp=ppp)
+                    sf.run(panel,lab.plan,witness=lab,faults=lab,ppp=ppp,prepare_add=self.fail)
                 self.assertEqual(window.call_args.kwargs['seconds'],expected)
 
     def test_missing_witness_refuses_before_panel_mutation(self):
@@ -405,10 +406,12 @@ class BookTests(unittest.TestCase):
         node = shutil.which('node')
         self.assertIsNotNone(node)
         assert node is not None
-        cmd = ['bwrap', '--unshare-user', '--unshare-pid', '--die-with-parent', '--clearenv',
+        deps = (repo/'node_modules').resolve(strict=True)
+        cmd = ['bwrap', '--unshare-user', '--uid', '0', '--gid', '0', '--unshare-pid', '--die-with-parent', '--clearenv',
                '--ro-bind', '/usr', '/usr', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64',
                '--proc', '/proc', '--dev', '/dev', '--ro-bind', str(repo), '/checkout',
-               '--ro-bind', str(Path(node).resolve()), '/node', '--tmpfs', '/checkout/logs', '--chdir', '/',
+               '--ro-bind', str(Path(node).resolve()), '/node', '--ro-bind', str(deps), '/deps',
+               '--setenv', 'NODE_PATH', '/deps', '--tmpfs', '/usr/local', '--tmpfs', '/checkout/logs', '--chdir', '/',
                '--setenv', 'C3_FORK_HTTP_PARENT_NS', namespace, '--setenv', 'NODE_ENV', 'test',
                '--setenv', 'PANEL_DOMAIN', 'fixture.test', '--setenv', 'ACME_EMAIL', 'fixture@fixture.test',
                '--setenv', 'ENCRYPTION_KEY', 'x' * 32, '--setenv', 'SESSION_SECRET', 't' * 32,
@@ -427,10 +430,9 @@ class BookTests(unittest.TestCase):
                     import test_simple_fork_baseline as card
                     import vm_fork_traffic as native
                     import vm_guest
+                    import vm
                     p = lab.plan
-                    opened, identities, _ = card.reserve_book(lab.notes.append,
-                        dict(zip(baseline.ROLES, (p.portal, p.primary, p.reserve, p.geo, p.default))))
-                    opened.session = lab.panel
+                    opened, identities, _, captured = card.reserve_book(lab.notes.append, plan=p, panel=lab.panel)
                     pinned = []
 
                     def observe_card(stage, timeout):
@@ -442,30 +444,79 @@ class BookTests(unittest.TestCase):
                         self.assertEqual(row['bridgeSha256'], None if stage == 'before' else native.digest(native.EMPTY_BRIDGE))
                         return {**card.reserve_sample(identities['R2'], stage), **row}
 
-                    def retain(pin, raw):
-                        self.assertEqual(vm_guest.check_evidence(pin, raw), 'r2-card-preparation')
-                        pinned.append(json.loads(raw))
+                    roles = {role:dict(boot=i.boot_id,dmi=i.dmi) for role,i in identities.items()}
+                    progress = []
+                    context = vm_guest.ActivationContext(dict(nonce='e'*32, roles=roles, seeds={}, relay={},
+                        hostBoot='f'*32, sshChallenge='d'*32), {}, lab.panel, self.fail, self.fail)
 
-                    errors = []
-                    capture = vm_panel.HTTP_ERRORS.set((errors.append, ['fixture-cookie', 'fixture-csrf']))
-                    try:
-                        opened.prepare_reserve(identities, observe_card, retain)
-                    except (baseline.Hold, vm_panel._ExerciseRefusal) as exc:
-                        self.fail(f'{exc}: {[json.loads(row) for row in errors]}')
-                    finally:
-                        vm_panel.HTTP_ERRORS.reset(capture)
-                    self.assertEqual(errors, [])
-                    [prepared] = pinned
-                    self.assertNotEqual(prepared['before']['mainSha256'], prepared['after']['mainSha256'])
-                    body = {'linkId': lab.plan.anchor}
-                    op = str(uuid4())
-                    self.assertEqual(opened._wire('preview', 'POST', sf.PREVIEW, body=body, operation=op),
+                    def emit(frame):
+                        line = frame.decode('ascii').strip() if isinstance(frame, bytes) else frame.strip()
+                        if line.startswith('PANEL_EVENT '):
+                            progress.append({**vm.decode_frame(line,'PANEL_EVENT'),'atNs':time.monotonic_ns()})
+                        else:
+                            evidence = vm.decode_frame(line,'PANEL_EVIDENCE')
+                            raw, kind = vm_guest.evidence_bytes(evidence['sha256'], evidence['body'])
+                            self.assertEqual(kind, 'r2-card-preparation')
+                            pinned.append((evidence['sha256'], json.loads(raw)))
+
+                    context._emit = emit
+                    opened.record = context.record
+
+                    op = captured.preview_operation_id
+                    self.assertEqual(opened._wire('preview', 'POST', sf.PREVIEW, body={'linkId':p.anchor}, operation=op),
                                      {'allowed': True, 'previewId': 'f'*128})
                     opened.journal(op, 'preview')
-                    receipt = sf._run(lab.panel, lab.plan, lab, lab, lab.ppp, lab.notes.append, clock=lab.clock)
+                    apply = opened._wire('apply', 'POST', sf.DEPLOY, body={'linkId':p.anchor,'expectedPreview':'f'*128},
+                                         operation=captured.apply_operation_id)
+                    self.assertEqual(apply['operationId'], captured.apply_operation_id)
+                    opened.journal(captured.apply_operation_id, 'apply')
+                    for phase in ('baseline-settled','profile-snapshot-verified'):
+                        opened.note(phase, operationId=captured.apply_operation_id)
+
+                    def prepare_add():
+                        self.assertEqual(lab.labels, ['opening','baseline'])
+                        baseline.prepare_reserve(lab.panel,captured,opened.observe,timeout=150,reserve_observe=observe_card,
+                            primary_observe=lambda *_: card.primary_sample(identities['R1']),retain=context.retain,record=context.record)
+                        observation = pinned[0][1]['observationOperationId']
+                        for body, operation in (
+                            (dict(intent='reserve-add-observation',linkId=p.anchor,reserveNodeId=p.reserve),str(uuid4())),
+                            (dict(linkId=p.anchor,remove=False),observation),
+                        ):
+                            with self.assertRaisesRegex(vm_panel._ExerciseRefusal, '^PANEL_EXERCISE_REPLAY$'):
+                                lab.panel.request('POST',sf.PREVIEW,expect=200,json_body=body,operation_id=operation)
+
+                    errors = []
+                    def capture_error(raw):
+                        errors.append(dict(vm.panel_http_error(raw), phase='EXERCISE', atNs=time.monotonic_ns()))
+
+                    capture = vm_panel.HTTP_ERRORS.set((capture_error, ['fixture-cookie', 'fixture-csrf']))
+                    try:
+                        receipt = sf._run(lab.panel, p, lab, lab, lab.ppp, context.record, clock=lab.clock, prepare_add=prepare_add)
+                    except (baseline.Hold, vm_panel._ExerciseRefusal) as exc:
+                        self.fail(f'{exc}: {[(row["status"], row["error"]["code"]) for row in errors]}')
+                    finally:
+                        vm_panel.HTTP_ERRORS.reset(capture)
+                    [expected_error] = errors
+                    [(pin, prepared)] = pinned
+                    self.assertEqual((expected_error['status'], expected_error['operationId'], expected_error['error']['code']),
+                                     (409, prepared['observationOperationId'], baseline.RESERVE_BRIDGE_MISSING))
+                    self.assertNotEqual(prepared['before']['mainSha256'], prepared['after']['mainSha256'])
+                    case = dict(receipt, r2PreparationSha256=pin)
+                    carriers = [{'linkId':p.anchor}]
+                    vm.check_reserve_preparation(prepared,case,carriers,progress,errors,roles)
+                    for wrong in ({**prepared,'anchorLinkId':'9'*24}, {**prepared,'observationOperationId':receipt['addOperationId']}):
+                        with self.assertRaisesRegex(vm.l.Hold, 'VM_RESERVE_CARD_PREPARATION'):
+                            vm.check_reserve_preparation(wrong,case,carriers,progress,errors,roles)
+                    order = [event for event in progress if event.get('phase') != 'r2-card-prepared']
+                    with self.assertRaisesRegex(vm.l.Hold, 'VM_RESERVE_CARD_PHASE_ORDER'):
+                        vm.check_reserve_preparation(prepared,case,carriers,order,errors,roles)
+                    with self.assertRaisesRegex(vm.l.Hold, 'VM_RESERVE_CARD_PHASE_EVIDENCE'):
+                        vm.check_reserve_preparation(prepared,dict(case,r2PreparationSha256='9'*64),carriers,progress,errors,roles)
+                    with self.assertRaisesRegex(vm.l.Hold, 'VM_RESERVE_CARD_OBSERVATION'):
+                        vm.check_reserve_preparation(prepared,case,carriers,progress,[],roles)
                 stdout, stderr = worker.communicate(timeout=8)
                 self.assertEqual(worker.returncode, 0, stderr)
-                self.assertEqual(stdout.strip(), 'stock preview/apply/status routes: R2 card preparation, baseline Preview and two confirmed changes')
+                self.assertEqual(stdout.strip(), 'primary Apply, paired refusal, signed R2 preparation, and separate reserve Add/Remove')
                 self.assertNotEqual(receipt['addOperationId'], receipt['removeOperationId'])
             finally:
                 if worker.poll() is None:

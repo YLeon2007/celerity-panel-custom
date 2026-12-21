@@ -4,7 +4,7 @@
 
 `v1.6.64/` matches tags `v1.6.64` and `v1.6.65`. `v1.6.67/` matches tags `v1.6.66` through `v1.6.76`. Both pairs support single-probe relay reserves.
 
-`v1.6.77/` matches `v1.6.77` through `v1.6.86` and supports grouped HTTPS probes. The `groupedProbes` flag preserves this config capability for inspection and rollback after the panel version changes.
+`v1.6.77/` matches `v1.6.77` through `v1.6.87` and supports grouped HTTPS probes. The `groupedProbes` flag preserves this config capability for inspection and rollback after the panel version changes.
 
 Keep each supported predecessor's exact runtime and unit from its released tree in this directory and register its panel SemVer and both SHA-256 digests in `releases.json`. Reuse an entry when multiple releases ship identical bytes. When changing either artifact, bump the panel version and keep the prior release entry intact. Entries are packaged with the panel and supplied in the SSH receiver itself. The installed manifest selects the expected pair and the receiver checks the exact managed files before accepting it. During Apply or rollback, stdin selects a registered release and never supplies runtime or unit bytes.
 

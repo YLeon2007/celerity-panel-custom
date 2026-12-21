@@ -64,10 +64,10 @@ function read(query, session) {
     return (session ? query.session(session) : query.read('primary').readConcern('majority')).maxTimeMS(5000).lean();
 }
 
-async function inventory({ Link, Node, State }, { session, privateLinks = false } = {}) {
+async function inventory({ Link, Node, State }, { session, privateLinks = false, links: observedLinks } = {}) {
     // Full link evidence is internal to the transactional snapshot proof and
     // exact readback. The GET and both responses use explicit projections.
-    const links = await read(privateLinks ? Link.find({}, null, { schemaLevelProjections: false }) : Link.find({}).select(linkFields), session);
+    const links = observedLinks ?? await read(privateLinks ? Link.find({}, null, { schemaLevelProjections: false }) : Link.find({}).select(linkFields), session);
     const nodes = await read(Node.find({ type: 'xray' }).select(nodeFields), session);
     const states = await read(State.find({}).select('node status desiredState routeGroup operationId installedAt backupId '
         + 'activePathKey routingMode routingVersion tproxyPort secretRevision '
@@ -317,6 +317,29 @@ function proveDesiredBranch(store, chain, desired) {
     if (allowSimpleFork) need(plan.primaryGeoExit?.id === id(chain.geoExit._id));
 }
 
+function proposedBranch(Link, store, chain, nodeId) {
+    const members = buildBranch(Link, store, chain, nodeId);
+    const [inbound, outbound, geoOutbound] = members;
+    const desired = { nodeId: new Types.ObjectId(nodeId), inboundLinkId: inbound._id, outboundLinkId: outbound._id,
+        ...(geoOutbound && { geoOutboundLinkId: geoOutbound._id }) };
+    const rows = members.map(doc => doc.toObject({ transform: false }));
+    const extended = [...store.links, ...rows];
+    proveDesiredBranch({ ...store, links: extended }, chain, desired);
+    return { members, desired, rows, links: extended.map(row => row === chain.anchor ? { ...row, [desiredField]: desired } : row) };
+}
+
+// Build the same desired rows as Save, without inserting any of them.
+async function proposeRelayReserveDraft(models, linkId, nodeId, links) {
+    const store = await inventory(models, { privateLinks: true, links });
+    const anchor = store.links.find(row => id(row._id) === linkId);
+    need(anchor, 'REBUILD_LINK_NOT_FOUND');
+    const chain = primary(store, anchor, true);
+    need(chain);
+    const state = readOwned(store, chain);
+    need(!state.desired && !state.applied && choices(store, chain, state).some(option => option.nodeId === nodeId));
+    return proposedBranch(models.Link, store, chain, nodeId).links;
+}
+
 function saveShape(body) {
     need(body && Object.getPrototypeOf(body) === Object.prototype && Reflect.ownKeys(body).length === 1
         && Object.hasOwn(body, 'nodeId'), 'REBUILD_INVALID_REQUEST');
@@ -397,12 +420,8 @@ async function saveRelayReserveDraft({ service, Link, Node, State, allowSimpleFo
                 const options = { session, runValidators: true, timestamps: false };
                 const staged = [];
                 if (nodeId !== null) {
-                    const members = buildBranch(Link, store, chain, nodeId);
-                    const [inbound, outbound, geoOutbound] = members;
-                    desired = { nodeId: new Types.ObjectId(nodeId), inboundLinkId: inbound._id, outboundLinkId: outbound._id,
-                        ...(geoOutbound && { geoOutboundLinkId: geoOutbound._id }) };
-                    const branch = members.map(doc => doc.toObject({ transform: false }));
-                    proveDesiredBranch({ ...store, links: [...store.links, ...branch] }, chain, desired);
+                    const { members, desired: marker, rows: branch } = proposedBranch(Link, store, chain, nodeId);
+                    desired = marker;
                     await checked();
                     const inserted = await Link.insertMany(members, { session, ordered: true, rawResult: true });
                     need(inserted.acknowledged === true && inserted.insertedCount === members.length
@@ -433,4 +452,4 @@ async function saveRelayReserveDraft({ service, Link, Node, State, allowSimpleFo
     });
 }
 
-module.exports = { readRelayReserveDraft, saveRelayReserveDraft, requireAvailableReserveRelay, isStockReserveEdge: stockEdge };
+module.exports = { readRelayReserveDraft, saveRelayReserveDraft, proposeRelayReserveDraft, requireAvailableReserveRelay, isStockReserveEdge: stockEdge };

@@ -27,6 +27,8 @@ EDGES = (('P', 'R1', 25101), ('R1', 'B', 25102), ('R1', 'A', 25103))
 STOCK_DWELL_SECONDS = 10  # stock single-family fork composer fallback
 CHAIN = '/api/cascade/rebuild/chain-drafts'
 SNAPSHOT = '/api/cascade/rebuild/applied-profile-snapshot'
+RESERVE_BRIDGE_MISSING = 'REBUILD_RELAY_RESERVE_BRIDGE_MISSING'
+RESERVE_PREPARE_SECONDS = 160
 TAG = r'"[a-f0-9]{64}"'
 BOOT = r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}'
 SAFE_CODES = frozenset(('PORTAL_IDENTITY_UNAVAILABLE', 'PORTAL_IDENTITY_KEY_MISMATCH',
@@ -297,13 +299,29 @@ class _Book:
              (read.get('status') == 'offline' if not start else read.get('agentVersion') == '1.5.1'), 'SETUP_READ_'+role)
         self.note('setup-verified', role=role, nodeId=self.cards[role])
 
-    def prepare_reserve(self, identities, observe, retain):
-        """Spend the ordinary node-card Apply before creating any cascade rows."""
+    def prepare_reserve(self, captured, observe, observe_primary, retain):
+        """Observe the unlinked candidate under the applied anchor, then prepare its card."""
         panel = self.session
         need(not getattr(panel, '_simple_fork_reserve_spent', False) and not panel._unknown,
              'RESERVE_CARD_ALREADY_SPENT')
         panel._simple_fork_reserve_spent = True
-        node, identity = self.cards['R2'], identities['R2']
+        p = captured.plan
+        node = p.reserve
+        applied = panel._simple_fork_baseline_ack
+
+        def scope():
+            snap = self.snapshot()
+            by_id = {row['id']: row for row in snap['links']}
+            need(len(snap['links']) == len(by_id) == 3 and set(by_id) == {r[3] for r in applied.links} and
+                 all(by_id[lid].get('source') == self.cards[listener] and by_id[lid].get('target') == self.cards[dialer]
+                     and by_id[lid].get('tunnelPort') == port and by_id[lid].get('mainSha256') == pin
+                     and by_id[lid].get('active') is True and by_id[lid].get('reserved') is False
+                     and by_id[lid].get('applied') is not None and scenario.hexstr(by_id[lid].get('businessSha256'), 64)
+                     and by_id[lid].get('status') in ('deployed','online','offline')
+                     for dialer,listener,port,lid,pin in applied.links)
+                 and len(snap['profileSnapshots']) == 1, 'RESERVE_CARD_UNLINKED')
+            # The minute health sweep can change status without editing a link.
+            return {**snap, 'links': [{k:v for k,v in row.items() if k != 'status'} for _,row in sorted(by_id.items())]}
 
         def read(stage):
             try:
@@ -311,29 +329,40 @@ class _Book:
                 self.left(scaled(10))
             except Exception:
                 raise Hold('SIMPLE_FORK_BASELINE_RESERVE_CARD_NATIVE_'+stage.upper()) from None
-            need(vm_guest.valid_r2_profile_sample(row, stage) and
-                 (row['boot'], row['dmi']) == (identity.boot_id, identity.dmi), 'RESERVE_CARD_NATIVE_'+stage.upper())
+            need(vm_guest.valid_r2_profile_sample(row, stage), 'RESERVE_CARD_NATIVE_'+stage.upper())
             return row
 
-        def post(phase, path, body, operation):
+        def post(phase, path, body, operation, *, expect=200, cap=30):
             self.note(phase+'-intent', operationId=operation)
             try:
-                return panel.request('POST', path, expect=200, json_body=body, operation_id=operation,
-                                     timeout=self.left(scaled(180)))
+                return panel.request('POST', path, expect=expect, json_body=body, operation_id=operation,
+                                     timeout=self.left(scaled(cap)))
             except vm_panel._ExerciseRefusal as exc:
                 # The connector already saved the bounded public error, if any.
                 step = phase.removeprefix('r2-').upper().replace('-', '_')
                 raise Hold('SIMPLE_FORK_BASELINE_RESERVE_'+step+'_WIRE') from exc
 
         try:
-            opening = self.snapshot()
-            self._cards(opening, identities)
-            need(not opening['links'] and not opening['profileSnapshots'], 'RESERVE_CARD_UNLINKED')
+            self.reserve_opening(p)
+            opening = scope()
             before = read('before')
+            r1 = observe_primary('before', self.left(scaled(10)))
+            need(vm_guest.valid_r1_preparation_sample(r1) and r1['mainSha256'] == captured.links[1][4],
+                 'RESERVE_PRIMARY_NATIVE')
+            observation = str(uuid4())
+            refusal = post('r2-observation', scenario.PREVIEW,
+                           {'intent':'reserve-add-observation','linkId':p.anchor,'reserveNodeId':node}, observation, expect=409)
+            need(type(refusal) is dict and refusal.keys() == {'error'} and type(refusal['error']) is dict and
+                 refusal['error'].get('code') == RESERVE_BRIDGE_MISSING and not panel._unknown, 'RESERVE_OBSERVATION')
+            self.journal(observation, 'preview', terminal='refused')
+            need(scope() == opening, 'RESERVE_OBSERVATION_WRITE')
+            self.note('r2-observation-refused', operationId=observation)
             preview_id = str(uuid4())
             selector = {'nodeId': node}
             preview = post('r2-card-preview', scenario.PREVIEW, selector, preview_id)
-            need(type(preview) is dict and preview.keys() == {'allowed', 'nodes', 'previewId'} and
+            need(type(preview) is dict and preview.keys() == {'allowed', 'nodes', 'previewId', 'idleRelayPreparation'} and
+                 type(preview['idleRelayPreparation']) is dict and preview['idleRelayPreparation'].keys() == {'nodeId','mainRestart'} and
+                 preview['idleRelayPreparation']['nodeId'] == node and preview['idleRelayPreparation']['mainRestart'] is True and
                  preview['allowed'] is True and scenario.hexstr(preview['previewId'], 128), 'RESERVE_CARD_PREVIEW')
             nodes = preview['nodes']
             need(type(nodes) is list and len(nodes) == 1 and type(nodes[0]) is dict and
@@ -350,10 +379,11 @@ class _Book:
                      'sections': ['inbounds', 'log', 'outbounds', 'routing']} and
                  main['protectedChanged'] is False and bridge['protectedChanged'] is False, 'RESERVE_CARD_PROFILE_DELTA')
             self.journal(preview_id, 'preview')
+            need(scope() == opening, 'RESERVE_CARD_PREVIEW_WRITE')
             self.note('r2-card-preview-verified', operationId=preview_id)
-            need(self.left(scaled(180)) >= scaled(20), 'RESERVE_CARD_APPLY_BUDGET')
+            need(self.left(scaled(90)) >= scaled(90), 'RESERVE_CARD_APPLY_BUDGET')
             apply_id = str(uuid4())
-            ack = post('r2-card-apply', scenario.DEPLOY, {**selector, 'expectedPreview': preview['previewId']}, apply_id)
+            ack = post('r2-card-apply', scenario.DEPLOY, {**selector, 'expectedPreview': preview['previewId']}, apply_id, cap=60)
             need(ack == {**preview, 'operationId': apply_id, 'status': 'succeeded', 'executionMode': 'rebuild'} and
                  ack['allowed'] is True, 'RESERVE_CARD_APPLY_ACK')
             self.note('r2-card-apply-ack', operationId=apply_id)
@@ -361,9 +391,12 @@ class _Book:
                  == {'operationId': apply_id, 'status': 'succeeded'}, 'RESERVE_CARD_APPLY_STATUS')
             self.journal(apply_id, 'apply')
             after = read('after')
-            need(after['mainChange'] == change and self.snapshot() == opening, 'RESERVE_CARD_READBACK')
-            proof = {'kind': 'r2-card-preparation', 'nodeId': node, 'previewOperationId': preview_id,
-                     'operationId': apply_id, 'before': before, 'after': after}
+            need(after['mainChange'] == change and (after['boot'],after['dmi']) == (before['boot'],before['dmi']) and
+                 observe_primary('after', self.left(scaled(10))) == r1 and scope() == opening, 'RESERVE_CARD_READBACK')
+            self.reserve_opening(p)
+            proof = {'kind': 'r2-card-preparation', 'nodeId': node, 'anchorLinkId': p.anchor,
+                     'baselineOperationId': applied.apply_operation_id, 'observationOperationId': observation,
+                     'previewOperationId': preview_id, 'operationId': apply_id, 'before': before, 'after': after, 'r1': r1}
             raw = json.dumps(proof, sort_keys=True, separators=(',', ':')).encode()
             pin = hashlib.sha256(raw).hexdigest()
             retain(pin, raw)
@@ -400,7 +433,7 @@ class _Book:
             need(by_id[ids[1]]['mainSha256'] == by_id[ids[2]]['mainSha256'], 'LINK_SOURCE_PIN')
         return by_id
 
-    def journal(self, operation, kind):
+    def journal(self, operation, kind, *, terminal='succeeded'):
         path = scenario.OPERATIONS+operation+'/journal'
         end = time.monotonic()+self.left(scaled(10))
         while True:
@@ -408,10 +441,20 @@ class _Book:
             need(left > 0, 'JOURNAL_TIMEOUT')
             row = self._wire(kind+'-journal', 'GET', path, cap=left / scaled(1))
             need(type(row) is dict and row.get('operationId') == operation and row.get('kind') == kind
-                 and row.get('status') in ('running', 'succeeded'), 'JOURNAL')
-            if row['status'] == 'succeeded':
+                 and row.get('status') in ('running', terminal), 'JOURNAL')
+            if row['status'] == terminal:
                 return
             time.sleep(max(0, min(.15, end-time.monotonic())))
+
+    def reserve_opening(self, p):
+        rows = self._wire('reserve-opening', 'GET', scenario.RESERVE+p.primary)
+        chains = rows.get('chains') if type(rows) is dict else None
+        need(type(chains) is list and len(chains) == 1 and type(chains[0]) is dict, 'RESERVE_OPENING')
+        row = chains[0]
+        need(all(k in row and row[k] == v for k,v in {'linkId':p.anchor, 'gatewayId':p.default,
+             'geoGatewayId':p.geo, 'reserveNodeId':None, 'appliedReserveNodeId':None}.items())
+             and type(row.get('options')) is list and len(row['options']) == 1 and type(row['options'][0]) is dict
+             and row['options'][0].get('nodeId') == p.reserve, 'RESERVE_OPENING')
 
     def deploy(self, inputs, dw, targets, limits, portal_restart):
         draft = chain_request(self.cards, self.batch, targets[0], dw)
@@ -464,21 +507,15 @@ class _Book:
         need(self._wire('apply-status', 'GET', scenario.OPERATIONS+apply_op)
              == {'operationId': apply_op, 'status': 'succeeded'}, 'APPLY_STATUS')
         self.journal(apply_op, 'apply')
-        rows = self._wire('reserve-opening', 'GET', scenario.RESERVE+self.cards['R1'])
-        chains = rows.get('chains') if type(rows) is dict else None
-        need(type(chains) is list and len(chains) == 1 and type(chains[0]) is dict, 'RESERVE_OPENING')
-        row = chains[0]
-        need(all(k in row and row[k] == v for k,v in {'linkId':ids[0], 'gatewayId':self.cards['B'],
-             'geoGatewayId':self.cards['A'], 'reserveNodeId':None, 'appliedReserveNodeId':None}.items())
-             and type(row.get('options')) is list and len(row['options']) == 1 and type(row['options'][0]) is dict
-             and row['options'][0].get('nodeId') == self.cards['R2'], 'RESERVE_OPENING')
+        plan = scenario.Plan(ids[0], *(self.cards[r] for r in ROLES), *targets, dw, limits, portal_restart)
+        self.reserve_opening(plan)
         # Bracket the majority observation on P's clock, after Apply status and journal.
         read_start = time.time_ns()
         settled = self.snapshot()
         settled_read_unix_ns = read_start, time.time_ns()
         self._cards(settled, inputs)
         links = self._links(settled, draft, ids, True)
-        result = Baseline(scenario.Plan(ids[0], *(self.cards[r] for r in ROLES), *targets, dw, limits, portal_restart),
+        result = Baseline(plan,
             tuple((dst, src, port, lid, links[lid]['mainSha256']) for (src,dst,port), lid in
                   ((EDGES[i], ids[i]) for i in (0,2,1))), preview_op, apply_op, self.batch,
             settled_read_unix_ns=settled_read_unix_ns)
@@ -488,7 +525,7 @@ class _Book:
 
 def prepare(session, identify, private_key, readback, *, geo_target, default_target, dwell_seconds=10,
             portal_restart=True, limits=scenario.Limits(), timeout=240, record=lambda _: None,
-            reserve_observe, retain, before_setup=None, access_logs=False):
+            before_setup=None, access_logs=False):
     """Prepare once inside vm_panel.probe(exercise=...). Return Baseline, not a live claim.
 
     identify(challenge, timeout) returns tuple[Identity,...] in ROLES order from
@@ -499,8 +536,6 @@ def prepare(session, identify, private_key, readback, *, geo_target, default_tar
     Optional owner hook before_setup(portal_id, timeout) admits the fixture's
     subscriber before stock P Setup freezes the protected starting MAIN;
     the baseline hands it neither credentials nor the HTTP session.
-    reserve_observe reads the paired profiles and unit independently on the
-    original R2 pipe; retain saves only its closed, operation-bound projection.
     """
     targets = (geo_target, default_target)
     host = r'(?:[a-z0-9][a-z0-9-]{0,62}\.)+[a-z][a-z0-9-]{0,62}'
@@ -508,7 +543,7 @@ def prepare(session, identify, private_key, readback, *, geo_target, default_tar
              scenario.hexstr(t.tls_sha256, 64) for t in targets) and geo_target.host != default_target.host
          and type(portal_restart) is bool and type(dwell_seconds) is int and dwell_seconds == STOCK_DWELL_SECONDS
          and type(limits) is scenario.Limits and type(timeout) in (int,float) and 1 <= timeout <= scaled(vm_panel.MAX_PANEL_SECONDS)
-         and callable(identify) and callable(reserve_observe) and callable(retain)
+         and callable(identify)
          and (before_setup is None or callable(before_setup)) and type(access_logs) is bool
          and type(private_key) is str and 64 <= len(private_key) <= 16384
          and private_key.startswith('-----BEGIN OPENSSH PRIVATE KEY-----\n') and
@@ -545,7 +580,6 @@ def prepare(session, identify, private_key, readback, *, geo_target, default_tar
                 raise Hold('SIMPLE_FORK_BASELINE_BEFORE_SETUP') from None
         for role in ROLES:
             book.setup(role)
-        book.prepare_reserve(inputs, reserve_observe, retain)
         outcome = book.deploy(inputs, dwell_seconds, targets, limits, portal_restart)
         session._simple_fork_baseline_ack = outcome
         return outcome
@@ -598,7 +632,9 @@ def capture_snapshot(session, baseline, readback, *, timeout=100, record=lambda 
              relay_main.get('installBaseMainSha256', relay_main['sha256']) == baseline.links[1][4], 'SNAPSHOT_PINS')
         effective = (baseline.links[0], *(row[:4]+(relay_main['sha256'],) for row in baseline.links[1:]))
         book.note('profile-snapshot-verified', operationId=baseline.apply_operation_id)
-        return replace(baseline, links=effective, snapshot_verified=True)
+        captured = replace(baseline, links=effective, snapshot_verified=True)
+        session._simple_fork_captured = captured
+        return captured
     except Hold:
         session._unknown = True
         raise
@@ -607,8 +643,18 @@ def capture_snapshot(session, baseline, readback, *, timeout=100, record=lambda 
         raise Hold('SIMPLE_FORK_BASELINE_SNAPSHOT_LOCAL') from None
 
 
+def prepare_reserve(session, captured, readback, *, timeout, reserve_observe, primary_observe, retain, record=lambda _: None):
+    need(type(captured) is Baseline and captured.snapshot_verified and timeout > 0 and
+         getattr(session, '_simple_fork_captured', None) is captured, 'RESERVE_CARD_BASELINE')
+    book = _Book(session, timeout, readback, record)
+    p = captured.plan
+    book.cards = dict(zip(ROLES, (p.portal,p.primary,p.reserve,p.geo,p.default)))
+    book.prepare_reserve(captured, reserve_observe, primary_observe, retain)
+
+
 _READ_MAJORITY = r'''
 const { MongoClient } = require('mongodb');
+const { createHash } = require('node:crypto');
 const { uri, name, replica, member, wiresOnly } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 const client = new MongoClient(uri, { retryReads: false, readPreference: 'primary',
     readConcern: { level: 'majority' }, maxPoolSize: 2, serverSelectionTimeoutMS: 2500 * Number(process.env.TCG_SLOWDOWN || 1) });
@@ -646,7 +692,8 @@ const pick = (object, keys) => Object.fromEntries(keys.filter(key => Object.hasO
                             .map(([k,v]) => [k,String(v)]))}));
             } else {
             const cards = await find('hynodes', 6, cols('_id name ip cascadeRole active machineId sshHostKeySha256 ssh.port ssh.username'));
-            const links = await find('cascadelinks', 4, cols('_id portalNode bridgeNode active status autoDeploy mode ipVersion priority tunnelProtocol tunnelTransport tunnelPort tunnelSecurity tunnelEncryption dualStack returnDelaySec geoRouting tunnelUuid rebuildApplied rebuildApplyEpoch rebuildAppliedMainSha256 rebuildRelayReserve rebuildAppliedRelayReserve rebuildRelayReserveFor rebuildDelete lifecycle'));
+            const links = await find('cascadelinks', 4);
+            const { linkSnapshotBytes } = require('./src/services/rebuildLinkSnapshot');
             const locks = await find('c3_rebuild_locks', 1, { _id: 1 });
             const snapshots = await find('c3_rebuild_applied_profile_snapshots', 2, cols('nodes links profiles.nodeId profiles.profile profiles.sha256 profiles.installBaseMainSha256'));
             out = {
@@ -654,6 +701,8 @@ const pick = (object, keys) => Object.fromEntries(keys.filter(key => Object.hasO
                     active: r.active, machineId: r.machineId, pin: r.sshHostKeySha256, port: r.ssh?.port,
                     username: r.ssh?.username })),
                 links: links.map(r => ({ id: String(r._id), source: String(r.portalNode), target: String(r.bridgeNode),
+                    businessSha256: createHash('sha256').update(linkSnapshotBytes(r))
+                        .update(linkSnapshotBytes({ editBadge: r.rebuildDesiredEdited })).digest('hex'),
                     ...pick(r, ['active', 'status', 'autoDeploy', 'mode', 'ipVersion', 'priority', 'tunnelProtocol',
                         'tunnelTransport', 'tunnelPort', 'tunnelSecurity', 'tunnelEncryption', 'dualStack', 'returnDelaySec',
                         'geoRouting', 'tunnelUuid']), epoch: r.rebuildApplyEpoch, mainSha256: r.rebuildAppliedMainSha256,

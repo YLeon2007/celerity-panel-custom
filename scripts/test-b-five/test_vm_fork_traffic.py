@@ -79,25 +79,53 @@ class Contracts(unittest.TestCase):
                 with self.assertRaisesRegex(v.Refused,'RESERVE_BRIDGE_UNIT'):
                     v.reserve_profile_sample(row,'after',end,before)
 
-    def test_r2_profile_requests_are_single_use_only_on_the_original_r2_pipe(self):
+    def test_primary_preparation_sample_fences_identical_byte_replacement_and_active_unit(self):
+        row = {'role':'R1','boot':'12345678-1234-4234-8234-123456789abc',
+               'dmi':'22345678-1234-4234-8234-123456789abc'}
+        unit = dict(MainPID='19', ActiveState='active', SubState='running', InvocationID='b'*32)
+        with tempfile.TemporaryDirectory(prefix='reserve-primary-') as directory:
+            main, bridge = (Path(directory)/name for name in ('main.json','bridge.json'))
+            main.write_bytes(b'{"fixture":true}')
+            bridge.write_bytes(v.EMPTY_BRIDGE)
+            end = time.monotonic()+5
+            with patch.object(v,'RESERVE_MAIN',main), patch.object(v,'RESERVE_BRIDGE',bridge), \
+                 patch.object(v,'service',return_value=unit) as service, patch.object(v,'proc_epoch',return_value=[19,'18']):
+                before = v.primary_preparation_sample(row,end)
+                self.assertEqual(before,v.primary_preparation_sample(row,end))
+                replacement = main.with_suffix('.new')
+                replacement.write_bytes(main.read_bytes())
+                replacement.replace(main)
+                after = v.primary_preparation_sample(row,end)
+                self.assertEqual(after['mainSha256'],before['mainSha256'])
+                self.assertNotEqual(after['generationSha256'],before['generationSha256'])
+                bridge.unlink()
+                self.assertNotEqual(v.primary_preparation_sample(row,end)['generationSha256'],after['generationSha256'])
+                service.side_effect = [unit,dict(unit,InvocationID='c'*32)]
+                with self.assertRaisesRegex(v.Refused,'RESERVE_PRIMARY_UNIT'):
+                    v.primary_preparation_sample(row,end)
+
+    def test_reserve_profile_requests_are_one_shot_and_role_bound(self):
         before = {'op':'reserve-profile','ms':10,'stage':'before'}
         after = {**before,'stage':'after'}
-        for role, requests, calls in (('R2',[before,after,after],2), ('R2',[after],0), ('R1',[before],0)):
+        mark = {'op':'mark','ms':10,'wires':[],'tproxy':self.installed}
+        for role, requests, calls in (('R2',[before,after,after],2), ('R2',[after],0), ('R1',[before],0),
+                                      ('R1',[mark,before,after,after],2)):
             with self.subTest(role=role, requests=requests):
                 guest = {'role':role,'boot':'a','dmi':'b'}
                 frame = {'boot':guest,'nonce':'a'*32,'lease':30,'materials':None}
                 stdin = SimpleNamespace(buffer=BytesIO(b''.join(v.encode(r) for r in requests)))
                 with patch.object(v.sys,'stdin',stdin), patch.object(v.os,'umask'), \
                      patch.object(v.signal,'signal'), patch.object(v.signal,'alarm'), patch.object(v,'guest'), \
-                     patch.object(v,'emit') as emit, \
+                     patch.object(v,'emit') as emit, patch.object(v,'snapshot',return_value={'mark':True}), \
+                     patch.object(v,'primary_preparation_sample',return_value={'safe':True}) as primary, \
                      patch.object(v,'reserve_profile_sample',return_value=(b'guest-local',{'safe':True})) as sample:
                     with self.assertRaises(SystemExit):
                         v.remote(frame)
-                    self.assertEqual(sample.call_count,calls)
-                    self.assertEqual([call.args[0] for call in emit.call_args_list[1:-1]], [{'result':{'safe':True}}]*calls)
-                    self.assertEqual(emit.call_args.args[0], {'refused':'SIMPLE_FORK_TRAFFIC_'+
-                                    ('RESERVE_PROFILE_SEQUENCE' if role == 'R2' else 'REMOTE_OPCODE')})
-                    if calls:
+                    self.assertEqual((sample.call_count,primary.call_count),(calls,0) if role == 'R2' else (0,calls))
+                    self.assertEqual([call.args[0] for call in emit.call_args_list[1:-1]],
+                                     ([{'result':{'mark':True}}] if mark in requests else []) + [{'result':{'safe':True}}]*calls)
+                    self.assertEqual(emit.call_args.args[0], {'refused':'SIMPLE_FORK_TRAFFIC_RESERVE_PROFILE_SEQUENCE'})
+                    if sample.call_count:
                         self.assertEqual(sample.call_args_list[1].args[-1],b'guest-local')
 
     def test_private_route_matches_the_current_install_not_the_observed_source(self):

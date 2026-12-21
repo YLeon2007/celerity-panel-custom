@@ -10,7 +10,7 @@ const { networkInterfaces } = require('node:os');
 const { join, resolve } = require('node:path');
 const { test } = require('node:test');
 const ejs = require('ejs');
-const { Firefox } = require('../browser-assets-wave8/firefox-bidi.cjs');
+const { Firefox, sleep } = require('../browser-assets-wave8/firefox-bidi.cjs');
 const { getLocale, t } = require('../src/middleware/i18n');
 
 const root = resolve(__dirname, '..');
@@ -53,6 +53,13 @@ for (const lang of ['en', 'ru', 'zh-CN']) test(`${lang} relay reserve controls a
     const guidance = getLocale(lang).network.rebuildPreview.previewGuidance;
     assert.deepEqual(labels.previewGuidance, guidance);
     assert.match(labels.previewGuidance.openLink, /\{id\}/);
+    const words = getLocale(lang).network.relayReserve;
+    assert.equal(labels.relayReserve.prepareWarning, words.prepareWarning);
+    assert.match(words.prepareWarning, /MAIN/);
+    assert.ok(html.includes(ejs.escapeXML(words.prepare)));
+    const bridgeMissing = 'REBUILD_RELAY_RESERVE_BRIDGE_MISSING';
+    assert.match(labels.operationErrors[bridgeMissing], /R2/);
+    assert.doesNotMatch(labels.operationErrors[bridgeMissing], /click apply|нажмите «применить»|节点卡片/i);
     for (const file of ['js/rebuild-preview.js', 'js/network/dist/index.js', 'css/network-map.css']) {
         assert.ok(html.includes(`/${file}?v=${sha16(readFileSync(join(root, 'public', file)))}'`)
             || html.includes(`/${file}?v=${sha16(readFileSync(join(root, 'public', file)))}"`), file);
@@ -374,5 +381,288 @@ test('Firefox keeps chain drafts, anchor Preview and map reserve state separate'
         await browser.close();
         await new Promise(resolve => server.close(resolve));
         rmSync(scratch, { recursive: true, force: true });
+    }
+});
+
+test('Firefox requires separate R2 preparation and reserve Add approvals', { timeout: 60000 }, async suite => {
+    assert.deepEqual(Object.keys(networkInterfaces()), ['lo']);
+    const scratch = mkdtempSync(join(process.env.TMPDIR, 'reserve-r2-firefox-'));
+    const browser = new Firefox();
+    const lang = 'en';
+    const words = getLocale(lang).network.relayReserve;
+    const status = '#rebuildRelayReserveStatus', reserveDialog = '#rebuildRelayReserve', previewDialog = '#rebuildPreview';
+    const warning = '[data-reserve-prepare-warning]', summary = '[data-reserve-prepare-summary]';
+    const consent = '[data-reserve-prepare-confirm]', cancel = '[data-reserve-prepare-cancel]';
+    const save = `${row} [data-reserve-save]`, close = '[data-reserve-close]';
+    const previewPath = '/api/cascade/rebuild/preview', deployPath = '/api/cascade/topology/deploy';
+    const listPath = route + relay, savePath = route + anchor;
+    const proposal = { intent: 'reserve-add-observation', linkId: anchor, reserveNodeId: reserve };
+    const nodePreview = { nodeId: reserve }, addPreview = { linkId: anchor };
+    const get = ['GET', listPath, undefined];
+    const post = (path, body) => ['POST', path, body];
+    const beforeConsent = [get, post(previewPath, proposal), post(previewPath, nodePreview)];
+    const nodeTicket = 'd'.repeat(128), addTicket = 'e'.repeat(128);
+    const nodeApply = { nodeId: reserve, expectedPreview: nodeTicket };
+    const addApply = { linkId: anchor, expectedPreview: addTicket };
+    const throughApply = [...beforeConsent, post(deployPath, nodeApply)];
+    const profile = (profile, change, sections) => ({ profile, change, protectedChanged: false, sections });
+    // Stock selected-node Preview has one R2 report containing both profile rows.
+    const nodeReport = { allowed: true, previewId: nodeTicket, idleRelayPreparation: { nodeId: reserve, mainRestart: true },
+        nodes: [{ nodeId: reserve, profiles: [profile('main', 'unchanged', []),
+            profile('bridge', 'create', ['inbounds', 'outbounds', 'routing'])] }] };
+    // Hot-portal, single-gateway reserve Add: the unchanged primary relay is not in the changed-profile roster.
+    const addReport = { allowed: true, previewId: addTicket, nodes: [[gateway, 'bridge', ['outbounds', 'routing']],
+        [reserve, 'main', ['inbounds', 'outbounds', 'routing']], [portal, 'main', ['api', 'inbounds', 'observatory', 'routing']]]
+        .map(([nodeId, name, sections]) => ({ nodeId, name: nodes.find(node => node._id === nodeId).name,
+            profiles: [profile(name, 'replace', sections)] })) };
+    const chain = () => ({ linkId: anchor, gatewayId: gateway, gatewayName: nodes[2].name,
+        reserveNodeId: desired, appliedReserveNodeId: applied, options: [{ nodeId: reserve, name: nodes[3].name }] });
+    const bridgeMissing = 'REBUILD_RELAY_RESERVE_BRIDGE_MISSING';
+    const missingCopy = t(`network.rebuildPreview.operationErrors.${bridgeMissing}`, lang);
+    const journalPrefix = '/api/cascade/rebuild/operations/';
+    const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+    const errors = [], journals = new Map(), polls = [], actions = [];
+    const applyStage = 'profiles';
+    const stageCopy = t(`network.rebuildProgress.stage.${applyStage}`, lang);
+    let mode, desired, applied, phase, applyGate;
+    const server = createServer(async (req, res) => {
+        const { pathname: path } = new URL(req.url, 'http://fixture.invalid');
+        const send = (body, code = 200, type = 'application/json') => {
+            res.writeHead(code, { 'Content-Type': type, 'Cache-Control': 'no-store' });
+            res.end(type === 'application/json' ? quote(body) : body);
+        };
+        try {
+            if (path === '/panel/nodes') {
+                res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:");
+                return send(await page(lang), 200, 'text/html');
+            }
+            if (path.startsWith(journalPrefix) && req.method === 'GET') {
+                const match = path.slice(journalPrefix.length).match(/^([^/]+)(\/journal)?$/);
+                assert.ok(match && uuid.test(match[1]) && polls.length < 100);
+                const [, id, journal] = match;
+                const receipt = journals.get(id);
+                const code = journal && receipt ? 200 : 404;
+                polls.push({ id, journal: Boolean(journal), code, status: receipt?.status });
+                return send(journal && receipt || {}, code);
+            }
+            if (path.startsWith('/api/')) {
+                let body, id;
+                if (req.method !== 'GET') {
+                    let encoded = '';
+                    for await (const bytes of req) {
+                        encoded += bytes;
+                        assert.ok(encoded.length <= 1024, 'fixture bounds request bodies');
+                    }
+                    body = JSON.parse(encoded);
+                    assert.equal(req.headers['content-type'], 'application/json');
+                    assert.ok(req.headers['x-csrf-token'] === csrf, 'exact fixture CSRF header');
+                    assert.equal(req.headers['x-rebuild-operation-journal'], '1');
+                    id = req.headers['x-rebuild-operation-id'];
+                    assert.ok(uuid.test(id) && !journals.has(id), 'one fresh operation ID per request');
+                }
+                assert.ok(actions.length < 50);
+                const action = { request: [req.method, path, body], id };
+                actions.push(action);
+                const respond = (body, code = 200) => { action.code = code; return send(body, code); };
+                if (req.method === 'GET' && path === listPath) {
+                    return respond({ chains: [chain()] });
+                }
+                const kinds = { [previewPath]: 'preview', [deployPath]: 'apply', [savePath]: 'reserve-draft' };
+                assert.ok(Object.hasOwn(kinds, path) && req.method === (path === savePath ? 'PUT' : 'POST'));
+                const journal = { operationId: id, kind: kinds[path], status: 'succeeded', percent: 33,
+                    total: 3, completed: 1, current: { step: applyStage }, events: [] };
+                journals.set(id, journal);
+                if (path === previewPath && phase === 'proposal') {
+                    assert.deepEqual(body, proposal, 'a draftless Add starts with observation, not Save or Apply');
+                    phase = 'node';
+                    journal.status = 'failed';
+                    return respond({ error: { code: bridgeMissing, message: missingCopy } }, 409);
+                }
+                if (path === previewPath && phase === 'node') {
+                    assert.deepEqual(body, nodePreview);
+                    phase = 'node Apply';
+                    return respond(mode === 'mismatch' ? { ...nodeReport, idleRelayPreparation: { nodeId: prior, mainRestart: true } } : nodeReport);
+                }
+                if (path === deployPath && phase === 'node Apply') {
+                    assert.deepEqual(body, nodeApply);
+                    phase = 'save';
+                    journal.status = 'running';
+                    await applyGate.promise;
+                    if (mode === 'refused') {
+                        journal.status = 'failed';
+                        return respond({ operationId: id, applyOutcome: 'not-dispatched', error: { code: 'REBUILD_PREVIEW_CHANGED' } }, 409);
+                    }
+                    journal.status = 'succeeded';
+                    // A successful advisory journal cannot replace the missing original acknowledgement.
+                    if (mode === 'unknown') return respond({ error: { code: 'FIXTURE_GATEWAY_ERROR' } }, 502);
+                    return respond({ executionMode: 'rebuild', status: 'succeeded', ...nodeReport, operationId: id });
+                }
+                if (path === savePath && phase === 'save') {
+                    assert.equal(mode, 'success', 'unacknowledged preparation cannot save');
+                    assert.deepEqual(body, { nodeId: reserve });
+                    phase = 'link';
+                    desired = reserve;
+                    return respond(chain());
+                }
+                if (path === previewPath && phase === 'link') {
+                    assert.deepEqual(body, addPreview);
+                    phase = 'link Apply';
+                    return respond(addReport);
+                }
+                if (path === deployPath && phase === 'link Apply') {
+                    assert.deepEqual(body, addApply);
+                    phase = 'complete';
+                    applied = desired;
+                    return respond({ executionMode: 'rebuild', status: 'succeeded', ...addReport, operationId: id });
+                }
+                assert.fail('unexpected reserve API action');
+            }
+            if (/^\/(css|js|img|fonts|vendor)\//.test(path) && !path.includes('..')) {
+                const type = path.endsWith('.js') ? 'application/javascript' : path.endsWith('.css') ? 'text/css'
+                    : path.endsWith('.json') ? 'application/json; charset=utf-8' : 'application/octet-stream';
+                try { return send(readFileSync(join(root, 'public', path)), 200, type); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+            }
+            return send('', 404, 'text/plain');
+        } catch (error) { errors.push(error); return send({}, 500); }
+    });
+    try {
+        server.listen(0, '127.0.0.1');
+        await once(server, 'listening');
+        await browser.start(scratch);
+        const url = `http://127.0.0.1:${server.address().port}/panel/nodes`;
+        const visible = selector => browser.evaluate(`(() => {
+            const node = ${valueOf(selector)};
+            if (!node || !node.checkVisibility({ contentVisibilityAuto: true })) return false;
+            const rect = node.getBoundingClientRect();
+            return node.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+        })()`);
+        const waitText = (selector, text) => browser.wait(`${textOf(selector)} === ${quote(text)}`, 4500);
+        const click = async selector => {
+            await browser.evaluate(`window.fixtureTrustedClick = false`);
+            await browser.click(selector);
+            assert.equal(await browser.evaluate(`window.fixtureTrustedClick === ${quote(selector)}`), true, `trusted click: ${selector}`);
+        };
+        const storage = () => browser.evaluate("sessionStorage.getItem('c3.rebuild.pendingApply')");
+        const trackClicks = () => browser.evaluate(`(() => {
+            const selectors = ${quote([primaryButton, save, consent, cancel, close, '#rebuildPreviewApply', '#rebuildPreviewLookup'])};
+            document.addEventListener('click', event => {
+                if (event.isTrusted) window.fixtureTrustedClick = selectors.find(selector => event.target.closest(selector));
+            }, true);
+        })()`);
+        for (const scenario of ['success', 'cancel', 'mismatch', 'refused', 'unknown']) {
+            await suite.test(scenario, async () => {
+                mode = scenario;
+                desired = applied = null;
+                phase = 'proposal';
+                applyGate = Promise.withResolvers();
+                const start = actions.length;
+                const wire = () => actions.slice(start).map(item => item.request);
+                await browser.navigate(url);
+                await trackClicks();
+                await browser.evaluate(`window.fixtureReserve = ${valueOf(reserveDialog)}`);
+                await click(primaryButton);
+                await browser.wait(`${valueOf(select)}?.options.length === 2`);
+                await browser.evaluate(`(() => {
+                    const input = ${valueOf(select)};
+                    input.addEventListener('change', event => { window.fixtureTrustedSelect = event.isTrusted; }, { once: true });
+                    input.focus();
+                })()`);
+                await browser.send('input.performActions', { context: browser.context, actions: [{ type: 'key', id: 'reserve-keyboard',
+                    actions: [{ type: 'keyDown', value: '\uE015' }, { type: 'keyUp', value: '\uE015' }] }] });
+                await browser.wait(`${valueOf(select)}.value === ${quote(reserve)} && window.fixtureTrustedSelect === true`);
+                assert.deepEqual(wire(), [get]);
+                await click(save);
+                await browser.wait(`${valueOf(close)}.getAttribute('aria-disabled') === null || ${textOf(warning)} === ${quote(words.prepareWarning)}`);
+                assert.deepEqual(wire(), beforeConsent, 'draftless Add must observe and run stock node Preview before any write');
+                assert.deepEqual(actions.slice(start).map(item => item.code), [200, 409, 200]);
+                if (mode === 'mismatch') {
+                    await waitText(status, missingCopy);
+                    assert.equal(await visible(consent), false);
+                    return;
+                }
+                await waitText(warning, words.prepareWarning);
+                assert.equal(await visible(warning), true);
+                assert.match(await browser.evaluate(textOf(warning)), /MAIN may restart/);
+                assert.match(await browser.evaluate(textOf(summary)), /MAIN[\s\S]*BRIDGE/);
+                assert.equal(await browser.evaluate(`window.fixtureReserve === ${valueOf(reserveDialog)} &&
+                    window.fixtureReserve.open && !${valueOf(previewDialog)}.open && ${valueOf(cancel)} === document.activeElement`), true);
+                if (mode === 'cancel') {
+                    await click(cancel);
+                    await waitText(status, words.prepareCancelled);
+                    assert.equal(await visible(consent), false);
+                    assert.equal(await browser.evaluate(`${valueOf(select)}.value`), reserve);
+                    assert.deepEqual(wire(), beforeConsent);
+                    assert.equal(await storage(), null);
+                    return;
+                }
+                await click(consent);
+                const meter = `${reserveDialog} #rebuildOperationProgress`;
+                await browser.wait(`${textOf(`${meter} [data-progress-text]`)} === ${quote(stageCopy)} &&
+                    ${textOf(`${meter} [data-progress-percent]`)} === '33%'`);
+                assert.equal(await visible(`${meter} [data-progress-text]`), true);
+                assert.equal(await visible(consent), false);
+                assert.deepEqual(wire(), throughApply);
+                const preparationId = actions.at(-1).id;
+                assert.ok(polls.some(poll => poll.id === preparationId && poll.code === 200 && poll.status === 'running'));
+                assert.equal(await storage(), preparationId);
+                await click(save);
+                assert.deepEqual(wire(), throughApply, 'while preparation is running, Save cannot repeat it');
+                applyGate.resolve();
+                if (mode === 'success') {
+                    await browser.wait(`${valueOf(previewDialog)}.open && !${valueOf('#rebuildPreviewApply')}.hidden`);
+                    assert.deepEqual(wire(), [...throughApply, get, ['PUT', savePath, { nodeId: reserve }], get, post(previewPath, addPreview)]);
+                    assert.deepEqual(actions.slice(start).map(item => item.code), [200, 409, 200, 200, 200, 200, 200, 200]);
+                    assert.equal(desired, reserve);
+                    assert.equal(applied, null, 'the draft is not a connected reserve');
+                    assert.equal(await storage(), null);
+                    await click('#rebuildPreviewApply');
+                    await waitText(status, t('network.map.rebuild.applied', lang));
+                    assert.deepEqual(wire().slice(-2), [post(deployPath, addApply), get]);
+                    assert.equal(applied, reserve);
+                } else if (mode === 'refused') {
+                    await waitText(status, t('network.rebuildPreview.operationErrors.REBUILD_PREVIEW_CHANGED', lang));
+                    assert.equal(await storage(), null);
+                    assert.equal(actions.at(-1).code, 409);
+                    assert.deepEqual(wire(), throughApply);
+                } else {
+                    await waitText(status, words.prepareUnconfirmed);
+                    await browser.wait(`${valueOf(close)}.getAttribute('aria-disabled') === null`);
+                    assert.ok(polls.some(poll => poll.id === preparationId && poll.code === 200 && poll.status === 'succeeded'));
+                    assert.equal(actions.at(-1).code, 502);
+                    assert.equal(await storage(), preparationId);
+                    await click(save);
+                    await click(close);
+                    await browser.wait(`${valueOf(primaryButton)} === document.activeElement`);
+                    await click(primaryButton);
+                    assert.deepEqual(wire(), throughApply, 're-entry never performs another observation, Apply or Save');
+                    await browser.navigate(url);
+                    await trackClicks();
+                    await browser.wait(`${valueOf(previewDialog)}.open && !${valueOf('#rebuildPreviewLookup')}.hidden`);
+                    await click('#rebuildPreviewLookup');
+                    await browser.wait(`${valueOf(previewDialog)}.open && !${valueOf('#rebuildPreviewLookup')}.disabled`);
+                    assert.deepEqual(polls.filter(poll => !poll.journal).map(({ id, code }) => [id, code]), [[preparationId, 404]]);
+                    assert.equal(await storage(), preparationId);
+                    assert.deepEqual(wire(), throughApply);
+                }
+                assert.deepEqual(errors, []);
+            });
+        }
+        assert.ok(polls.every(poll => journals.has(poll.id)), 'every operation read belongs to a browser-issued request');
+        assert.deepEqual(errors, []);
+    } finally {
+        applyGate?.resolve();
+        try {
+            if (browser.socket?.readyState === 1) {
+                await browser.send('browser.close');
+                if (browser.child.exitCode === null && browser.child.signalCode === null) {
+                    await Promise.race([once(browser.child, 'exit'), sleep(3000)]);
+                }
+            }
+        } finally {
+            const exit = await browser.close();
+            await new Promise(resolve => server.close(resolve));
+            rmSync(scratch, { recursive: true, force: true });
+            if (browser.session) assert.deepEqual([exit.exitCode, exit.signalCode, exit.profileRemoved], [0, null, true]);
+        }
     }
 });

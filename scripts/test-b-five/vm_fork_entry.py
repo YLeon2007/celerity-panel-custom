@@ -184,8 +184,7 @@ def run(session, context):
         key = provision.read_owned(guest.RUN/'client',0o600,16384).decode('ascii')
         settled = baseline.prepare(session,lambda nonce,timeout: identify(context,nonce,timeout),key,readback,
             geo_target=fixture.geo_target,default_target=fixture.default_target,portal_restart=False,limits=limits,
-            timeout=min(scaled(350),gate()-scaled(15)),record=record,before_setup=before_setup,access_logs=True,
-            reserve_observe=fixture.reserve_profile,retain=context.retain)
+            timeout=min(scaled(350),gate()-scaled(15)),record=record,before_setup=before_setup,access_logs=True)
         del key
         need(len(clients) == 1, 'SUBSCRIBER_ROSTER')
         relay_readback = session.bind_observer(ppp.majority_reader,node_id=settled.plan.primary)
@@ -194,5 +193,12 @@ def run(session, context):
             captured = baseline.capture_snapshot(session,settled,readback,timeout=min(scaled(110),gate()-scaled(15)),record=record)
             witness = EnrolledWitness(fixture.bind(captured,clients[0],tproxy=tproxy,
                 read_wires=lambda phase,timeout: settled_wires(captured,phase,read_wires(timeout))),context,link)
+            def prepare_add():
+                baseline.prepare_reserve(session,captured,readback,
+                    timeout=min(scaled(baseline.RESERVE_PREPARE_SECONDS), gate()-limits.remaining_after_baseline),
+                    reserve_observe=fixture.reserve_profile,
+                    primary_observe=lambda stage,timeout: fixture.reserve_profile(stage,timeout,role='R1'),
+                    retain=context.retain,record=record)
             return scenario.run(session,captured.plan,witness=witness,faults=context.faults,
-                                ppp=scenario.PppInput(substrate=context.substrate,source=observer,digest=observer_sha),record=record)
+                                ppp=scenario.PppInput(substrate=context.substrate,source=observer,digest=observer_sha),
+                                prepare_add=prepare_add,record=record)
