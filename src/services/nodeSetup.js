@@ -17,6 +17,63 @@ const { writeExecStdin, discardLateExecStream } = require('./sshExecStdin');
 const { writeSetupSftpFile, grantConfigAccess } = require('./sftpWrite');
 const { withSetupIdentity, connectSetupSSH, verifySetupIdentity, NodeSetupIdentityError } = require('./nodeSetupIdentity');
 
+// Live reporting is advisory. Never await the journal or expose remote text to it.
+function setupCommandLog(progress) {
+    try {
+        const log = progress?.log;
+        if (typeof log === 'function') return code => {
+            try { void Promise.resolve(log.call(progress, code)).catch(() => {}); }
+            catch { /* Ignore a broken observer. */ }
+        };
+    } catch { /* Ignore a broken observer. */ }
+}
+
+// Only Setup can arm a marker reader for one known command. Existing public
+// exec callers get the same buffered output and have no stdout callback.
+const setupMarkers = Symbol('setupMarkers');
+const setupMarkerLine = code => `::celerity-setup:${code}::`;
+const printSetupMarker = code => `printf '%s\\n' '${setupMarkerLine(code)}' || :`;
+
+function setupMarkerReader(codes, report) {
+    const lines = codes.map(setupMarkerLine);
+    const matched = [];
+    let pending = '';
+    let offset = 0;
+    return {
+        push(chunk) {
+            // Compare only the next expected, complete LF-terminated stdout
+            // line. Do not retain an oversized line or match its suffix.
+            for (let start = 0; start < chunk.length && matched.length < lines.length;) {
+                const expected = lines[matched.length];
+                const lf = chunk.indexOf('\n', start);
+                const end = lf === -1 ? chunk.length : lf;
+                pending = pending !== null && pending.length + (end - start) <= expected.length
+                    ? pending + chunk.slice(start, end) : null;
+                if (lf === -1) break;
+                if (pending === expected) {
+                    const endOffset = offset + lf + 1;
+                    const code = codes[matched.length];
+                    matched.push([endOffset - expected.length - 1, endOffset]);
+                    report?.(code);
+                }
+                pending = '';
+                start = lf + 1;
+            }
+            offset += chunk.length;
+        },
+        complete() { return matched.length === lines.length; },
+        output(stdout) {
+            // Do not add instrumentation lines to the legacy Setup response.
+            let clean = '', offset = 0;
+            for (const [start, end] of matched) {
+                clean += stdout.slice(offset, start);
+                offset = end;
+            }
+            return clean + stdout.slice(offset);
+        },
+    };
+}
+
 /**
  * Check if a node is on the same VPS as the panel
  * Uses multiple heuristics: domain match, IP match via DNS, localhost detection
@@ -145,7 +202,8 @@ elif command -v iptables-save &> /dev/null; then
     echo "Done: Rules saved with iptables-save"
 fi`;
 
-const INSTALL_SCRIPT = `#!/bin/bash
+const hysteriaInstallMarker = 'core-hysteria-install';
+const hysteriaInstallScript = observe => `#!/bin/bash
 set -e
 
 echo "=== [0/5] System diagnostics ==="
@@ -234,7 +292,7 @@ if ! command -v hysteria &> /dev/null; then
     echo "Hysteria not found. Installing..."
     echo "Running: bash <(curl -fsSL https://get.hy2.sh/)"
     INSTALL_EXIT=0
-    bash <(curl -fsSL https://get.hy2.sh/) || INSTALL_EXIT=$?
+${observe ? `    ${printSetupMarker(hysteriaInstallMarker)}\n` : ''}    bash <(curl -fsSL https://get.hy2.sh/) || INSTALL_EXIT=$?
     if [ "$INSTALL_EXIT" -ne 0 ]; then
         echo "WARNING: Install script exited with code $INSTALL_EXIT"
     fi
@@ -401,7 +459,7 @@ function connectSSH(node) {
     return require('./nodeSetupIdentity').connectMaintenanceSSH(node);
 }
 
-function execSSH(conn, command, { stdin, timeoutMs } = {}) {
+function execSSH(conn, command, { stdin, timeoutMs, [setupMarkers]: markers } = {}) {
     return new Promise((resolve, reject) => {
         const guarded = typeof conn.sendStdin === 'function';
         const deadline = timeoutMs ? performance.now() + timeoutMs : Infinity;
@@ -441,7 +499,7 @@ function execSSH(conn, command, { stdin, timeoutMs } = {}) {
             let stderr = '';
             
             stream.on('close', (code) => {
-                const output = stdout + (stderr ? '\n[STDERR]:\n' + stderr : '');
+                const output = (markers ? markers.output(stdout) : stdout) + (stderr ? '\n[STDERR]:\n' + stderr : '');
                 
                 if (code === 0 && inputEnded) {
                     finish(resolve, { success: true, output, code });
@@ -450,7 +508,11 @@ function execSSH(conn, command, { stdin, timeoutMs } = {}) {
                 }
             });
             
-            stream.on('data', (data) => { stdout += data.toString(); });
+            stream.on('data', data => {
+                const text = data.toString();
+                stdout += text;
+                if (!settled) markers?.push(text);
+            });
             stream.stderr.on('data', (data) => { stderr += data.toString(); });
             if (stdin !== undefined || timeoutMs) {
                 stream.on('error', fail);
@@ -621,6 +683,7 @@ function setupNode(node, options = {}) {
 
 async function setupNodeLocked(node, options) {
     const { installHysteria = true, setupPortHopping = true, restartService = true, progress } = options;
+    const report = setupCommandLog(progress);
     progress?.plan(['snapshot', 'ssh-connect', 'identity', ...(installHysteria ? ['core-install'] : []),
         'node-config', ...(restartService ? ['service-start'] : []), 'finish']);
     
@@ -645,7 +708,9 @@ async function setupNodeLocked(node, options) {
     try {
         progress?.advance('ssh-connect', node.name);
         log('Connecting via SSH...');
+        report?.('ssh-opening');
         conn = await connectSetupSSH(node, () => progress?.advance('identity', node.name));
+        report?.('ssh-ready');
         log('SSH connected');
 
         progress?.advance(installHysteria ? 'core-install' : 'node-config', node.name);
@@ -653,7 +718,8 @@ async function setupNodeLocked(node, options) {
 
         if (installHysteria) {
             log('Running system diagnostics and installing Hysteria...');
-            const installResult = await execSSH(conn, INSTALL_SCRIPT);
+            const markers = report && setupMarkerReader([hysteriaInstallMarker], report);
+            const installResult = await execSSH(conn, hysteriaInstallScript(markers), { [setupMarkers]: markers });
             logs.push(installResult.output);
             
             if (!installResult.success) {
@@ -663,10 +729,12 @@ async function setupNodeLocked(node, options) {
                 log(lastLines);
                 throw new Error(`Hysteria installation failed (exit code ${installResult.code}): ${installResult.error}`);
             }
+            report?.('core-hysteria-ready');
             log('System diagnostics passed, Hysteria installed');
         }
         
         if (installHysteria) progress?.advance('node-config', node.name);
+        report?.('node-config-begin');
         // Determine TLS mode: same-VPS (copy panel certs), ACME, or self-signed
         // Use improved detection: checks domain match, localhost, and PANEL_IP env
         const isSameVpsSetup = isSameVpsAsPanel(node);
@@ -767,6 +835,7 @@ echo "Note: Make sure DNS for ${node.domain} points to this server's IP!"
         const hysteriaConfig = configGenerator.generateNodeConfig(node, authUrl, { authInsecure, useTlsFiles });
         await uploadFile(conn, hysteriaConfig, '/etc/hysteria/config.yaml');
         await grantConfigAccess('/etc/hysteria/config.yaml', command => execSSH(conn, command, { timeoutMs: 10000 }));
+        report?.('node-config-ready');
         log('Config uploaded to /etc/hysteria/config.yaml');
         logs.push('--- Config content ---');
         logs.push(hysteriaConfig);
@@ -821,22 +890,28 @@ echo "Done: Firewall configured"
         if (restartService) {
             progress?.advance('service-start', node.name);
             log('Restarting Hysteria service...');
+            const markers = report && setupMarkerReader(['service-start-ready']);
+            report?.('service-start-begin');
             const restartResult = await execSSH(conn, `
 echo "=== [6/6] Restarting Hysteria service ==="
 systemctl enable hysteria-server 2>/dev/null || true
 systemctl restart hysteria-server
-sleep 3
+${markers ? 'cc_setup_restart_status=$?\n' : ''}sleep 3
 echo "Service status:"
-systemctl status hysteria-server --no-pager -l || true
+systemctl status hysteria-server --no-pager -l ${markers ? `&& {
+    if [ "$cc_setup_restart_status" -eq 0 ]; then ${printSetupMarker('service-start-ready')}; fi
+} ` : ''}|| true
 echo ""
 echo "Journal logs (last 20 lines):"
 journalctl -u hysteria-server -n 20 --no-pager || true
-            `);
+            `, { [setupMarkers]: markers });
             logs.push(restartResult.output);
             
             if (!restartResult.success) {
                 log(`Service restart warning: ${restartResult.error}`);
             } else {
+                // The legacy script can exit zero even if restart/status failed.
+                if (markers?.complete()) report('service-start-ready');
                 log('Service restarted');
             }
         }
@@ -888,7 +963,8 @@ async function getNodeLogs(node, lines = 50) {
 
 // ==================== XRAY SETUP ====================
 
-const xrayInstallScript = needsPython => `#!/bin/bash
+const xrayInstallMarkers = ['core-xray-fetch-installer', 'core-xray-run-installer'];
+const xrayInstallScript = (needsPython, observe) => `#!/bin/bash
 
 echo "=== [1/4] Installing Xray-core ==="
 echo "Checking system..."
@@ -911,9 +987,9 @@ fi
 
 if ! command -v xray &> /dev/null; then
     echo "Xray not found. Installing via official script..."
-    curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh -o /tmp/xray-install.sh
+${observe ? `    ${printSetupMarker(xrayInstallMarkers[0])}\n` : ''}    curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh -o /tmp/xray-install.sh
     chmod +x /tmp/xray-install.sh
-    bash /tmp/xray-install.sh install 2>&1
+${observe ? `    ${printSetupMarker(xrayInstallMarkers[1])}\n` : ''}    bash /tmp/xray-install.sh install 2>&1
     INSTALL_EXIT=$?
     rm -f /tmp/xray-install.sh
     if [ $INSTALL_EXIT -ne 0 ]; then
@@ -1052,6 +1128,7 @@ function setupXrayNode(node, options = {}) {
 
 async function setupXrayNodeLocked(node, options) {
     const { restartService = true, exitOnly = false, progress } = options;
+    const report = setupCommandLog(progress);
 
     const logs = [];
     const log = (msg) => {
@@ -1098,12 +1175,15 @@ async function setupXrayNodeLocked(node, options) {
     try {
         progress?.advance('ssh-connect', node.name);
         log('Connecting via SSH...');
+        report?.('ssh-opening');
         conn = await connectSetupSSH(node, () => progress?.advance('identity', node.name));
+        report?.('ssh-ready');
         log('SSH connected');
 
         await options.beforeInstall?.();
         progress?.advance('core-install', node.name);
         await runInitScript(conn, node, log, logs, { includeOutput: false });
+        report?.('core-xray-prepare');
 
         if (exitOnly) {
             await checkedExec(exec, seedBridgeMainCommand, 'Не удалось подготовить начальный профиль Xray для bridge.');
@@ -1111,14 +1191,17 @@ async function setupXrayNodeLocked(node, options) {
 
         // Install Xray
         log('Installing Xray-core...');
-        const installOutput = await checkedExec(exec, xrayInstallScript(exitOnly || ['bridge', 'relay'].includes(node.cascadeRole)), 'Не удалось установить Xray-core.',
-            { timeoutMs: 0, usePhaseCodes: false });
+        const markers = report && setupMarkerReader(xrayInstallMarkers, report);
+        const installOutput = await checkedExec(exec, xrayInstallScript(exitOnly || ['bridge', 'relay'].includes(node.cascadeRole), markers),
+            'Не удалось установить Xray-core.', { timeoutMs: 0, usePhaseCodes: false, [setupMarkers]: markers });
+        report?.('core-xray-ready');
         log('Xray-core installed');
         if (installedXrayIs2611(installOutput)) {
             log('⚠ Xray 26.11.x: на набирающей стороне REALITY для поля fingerprint поддерживаются только chrome, firefox и safari.');
         }
 
         progress?.advance('node-config', node.name);
+        report?.('node-config-begin');
         const configGenerator = require('./configGenerator');
         const prepareAccess = () => checkedExec(exec,
             prepareAccessCommand(configGenerator.generateXraySystemdService(), { exitOnly }),
@@ -1128,6 +1211,7 @@ async function setupXrayNodeLocked(node, options) {
         // Prepare main Xray access for a later deploy without replacing config.
         if (exitOnly) {
             await prepareAccess();
+            report?.('node-config-ready');
             log('Exit node setup completed: xray.service config access prepared. Apply a cascade link to deploy the routing profile.');
             return { success: true, serviceVerified: false, logs, realityKeys: null };
         }
@@ -1227,6 +1311,7 @@ async function setupXrayNodeLocked(node, options) {
         // only once the complete upload and private permissions are in place.
         await checkedExec(exec, writeConfigCommand(gid, Buffer.byteLength(configContent)),
             'Не удалось безопасно записать config.json для Xray.', { stdin: configContent });
+        report?.('node-config-ready');
         log(`Config uploaded to ${CONFIG_PATH} (${users.length} users)`);
 
         // Collect all client-facing ports: main inbound + extra inbounds.
@@ -1262,7 +1347,9 @@ echo "Done: Firewall configured"
         if (restartService) {
             progress?.advance('service-start', node.name);
             log('Перезапуск и проверка xray.service…');
+            report?.('service-start-begin');
             await checkedExec(exec, restartCommand, 'Не удалось подтвердить запуск и состояние xray.service.');
+            report?.('service-start-ready');
             log('xray.service работает; новых перезапусков за время проверки не обнаружено.');
         } else {
             log('Конфигурация Xray подготовлена без перезапуска; состояние службы не проверялось.');
@@ -1405,7 +1492,7 @@ async function installCCAgent(node, token, panelSource, sameVps, log, nodeLock) 
     }, nodeLock);
 }
 
-async function installCCAgentFromSource(conn, node, token, panelSource, sameVps, log, kit) {
+async function installCCAgentFromSource(conn, node, token, panelSource, sameVps, log, kit, report) {
     const agentPort = (node.xray || {}).agentPort || 62080;
     const useTls = (node.xray || {}).agentTls !== false;
     const apiPort = (node.xray || {}).apiPort || 61000;
@@ -1452,8 +1539,15 @@ fi`;
 
     // Step 1: The offline branch cannot enter the GitHub downloader, even on failure.
     log(kit ? 'Installing cc-agent from verified MAIN kit...' : 'Downloading cc-agent binary...');
+    const binaryMarkers = !kit && report && setupMarkerReader(['agent-fetch', 'agent-binary-ready'], code => {
+        if (code === 'agent-fetch') report(code);
+    });
     const downloadResult = kit
-        ? await offlineAgentKit.installSelectedKit(kit, (cmd, opts) => execSSH(conn, cmd, opts))
+        ? await offlineAgentKit.installSelectedKit(kit, (cmd, opts) => {
+            // The architecture read is not a transfer. Report only the actual kit stdin command.
+            if (opts?.stdin !== undefined) report?.('agent-transfer');
+            return execSSH(conn, cmd, opts);
+        })
         : await execSSH(conn, `
 ARCH=$(uname -m)
 if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
@@ -1467,7 +1561,7 @@ TMP="/usr/local/bin/cc-agent.new"
 SUMS="/tmp/cc-agent-SHA256SUMS.$$"
 rm -f "$TMP" "$SUMS"
 echo "Downloading $URL ..."
-if ! curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 300 "$URL" -o "$TMP"; then
+${binaryMarkers ? `${printSetupMarker('agent-fetch')}\n` : ''}if ! curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 300 "$URL" -o "$TMP"; then
     rm -f "$TMP" "$SUMS"
     echo "ERROR: Binary download failed; existing cc-agent was preserved"
     exit 1
@@ -1490,23 +1584,27 @@ if [ -z "$EXPECTED" ] || [ "$ACTUAL" != "$EXPECTED" ]; then
     exit 1
 fi
 chmod +x "$TMP"
-mv -f "$TMP" /usr/local/bin/cc-agent
-rm -f "$SUMS"
+${binaryMarkers ? 'cc_setup_chmod_status=$?\n' : ''}mv -f "$TMP" /usr/local/bin/cc-agent
+${binaryMarkers ? `if [ "$?" -eq 0 ] && [ "$cc_setup_chmod_status" -eq 0 ]; then ${printSetupMarker('agent-binary-ready')}; fi\n` : ''}rm -f "$SUMS"
 echo "OK: cc-agent binary ready (sha256: $ACTUAL)"
 ls -la /usr/local/bin/cc-agent
-`);
+`, { [setupMarkers]: binaryMarkers });
 
     if (!downloadResult.success) {
         log(`${kit ? 'Offline agent installation failed' : 'Binary download failed'}: ${downloadResult.output}`);
         return { success: false, agentVersion: '', output: downloadResult.output };
     }
+    // The online downloader's final ls alone can see a previous binary after a failed mv.
+    if (kit || binaryMarkers?.complete()) report?.('agent-binary-ready');
     log(kit ? 'Verified offline binary installed' : 'Binary downloaded');
 
     // Step 2: Write config
     log('Writing agent config...');
-    await execSSH(conn, 'mkdir -p /etc/cc-agent /var/lib/cc-agent');
+    report?.('agent-config-begin');
+    const agentDirs = await execSSH(conn, 'mkdir -p /etc/cc-agent /var/lib/cc-agent');
     await uploadFile(conn, configJson, '/etc/cc-agent/config.json');
-    await execSSH(conn, 'chmod 600 /etc/cc-agent/config.json');
+    const agentMode = await execSSH(conn, 'chmod 600 /etc/cc-agent/config.json');
+    if (agentDirs.success && agentMode.success) report?.('agent-config-ready');
     log('Config written');
 
     // Step 3: Generate TLS cert if needed
@@ -1541,28 +1639,32 @@ StandardError=journal
 WantedBy=multi-user.target
 `;
     await uploadFile(conn, serviceUnit, '/etc/systemd/system/cc-agent.service');
+    report?.('agent-unit-ready');
     log('Service unit installed');
 
     // Step 5: Firewall + start service
     log('Configuring firewall and starting service...');
+    const startMarkers = report && setupMarkerReader(['agent-start-ready']);
+    report?.('agent-start-begin');
     const startResult = await execSSH(conn, `
 ${firewallRules}
 systemctl daemon-reload
 systemctl enable cc-agent
 systemctl restart cc-agent
-sleep 2
+${startMarkers ? 'cc_setup_restart_status=$?\n' : ''}sleep 2
 if systemctl is-active cc-agent > /dev/null 2>&1; then
     echo "OK: cc-agent running"
-    /usr/local/bin/cc-agent -version 2>/dev/null || true
+${startMarkers ? `    if [ "$cc_setup_restart_status" -eq 0 ]; then ${printSetupMarker('agent-start-ready')}; fi\n` : ''}    /usr/local/bin/cc-agent -version 2>/dev/null || true
 else
     echo "ERROR: cc-agent failed to start"
     journalctl -u cc-agent -n 10 --no-pager 2>/dev/null || true
 fi
-`);
+`, { [setupMarkers]: startMarkers });
 
     const allOutput = [downloadResult.output, startResult.output].join('\n');
     const agentVersion = kit ? offlineAgentKit.VERSION : (allOutput.match(/cc-agent[:\s]+(v[\d.]+)/)?.[1] || 'installed');
     const isRunning = startResult.output.includes('OK: cc-agent running');
+    if (startResult.success && isRunning && startMarkers?.complete()) report('agent-start-ready');
 
     return { success: isRunning, agentVersion, output: allOutput };
 }
@@ -1579,6 +1681,7 @@ async function setupXrayNodeWithAgent(node, { nodeLock, ...options } = {}) {
 
 async function setupXrayNodeWithAgentLocked(node, options) {
     let agentToken;
+    const report = setupCommandLog(options.progress);
     // Validate the whole selected kit before even provisioning a token or starting Xray setup.
     let kit;
     try { kit = await offlineAgentKit.loadSelectedKit(); }
@@ -1605,7 +1708,9 @@ async function setupXrayNodeWithAgentLocked(node, options) {
             log('Agent token ensured in database');
         }
 
+        report?.('agent-ssh-opening');
         const conn = await connectSetupSSH(node); // reuse the attested Setup session
+        report?.('agent-ssh-ready');
 
         // Same-VPS setups must allow Docker bridge traffic to reach the host agent.
         const sameVps = isSameVpsAsPanel(node);
@@ -1617,7 +1722,7 @@ async function setupXrayNodeWithAgentLocked(node, options) {
         }
 
         log('Installing CC Agent...');
-        const agentResult = await installCCAgentFromSource(conn, node, agentToken, panelSource, sameVps, log, kit);
+        const agentResult = await installCCAgentFromSource(conn, node, agentToken, panelSource, sameVps, log, kit, report);
         if (agentResult.output) {
             result.logs.push(agentResult.output);
         }
@@ -1632,9 +1737,11 @@ async function setupXrayNodeWithAgentLocked(node, options) {
             // Agent startup can reconcile on-disk users and restart Xray.
             // Recheck the composed setup's final state; never restart a second time here.
             result.serviceVerified = false;
+            report?.('verify-begin');
             await xraySetupRuntime.checkedExec((cmd, opts) => execSSH(conn, cmd, opts), xraySetupRuntime.verifyCommand,
                 'После установки агента не удалось проверить xray.service.');
             result.serviceVerified = true;
+            report?.('verify-ready');
             log('После установки агента xray.service стабилен.');
         }
 

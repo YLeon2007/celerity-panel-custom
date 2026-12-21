@@ -16,13 +16,18 @@ const runtime = require('../xraySetupRuntime');
 const identity = require('./helpers/setupIdentityFixture');
 const { classicWriterFixture } = require('./helpers/setupClassicFixture');
 const csrf = 'a'.repeat(43);
+const marker = code => `::celerity-setup:${code}::`;
+const fetchInstaller = 'core-xray-fetch-installer';
+const runInstaller = 'core-xray-run-installer';
 
-function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fail, missing = false, nodeId = id }) {
+function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fail, missing = false, nodeId = id,
+    installer, observer, offline = false, weakSuccess }) {
     const node = { _id: nodeId, type, cascadeRole: role, name: 'Fixture Node', ip: '127.0.0.2',
         ...identity.pair, ssh: { password: secret }, xray: { agentToken: secret, agentTls: false, security: 'tls', tlsSource: 'self-signed' } };
     const events = [], published = [];
     let plan, terminal, generation, opened = 'snapshot';
     const progress = {
+        log(...args) { events.push(['live', ...args]); return observer?.(); },
         plan(steps) { assert.equal(plan, undefined); assert.equal(steps[0], opened); plan = steps; events.push(['plan', steps]); },
         advance(step, nodeName) {
             assert.equal(step, plan[plan.indexOf(opened) + 1]);
@@ -37,6 +42,7 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
             return new Promise(() => {}); // advisory storage is never awaited
         },
     };
+    if (observer === null) delete progress.log;
     const mark = command => events.push(['effect', command]);
     let fixtureError;
     // Setup translates transport failures into HTTP responses. Keep failed
@@ -70,6 +76,8 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
         if (command.includes('Opening firewall ports')) return 'firewall';
         if (command.includes('chown -h --from=root hysteria')) return 'hysteria-access';
         if (command.includes('cc-agent.new')) return 'agent-binary';
+        if (offline && command === 'uname -m') return 'agent-architecture';
+        if (offline && command === 'native-agent-fixture') return 'agent-transfer';
         if (command.includes('mkdir -p /etc/cc-agent') || command.includes('chmod 600 /etc/cc-agent')) return 'agent-files';
         if (command.includes('systemctl restart cc-agent')) return 'agent-start';
         assert.fail('unexpected SSH command');
@@ -121,22 +129,40 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
             catch { return stream._callbacks.shift()(true); }
             mark(kind);
             const complete = () => queueMicrotask(() => {
+                if (kind === 'xray-core') {
+                    if (/::celerity-setup:core-xray-fetch-installer::[^\n]*\n +curl -L /.test(command) &&
+                        /::celerity-setup:core-xray-run-installer::[^\n]*\n +bash \/tmp\/xray-install\.sh install /.test(command)) {
+                        events.push(['script-markers']);
+                    }
+                    for (const chunk of installer ?? []) stream.emit('data', Buffer.from(chunk));
+                    stream.stderr.emit('data', Buffer.from(`${marker(fetchInstaller)}\n${marker(runInstaller)}\n`));
+                    events.push(['wire', 'xray-installer-before-close']);
+                } else if (kind === 'tls') {
+                    // Unarmed channels cannot publish an Xray installer event.
+                    stream.emit('data', `${marker(fetchInstaller)}\n${marker(runInstaller)}\n`);
+                }
+                for (const code of ({ 'agent-start': fail === kind || weakSuccess === kind ? [] : ['agent-start-ready'],
+                    'agent-binary': ['agent-fetch', ...(weakSuccess === kind ? [] : ['agent-binary-ready'])],
+                    'hysteria-core': ['core-hysteria-install'],
+                    'hysteria-start-and-status': weakSuccess === kind ? [] : ['service-start-ready'] }[kind] ?? [])) {
+                    if (command.includes(marker(code))) stream.emit('data', `${marker(code)}\n`);
+                }
                 const output = kind === 'xray-access' && role !== 'bridge' ? 'XRAY_GID=401\n'
-                    : kind === 'agent-start' ? 'OK: cc-agent running\n' : secret;
+                    : kind === 'agent-start' && fail !== kind ? 'OK: cc-agent running\n' : secret;
                 stream.emit('data', output);
                 stream.stderr.emit('end');
                 stream.emit('close', fail === kind ? 1 : 0);
             });
             stream.eof = () => {
                 check(() => {
-                    assert.equal(kind, 'xray-config');
-                    assert.deepEqual(Buffer.concat(stream.input), Buffer.from(configContent));
+                    assert.ok(kind === 'xray-config' || kind === 'agent-transfer');
+                    assert.deepEqual(Buffer.concat(stream.input), Buffer.from(kind === 'xray-config' ? configContent : 'kit-fixture'));
                 });
                 stream.outgoing.state = 'eof';
                 complete();
             };
             stream._callbacks.shift()(false);
-            if (kind !== 'xray-config') complete();
+            if (kind !== 'xray-config' && kind !== 'agent-transfer') complete();
         }
         sftp(callback) {
             heldLock();
@@ -212,7 +238,14 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
             if (leaf === 'cryptoService') return { decryptSafe: value => value };
             if (leaf === 'syncService') return sync;
             if (leaf === 'vlessServerConfig') return { loadVlessServerKeys: value => value };
-            if (leaf === 'offlineAgentKit') return { loadSelectedKit: async () => undefined };
+            if (leaf === 'offlineAgentKit') return {
+                loadSelectedKit: async () => offline ? new Map() : undefined,
+                VERSION: '1.5.1',
+                async installSelectedKit(_kit, exec) {
+                    await exec('uname -m');
+                    return exec('native-agent-fixture', { stdin: Buffer.from('kit-fixture') });
+                },
+            };
             if (leaf === 'buildAgentConfig') return { buildAgentConfig: () => ({ token: secret }) };
             if (leaf === 'panelOperationObserver') return {
                 observePanelOperation(req, kind, options) {
@@ -257,7 +290,7 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
         await runHandler();
         if (fixtureError) throw fixtureError;
         assert.equal(published.length, 1);
-        if (fail === 'xray-config' || fail === 'agent-health') {
+        if (['xray-core', 'xray-config', 'agent-binary', 'agent-start', 'agent-transfer', 'agent-health'].includes(fail)) {
             assert.ok(generation, 'failed after entering the locked Setup session');
             heldLock();
         } else {
@@ -265,10 +298,92 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
         }
         return { response: published[0], terminal, plan, events,
             stages: events.filter(([kind]) => kind === 'stage').map(([, stage]) => stage),
+            live: events.filter(([kind]) => kind === 'live').map(([, ...args]) => { assert.equal(args.length, 1); return args[0]; }),
             effects: events.filter(([kind]) => kind === 'effect').map(([, effect]) => effect) };
     }
     return { run };
 }
+
+test('Xray publishes exact ordered installer sentinels before the exec closes, never remote text', async t => {
+    const locks = classicWriterFixture(t);
+    const first = marker(fetchInstaller), second = marker(runInstaller);
+    const result = await fixture({ locks, installer: [
+        `${second}\n${marker('verify-ready')}\n${secret}\n ${first}\n${first}\r\n${first}\0\n`,
+        `x${'x'.repeat(64 * 1024)}`, `${first}\n`, // not a fresh line across chunks
+        first.slice(0, 10), first.slice(10), `\n${first}\n${second.slice(0, 29)}`, second.slice(29), '\n',
+        `${second}\n${first}\n${marker('unknown')}\n`,
+    ] }).run();
+    assert.equal(result.response[0], 200);
+    assert.deepEqual(result.live, [
+        'ssh-opening', 'ssh-ready', 'core-xray-prepare', fetchInstaller, runInstaller, 'core-xray-ready',
+        'node-config-begin', 'node-config-ready', 'service-start-begin', 'service-start-ready',
+        'agent-ssh-opening', 'agent-ssh-ready', 'agent-fetch', 'agent-binary-ready', 'agent-config-begin',
+        'agent-config-ready', 'agent-unit-ready', 'agent-start-begin', 'agent-start-ready', 'verify-begin', 'verify-ready',
+    ]);
+    assert.ok(result.events.some(([kind]) => kind === 'script-markers'));
+    const at = (kind, value) => result.events.findIndex(([k, v]) => k === kind && v === value);
+    assert.ok(at('live', 'core-xray-prepare') < at('effect', 'xray-core'));
+    assert.ok(at('effect', 'xray-core') < at('live', fetchInstaller));
+    assert.ok(at('live', runInstaller) < at('wire', 'xray-installer-before-close'));
+    assert.ok(at('wire', 'xray-installer-before-close') < at('live', 'core-xray-ready'));
+    assert.ok(at('live', 'verify-begin') < at('effect', 'xray-post-agent-check'));
+    assert.ok(at('live', 'verify-ready') < at('effect', 'agent-publication'));
+});
+
+test('an installer refusal does not publish core ready or fabricate subsequent effects', async t => {
+    const locks = classicWriterFixture(t);
+    const result = await fixture({ locks, fail: 'xray-core', installer: [`${marker(fetchInstaller)}\n`, marker(runInstaller)] }).run();
+    assert.equal(result.response[0], 500);
+    assert.deepEqual(result.live, ['ssh-opening', 'ssh-ready', 'core-xray-prepare', fetchInstaller]);
+});
+
+test('offline agent progress starts transfer at native stdin dispatch and stops on failed acknowledgement', async t => {
+    const locks = classicWriterFixture(t);
+    const result = await fixture({ locks, offline: true, fail: 'agent-transfer' }).run();
+    assert.equal(result.response[0], 500);
+    assert.deepEqual(result.live.slice(-3), ['agent-ssh-opening', 'agent-ssh-ready', 'agent-transfer']);
+    assert.ok(!result.live.some(code => [fetchInstaller, runInstaller, 'agent-fetch', 'agent-binary-ready', 'agent-config-begin'].includes(code)));
+    const at = (kind, value) => result.events.findIndex(([k, v]) => k === kind && v === value);
+    assert.ok(at('effect', 'agent-architecture') < at('live', 'agent-transfer'));
+    assert.ok(at('live', 'agent-transfer') < at('effect', 'agent-transfer'));
+    const good = await fixture({ locks, offline: true, nodeId: 'b'.repeat(24) }).run();
+    assert.equal(good.response[0], 200);
+    assert.ok(!good.live.includes('agent-fetch'));
+    assert.deepEqual(good.live.slice(good.live.indexOf('agent-transfer'), good.live.indexOf('agent-config-begin')),
+        ['agent-transfer', 'agent-binary-ready']);
+});
+
+test('legacy success does not confirm Hysteria status, online agent replacement, or a failed agent restart', async t => {
+    const locks = classicWriterFixture(t);
+    const hysteria = await fixture({ locks, type: 'hysteria', weakSuccess: 'hysteria-start-and-status' }).run();
+    assert.equal(hysteria.response[0], 200, 'do not change the legacy restart result');
+    assert.equal(hysteria.live.at(-1), 'service-start-begin');
+    const agent = await fixture({ locks, weakSuccess: 'agent-binary' }).run();
+    assert.equal(agent.response[0], 200, 'do not change legacy downloader success semantics');
+    assert.ok(agent.live.includes('agent-fetch'));
+    assert.ok(!agent.live.includes('agent-binary-ready'));
+    const running = await fixture({ locks, weakSuccess: 'agent-start' }).run();
+    assert.equal(running.response[0], 200, 'is-active could still report the old process running');
+    assert.ok(running.live.includes('agent-start-begin'));
+    assert.ok(!running.live.includes('agent-start-ready'));
+});
+
+test('throwing and rejected live observers cannot change setup effects or response', async t => {
+    const locks = classicWriterFixture(t);
+    t.mock.timers.enable({ apis: ['Date'], now: 0 });
+    const bare = await fixture({ locks }).run({ enabled: false });
+    const stagesOnly = await fixture({ locks, observer: null }).run();
+    assert.deepEqual(stagesOnly.live, []);
+    assert.deepEqual(stagesOnly.response, bare.response);
+    assert.deepEqual(stagesOnly.effects, bare.effects);
+    for (const observer of [() => { throw Error(secret); }, async () => { throw Error(secret); }, () => new Promise(() => {})]) {
+        const observed = await fixture({ locks, observer }).run();
+        assert.deepEqual(observed.response, bare.response);
+        assert.deepEqual(observed.effects, bare.effects);
+        assert.equal(observed.live[0], 'ssh-opening');
+        assert.equal(observed.live.at(-1), 'verify-ready');
+    }
+});
 
 for (const surface of ['panel', 'api']) {
     test(`${surface}: Xray setup progress brackets real work and preserves POST bytes`, async t => {
@@ -305,6 +420,7 @@ test('Bridge seeds an idle profile and prepares access, without explicit MAIN re
     assert.deepEqual(result.stages, result.plan.slice(1));
     assert.deepEqual(result.terminal, ['succeeded', 'finish']);
     assert.deepEqual(result.effects, ['load-node', 'ssh', 'bridge-seed', 'xray-core', 'xray-access', 'node-publication', 'cache', 'ssh-end']);
+    assert.deepEqual(result.live, ['ssh-opening', 'ssh-ready', 'core-xray-prepare', 'core-xray-ready', 'node-config-begin', 'node-config-ready']);
 });
 
 test('Hysteria includes real install, TLS/config/firewall and start steps; REST omits disabled stages', async t => {
@@ -315,10 +431,13 @@ test('Hysteria includes real install, TLS/config/firewall and start steps; REST 
     assert.deepEqual(full.terminal, ['succeeded', 'finish']);
     assert.deepEqual(full.effects, ['load-node', 'ssh', 'hysteria-core', 'tls', 'upload:/etc/hysteria/config.yaml', 'hysteria-access',
         'firewall', 'hysteria-start-and-status', 'node-publication', 'cache', 'ssh-end']);
+    assert.deepEqual(full.live, ['ssh-opening', 'ssh-ready', 'core-hysteria-install', 'core-hysteria-ready', 'node-config-begin',
+        'node-config-ready', 'service-start-begin', 'service-start-ready']);
     const limited = await fixture({ locks, type: 'hysteria', surface: 'api' }).run({ body: { installHysteria: false, restartService: false } });
     assert.deepEqual(limited.plan, ['snapshot', 'ssh-connect', 'identity', 'node-config', 'finish']);
     assert.deepEqual(limited.stages, limited.plan.slice(1));
     assert.ok(!limited.effects.some(value => ['hysteria-core', 'hysteria-start-and-status'].includes(value)));
+    assert.deepEqual(limited.live, ['ssh-opening', 'ssh-ready', 'node-config-begin', 'node-config-ready']);
 });
 
 test('Xray without requested restart still installs the agent and performs the existing health check', async t => {
@@ -328,6 +447,7 @@ test('Xray without requested restart still installs the agent and performs the e
     assert.deepEqual(result.stages, result.plan.slice(1));
     assert.ok(result.effects.includes('agent-health'));
     assert.ok(!result.effects.some(value => ['xray-start-and-check', 'xray-post-agent-check'].includes(value)));
+    assert.ok(!result.live.some(code => code.startsWith('service-start-') || code.startsWith('verify-')));
 });
 
 test('preflight refusal and incomplete setup do not claim success or manufacture later stages', async t => {

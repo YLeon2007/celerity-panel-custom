@@ -180,6 +180,35 @@ done`, { mode: 0o755 });
         FIXTURE_DIR: dir, FIXTURE_DIR_GID: at('gid'), FIXTURE_CONFIG_ARG: options.configArg || conf,
         FIXTURE_CONFIG_GID: at('config-gid'),
         FIXTURE_NO_XRAY: options.noXray ? '1' : '0', FIXTURE_MODE: options.scenario || 'normal' };
+    const installerStages = ['core-xray-fetch-installer', 'core-xray-run-installer'];
+    const installerFile = at('xray-install.sh');
+    if (options.nativeInstaller) {
+        env.FIXTURE_INSTALLER = installerFile;
+        env.FIXTURE_RELEASES = root;
+        const waitFor = code => `
+for i in {1..150}; do
+    [[ ! -f "$FIXTURE_RELEASES/${code}" ]] || break
+    /usr/bin/sleep 0.02
+done
+[[ -f "$FIXTURE_RELEASES/${code}" ]]
+`;
+        writeTool('curl', `
+[[ "$*" == "-L https://github.com/XTLS/Xray-install/raw/main/install-release.sh -o $FIXTURE_INSTALLER" ]]
+${waitFor(installerStages[0])}
+cat > "$FIXTURE_INSTALLER" <<'FIXTURE'
+#!/bin/bash
+set -eu
+[[ "$*" == install ]]
+${waitFor(installerStages[1])}
+printf '#!/bin/bash\\necho "Xray 26.11.9 (fixture)"\\n' > "$FIXTURE_RELEASES/bin/xray"
+chmod +x "$FIXTURE_RELEASES/bin/xray"
+FIXTURE`);
+        writeTool('modprobe', 'exit 1'); // Never reach sysctl or module-persistence writes.
+        writeTool('sysctl', 'exit 99');
+        for (const tool of ['bash', 'cat', 'grep', 'cut', 'uname', 'chmod', 'rm', 'head', 'mkdir']) {
+            fs.symlinkSync(`/usr/bin/${tool}`, path.join(bin, tool));
+        }
+    }
     fs.writeFileSync(env.FIXTURE_CONFIG_GID, '0\n');
     fs.writeFileSync(env.FIXTURE_DIR_GID, options.dirGid || '0');
     const logs = [];
@@ -218,6 +247,10 @@ done`, { mode: 0o755 });
             } else if (options.withAgent && command.includes('systemctl restart cc-agent')) {
                 local = "printf 'OK: cc-agent running\\n'";
             } else if (command.includes('Installing Xray-core')) {
+                if (options.nativeInstaller) {
+                    const script = translate(command).replaceAll('/tmp/xray-install.sh', installerFile);
+                    return { child: spawn('/bin/bash', ['-c', script], { env: { ...env, PATH: bin }, cwd: root }) };
+                }
                 // Exercise the existing SSH output boundary, never the real installer.
                 local = 'printf "%s" "$FIXTURE_INSTALL_STDOUT"; printf "%s" "$FIXTURE_INSTALL_STDERR" >&2';
                 if (options.freshBridgeInstaller) {
@@ -258,8 +291,9 @@ done`, { mode: 0o755 });
     t.after(() => { Module._load = original; delete require.cache[source]; });
     const setup = require(source);
     return { dir, unit, conf, dropdir, adminDropIn, logs, home, env, agentConfig, agentUnit, locks, execCount: () => execCount,
+        releaseInstaller(code) { if (installerStages.includes(code)) fs.writeFileSync(at(code), ''); },
         calls: () => fs.readFileSync(journal, 'utf8').trim().split('\n'),
-        fullSetup: () => run(row => setup.setupXrayNodeWithAgent(row), { port: 8443,
+        fullSetup: opts => run(row => setup.setupXrayNodeWithAgent(row, opts), { port: 8443,
             name: 'fixture', xray: { security: 'none', agentToken: 'fixture', agentTls: false } }),
         run: (opts, xray = { security: 'none' }) => run(row => setup.setupXrayNode(row, opts), { name: 'fixture', port: 8443,
             domain: options.acme ? 'node.invalid' : undefined, xray }) };
@@ -268,6 +302,20 @@ done`, { mode: 0o755 });
 function noSecrets(f, result) {
     assert.equal(JSON.stringify([result, f.logs]).includes(secret), false, 'no config or raw systemd output');
 }
+
+test('actual Xray installer shell publishes both progress markers through SSH before either stub returns', async t => {
+    const f = await fixture(t, { nativeInstaller: true });
+    const live = [];
+    const result = await f.run({ restartService: false, progress: { advance() {}, log(code) {
+        live.push(code);
+        f.releaseInstaller(code);
+    } } });
+    assert.equal(result.success, true, result.error);
+    assert.deepEqual(live, ['ssh-opening', 'ssh-ready', 'core-xray-prepare', 'core-xray-fetch-installer',
+        'core-xray-run-installer', 'core-xray-ready', 'node-config-begin', 'node-config-ready']);
+    assert.ok(result.logs.some(line => line.includes('⚠ Xray 26.11.x')));
+    assert.doesNotMatch(JSON.stringify([result.logs, f.logs]), /::celerity-setup:|Xray 26\.11\.9 \(fixture\)/);
+});
 
 const installed = (version, already = false) =>
     `Done: Xray ${already ? 'already ' : ''}installed (Xray ${version} (Xray, Penetrates Everything.) 676eaf6 (go1.27.3 linux/amd64))`;
@@ -364,7 +412,8 @@ for (const [scenario, expected] of [
 
 test('agent installation followed by a late Xray crash-loop fails setup without another restart', async t => {
     const f = await fixture(t, { withAgent: true, scenario: 'late-loop' });
-    const result = await f.fullSetup();
+    const live = [];
+    const result = await f.fullSetup({ progress: { advance() {}, log: code => live.push(code) } });
     assert.equal(result.success, false);
     assert.equal(result.serviceVerified, false, result.error);
     assert.match(result.error, /NRestarts/);
@@ -373,6 +422,8 @@ test('agent installation followed by a late Xray crash-loop fails setup without 
     assert.equal(JSON.parse(fs.readFileSync(f.agentConfig, 'utf8')).token, 'fixture');
     assert.equal(mode(f.agentUnit), 0o644);
     assert.match(fs.readFileSync(f.agentUnit, 'utf8'), /^ExecStart=\/usr\/local\/bin\/cc-agent$/m);
+    assert.equal(live.at(-1), 'verify-begin');
+    assert.ok(!live.includes('verify-ready'));
     assert.equal(f.locks.size, 1, 'late verification failure retains the Classic generation');
     noSecrets(f, result);
 });
