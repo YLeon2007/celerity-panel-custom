@@ -1327,10 +1327,15 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     const activeStates = await installedStates(ids, {});
                     const rawR2 = rawStates.find(row=>String(row.node)===opening.reserveId);
                     const directState = opening.simple && isSimpleForkDirectState(rawR2) ? activeStates.get(opening.reserveId) : undefined;
-                    requireProof(rawStates.length === new Set(rawStates.map(row=>String(row.node))).size && rawStates.every(row=>
+                    const absent = row =>
                         row.status==='not_installed' && row.desiredState==='absent' && !row.operationId && !row.routeGroup &&
                         !row.installedAt && !row.backupId && !row.activePathKey && row.rebuildInstallToken===undefined &&
-                        row.rebuildMachineId===undefined && row[accountMapField]===undefined ||
+                        row.rebuildMachineId===undefined && row[accountMapField]===undefined;
+                    if ((originalRows || req.reserveAddExpected !== undefined) && rawR2 && !absent(rawR2) && !directState) {
+                        throw fail('REBUILD_RELAY_RESERVE_R2_NOT_IDLE');
+                    }
+                    requireProof(rawStates.length === new Set(rawStates.map(row=>String(row.node))).size && rawStates.every(row=>
+                        absent(row) ||
                         row===rawR2 && directState && isSimpleForkDirectState(directState) &&
                         Object.keys(directState).every(field=>isDeepStrictEqual(directState[field],rawR2[field])) &&
                         directState.rebuildMachineId===machineId(liveCards.find(card=>String(card._id)===opening.reserveId)) ||
@@ -1399,6 +1404,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     if (originalRows && error?.code==='REBUILD_RELAY_RESERVE_BRIDGE_MISSING') {
                         await checkedRows();
                         await verifyOwner();
+                        if (rawStates.some(row => String(row.node) === opening.reserveId)) {
+                            throw fail('REBUILD_RELAY_RESERVE_R2_NOT_IDLE');
+                        }
                     }
                     throw error;
                 });

@@ -150,6 +150,8 @@ async function fixture(t, fault = {}) {
     }), findOne: f=>query(tx=>table('nodes',f,tx)[0]) };
     const State = { db, find: f=>query(()=>[
         ...(hasInstalledSibling ? [state] : []),
+        ...(fault.reserveState === 'absent' ? [{node:R,status:'not_installed',desiredState:'absent'}]
+            : fault.reserveState ? [{...state,node:R}] : []),
         ...(fault.accountMap ? [{...state,node:M,rebuildAppliedAccountMap:[{ipAddress:'192.0.2.120',port:32120}]}] : []),
     ].filter(row=>matches(row,f)).map(plainCopy)) };
     const snapshotStore = db.collection(COLLECTION);
@@ -543,6 +545,28 @@ test('reserve preparation observation refuses a non-stock or active existing BRI
     });
 });
 
+const laterReserve = 'R2 с L2TP или собственной цепочкой как резерв будет поддержан в следующей версии';
+
+test('new reserve flow explains the refusal for an existing L2TP state or own chain', async t => {
+    for (const reason of ['L2TP state', 'own chain', 'saved selector with L2TP state', 'leftover state row without BRIDGE']) await t.test(reason, async t => {
+        const saved = reason.startsWith('saved');
+        const leftover = reason.startsWith('leftover');
+        const f = await fixture(t, { autoStock:!saved, reserveState:leftover ? 'absent' : reason !== 'own chain', pinReadFailure:'profile-pins-bridge-missing' });
+        if (!saved) detachDraft(f);
+        if (reason === 'own chain') {
+            const link = f.store.current.links.get(SIBLING_EXIT);
+            f.store.current.links.set(SIBLING_EXIT, { ...link, portalNode:R });
+        }
+        const before = reserveEstate(f);
+        const reply = await f.send('/rebuild/preview', saved ? boundAdd : observation, undefined, { headers:{'accept-language':'ru'} });
+        assert.deepEqual(reply, { status:409, body:{ error:{ code:'REBUILD_RELAY_RESERVE_R2_NOT_IDLE', message:laterReserve } } });
+        assert.deepEqual(reserveEstate(f),before);
+        assert.deepEqual([f.effects,f.dispatches,f.publications,f.store.commits],[[],[],[],[]]);
+        if (!leftover) assert.deepEqual(f.contacts,[]);
+        assert.equal(f.store.owner,undefined);
+    });
+});
+
 test('reserve preparation observation refuses a grant and a link added during its pin read', async t => {
     for (const grant of [true,false]) await t.test(grant ? 'grant' : 'link drift', async t => {
         const fault = {autoStock:true, reserveGrant:grant, pinReadFailure:'profile-pins-bridge-missing'};
@@ -550,9 +574,10 @@ test('reserve preparation observation refuses a grant and a link added during it
         const restoreDraft = detachDraft(f);
         const before = reserveEstate(f);
         if (!grant) fault.onPinRead = node => { if (node === R) restoreDraft(); };
-        const result = await f.send('/rebuild/preview', observation);
+        const result = await f.send('/rebuild/preview', observation, undefined, {headers:{'accept-language':'ru'}});
         assert.equal(result.status,409);
         assert.equal(result.body.error?.code,grant ? 'REBUILD_RELAY_RESERVE_L2TP_GRANT_PRESENT' : 'REBUILD_PREVIEW_CHANGED');
+        if (grant) assert.equal(result.body.error.message,laterReserve);
         const after = reserveEstate(f);
         assert.deepEqual(after,{ ...before, ...(!grant && {links:after.links}) });
         assert.deepEqual([f.effects,f.dispatches,f.publications,f.store.commits],[[],[],[],[]]);
@@ -1533,7 +1558,7 @@ async function openReservePreviewDialog(f, lang) {
 }
 
 for (const [label, fault, code, russian] of [
-    ['a valid L2TP grant', { reserveGrant:true }, 'REBUILD_RELAY_RESERVE_L2TP_GRANT_PRESENT', /есть L2TP-допуск.*Снимите/],
+    ['a valid L2TP grant', { reserveGrant:true }, 'REBUILD_RELAY_RESERVE_L2TP_GRANT_PRESENT', new RegExp(`^${laterReserve}$`)],
     ['a missing reserve BRIDGE', { pinReadFailure:'profile-pins-bridge-missing' }, 'REBUILD_RELAY_RESERVE_BRIDGE_MISSING', /свободный релей.*черновик/],
 ]) test(`mounted reserve Preview gives manual guidance for ${label}`, async t => {
     const f = await fixture(t, fault);

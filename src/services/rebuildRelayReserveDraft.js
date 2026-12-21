@@ -146,6 +146,9 @@ function absentState(row) {
         && row.rebuildInstallToken === undefined && row.rebuildMachineId === undefined && row.rebuildAppliedAccountMap === undefined;
 }
 
+const reserveUse = (row, nodeId) => incident(row, nodeId) || id(row[desiredField]?.nodeId) === nodeId
+    || id(row[appliedField]?.nodeId) === nodeId;
+
 function available(store, card, owned, allowDirect = false) {
     const nodeId = id(card._id);
     if (!managed(card, 'relay') || typeof card.ip !== 'string' || !card.ip || card.ip.trim() !== card.ip
@@ -155,8 +158,7 @@ function available(store, card, owned, allowDirect = false) {
     if (!identity.machineId || !identity.sshHostKeySha256) return false;
     if (store.nodes.some(other => other !== card && ((typeof other.ip === 'string' && other.ip.toLowerCase() === card.ip.toLowerCase())
         || (other.machineId ?? other.ssh?.machineId) === identity.machineId))) return false;
-    if (store.links.some(row => !owned.includes(row) && (incident(row, nodeId)
-        || id(row[desiredField]?.nodeId) === nodeId || id(row[appliedField]?.nodeId) === nodeId))) return false;
+    if (store.links.some(row => !owned.includes(row) && reserveUse(row, nodeId))) return false;
     const states = store.states.filter(row => same(row.node, nodeId));
     return states.length <= 1 && states.every(row => absentState(row) ||
         allowDirect && isSimpleForkDirectState(row) && row.rebuildMachineId === identity.machineId);
@@ -336,7 +338,15 @@ async function proposeRelayReserveDraft(models, linkId, nodeId, links) {
     const chain = primary(store, anchor, true);
     need(chain);
     const state = readOwned(store, chain);
-    need(!state.desired && !state.applied && choices(store, chain, state).some(option => option.nodeId === nodeId));
+    need(!state.desired && !state.applied);
+    if (!choices(store, chain, state).some(option => option.nodeId === nodeId)) {
+        const card = store.cards.get(nodeId);
+        if (managed(card, 'relay') && ![chain.relayId, chain.portalId, chain.gatewayId, chain.geoGatewayId].includes(nodeId) &&
+            (store.links.some(row => reserveUse(row, nodeId)) || store.states.some(row => same(row.node, nodeId) && !absentState(row)))) {
+            throw fail('REBUILD_RELAY_RESERVE_R2_NOT_IDLE');
+        }
+        throw fail(UNPROVED);
+    }
     return proposedBranch(models.Link, store, chain, nodeId).links;
 }
 

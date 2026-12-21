@@ -419,6 +419,8 @@ test('Firefox requires separate R2 preparation and reserve Add approvals', { tim
         reserveNodeId: desired, appliedReserveNodeId: applied, options: [{ nodeId: reserve, name: nodes[3].name }] });
     const bridgeMissing = 'REBUILD_RELAY_RESERVE_BRIDGE_MISSING';
     const missingCopy = t(`network.rebuildPreview.operationErrors.${bridgeMissing}`, lang);
+    const notIdle = 'REBUILD_RELAY_RESERVE_R2_NOT_IDLE';
+    const futureCopy = t(`network.rebuildPreview.operationErrors.${notIdle}`, lang);
     const journalPrefix = '/api/cascade/rebuild/operations/';
     const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
     const errors = [], journals = new Map(), polls = [], actions = [];
@@ -477,6 +479,7 @@ test('Firefox requires separate R2 preparation and reserve Add approvals', { tim
                     assert.deepEqual(body, proposal, 'a draftless Add starts with observation, not Save or Apply');
                     phase = 'node';
                     journal.status = 'failed';
+                    if (mode === 'occupied') return respond({ error: { code: notIdle, message: 'Do not use server copy.' } }, 409);
                     return respond({ error: { code: bridgeMissing, message: missingCopy } }, 409);
                 }
                 if (path === previewPath && phase === 'node') {
@@ -550,7 +553,7 @@ test('Firefox requires separate R2 preparation and reserve Add approvals', { tim
                 if (event.isTrusted) window.fixtureTrustedClick = selectors.find(selector => event.target.closest(selector));
             }, true);
         })()`);
-        for (const scenario of ['success', 'cancel', 'mismatch', 'refused', 'changed reserve', 'unknown']) {
+        for (const scenario of ['success', 'occupied', 'cancel', 'mismatch', 'refused', 'changed reserve', 'unknown']) {
             await suite.test(scenario, async () => {
                 mode = scenario;
                 desired = applied = null;
@@ -563,6 +566,7 @@ test('Firefox requires separate R2 preparation and reserve Add approvals', { tim
                 await browser.evaluate(`window.fixtureReserve = ${valueOf(reserveDialog)}`);
                 await click(primaryButton);
                 await browser.wait(`${valueOf(select)}?.options.length === 2`);
+                assert.equal(await browser.evaluate(textOf('[data-reserve-future-support]')), futureCopy);
                 await browser.evaluate(`(() => {
                     const input = ${valueOf(select)};
                     input.addEventListener('change', event => { window.fixtureTrustedSelect = event.isTrusted; }, { once: true });
@@ -573,6 +577,13 @@ test('Firefox requires separate R2 preparation and reserve Add approvals', { tim
                 await browser.wait(`${valueOf(select)}.value === ${quote(reserve)} && window.fixtureTrustedSelect === true`);
                 assert.deepEqual(wire(), [get]);
                 await click(save);
+                if (mode === 'occupied') {
+                    await waitText(status, futureCopy);
+                    assert.deepEqual(wire(), [get, post(previewPath, proposal)]);
+                    assert.equal(await visible(consent), false);
+                    assert.equal(await storage(), null);
+                    return;
+                }
                 await browser.wait(`${valueOf(close)}.getAttribute('aria-disabled') === null || ${textOf(warning)} === ${quote(words.prepareWarning)}`);
                 assert.deepEqual(wire(), beforeConsent, 'draftless Add must observe and run stock node Preview before any write');
                 assert.deepEqual(actions.slice(start).map(item => item.code), [200, 409, 200]);
