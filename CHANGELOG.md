@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.6.86 · Опрос статистики cc-agent / cc-agent statistics polling
+
+### RU
+
+- Панель повторяет GET `/stats` и `/online` один раз на новом соединении, если TCP или TLS подтвердили сбой до отправки HTTP-запроса. Потеря ответа не повод для повтора: `/stats` сбрасывает счётчики при чтении.
+- Для каждого узла и каждого из двух запросов первые два неудачных опроса подряд записываются как `warn` с кодом ошибки. С третьего сбоя панель пишет `error`. Успешный опрос обнуляет счётчик сбоев. Обновлять агент не нужно.
+
+### EN
+
+- The panel retries GET `/stats` and `/online` once on a fresh connection only when TCP or TLS confirms failure before the HTTP request was sent. A lost response is not retried: `/stats` resets the counters when read.
+- For each node and endpoint, the first two consecutive failed polls log a warning with an error code. The third and subsequent failures log an error. A successful poll resets the streak. No agent update is required.
+
+### zh-CN
+
+- 仅当 TCP 或 TLS 确认 HTTP 请求尚未发出便已失败时，面板才会通过新连接重试一次 GET `/stats` 和 `/online`。响应丢失时不会重试，因为读取 `/stats` 会重置计数器。
+- 每个节点的两个接口分别计数。连续前两次轮询失败记为 `warn` 并附上错误码，从第三次起记为 `error`。轮询成功后清零。无需更新代理。
+
 ## v1.6.85 · Идентичность узла при Auto Setup / Auto Setup node identity
 
 ### RU

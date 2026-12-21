@@ -31,6 +31,7 @@ const logger = require('../utils/logger');
 const axios = require('axios');
 const https = require('https');
 const { performance } = require('node:perf_hooks');
+const { agentPollErrorCode, requestAgentPoll } = require('./agentPollTransport');
 const config = require('../../config');
 const webhook = require('./webhookService');
 const nodeSetup = require('./nodeSetup');
@@ -51,6 +52,8 @@ const selfSignedAgent = new https.Agent({ rejectUnauthorized: false });
 
 // Mark node offline after this many consecutive health check failures (1 check/min)
 const HEALTH_FAILURE_THRESHOLD = 3;
+const AGENT_POLL_FAILURE_THRESHOLD = 3;
+const agentPollNodeKey = node => String(node._id ?? node.id ?? node.name);
 const XRAY_TRAFFIC_ONLINE_WINDOW_MS = 90_000;
 // The stock /sync handler gives Xray up to 60s to reconcile the snapshot.
 const REBUILD_USER_SYNC_TIMEOUT_MS = 65_000;
@@ -277,6 +280,7 @@ class SyncService {
     #clientConnections = new Map();
     #clientRequests = new Map();
     #clientConnectionsRun;
+    #agentPollFailures = { '/stats': new Map(), '/online': new Map() };
 
     constructor() {
         this.isSyncing = false;
@@ -336,6 +340,7 @@ class SyncService {
         const useTls = xray.agentTls !== false;
         const port = xray.agentPort || 62080;
         const token = xray.agentToken;
+        const poll = !direct && method === 'GET' && body === null && (path === '/stats' || path === '/online');
 
         if (!token) {
             throw new Error(`[Agent] Node ${node.name} has no agentToken — install agent first`);
@@ -343,7 +348,7 @@ class SyncService {
 
         const protocol = useTls ? 'https' : 'http';
         let host = node.ip;
-        if (direct) {
+        if (direct || poll) {
             const ipVersion = require('node:net').isIP(host);
             if (ipVersion === 6) host = `[${host}]`;
             else if (typeof host !== 'string' || !/^[a-z0-9.-]+$/i.test(host)) throw new Error('Invalid agent host');
@@ -385,7 +390,7 @@ class SyncService {
         }
 
         let response;
-        try { response = await axios(options); }
+        try { response = await (poll ? requestAgentPoll(axios, options, useTls) : axios(options)); }
         catch (error) {
             // Axios reports our absolute deadline as cancellation, not as its
             // socket timeout. Require an attempted request and no HTTP reply.
@@ -1195,6 +1200,21 @@ class SyncService {
         return true;
     }
 
+    #recordAgentPoll(node, path, error) {
+        const key = agentPollNodeKey(node);
+        const streaks = this.#agentPollFailures[path];
+        if (!error) {
+            streaks.delete(key);
+            return;
+        }
+        const failures = Math.min((streaks.get(key) ?? 0) + 1, AGENT_POLL_FAILURE_THRESHOLD);
+        streaks.set(key, failures);
+        const level = failures === AGENT_POLL_FAILURE_THRESHOLD ? 'error' : 'warn';
+        // Never log the underlying exception, URL, headers or response body.
+        const id = /^[a-f0-9]{24}$/i.test(key) ? key : 'unknown';
+        logger[level](`[Agent Poll] ${path} node=${id} code=${agentPollErrorCode(error)} consecutive=${failures}${level === 'error' ? '+' : ''}`);
+    }
+
     /**
      * Collect traffic stats from Xray node via Agent GET /stats.
      * Response shape (agent v1.1.0+):
@@ -1207,6 +1227,7 @@ class SyncService {
         // Keep billing counters independent of recorded service readiness;
         // neither stats nor log-derived user activity can prove it.
         if (!node.xray?.agentToken) {
+            this.#recordAgentPoll(node, '/stats');
             return { onlineUserIds: [], nodeKey, ok: false };
         }
         const observedAt = performance.now();
@@ -1222,6 +1243,7 @@ class SyncService {
                 // An old agent can still supply real counters. Drain them
                 // without treating its user activity as an online session.
                 await this.#storeXrayCounters(node, users, nodeTx, nodeRx, new Date());
+                this.#recordAgentPoll(node, '/stats');
                 return { onlineUserIds: [], nodeKey, ok: false };
             }
 
@@ -1242,12 +1264,13 @@ class SyncService {
                 logger.debug(`[Agent Online] ${node.name}: /online unavailable, using recent traffic`);
             }
             await this.#storeXrayCounters(node, users, nodeTx, nodeRx, new Date());
+            this.#recordAgentPoll(node, '/stats');
             if (nodeTx > 0 || nodeRx > 0) {
                 logger.info(`[Agent Stats] ${node.name}: node ↑${(nodeTx / 1024 / 1024).toFixed(1)}MB ↓${(nodeRx / 1024 / 1024).toFixed(1)}MB`);
             }
             return { nodeKey, ok: true };
-        } catch (_) {
-            logger.error(`[Agent Stats] ${node.name} collection failed`);
+        } catch (error) {
+            this.#recordAgentPoll(node, '/stats', error);
             return { onlineUserIds: [], nodeKey, ok: false };
         }
     }
@@ -1653,7 +1676,13 @@ class SyncService {
     async #pollXrayAgentOnline(node) {
         const key = node._id?.toString?.() || node.id || node.name;
         const observedAt = performance.now();
-        const response = await this._agentRequest(node, 'GET', '/online');
+        let response;
+        try { response = await this._agentRequest(node, 'GET', '/online'); }
+        catch (error) {
+            this.#recordAgentPoll(node, '/online', error);
+            throw error;
+        }
+        this.#recordAgentPoll(node, '/online');
         if (this.xrayNodeOnlineUsers.get(key)?.observedAt > observedAt) return;
         // A successful empty reply clears log evidence. A refused request does
         // not refresh it, and traffic never extends the agent's own idle window.
@@ -1858,6 +1887,10 @@ class SyncService {
      */
     async collectAllStats() {
         const nodes = await HyNode.find({ active: true });
+        const pollKeys = new Set(nodes.filter(node => node.type === 'xray' && node.xray?.agentToken).map(agentPollNodeKey));
+        for (const streaks of Object.values(this.#agentPollFailures)) {
+            for (const key of streaks.keys()) if (!pollKeys.has(key)) streaks.delete(key);
+        }
         
         // Parallel processing with concurrency limit
         const CONCURRENCY = 5;
