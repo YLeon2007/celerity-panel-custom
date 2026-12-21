@@ -54,7 +54,7 @@ async function executePanelNodeSetup({ HyNode, setupIdentity, describeSetupIdent
                     await invalidateNodesCache();
                     if (completion && !completion.success) return reply(502, completion);
 
-                    await onSuccess?.(node, result);
+                    await onSuccess?.(node, result, completion);
 
                     // Do not launch a detached classic redeploy here: it opens
                     // additional SSH sessions outside this Setup identity scope.

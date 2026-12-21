@@ -61,6 +61,22 @@ def view(state, code=None):
 
 
 class WizardWire(unittest.TestCase):
+    def test_outcome_hold_projects_only_closed_state_fields(self):
+        row = view('running')
+        self.assertIsNone(wizard.outcome_hold(row))
+        row['state'] = row['nodes'][0]['state'] = 'unknown'
+        row['nodes'][0]['code'] = 'WIZARD_SETUP_OUTCOME_UNKNOWN'
+        row['progress']['current']['step'] = 'verify'
+        self.assertEqual(wizard.outcome_hold(row), 'OUTCOME_U_U_VERIFY_SETUP')
+        row['nodes'][0]['code'] = 'WIZARD_PRIVATE_VALUE_NOT_ON_THE_ALLOWLIST'
+        row['progress']['current']['step'] = 'private value'
+        self.assertEqual(wizard.outcome_hold(row), 'OUTCOME_U_U_OTHER_OTHER')
+        row['state'], row['nodes'][0]['state'] = 'failed', 'succeeded'
+        row['nodes'][0].pop('code')
+        row['progress']['current']['step'] = 'complete-onboarding'
+        row['finishRetryAllowed'] = True
+        self.assertEqual(wizard.outcome_hold(row), 'OUTCOME_F_S_COMPLETE_ONBOARDING_NONE_RETRY')
+
     def test_vm_only_roster_is_distinct(self):
         case = 'onboarding-wizard'
         self.assertEqual(launcher.exercise_modules({}, case), ('vm_setup_identity.py', 'vm_onboarding_wizard.py'))

@@ -216,6 +216,20 @@ def status_view(raw, task, member=None):
     return view
 
 
+def outcome_hold(row):
+    node = row['nodes'][0]
+    if row['state'] not in ('failed', 'unknown') and node['state'] != 'unknown':
+        return None
+    states = {'awaiting': 'A', 'running': 'R', 'succeeded': 'S', 'failed': 'F', 'unknown': 'U'}
+    codes = {None: 'NONE', 'WIZARD_SETUP_OUTCOME_UNKNOWN': 'SETUP',
+             'WIZARD_SETUP_XRAY_UNVERIFIED': 'HEALTH', 'WIZARD_SETUP_XRAY_OFFLINE': 'OFFLINE',
+             'SETUP_IDENTITY_OUTCOME_UNKNOWN': 'IDENTITY', 'SETUP_IDENTITY_FENCE_LOST': 'FENCE'}
+    step = row['progress']['current']['step']
+    step = step.replace('-', '_').upper() if step in STEPS else 'OTHER'
+    retry = '_RETRY' if row.get('finishRetryAllowed') is True else ''
+    return f"OUTCOME_{states[row['state']]}_{states[node['state']]}_{step}_{codes.get(node.get('code'), 'OTHER')}{retry}"
+
+
 def parse_subscription(raw):
     need(0 < len(raw) < 4096, 'SUBSCRIPTION_BODY')
     lines = raw.decode('ascii').splitlines()
@@ -615,7 +629,9 @@ def run(session, context):
         until = time.monotonic() + left(cap)
         while (remaining := until-time.monotonic()) > 0:
             row = status(min(remaining, left(8)))
-            need(row['state'] not in ('failed', 'unknown') and row['nodes'][0]['state'] != 'unknown', 'OUTCOME')
+            reason = outcome_hold(row)
+            if reason:
+                need(False, reason)
             if accept(row):
                 return row
             time.sleep(min(scaled(.4), max(0, until-time.monotonic())))

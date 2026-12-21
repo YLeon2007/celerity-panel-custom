@@ -213,7 +213,8 @@ async function finish(task, onAdmitted) {
         if (current.phase === 'finalizing') {
             // If an agent write may have started, there is no blind retry.
             // A strictly prewrite failure can be retried without Setup.
-            await tasks.replace(current, { ...current, phase: issued ? 'unknown' : 'ready' }).catch(() => {});
+            progress.finish(issued ? 'unknown' : 'refused');
+            await tasks.replace(current, { ...current, phase: issued ? 'unknown' : 'ready', journal: progress.snapshot() }).catch(() => {});
         }
         throw error;
     } finally { progress?.close(); }

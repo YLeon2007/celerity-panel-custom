@@ -78,11 +78,17 @@ async function setup(req, res, task) {
                 if ((node.cascadeRole ?? 'standalone') !== 'standalone' || node.useCustomConfig) throw identityError('REVIEW');
                 accept();
             },
-            async onSuccess() { receipt = await require('./onboardingStarterAccess').readInstalledCard(nodeId); },
+            async onSuccess(_node, _result, completion) {
+                if (completion?.xray_verification === 'unavailable') return;
+                receipt = await require('./onboardingStarterAccess').readInstalledCard(nodeId);
+            },
         });
         const success = result.outcome === 'succeeded' && receipt && result.body.xray_verification !== 'unavailable';
         const state = success ? 'succeeded' : result.outcome === 'refused' ? 'failed' : 'unknown';
-        const code = tasks.safeCode(result.body.code) ?? (state === 'unknown' ? 'WIZARD_SETUP_OUTCOME_UNKNOWN' : state === 'failed' ? 'WIZARD_SETUP_REFUSED' : undefined);
+        const code = tasks.safeCode(result.body.code) ?? (state === 'unknown'
+            ? result.body.xray_verification === 'unavailable' ? 'WIZARD_SETUP_XRAY_UNVERIFIED'
+                : result.body.xray_status === 'offline' ? 'WIZARD_SETUP_XRAY_OFFLINE' : 'WIZARD_SETUP_OUTCOME_UNKNOWN'
+            : state === 'failed' ? 'WIZARD_SETUP_REFUSED' : undefined);
         const links = tasks.linksFor(result.body.links ?? result.body.detail?.links);
         progress.finish(success ? 'succeeded' : result.outcome === 'refused' ? 'refused' : 'unknown');
         const settled = await tasks.replace(admitted, { ...admitted, journal: progress.snapshot(), nodes: rowWith(admitted, { state, code, links,

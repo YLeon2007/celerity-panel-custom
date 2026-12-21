@@ -432,6 +432,8 @@ test('contradictory post-install user proof never yields another installer attem
     assert.equal((await request(route, consent, options)).status, 202);
     const view = await settled(request, location, 'unknown');
     assert.equal(view.subscription, undefined);
+    assert.equal(view.progress.current.step, 'verify-access');
+    assert.equal(view.progress.events.at(-1).result, 'unknown');
     assert.equal(state.rows.get(id).active, false);
     assert.equal(state.deployment.completed, false);
     assert.equal((await request(route, consent, options)).status, 409);
