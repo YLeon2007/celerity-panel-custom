@@ -339,8 +339,8 @@ async function runGraph(d, req, retire = false) {
                 (!nodeSelected||row.active!==false||row.rebuildDelete));
             const inputs=rows=>singleton?rows.filter(row=>incidentTo(row,req.nodeId)):scopedRows(rows);
             const links=retirement?.links ?? (singleton?[]:scopedRows(inventory));
-            const checkInactive=rows=>{
-                if((observation||req.captureAppliedProfileScope||nodeSelected&&!singleton)&&rows.some(row=>row.active===false&&!unappliedDraft(row)&&
+            const checkInactive=(rows, capture=false)=>{
+                if((capture||observation||req.captureAppliedProfileScope||nodeSelected&&!singleton)&&rows.some(row=>row.active===false&&!unappliedDraft(row)&&
                     nodes.some(node=>incidentTo(row,node))))throw fail('REBUILD_CONFLICTING_LINK_LIFECYCLE');
             };
             checkInactive(inventory);
@@ -379,7 +379,8 @@ async function runGraph(d, req, retire = false) {
             const {candidates,coreIdentities,kcpVersions,transit,extraRelayScoped:relayGuard,extraRelayPaths,accountNetwork,accountMaps,clientAuthority,extraClientRoster,extraNamingChanges,subscriberFingerprints,
                 ordinaryMain,ordinaryMembership,mayPreserveScopedMembership,relayMembership,lifecycleCard,scopedInputRefusal,survivingExits,removal,
                 ipv6Admission,ipv6Refusal,cascadePublication,shortLinkScope}=
-                await checkDefaultBeforeDispatch(()=>d.build(nodes,desired,retirement,singleton,explicitAnchor,removalPlan,removed,isolatedRelaySelection));
+                await checkDefaultBeforeDispatch(()=>d.build(nodes,desired,retirement,singleton,explicitAnchor,removalPlan,removed,isolatedRelaySelection,
+                    session => checkGraphSnapshot(session, true)));
             const publicationChanges=cascadePublication?.changes??[];
             const publicationChanged=publicationChanges.length>0;
             if (req.captureAppliedProfileScope) {
@@ -802,17 +803,21 @@ async function runGraph(d, req, retire = false) {
             if((scopedNoOp&&!accountScope)||accountActivation&&accountPlan.kind==='unchanged')result.noChanges=true;
             if(survivor)result.survivorPreview=linkVersion+survivor.digest('hex');
             if(d.nodeRole&&!scopedNoOp&&(req.preview||!result.allowed||stale))addExitImpacts(report,links,observedMain,candidates,d.nodeRole,d.nodeName,!!req.remove,transit);
-            async function checkSnapshot(scopedRead=false,session){
-                if(!exactRemoval&&!scopedRead&&!nodeSelected&&!kcpVersions?.length&&!clientAccepted)return;
-                const fresh=await d.links(session,needsIpv6);
+            async function checkGraphSnapshot(session, capture=false){
+                const fresh=await d.links(session,needsIpv6,capture);
                 if(idleRelayProof&&fresh.some(row=>mentionsRelay(row,req.nodeId)))throw fail('REBUILD_LINK_CHANGED');
-                checkInactive(fresh);
+                checkInactive(fresh,capture);
                 const freshRetirement=retire?retirementScope(fresh,req.nodeId):null;
                 const singletonNow=await singletonFor(fresh);
                 const scopeNow=freshRetirement?.nodes??scopeFor(fresh,singletonNow);
                 const rows=freshRetirement?.links??inputs(fresh);
                 if(singletonNow!==singleton||!equal(scopeNow,lockedNodes)||fingerprintLinks(rows)!==linkVersion)
-                    throw fail(publicationChanged?'REBUILD_PUBLICATION_STALE':'REBUILD_LINK_CHANGED');
+                    throw fail(!capture&&publicationChanged?'REBUILD_PUBLICATION_STALE':'REBUILD_LINK_CHANGED');
+                return rows;
+            }
+            async function checkSnapshot(scopedRead=false,session){
+                if(!exactRemoval&&!scopedRead&&!nodeSelected&&!kcpVersions?.length&&!clientAccepted)return;
+                const rows=await checkGraphSnapshot(session);
                 if(publicationChanged)await cascadePublication.recheck(session,rows.filter(row=>row.active!==false&&!row.rebuildDelete));
                 if(kcpVersions?.length)await d.checkKcpAdmission();
             }

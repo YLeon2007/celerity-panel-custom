@@ -1801,8 +1801,11 @@ for (const fault of ['bridge', 'lost', 'other edit', 'lost pin', 'profile drift'
         const mounted = await mountStockScoped(t, () => assert.fail('selector writer'), {business: true, fixture});
         const linkId = String(desired._id);
         const before = [...mounted.bySlot.values()].map(row=>row.sha256);
-        const { body } = await mounted.send('/rebuild/preview', { linkId });
-        if (fault === 'other edit' || fault === 'lost pin' || fault === 'active agent') {
+        const { status, body } = await mounted.send('/rebuild/preview', { linkId });
+        if (fault === 'other edit') {
+            assert.equal(status,409);
+            assert.equal(body.error?.code,'REBUILD_APPLIED_SNAPSHOT_PROFILE_MISMATCH');
+        } else if (fault === 'lost pin' || fault === 'active agent') {
             assert.equal(body.allowed, false);
         } else {
             assert.equal(body.allowed, true, body.transitRefusal);
@@ -1925,6 +1928,28 @@ for (const [dual, field, value, mainChanges] of [false, true].flatMap(dual => re
             assert.deepEqual([...mounted.store.current.nodes.values()].map(raw), cards);
             assert.equal(mounted.owner, undefined);
         }
+        if (field === 'tunnelPort') {
+            const { COLLECTION } = require('../../services/rebuildShortLinkScope');
+            const commitsBefore = mounted.store.commits.length;
+            const automatic = await mounted.send('/rebuild/preview', { linkId });
+            assert.equal(automatic.status, 200, JSON.stringify(automatic.body));
+            assert.equal(automatic.body.allowed, true);
+            assert.equal(mounted.store.commits.length, commitsBefore + 1);
+            const snapshots = mounted.store.current[COLLECTION];
+            assert.equal(snapshots.size, 1);
+            const [[scopeId, captured]] = [...snapshots];
+            snapshots.delete(scopeId);
+            const absentAtApply = await mounted.send(`/links/${linkId}/deploy`, { expectedPreview:automatic.body.previewId });
+            assert.equal(absentAtApply.status,409);
+            assert.equal(snapshots.size,0, 'Apply never fills the missing record');
+            assert.equal(mounted.store.commits.length,commitsBefore+1);
+            snapshots.set(scopeId,captured);
+            assert.deepEqual(writes, []);
+            assert.deepEqual([...mounted.store.current.nodes.values()].map(raw), cards);
+            assert.deepEqual([...mounted.bySlot].map(([key, row]) => [key, row.sha256, ...row.native]), before);
+            assert.equal(mounted.store.current.links.get(linkId).rebuildDesiredEdited, true);
+            assert.equal(mounted.owner, undefined);
+        }
         await apply(oldPort, newPort);
         const forward = composeRebuildProfiles(fixture.composition);
         for (const [index, [key, row]] of [...mounted.bySlot].entries()) {
@@ -1939,7 +1964,7 @@ for (const [dual, field, value, mainChanges] of [false, true].flatMap(dual => re
         inverse.rebuildDesiredEdited = true;
         await apply(newPort, oldPort, true);
         assert.deepEqual([...mounted.bySlot].map(([key, row]) => [key, row.sha256]), before.map(row => row.slice(0, 2)));
-        assert.equal(mounted.store.commits.length, 2);
+        assert.equal(mounted.store.commits.length, field === 'tunnelPort' ? 3 : 2);
     });
 }
 
@@ -1961,18 +1986,18 @@ for (const fault of ['mixed port and REALITY edit', 'changed REALITY destination
             unselected.sha256 = sha(unselected.bytes);
         }
         const preview = await mounted.send('/rebuild/preview', { linkId });
-        assert.equal(preview.status, 200);
         if (fault === 'stale peer generation') {
+            assert.equal(preview.status, 200);
             assert.equal(preview.body.allowed, true, preview.body.transitRefusal);
             unselected.native[2] = '99999';
             const apply = await mounted.send(`/links/${linkId}/deploy`, { expectedPreview: preview.body.previewId });
             assert.equal(apply.status, 409);
         } else {
-            assert.equal(preview.body.allowed, false);
-            assert.equal(preview.body.transitRefusal, ordinaryScopedReasons.PREDECESSOR);
+            assert.equal(preview.status,409);
+            assert.equal(preview.body.error?.code,'REBUILD_APPLIED_SNAPSHOT_PROFILE_MISMATCH');
         }
         assert.equal(mounted.events.some(event => event.startsWith('family:') || event === 'unexpected-effect'), false);
-        assert.equal(mounted.store.commits.length, 0);
+        assert.equal(mounted.store.commits.length, fault === 'stale peer generation' ? 1 : 0);
         assert.equal(mounted.store.current.links.get(linkId).rebuildDesiredEdited, true);
         assert.equal(mounted.owner, undefined);
     });

@@ -394,7 +394,7 @@
                 }
                 const failure = payload.remove === true
                     ? preview.describeRemovalFailure?.(response.status, report, id => _allNodes.get(id))
-                    : preview.describeApplyFailure?.(response.status, report?.error);
+                    : preview.describePreviewFailure?.(response.status, report?.error) || preview.describeApplyFailure?.(response.status, report?.error);
                 if (failure) {
                     await preview.showRefusal(failure.message, failure.title);
                     throw new RebuildApplyStopped();

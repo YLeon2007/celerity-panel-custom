@@ -58,7 +58,9 @@ async function setup(lang = 'ru') {
 test('one rendered widget follows draft, Preview, manual approval and Apply without replay', async () => {
     const p = await setup();
     const order = [], ids = [];
-    for (const [kind, step, label] of [['chain-draft','draft-save','Сохранение черновика'], ['preview','traffic','Проверка трафика'], ['apply','wait-paths','Ожидание готовности путей']]) {
+    for (const [kind, step, label] of [['chain-draft','draft-save','Сохранение черновика'],
+        ['reserve-draft','applied-profile-snapshot','Снимок применённых профилей'], ['preview','traffic','Проверка трафика'],
+        ['apply','wait-paths','Ожидание готовности путей']]) {
         const id = p.progress.newId();
         assert.ok(!ids.includes(id)); ids.push(id);
         assert.equal(p.progress.headers(id)['X-Rebuild-Operation-Journal'], '1');
@@ -68,7 +70,7 @@ test('one rendered widget follows draft, Preview, manual approval and Apply with
         await tick();
         assert.equal(p.stage.textContent, `Шаг 3 из 5 · ${label} · Relay 1`);
         assert.equal(p.percent.textContent, '57%');
-        if (step !== 'draft-save') assert.match(p.wait.textContent, /^ожидание [0-9]+ с$/);
+        if (['traffic', 'wait-paths'].includes(step)) assert.match(p.wait.textContent, /^ожидание [0-9]+ с$/);
         await p.advance();
         assert.equal(p.bar.value, 57);
         p.state(id, kind, 'finish', 5, 5, 100, 'succeeded');
@@ -82,11 +84,11 @@ test('one rendered widget follows draft, Preview, manual approval and Apply with
             const leave = p.progress.waiting();
             assert.equal(p.status.textContent, 'Ожидается подтверждение');
             assert.equal(p.percent.textContent, '');
-            assert.deepEqual(order, ['chain-draft','preview']);
+            assert.deepEqual(order, ['chain-draft','reserve-draft','preview']);
             leave();
         }
     }
-    assert.deepEqual(order, ['chain-draft','preview','apply']);
+    assert.deepEqual(order, ['chain-draft','reserve-draft','preview','apply']);
 });
 
 test('rollback and a lost reply do not show 100; a reload observes only the original UUID', async () => {

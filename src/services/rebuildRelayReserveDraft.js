@@ -10,7 +10,8 @@ const { hasSettledSingleHopPathGroup } = require('./rebuildPathGroup');
 const { componentFor } = require('./rebuildCoordinator');
 const { mainCardIdentity } = require('./rebuildMainAuthority');
 const { appliedLink } = require('./rebuildAppliedLink');
-const { createAppliedLinkScopeSnapshot, createLinkScopeSnapshotStore, linkScopeCompositionHints } = require('./rebuildShortLinkScope');
+const { createAppliedLinkScopeSnapshot, createLinkScopeSnapshotStore, linkScopeCompositionHints,
+    reserveSnapshotRefusalFor, reserveSnapshotMissing, snapshotAccountState, snapshotRefusal } = require('./rebuildShortLinkScope');
 const { proveDetachedReserveStock, reserveSnapshotPins, isSimpleForkDirectState } = require('./rebuildRelayReserveScope');
 const { linkSnapshotBytes } = require('./rebuildLinkSnapshot');
 const { sanitizeSubscriptionLabel } = require('../utils/cascadePublish');
@@ -189,16 +190,11 @@ function response(store, chain, state = readOwned(store, chain)) {
 
 async function readRelayReserveDraft(models, relayId) {
     const store = await inventory(models);
-    const snapshots = createLinkScopeSnapshotStore({ Link: models.Link });
     const chains = [];
     for (const row of store.links.filter(row => same(row.bridgeNode, relayId)).sort(byId)) {
         const chain = primary(store, row, models.allowSimpleFork);
         if (!chain) continue;
-        const state = readOwned(store, chain);
-        const result = response(store, chain, state);
-        if (!state.desired && !state.applied && await snapshots.provesReserveSnapshotMissing(stockSnapshotInput(store, chain)))
-            result.snapshotMissing = true;
-        chains.push(result);
+        chains.push(response(store, chain));
     }
     return { chains };
 }
@@ -218,9 +214,10 @@ function stockSnapshotInput(store, chain) {
     const followRelayStates = store.states.filter(row => ids.has(id(row.node)) && !absentState(row));
     const proveReserveStock = () => {
         need(forkInventory(store.links, [...ids]).every(row => links.includes(row)) &&
-            followRelayStates.every(row => row.rebuildAppliedAccountMap === undefined && row.routeGroup == null && !row.activePathKey));
+            followRelayStates.every(row => row.routeGroup == null && !row.activePathKey));
         proveDetachedReserveStock({ nodes, links: links.map(withoutEmptyReserve), linkId: chain.linkId,
             primaryExitId: id(chain.exit._id), geoExitId: id(chain.geoExit?._id) });
+        if (followRelayStates.some(row => Object.hasOwn(row, 'rebuildAppliedAccountMap'))) throw snapshotRefusal(snapshotAccountState);
         return followRelayStates;
     };
     return { nodes, links, followRelayStates, proveReserveStock };
@@ -338,64 +335,101 @@ function readback(store, linkId, allowSimpleFork) {
         ...state.owned.sort(byId)].map(linkSnapshotBytes) };
 }
 
-async function saveRelayReserveDraft({ service, Link, Node, State, allowSimpleFork }, linkId, body) {
+async function saveRelayReserveDraft({ service, Link, Node, State, allowSimpleFork }, linkId, body, progress) {
     const nodeId = saveShape(body);
     need(Link.db && Link.db === Node.db && Link.db === State.db && typeof Link.db.transaction === 'function');
     const models = { Link, Node, State };
     return service.locks.run(async verify => {
         const checked = async () => need(await verify() !== false, 'REBUILD_LOCK_LOST');
-        const expected = await Link.db.transaction(async session => {
-            await checked();
-            const store = await inventory(models, { session, privateLinks: true });
-            const anchor = store.links.find(row => id(row._id) === linkId);
+        if (nodeId !== null && typeof service.captureMissingReserveStock === 'function') {
+            const opening = await inventory(models, { privateLinks: true });
+            const anchor = opening.links.find(row => id(row._id) === linkId);
             need(anchor, 'REBUILD_LINK_NOT_FOUND');
-            const chain = primary(store, anchor, allowSimpleFork);
+            const chain = primary(opening, anchor, allowSimpleFork);
             need(chain);
-            const state = readOwned(store, chain);
-            if (nodeId !== null) {
-                need(choices(store, chain, state).some(option => option.nodeId === nodeId));
-                if (state.desired) return readback(store, linkId, allowSimpleFork);
-                await proveStockSnapshot(Link, store, chain, session);
-            } else if (!state.desired) {
-                return readback(store, linkId, allowSimpleFork);
+            const state = readOwned(opening, chain);
+            need(choices(opening, chain, state).some(option => option.nodeId === nodeId));
+            if (!state.desired) {
+                try { await proveStockSnapshot(Link, opening, chain); }
+                catch (error) {
+                    if (reserveSnapshotRefusalFor(error)?.code !== reserveSnapshotMissing) throw error;
+                    const stock = stockSnapshotInput(opening, chain);
+                    const scope = new Set([...stock.nodes.map(row => id(row._id)), nodeId]);
+                    const evidence = store => forkInventory(store.links, [...scope]).sort(byId)
+                        .map(row => [linkSnapshotBytes(row), row.status, row.rebuildDesiredEdited]);
+                    const admitted = evidence(opening);
+                    const reserve = opening.cards.get(nodeId);
+                    const reservePin = mainCardIdentity(reserve);
+                    const stateEvidence = store => store.states.filter(row => scope.has(id(row.node))).sort((a,b)=>id(a.node).localeCompare(id(b.node)));
+                    const beforeStates = stateEvidence(opening);
+                    return service.captureMissingReserveStock({ ...stock, reserveId: nodeId, verify, progress, async check(session) {
+                        const fresh = await inventory(models, { session, privateLinks: true });
+                        const card = fresh.cards.get(nodeId);
+                        need(equal(evidence(fresh), admitted) && equal(stateEvidence(fresh), beforeStates) && card &&
+                            available(fresh, card, [], !!chain.geoExit) && equal(mainCardIdentity(card), reservePin) &&
+                            card.ip === reserve.ip && card.ipv6 === reserve.ipv6 && equal(card.ssh, reserve.ssh), 'REBUILD_LINK_CHANGED');
+                    } }, persistDraft);
+                }
             }
+        }
+        return persistDraft();
 
-            let desired = null;
-            const options = { session, runValidators: true, timestamps: false };
-            const staged = [];
-            if (nodeId !== null) {
-                const members = buildBranch(Link, store, chain, nodeId);
-                const [inbound, outbound, geoOutbound] = members;
-                desired = { nodeId: new Types.ObjectId(nodeId), inboundLinkId: inbound._id, outboundLinkId: outbound._id,
-                    ...(geoOutbound && { geoOutboundLinkId: geoOutbound._id }) };
-                const branch = members.map(doc => doc.toObject({ transform: false }));
-                proveDesiredBranch({ ...store, links: [...store.links, ...branch] }, chain, desired);
+        async function persistDraft() {
+            progress?.advance?.('draft-save');
+            progress?.plan?.(['draft-save','finish']);
+            const expected = await Link.db.transaction(async session => {
                 await checked();
-                const inserted = await Link.insertMany(members, { session, ordered: true, rawResult: true });
-                need(inserted.acknowledged === true && inserted.insertedCount === members.length
-                    && members.every((member, i) => same(inserted.insertedIds[i], member._id)));
-                staged.push(...branch);
-            } else if (!state.applied) {
+                const store = await inventory(models, { session, privateLinks: true });
+                const anchor = store.links.find(row => id(row._id) === linkId);
+                need(anchor, 'REBUILD_LINK_NOT_FOUND');
+                const chain = primary(store, anchor, allowSimpleFork);
+                need(chain);
+                const state = readOwned(store, chain);
+                if (nodeId !== null) {
+                    need(choices(store, chain, state).some(option => option.nodeId === nodeId));
+                    if (state.desired) return readback(store, linkId, allowSimpleFork);
+                    await proveStockSnapshot(Link, store, chain, session);
+                } else if (!state.desired) {
+                    return readback(store, linkId, allowSimpleFork);
+                }
+
+                let desired = null;
+                const options = { session, runValidators: true, timestamps: false };
+                const staged = [];
+                if (nodeId !== null) {
+                    const members = buildBranch(Link, store, chain, nodeId);
+                    const [inbound, outbound, geoOutbound] = members;
+                    desired = { nodeId: new Types.ObjectId(nodeId), inboundLinkId: inbound._id, outboundLinkId: outbound._id,
+                        ...(geoOutbound && { geoOutboundLinkId: geoOutbound._id }) };
+                    const branch = members.map(doc => doc.toObject({ transform: false }));
+                    proveDesiredBranch({ ...store, links: [...store.links, ...branch] }, chain, desired);
+                    await checked();
+                    const inserted = await Link.insertMany(members, { session, ordered: true, rawResult: true });
+                    need(inserted.acknowledged === true && inserted.insertedCount === members.length
+                        && members.every((member, i) => same(inserted.insertedIds[i], member._id)));
+                    staged.push(...branch);
+                } else if (!state.applied) {
+                    await checked();
+                    const removed = await Link.deleteMany({ _id: { $in: state.owned.map(row => row._id) }, [ownerField]: anchor._id,
+                        rebuildApplied: { $eq: null, $exists: true } }, { session });
+                    need(removed.acknowledged === true && removed.deletedCount === state.owned.length);
+                }
                 await checked();
-                const removed = await Link.deleteMany({ _id: { $in: state.owned.map(row => row._id) }, [ownerField]: anchor._id,
-                    rebuildApplied: { $eq: null, $exists: true } }, { session });
-                need(removed.acknowledged === true && removed.deletedCount === state.owned.length);
-            }
+                const saved = await Link.updateOne({ _id: anchor._id }, { $set: { [desiredField]: desired } }, options);
+                need(saved.acknowledged === true && saved.matchedCount === 1 && saved.modifiedCount === 1);
+                const intended = { ...store, links: store.links.filter(row => nodeId !== null || state.applied || !state.owned.includes(row))
+                    .map(row => row === anchor ? { ...row, [desiredField]: desired } : row).concat(staged) };
+                const expected = readback(intended, linkId, allowSimpleFork);
+                const observed = await inventory(models, { session, privateLinks: true });
+                need(equal(readback(observed, linkId, allowSimpleFork), expected), 'REBUILD_LINK_CHANGED');
+                await checked();
+                return expected;
+            }, { readPreference: 'primary', readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' } });
+            const observed = readback(await inventory(models, { privateLinks: true }), linkId, allowSimpleFork);
             await checked();
-            const saved = await Link.updateOne({ _id: anchor._id }, { $set: { [desiredField]: desired } }, options);
-            need(saved.acknowledged === true && saved.matchedCount === 1 && saved.modifiedCount === 1);
-            const intended = { ...store, links: store.links.filter(row => nodeId !== null || state.applied || !state.owned.includes(row))
-                .map(row => row === anchor ? { ...row, [desiredField]: desired } : row).concat(staged) };
-            const expected = readback(intended, linkId, allowSimpleFork);
-            const observed = await inventory(models, { session, privateLinks: true });
-            need(equal(readback(observed, linkId, allowSimpleFork), expected), 'REBUILD_LINK_CHANGED');
-            await checked();
-            return expected;
-        }, { readPreference: 'primary', readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' } });
-        const observed = readback(await inventory(models, { privateLinks: true }), linkId, allowSimpleFork);
-        await checked();
-        need(equal(expected, observed), 'REBUILD_LINK_CHANGED');
-        return observed.result;
+            need(equal(expected, observed), 'REBUILD_LINK_CHANGED');
+            return observed.result;
+        }
     });
 }
 

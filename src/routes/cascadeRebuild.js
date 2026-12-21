@@ -17,7 +17,13 @@ const {projectAgentHealthReason}=require('../services/rebuildAgentHealth');
 const {neighborRefusalForError,componentSshUnavailable}=require('../services/rebuildNeighborRefusal');
 const {operationRefusalForError}=require('../services/rebuildKcpAdmission');
 const {operationSshFailureForError,publicOperationErrorCode,operationErrorMessage}=require('../services/rebuildOperationErrors');
-const {reserveSnapshotRefusalFor,reserveSnapshotMissing}=require('../services/rebuildShortLinkScope');
+const {reserveSnapshotRefusalFor,reserveSnapshotMissing,snapshotProfileMismatch,snapshotAccountState,
+    isSnapshotWriteUnknown}=require('../services/rebuildShortLinkScope');
+const snapshotMessages = Object.freeze({
+    [reserveSnapshotMissing]: 'network.relayReserve.snapshotRequired',
+    [snapshotProfileMismatch]: 'network.relayReserve.snapshotProfileMismatch',
+    [snapshotAccountState]: 'network.relayReserve.snapshotAccountState',
+});
 const {detectLanguage,t}=require('../middleware/i18n');
 const {sessionBinding,resolveSteps,unit}=require('../services/rebuildOperationProgress');
 const {createRebuildOperationStore}=require('../services/rebuildOperationStore');
@@ -404,8 +410,8 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
             ?reserveSnapshotRefusalFor(e):undefined;
         // The coordinator reserves this code for a refusal before reserve activation.
         const restartRefusal=outcome.portalRestartApply&&code===portalRestartRequired;
-        const refusal=(prerequisite?{code:prerequisite.code,message:prerequisite.code===reserveSnapshotMissing
-            ?t('network.relayReserve.snapshotRequired',lang)
+        const refusal=(prerequisite?{code:prerequisite.code,message:snapshotMessages[prerequisite.code]
+            ?t(snapshotMessages[prerequisite.code],lang)
             :prerequisite.names.length ? t('network.relayReserve.identityRequiredNamed',lang)
                 .replace('{nodes}',()=>prerequisite.names.join(lang==='zh-CN'?'、':', '))
             :t('network.relayReserve.identityRequired',lang)}:undefined)
@@ -457,10 +463,10 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         const deleteRefused=deleteOperation&&(outcome.applyStarted ? outcome.removalRefusal||deleteRefusedBeforeDispatch(e,outcome.deleteInput)
             : code==='REBUILD_INVALID_REQUEST'||code==='REBUILD_PREVIEW_REQUIRED');
         if(deleteRefused)deleteOperation.row.status='not-dispatched';
-        const disposition=outcome.rolledBack?'rolled-back':outcome.preview||restartRefusal||outcome.applyRow?.status==='not-dispatched'||outcome.noDispatchConfirmed===true||deleteRefused?'refused':'unknown';
+        const disposition=outcome.rolledBack?'rolled-back':outcome.preview||prerequisite||restartRefusal||outcome.applyRow?.status==='not-dispatched'||outcome.noDispatchConfirmed===true||deleteRefused?'refused':'unknown';
         const transitRefusal=outcome.activationRefusal??projectNativeTransitRefusal(preview?.transitRefusal)
             ??projectOperationTransitRefusal(scopedUnknownRefusalForError(e),disposition);
-        record(outcome,outcome.snapshotWrite?'unknown':disposition,transitRefusal);
+        record(outcome,outcome.snapshotWrite||isSnapshotWriteUnknown(e)?'unknown':disposition,transitRefusal);
         const status=code==='REBUILD_APPLY_STATUS_FULL'?429:code==='REBUILD_PREVIEW_REQUIRED'?428:
             code==='REBUILD_LINK_NOT_FOUND'||outcome.chainDraft&&code===chainDraftCodes.notFound?404:
             outcome.chainDraft&&[chainDraftCodes.unavailable,chainDraftCodes.unknown].includes(code)?503:
@@ -557,9 +563,8 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     router.put(path,lockNoStore,...write,draftOrigin,wrap(async(req,outcome)=>{
         if(!req.is('application/json'))throw fail('REBUILD_INVALID_REQUEST');
         outcome.reserveDraft=true;
-        const progress=observe(req,outcome,'reserve-draft','draft-save');
-        progress?.plan?.(['draft-save','finish']);
-        return done(outcome,await saveRelayReserveDraft({service,...models},selected(req),req.body));
+        const progress=observe(req,outcome,'reserve-draft');
+        return done(outcome,await saveRelayReserveDraft({service,...models},selected(req),req.body,progress));
     }));
  }
  if(isRebuildEnabled(env)){

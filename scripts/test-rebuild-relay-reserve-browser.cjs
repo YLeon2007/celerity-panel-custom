@@ -15,15 +15,16 @@ const { getLocale, t } = require('../src/middleware/i18n');
 
 const root = resolve(__dirname, '..');
 const [portal, relay, gateway, reserve, prior, anchor, second, inbound, outbound, oldIn, oldOut] = '123456789ab'.split('').map(c => c.repeat(24));
-const csrf = 'A'.repeat(43), ticket = 'a'.repeat(128);
+const csrf = 'A'.repeat(43), ticket = 'a'.repeat(128), ordinaryLink = 'c'.repeat(24);
 const route = '/api/cascade/rebuild/relay-reserve/';
 const snapshotRoute = '/api/cascade/rebuild/applied-profile-snapshot';
+const snapshotStage = 'applied-profile-snapshot';
+const snapshotLabel = { en: 'Applied-profile snapshot', ru: 'Снимок применённых профилей', 'zh-CN': '已应用配置快照' };
 const nodes = [[portal, 'Portal', 'portal'], [relay, 'Relay', 'relay'], [gateway, 'Gateway <fixture>', 'bridge'],
     [reserve, 'Reserve <candidate>', 'relay'], [prior, 'Prior reserve', 'relay']].map(([_id, name, cascadeRole]) =>
     ({ _id, name, cascadeRole, active: true, type: 'xray', groups: [], status: 'deployed' }));
 const primaryButton = `#nodesTable [data-relay-reserve="${relay}"]`;
 const row = `[data-reserve-chain="${anchor}"]`;
-const snapshotRow = `[data-reserve-chain="${second}"]`;
 const select = `${row} select`;
 const quote = JSON.stringify;
 const valueOf = field => `document.querySelector(${quote(field)})`;
@@ -45,12 +46,9 @@ for (const lang of ['en', 'ru', 'zh-CN']) test(`${lang} relay reserve controls a
     assert.doesNotMatch(featureOff, /data-relay-reserve=|id="rebuildRelayReserve"/);
     assert.match(featureOff, /data-rebuild="true"/);
     assert.match(html, new RegExp(t('network.relayReserve.title', lang).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
-    for (const key of ['createSnapshot', 'snapshotPrepared', 'snapshotUnconfirmed']) {
-        const path = `network.relayReserve.${key}`;
-        const label = t(path, lang);
-        assert.notEqual(label, path);
-        assert.ok(html.includes(key === 'createSnapshot' ? ejs.escapeXML(label) : quote(label)), path);
-    }
+    assert.doesNotMatch(html, /data-reserve-snapshot/);
+    assert.equal(getLocale(lang).network.rebuildProgress.stage[snapshotStage], snapshotLabel[lang]);
+    assert.ok(html.includes(snapshotLabel[lang]), 'shared meter serializes the new stage');
     for (const file of ['js/rebuild-preview.js', 'js/network/dist/index.js', 'css/network-map.css']) {
         assert.ok(html.includes(`/${file}?v=${sha16(readFileSync(join(root, 'public', file)))}'`)
             || html.includes(`/${file}?v=${sha16(readFileSync(join(root, 'public', file)))}"`), file);
@@ -69,13 +67,28 @@ test('Firefox keeps chain drafts, anchor Preview and map reserve state separate'
     const browser = new Firefox();
     const requests = [], errors = [], receipts = [];
     let desired = null, applied = prior, refuse = true, refusePreview = true, rollback = true, pendingSaveAck = false;
-    const snapshotGate = Promise.withResolvers();
-    let snapshotMissing = true, snapshotId;
-    const prerequisite = t('network.relayReserve.snapshotRequired', 'en');
-    assert.notEqual(prerequisite, 'network.relayReserve.snapshotRequired');
+    const gates = { save: Promise.withResolvers(), reservePreview: Promise.withResolvers(), ordinaryPreview: Promise.withResolvers() };
+    const journals = new Map();
+    const observed = {};
+    const lang = 'ru';
+    const label = snapshotLabel[lang];
+    const prerequisite = t('network.relayReserve.snapshotRequired', lang);
+    const mismatch = t('network.relayReserve.snapshotProfileMismatch', lang);
+    async function capture(req, kind, name) {
+        const id = req.headers['x-rebuild-operation-id'];
+        assert.match(id, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+        assert.equal(req.headers['x-rebuild-operation-journal'], '1');
+        assert.equal(journals.has(id), false);
+        observed[name] = id;
+        const journal = { operationId: id, kind, status: 'running',
+            percent: 33, total: 3, completed: 1, current: { step: snapshotStage }, events: [] };
+        journals.set(id, journal);
+        await gates[name].promise;
+        journal.status = name === 'ordinaryPreview' ? 'failed' : 'succeeded';
+    }
     const chains = () => [anchor, second].map((linkId, index) => ({ linkId, gatewayId: gateway, gatewayName: nodes[2].name,
         reserveNodeId: index ? null : desired, appliedReserveNodeId: index ? null : applied,
-        ...(index ? (snapshotMissing ? { snapshotMissing: true } : {}) : { snapshotMissing: 'true' }),
+        snapshotMissing: index ? 'true' : true, // Stale advisory from an older server must not create a control.
         options: [{ nodeId: reserve, name: nodes[3].name }] }));
     const topology = () => ({ nodes: nodes.map(({ _id, name, ...node }) => ({ data: { ...node, status: 'offline', id: _id, label: name } })),
         edges: [edge(anchor, portal, relay, { hasUnappliedChanges: desired !== applied,
@@ -94,7 +107,11 @@ test('Firefox keeps chain drafts, anchor Preview and map reserve state separate'
         try {
             if (path === '/panel/nodes') {
                 res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:");
-                return send(`<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/css/style.min.css">${await page('en', true, url.searchParams.has('map'))}`, 200, 'text/html');
+                // The ordinary node card's stock link-selected control shares this Preview script.
+                const ordinary = `<div class="cascade-link-actions"><button type="button" data-deploy-rebuild-link="${ordinaryLink}">
+                    ${ejs.escapeXML(t('network.relayReserve.preview', lang))}</button><div data-link-deploy-status role="status"></div></div>`;
+                return send(`<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/css/style.min.css">
+                    ${ordinary}${await page(lang, true, url.searchParams.has('map'))}`, 200, 'text/html');
             }
             if (path.startsWith('/api/')) {
                 let body;
@@ -109,33 +126,29 @@ test('Firefox keeps chain drafts, anchor Preview and map reserve state separate'
                     pendingSaveAck = false;
                     return send({ chains: chains() });
                 }
-                if (req.method === 'POST' && path === snapshotRoute) {
-                    assert.equal(snapshotId, undefined, 'one browser submission');
-                    assert.deepEqual(body, { linkId: second });
-                    assert.equal(req.headers['content-type'], 'application/json');
-                    assert.equal(req.headers['x-rebuild-operation-journal'], '1');
-                    snapshotId = req.headers['x-rebuild-operation-id'];
-                    assert.match(snapshotId, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
-                    await snapshotGate.promise;
-                    snapshotMissing = false;
-                    return send({ status: 'prepared' });
-                }
+                assert.notEqual(path, snapshotRoute, 'no separate snapshot request');
                 if (req.method === 'PUT' && path === route + anchor) {
                     assert.equal(pendingSaveAck, false);
                     if (refuse) { refuse = false; return send({ error: { code: 'FIXTURE_UNRECOGNIZED', message: '<private error>' } }, 409); }
                     assert.ok(body.nodeId === reserve || body.nodeId === null);
+                    if (body.nodeId === reserve) await capture(req, 'reserve-draft', 'save');
                     desired = body.nodeId;
                     pendingSaveAck = true;
-                    if (desired === reserve) return send({ error: { code: 'REBUILD_LINK_CHANGED' } }, 409);
                     return send({ success: true });
                 }
                 if (path === '/api/cascade/topology' && req.method === 'GET') return send(topology());
                 if (path === '/api/cascade/rebuild/preview' && req.method === 'POST') {
+                    if (body.linkId === ordinaryLink) {
+                        assert.deepEqual(body, { linkId: ordinaryLink });
+                        await capture(req, 'preview', 'ordinaryPreview');
+                        return send({ error: { code: 'REBUILD_APPLIED_SNAPSHOT_PROFILE_MISMATCH', message: mismatch } }, 409);
+                    }
                     assert.deepEqual(body, { linkId: anchor });
                     if (refusePreview) {
                         refusePreview = false;
                         return send({ error: { code: 'REBUILD_RESERVE_SNAPSHOT_MISSING', message: prerequisite } }, 409);
                     }
+                    if (!observed.reservePreview) await capture(req, 'preview', 'reservePreview');
                     return send(report);
                 }
                 if (path === '/api/cascade/topology/deploy' && req.method === 'POST') {
@@ -148,10 +161,8 @@ test('Firefox keeps chain drafts, anchor Preview and map reserve state separate'
                     applied = desired;
                     return send({ ...report, operationId: receipts.at(-1), executionMode: 'rebuild', status: 'succeeded' });
                 }
-                if (snapshotId && path === `/api/cascade/rebuild/operations/${snapshotId}/journal`) {
-                    return send({ operationId: snapshotId, kind: 'preview', status: snapshotMissing ? 'running' : 'succeeded',
-                        percent: 33, total: 3, completed: 1, current: { step: 'profiles' }, events: [] });
-                }
+                const journalId = path.match(/^\/api\/cascade\/rebuild\/operations\/([^/]+)\/journal$/)?.[1];
+                if (req.method === 'GET' && journals.has(journalId)) return send(journals.get(journalId));
                 if (/^\/api\/cascade\/rebuild\/operations\//.test(path)) return send({}, 404);
                 throw Error(`Unexpected request ${req.method} ${path}`);
             }
@@ -169,34 +180,31 @@ test('Firefox keeps chain drafts, anchor Preview and map reserve state separate'
         await browser.start(scratch);
         const url = `http://127.0.0.1:${server.address().port}/panel/nodes`;
         const editStatus = '#rebuildRelayReserveStatus';
-        const words = getLocale('en').network.relayReserve;
+        const words = getLocale(lang).network.relayReserve;
         await browser.send('browsingContext.navigate', { context: browser.context, url, wait: 'complete' });
         await browser.click(primaryButton);
         await browser.wait(`${valueOf(select)}?.options.length === 2`);
         assert.deepEqual(requests, [['GET', route + relay, undefined]], 'opening only reads the reserve list');
-        const snapshotSelect = `${snapshotRow} select`;
-        await browser.evaluate(setChoice(reserve, snapshotSelect));
-        const snapshot = `${snapshotRow} [data-reserve-snapshot]`;
-        const otherSnapshot = `${row} [data-reserve-snapshot]`;
-        const meter = '#rebuildRelayReserve #rebuildOperationProgress';
-        assert.equal(await browser.evaluate(`${textOf(snapshot)}`), t('network.relayReserve.createSnapshot', 'en'));
-        assert.equal(await browser.evaluate(`${valueOf(otherSnapshot)}.hidden`), true);
-        assert.equal(await browser.evaluate(`${valueOf(otherSnapshot)}.getClientRects().length`), 0);
-        await browser.click(snapshot);
-        await browser.wait(`${textOf(`${meter} [data-progress-percent]`)} === '33%'`);
-        assert.equal(await browser.evaluate(`${valueOf(meter)}.hidden`), false);
-        assert.equal(await browser.evaluate(`${valueOf(snapshot)}.disabled`), true);
-        await browser.evaluate(`${valueOf(snapshot)}.click()`);
-        snapshotGate.resolve();
-        await browser.wait(`${textOf(editStatus)} === ${quote(t('network.relayReserve.snapshotPrepared', 'en'))}`);
-        assert.deepEqual(requests.filter(([, path]) => !path.startsWith('/api/cascade/rebuild/operations/')), [
-            ['GET', route + relay, undefined], ['POST', snapshotRoute, { linkId: second }], ['GET', route + relay, undefined],
-        ]);
-        assert.ok(requests.some(([method, path]) => method === 'GET' && path.endsWith(`/${snapshotId}/journal`)));
-        assert.equal(await browser.evaluate(`${valueOf(snapshot)}.hidden`), true);
-        assert.equal(await browser.evaluate(`${valueOf(snapshot)}.getClientRects().length`), 0);
-        assert.equal(await browser.evaluate(`${valueOf(snapshotSelect)}.value`), reserve);
-        assert.equal(await browser.evaluate(`!!${valueOf(meter)}`), false, 'shared meter restored outside the dialog');
+        const progressId = '#rebuildOperationProgress';
+        const reserveMeter = `#rebuildRelayReserve ${progressId}`;
+        const initialPosition = `window.fixtureProgressParent === ${valueOf(progressId)}.parentNode &&
+            window.fixtureProgressNext === ${valueOf(progressId)}.nextSibling && !${valueOf(progressId)}.hasAttribute('data-in-confirmation')`;
+        await browser.evaluate(`(() => {
+            window.fixtureProgressParent = ${valueOf(progressId)}.parentNode;
+            window.fixtureProgressNext = ${valueOf(progressId)}.nextSibling;
+        })()`);
+        const visible = async selector => browser.evaluate(`(() => {
+            const node = ${valueOf(selector)};
+            if (!node) return false;
+            const rect = node.getBoundingClientRect();
+            return !!rect.width && !!rect.height && node.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+        })()`);
+        const waitForCapture = async meter => {
+            const stage = `${meter} [data-progress-text]`;
+            await browser.wait(`${textOf(stage)} === ${quote(label)} && ${textOf(`${meter} [data-progress-percent]`)} === '33%'`);
+            assert.equal(await visible(stage), true, 'snapshot stage text is visible, not obscured by a top layer');
+        };
+        assert.equal(await browser.evaluate(`!!${valueOf('[data-reserve-snapshot]')}`), false, 'legacy advisory has no action');
         const draftStart = requests.length;
         await browser.evaluate(setChoice(reserve));
         const save = `${row} [data-reserve-save]`;
@@ -205,8 +213,17 @@ test('Firefox keeps chain drafts, anchor Preview and map reserve state separate'
         await browser.wait(`${textOf(editStatus)} === ${quote(words.saveRefused)}`);
         assert.equal(await browser.evaluate(`${valueOf(select)}.value`), reserve);
         assert.equal(await browser.evaluate(`${valueOf(save)} === document.activeElement`), true);
+        const acceptedSaveStart = requests.length;
         await browser.click(save);
+        await waitForCapture(reserveMeter);
+        await browser.evaluate(`${valueOf(save)}.click()`);
+        assert.deepEqual(requests.slice(acceptedSaveStart).filter(([method]) => method !== 'GET'),
+            [['PUT', route + anchor, { nodeId: reserve }]], 'while capturing, no second PUT or snapshot POST');
+        assert.ok(requests.some(([method, path]) => method === 'GET' && path.endsWith(`/${observed.save}/journal`)));
+        assert.equal(await browser.evaluate(`${valueOf('#rebuildPreview')}.open`), false);
+        gates.save.resolve();
         await browser.wait(`${textOf(editStatus)} === ${quote(words.saved)}`);
+        assert.equal(await browser.evaluate(initialPosition), true, 'Save restores the shared meter to its exact slot');
         assert.deepEqual(requests.slice(draftStart).filter(([, path]) => !path.startsWith('/api/cascade/rebuild/operations/')), [
             ['PUT', route + anchor, { nodeId: reserve }],
             ['GET', route + relay, undefined], ['PUT', route + anchor, { nodeId: reserve }], ['GET', route + relay, undefined]]);
@@ -219,22 +236,31 @@ test('Firefox keeps chain drafts, anchor Preview and map reserve state separate'
         await browser.click('#rebuildPreviewCancel');
         await browser.wait(`!${valueOf('#rebuildPreview')}.open && ${valueOf(preview)}.getAttribute('aria-disabled') === 'false'`);
         await browser.click(preview);
+        await waitForCapture(reserveMeter);
+        assert.equal(await browser.evaluate(`${valueOf('#rebuildPreview')}.open`), false, 'reserve stays open while global Preview is fetched');
+        assert.notEqual(observed.save, observed.reservePreview);
+        assert.ok(requests.some(([method, path]) => method === 'GET' && path.endsWith(`/${observed.reservePreview}/journal`)));
+        gates.reservePreview.resolve();
         await browser.wait('document.getElementById("rebuildPreview").open');
+        assert.equal(await browser.evaluate(`!!${valueOf(`#rebuildPreview ${progressId}`)}`), true,
+            'the existing confirmation owns the meter after original Preview finishes');
         assert.equal(receipts.length, 0);
         await browser.click('#rebuildPreviewCancel');
         await browser.wait(`!document.getElementById("rebuildPreview").open && ${valueOf(preview)}.getAttribute('aria-disabled') === 'false'`);
+        assert.equal(await browser.evaluate(initialPosition), true, 'closing confirmation restores the meter');
         assert.deepEqual(requests.filter(([method]) => method === 'POST').at(-1), ['POST', '/api/cascade/rebuild/preview', { linkId: anchor }]);
         await browser.click(preview);
         await browser.wait('document.getElementById("rebuildPreview").open');
         await browser.click('#rebuildPreviewApply');
-        await browser.wait(`${textOf(editStatus)} === ${quote(t('network.rebuildProgress.status.rolled-back', 'en'))}`);
+        await browser.wait(`${textOf(editStatus)} === ${quote(t('network.rebuildProgress.status.rolled-back', lang))}`);
         assert.equal(applied, prior);
         assert.equal(receipts.length, 1);
-        assert.equal(requests.filter(([method, path]) => method === 'GET' && path === route + relay).length, 5);
+        assert.equal(requests.filter(([method, path]) => method === 'GET' && path === route + relay).length, 4,
+            'one initial list and readbacks for the two Saves and rolled-back Apply');
         await browser.click(preview);
         await browser.wait('document.getElementById("rebuildPreview").open');
         await browser.click('#rebuildPreviewApply');
-        await browser.wait(`${textOf(editStatus)} === ${quote(t('network.map.rebuild.applied', 'en'))}`);
+        await browser.wait(`${textOf(editStatus)} === ${quote(t('network.map.rebuild.applied', lang))}`);
         assert.equal(new Set(receipts).size, 2);
         assert.ok(requests.some(([method, path, body]) => method === 'POST' && path === '/api/cascade/topology/deploy'
             && JSON.stringify(body) === JSON.stringify({ linkId: anchor, expectedPreview: ticket })));
@@ -243,6 +269,20 @@ test('Firefox keeps chain drafts, anchor Preview and map reserve state separate'
         await browser.wait(`${textOf(editStatus)} === ${quote(words.saved)}`);
         assert.deepEqual(requests.filter(([method]) => method === 'PUT').at(-1), ['PUT', route + anchor, { nodeId: null }]);
         assert.equal(applied, reserve);
+        await browser.click('[data-reserve-close]');
+        await browser.wait(`!${valueOf('#rebuildRelayReserve')}.open`);
+        const ordinaryStart = requests.length;
+        await browser.click(`[data-deploy-rebuild-link="${ordinaryLink}"]`);
+        await waitForCapture(progressId);
+        assert.equal(await browser.evaluate(initialPosition), true, 'standalone scoped Preview needs no modal attachment');
+        gates.ordinaryPreview.resolve();
+        await browser.wait(`${valueOf('#rebuildPreview')}.open && ${textOf(warning)} === ${quote(mismatch)}`);
+        assert.equal(await visible(warning), true);
+        assert.equal(await browser.evaluate(`${valueOf('#rebuildPreviewApply')}.hidden`), true);
+        await browser.click('#rebuildPreviewCancel');
+        assert.deepEqual(requests.slice(ordinaryStart).filter(([method]) => method !== 'GET'),
+            [['POST', '/api/cascade/rebuild/preview', { linkId: ordinaryLink }]]);
+        assert.equal(requests.some(([, path]) => path === snapshotRoute), false);
         await browser.send('browsingContext.navigate', { context: browser.context, url: url + '?map=1', wait: 'complete' });
         await browser.wait(`${valueOf(`.nmc-card[data-node="${reserve}"] .nm-reserve.applied`)}?.textContent === 'R'`);
         assert.equal(await browser.evaluate(`!!${valueOf(`.nmc-card[data-node="${prior}"] .nm-reserve`)}`), false);
@@ -258,7 +298,7 @@ test('Firefox keeps chain drafts, anchor Preview and map reserve state separate'
         assert.ok(requests.slice(opens).every(([method]) => method === 'GET'));
         assert.deepEqual(errors, []);
     } finally {
-        snapshotGate.resolve();
+        Object.values(gates).forEach(gate => gate.resolve());
         await browser.close();
         await new Promise(resolve => server.close(resolve));
         rmSync(scratch, { recursive: true, force: true });

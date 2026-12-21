@@ -309,7 +309,7 @@ for (const intent of ['cancel', 'escape', 'refused', 'busy dialog', 'apply', 'fo
         const reserveList = new Element();
         const reserveForm = new Element('form');
         reserveForm.elements = { nodeId: new Element('select') };
-        const rowElements = new Map(['save', 'preview', 'snapshot', 'gateway', 'anchor', 'state', 'live'].map(key => [`[data-reserve-${key}]`, new Element()]));
+        const rowElements = new Map(['save', 'preview', 'gateway', 'anchor', 'state', 'live'].map(key => [`[data-reserve-${key}]`, new Element()]));
         reserveForm.querySelector = selector => rowElements.get(selector);
         const reserveElements = new Map([
             ['[data-reserve-close]', new Element()], ['[data-reserve-relay]', new Element()], ['[data-reserve-chains]', reserveList],
@@ -578,7 +578,7 @@ for (const intent of ['cancel', 'escape', 'refused', 'busy dialog', 'apply', 'fo
     });
 }
 
-async function reserveSnapshotDialog(route) {
+async function reserveDialogFixture(route) {
     const { t } = require('../src/middleware/i18n');
     const copy = key => t(`network.relayReserve.${key}`, 'en');
     const root = join(__dirname, '..');
@@ -589,19 +589,11 @@ async function reserveSnapshotDialog(route) {
     assert.ok(parts, 'the shared partial selects one cache-versioned Preview script');
     const script = readFileSync(join(root, 'public', parts[1]));
     assert.equal(parts[2], createHash('sha256').update(script).digest('hex').slice(0, 16));
-    const markup = html.match(/<button\b[^>]*data-reserve-snapshot[^>]*>([^<]*)<\/button>/);
+    assert.doesNotMatch(html, /data-reserve-snapshot/);
     const row = () => {
         const form = new Element('form');
         form.elements = { nodeId: new Element('select') };
         const controls = Object.fromEntries(['save', 'preview', 'gateway', 'anchor', 'state', 'live'].map(key => [key, new Element()]));
-        if (markup) {
-            const button = controls.snapshot = new Element('button');
-            assert.match(markup[0], /\btype="button"/);
-            assert.match(markup[0], /\bhidden\b/);
-            assert.notEqual(copy('createSnapshot'), 'network.relayReserve.createSnapshot');
-            assert.equal(markup[1], copy('createSnapshot'));
-            button.hidden = true;
-        }
         form.querySelector = selector => controls[selector.slice('[data-reserve-'.length, -1)];
         return form;
     };
@@ -609,6 +601,8 @@ async function reserveSnapshotDialog(route) {
     const frame = new Element(), meter = new Element(), marker = new Element();
     frame.append(meter, marker);
     Object.defineProperties(meter, { parentNode: { get: () => meter.parent }, nextSibling: { get: () => marker } });
+    Object.defineProperty(marker, 'parentNode', { get: () => marker.parent });
+    meter.hasAttribute = key => meter.attributes.has(key);
     const appendToDialog = dialog.append.bind(dialog);
     dialog.append = child => { child.remove(); appendToDialog(child); };
     frame.insertBefore = (child, before) => { child.remove(); frame.children.splice(frame.children.indexOf(before), 0, child); child.parent = frame; };
@@ -654,186 +648,189 @@ async function reserveSnapshotDialog(route) {
 }
 
 const reserveGet = `/api/cascade/rebuild/relay-reserve/${R}`;
-const snapshotPost = '/api/cascade/rebuild/applied-profile-snapshot';
 const reserveRow = (linkId, fields) => ({ linkId, gatewayId: G, gatewayName: 'Gateway',
     reserveNodeId: null, appliedReserveNodeId: null, options: [{ nodeId: RES, name: 'Cold relay' }], ...fields });
 const reserveButton = (form, action) => form.querySelector(`[data-reserve-${action}]`);
 
-test('reserve snapshot is an explicit row action with one progress POST and read-only reconciliation', async () => {
-    let missing = true;
-    const f = await reserveSnapshotDialog((method, path, body) => {
+test('a manual reserve Save observes the original PUT inside the dialog, then enables a separate Preview', async () => {
+    const ack = Promise.withResolvers();
+    const savePath = `/api/cascade/rebuild/relay-reserve/${A}`;
+    let desired = null;
+    const f = await reserveDialogFixture(async (method, path, body) => {
         if (method === 'GET' && path === reserveGet) return [{ snapshotMissing: true, chains: [
-            reserveRow(A, missing ? { snapshotMissing: true } : {}), reserveRow(B), reserveRow(id(12), { snapshotMissing: 'true' }),
-            reserveRow(id(13), { snapshotMissing: false }), reserveRow(id(14), { snapshotMissing: 1 }),
+            reserveRow(A, { reserveNodeId: desired, snapshotMissing: true }), reserveRow(B, { snapshotMissing: 'true' }),
         ] }];
-        assert.deepEqual([method, path, body], ['POST', snapshotPost, { linkId: A }]);
-        missing = false;
-        return [{ status: 'prepared' }];
+        assert.deepEqual([method, path, body], ['PUT', savePath, { nodeId: RES }]);
+        await ack.promise;
+        desired = RES;
+        return [{ success: true }];
     });
     await f.opener.fire('click');
-    const row = f.form(A), button = reserveButton(row, 'snapshot');
-    assert.ok(button, 'the rendered reserve row offers the snapshot action');
-    assert.equal(button.hidden, false);
-    assert.equal(button.disabled, false);
-    for (const linkId of [B, id(12), id(13), id(14)]) {
-        const other = reserveButton(f.form(linkId), 'snapshot');
-        assert.equal(other.hidden, true);
-        await other.fire('click');
+    const row = f.form(A);
+    try {
+        row.elements.nodeId.value = RES;
+        await row.elements.nodeId.fire('change');
+        await row.fire('submit');
+        assert.equal(f.meter.parentNode, f.dialog, 'original PUT meter is in the native modal');
+        assert.equal(reserveButton(row, 'snapshot'), undefined, 'even an old positive advisory does not expose an action');
+        assert.equal(reserveButton(f.form(B), 'snapshot'), undefined);
+        await row.fire('submit');
+        await reserveButton(row, 'preview').fire('click');
+        assert.deepEqual(f.calls.map(call => call.method), ['GET', 'PUT']);
+        const { url, mode, credentials, headers, body } = f.calls[1];
+        assert.equal(url, f.origin + savePath);
+        assert.deepEqual(JSON.parse(body), { nodeId: RES });
+        assert.equal(mode, 'same-origin');
+        assert.equal(credentials, 'same-origin');
+        assert.equal(headers['Content-Type'], 'application/json');
+        assert.equal(headers['x-csrf-token'], f.csrf);
+        assert.equal(headers['X-Rebuild-Operation-Journal'], '1');
+        assert.deepEqual(f.observed, [{ id: headers['X-Rebuild-Operation-Id'], kind: 'reserve-draft', acknowledged: false }]);
+    } finally {
+        ack.resolve();
+        await tick();
     }
-    assert.deepEqual(f.calls.map(call => call.method), ['GET']);
-    row.elements.nodeId.value = RES;
-    await row.elements.nodeId.fire('change');
-    await button.fire('click');
-    assert.deepEqual(f.calls.map(call => [call.method, new URL(call.url).pathname, call.body]), [
-        ['GET', reserveGet, undefined], ['POST', snapshotPost, JSON.stringify({ linkId: A })], ['GET', reserveGet, undefined],
-    ]);
-    const { url, mode, credentials, headers } = f.calls[1];
-    assert.equal(url, f.origin + snapshotPost);
-    assert.equal(mode, 'same-origin');
-    assert.equal(credentials, 'same-origin');
-    assert.equal(headers['Content-Type'], 'application/json');
-    assert.equal(headers['x-csrf-token'], f.csrf);
-    assert.equal(headers['X-Rebuild-Operation-Journal'], '1');
-    assert.deepEqual(f.observed, [{ id: headers['X-Rebuild-Operation-Id'], kind: 'preview', acknowledged: true }]);
-    assert.equal(f.status.textContent, f.copy('snapshotPrepared'));
-    assert.equal(button.hidden, true);
-    assert.equal(row.elements.nodeId.value, RES);
-    assert.equal(reserveButton(row, 'save').getAttribute('aria-disabled'), 'false');
+    assert.equal(f.observed[0].acknowledged, true);
+    assert.deepEqual(f.frame.children, [f.meter, f.marker]);
+    assert.equal(f.status.textContent, f.copy('saved'));
+    assert.equal(reserveButton(row, 'preview').getAttribute('aria-disabled'), 'false');
+    assert.deepEqual(f.calls.map(call => call.method), ['GET', 'PUT', 'GET']);
     assert.equal(f.preview.open, undefined);
 });
 
-for (const outcome of ['lost body', 'wrong status', 'conflicting error']) {
-    test(`reserve snapshot ${outcome} stays unconfirmed and cannot be replayed`, async () => {
+for (const readbackCommits of [false, true]) {
+    test(`bound reserve Save with a lost reply only reconciles with GET (saved=${readbackCommits})`, async () => {
         const ack = Promise.withResolvers();
-        let missing = true;
-        const f = await reserveSnapshotDialog(async (method, path, body) => {
-            if (method === 'GET' && path === reserveGet) return [{ chains: [reserveRow(A, missing ? { snapshotMissing: true } : {})] }];
-            assert.deepEqual([method, path, body], ['POST', snapshotPost, { linkId: A }]);
+        const savePath = `/api/cascade/rebuild/relay-reserve/${A}`;
+        let desired = null;
+        const f = await reserveDialogFixture(async (method, path, body) => {
+            if (method === 'GET' && path === reserveGet) return [{ chains: [reserveRow(A, { reserveNodeId: desired })] }];
+            assert.deepEqual([method, path, body], ['PUT', savePath, { nodeId: RES }]);
             await ack.promise;
-            if (outcome === 'lost body') throw Error('simulated receipt delivery loss');
-            return [outcome === 'wrong status' ? { status: 'succeeded' } : { status: 'prepared', error: {} }];
+            if (readbackCommits) desired = RES;
+            throw Error('simulated original Save receipt delivery loss');
         });
-        await f.opener.fire('click');
-        const button = reserveButton(f.form(A), 'snapshot');
-        const attempt = button.fire('click');
-        assert.equal(button.disabled, true);
-        assert.equal(f.meter.parentNode, f.dialog);
-        await button.fire('click');
-        assert.deepEqual(f.calls.map(call => call.method), ['GET', 'POST']);
-        // The lost body case has already written, but this GET cannot acknowledge the POST.
-        missing = outcome !== 'lost body';
-        ack.resolve();
-        await attempt;
+        const intent = { relayId: R, linkId: A, gatewayId: G, reserveId: RES };
+        const open = () => f.window.C3RebuildPreview.openChainRelayReserve(intent, f.opener);
+        await open();
+        try {
+            await f.form(A).fire('submit');
+            await f.form(A).fire('submit');
+            assert.deepEqual(f.calls.map(call => call.method), ['GET', 'PUT']);
+        } finally {
+            ack.resolve();
+            await tick();
+        }
+        assert.equal(f.status.textContent, f.copy(readbackCommits ? 'saved' : 'saveUnconfirmed'));
         assert.deepEqual(f.frame.children, [f.meter, f.marker]);
-        assert.equal(f.observed[0].acknowledged, false);
-        assert.equal(f.status.textContent, f.copy('snapshotUnconfirmed'));
-        assert.equal(button.hidden, !missing);
+        assert.equal(f.observed[0].acknowledged, false, 'GET cannot acknowledge the lost original PUT');
         await f.close.fire('click');
-        await f.opener.fire('click');
-        const reopened = reserveButton(f.form(A), 'snapshot');
-        assert.equal(reopened.hidden, !missing);
-        assert.equal(reopened.disabled, true);
-        if (missing) assert.equal(f.status.textContent, f.copy('snapshotUnconfirmed'));
-        await reopened.fire('click');
+        await open();
+        await f.form(A).fire('submit');
         assert.deepEqual(f.calls.map(call => [call.method, new URL(call.url).pathname]), [
-            ['GET', reserveGet], ['POST', snapshotPost], ['GET', reserveGet], ['GET', reserveGet],
+            ['GET', reserveGet], ['PUT', savePath], ['GET', reserveGet], ['GET', reserveGet],
         ]);
     });
 }
 
-test('reserve Save and Preview show only bounded typed refusal copy as text', async () => {
-    const savePath = `/api/cascade/rebuild/relay-reserve/${A}`, previewPath = '/api/cascade/rebuild/preview';
-    let error, snapshotMissing = false;
-    const f = await reserveSnapshotDialog((method, path, body) => {
-        if (method === 'GET' && path === reserveGet) return [{ chains: [reserveRow(A, { snapshotMissing }), reserveRow(B, { reserveNodeId: RES })] }];
-        assert.ok(path === savePath || path === previewPath);
-        assert.deepEqual([method, body], path === savePath ? ['PUT', { nodeId: RES }] : ['POST', { linkId: B }]);
-        if (path === savePath && error.code === 'REBUILD_RESERVE_SNAPSHOT_MISSING') snapshotMissing = true;
-        return [{ error }, 409];
-    });
-    await f.opener.fire('click');
-    const edit = f.form(A), previewButton = reserveButton(f.form(B), 'preview');
-    const warning = f.elements.get('rebuildPreviewWarning');
-    const labels = f.window._networkRebuildPreviewI18n;
-    assert.equal(reserveButton(edit, 'snapshot').hidden, true);
-    for (const [code, message, expose] of [
-        ['REBUILD_RESERVE_IDENTITY_UNPINNED', 'Проверьте закреплённую SSH-идентичность узлов.', true],
-        ['REBUILD_RESERVE_SNAPSHOT_MISSING', 'Сначала создайте снимок <b>применённых профилей</b>.', true],
-        ['REBUILD_RESERVE_SNAPSHOT_MISSING', 'long private string '.repeat(100), false],
-        ['REBUILD_LINK_CHANGED', '<private payload>', false],
-    ]) {
-        error = { code, message };
-        edit.elements.nodeId.value = RES;
-        await edit.fire('submit');
-        await tick();
-        const fallback = f.window.C3RebuildPreview.operationErrorText(error);
-        assert.notEqual(fallback, message, 'the generic formatter must not trust a wire message');
-        assert.equal(f.status.textContent, expose ? message : fallback || f.copy('saveRefused'));
-        assert.equal(edit.elements.nodeId.value, RES);
-        if (expose && code === 'REBUILD_RESERVE_SNAPSHOT_MISSING') {
-            assert.equal(reserveButton(edit, 'snapshot').hidden, false, 'the fresh GET reveals the action after refusal');
-        }
-        const attempt = previewButton.fire('click');
-        await tick();
-        assert.equal(f.preview.open, true);
-        assert.equal(f.elements.get('rebuildPreviewApply').hidden, true);
-        assert.equal(warning.textContent, expose ? message : fallback || labels.unavailable);
-        f.elements.get('rebuildPreviewCancel').onclick();
-        await attempt;
-    }
-    assert.deepEqual(f.calls.filter(call => call.method !== 'GET').map(call => new URL(call.url).pathname),
-        [savePath, previewPath, savePath, previewPath, savePath, previewPath, savePath, previewPath]);
-    await f.close.fire('click');
-    error = { code: 'REBUILD_RESERVE_SNAPSHOT_MISSING', message: '<unrelated Preview payload>' };
-    const ordinaryAttempt = f.linkButton.fire('click');
-    await tick();
-    assert.equal(f.preview.open, true);
-    assert.notEqual(warning.textContent, error.message);
-    f.elements.get('rebuildPreviewCancel').onclick();
-    await ordinaryAttempt;
-});
+const snapshotRefusals = [
+    ['REBUILD_RESERVE_SNAPSHOT_MISSING', 'snapshotRequired'],
+    ['REBUILD_APPLIED_SNAPSHOT_PROFILE_MISMATCH', 'snapshotProfileMismatch'],
+    ['REBUILD_APPLIED_SNAPSHOT_ACCOUNT_STATE', 'snapshotAccountState'],
+];
 
-test('bound reserve handoff can explicitly Save after a snapshot prerequisite refusal', async () => {
-    let prepared = false, desired = null, gatewayId = H;
-    const savePath = `/api/cascade/rebuild/relay-reserve/${A}`;
-    const message = 'Create the applied-profile snapshot first.';
-    const f = await reserveSnapshotDialog((method, path, body) => {
-        if (method === 'GET' && path === reserveGet) return [{ chains: [
-            reserveRow(A, { gatewayId, reserveNodeId: desired, snapshotMissing: !prepared }),
-            reserveRow(B, { snapshotMissing: true }),
-        ] }];
-        if (method === 'POST' && path === snapshotPost) {
-            assert.deepEqual(body, { linkId: A });
-            prepared = true;
-            return [{ status: 'prepared' }];
+for (const [code, key] of snapshotRefusals) {
+    test(`reserve Save, reserve Preview and ordinary scoped Preview show bounded ${code} only on 409`, async () => {
+        const savePath = `/api/cascade/rebuild/relay-reserve/${A}`, previewPath = '/api/cascade/rebuild/preview';
+        let error, status;
+        const f = await reserveDialogFixture((method, path, body) => {
+            if (method === 'GET' && path === reserveGet) return [{ chains: [reserveRow(A, { snapshotMissing: true }), reserveRow(B, { reserveNodeId: RES })] }];
+            assert.ok(path === savePath || path === previewPath);
+            assert.deepEqual([method, body], path === savePath ? ['PUT', { nodeId: RES }] : ['POST', { linkId: B }]);
+            return [{ error }, status];
+        });
+        const labels = f.window._networkRebuildPreviewI18n;
+        const warning = f.elements.get('rebuildPreviewWarning');
+        const localized = f.copy(key);
+        const expectPreview = async (button, expected) => {
+            const attempt = button.fire('click');
+            await tick();
+            assert.equal(f.preview.open, true);
+            assert.equal(f.elements.get('rebuildPreviewApply').hidden, true);
+            assert.equal(warning.textContent, expected);
+            f.elements.get('rebuildPreviewCancel').onclick();
+            await attempt;
+        };
+        for (const [replyStatus, message, expose] of [
+            [409, localized, true],
+            [409, '<b>profile disagreement</b>', true],
+            [409, 'x'.repeat(512), true],
+            [409, 'x'.repeat(513), false],
+            [409, 'invalid\ncontrol', false],
+            [409, 'invalid\u202econtrol', false],
+            [409, ' ', false],
+            [422, localized, false],
+        ]) {
+            error = { code, message };
+            status = replyStatus;
+            await f.opener.fire('click');
+            const edit = f.form(A);
+            edit.elements.nodeId.value = RES;
+            await edit.fire('submit');
+            await tick();
+            assert.equal(f.status.textContent, expose ? message : f.copy('saveRefused'));
+            assert.equal(edit.elements.nodeId.value, RES);
+            assert.equal(reserveButton(edit, 'snapshot'), undefined);
+            await expectPreview(reserveButton(f.form(B), 'preview'), expose ? message : labels.unavailable);
+            await f.close.fire('click');
+            await expectPreview(f.linkButton, expose ? message : labels.unavailable);
+            assert.equal(f.window.C3RebuildPreview.describePreviewFailure(status, error)?.message, expose ? message : undefined,
+                'map Preview can use the same typed refusal without enabling it for Apply');
+            assert.equal(f.window.C3RebuildPreview.describeOperationFailure(status, error), null,
+                'unrelated Apply and DELETE do not interpret these Preview/Save errors');
         }
-        assert.deepEqual([method, path, body], ['PUT', savePath, { nodeId: RES }]);
-        if (!prepared) return [{ error: { code: 'REBUILD_RESERVE_SNAPSHOT_MISSING', message } }, 409];
-        desired = RES;
-        return [{ success: true }];
+        assert.deepEqual(f.calls.filter(call => call.method !== 'GET').map(call => new URL(call.url).pathname),
+            Array.from({ length: 8 }, () => [savePath, previewPath, previewPath]).flat());
     });
-    const intent = { relayId: R, linkId: A, gatewayId: G, reserveId: RES };
-    const open = () => f.window.C3RebuildPreview.openChainRelayReserve(intent, f.opener);
-    await open();
-    assert.equal(f.form(A), undefined, 'a flag on a row with the wrong gateway is not authority');
-    assert.equal(f.form(B), undefined, 'an eligible sibling row is not authority for the handoff');
-    await f.close.fire('click');
-    gatewayId = G;
-    await open();
-    const row = f.form(A);
-    await row.fire('submit');
-    await tick();
-    assert.equal(f.status.textContent, message);
-    assert.equal(row.elements.nodeId.value, RES);
-    await reserveButton(row, 'snapshot').fire('click');
-    assert.equal(f.status.textContent, f.copy('snapshotPrepared'));
-    assert.equal(desired, null, 'preparation does not replay the refused Save');
-    assert.equal(reserveButton(row, 'save').getAttribute('aria-disabled'), 'false');
-    await row.fire('submit');
-    await tick();
-    assert.equal(f.status.textContent, f.copy('saved'));
-    assert.deepEqual(f.calls.filter(call => call.method !== 'GET').map(call => new URL(call.url).pathname), [savePath, snapshotPost, savePath]);
-});
+}
+
+for (const [code, key] of [...snapshotRefusals, ['REBUILD_RESERVE_IDENTITY_UNPINNED', 'identityRequired']]) {
+    test(`bound reserve handoff allows only a later manual Save after ${code}`, async () => {
+        let desired = null, gatewayId = H, attempts = 0;
+        const savePath = `/api/cascade/rebuild/relay-reserve/${A}`;
+        const f = await reserveDialogFixture((method, path, body) => {
+            if (method === 'GET' && path === reserveGet) return [{ chains: [
+                reserveRow(A, { gatewayId, reserveNodeId: desired, snapshotMissing: true }),
+                reserveRow(B, { snapshotMissing: true }),
+            ] }];
+            assert.deepEqual([method, path, body], ['PUT', savePath, { nodeId: RES }]);
+            if (++attempts === 1) return [{ error: { code, message: f.copy(key) } }, 409];
+            desired = RES;
+            return [{ success: true }];
+        });
+        const intent = { relayId: R, linkId: A, gatewayId: G, reserveId: RES };
+        const open = () => f.window.C3RebuildPreview.openChainRelayReserve(intent, f.opener);
+        await open();
+        assert.equal(f.form(A), undefined, 'a flag on a row with the wrong gateway is not authority');
+        assert.equal(f.form(B), undefined, 'an eligible sibling row is not authority for the handoff');
+        await f.close.fire('click');
+        gatewayId = G;
+        await open();
+        const row = f.form(A);
+        await row.fire('submit');
+        await tick();
+        assert.equal(f.status.textContent, f.copy(key));
+        assert.equal(row.elements.nodeId.value, RES);
+        assert.equal(desired, null);
+        assert.equal(attempts, 1, 'refused Save is not replayed automatically');
+        assert.equal(reserveButton(row, 'save').getAttribute('aria-disabled'), 'false');
+        await row.fire('submit');
+        await tick();
+        assert.equal(f.status.textContent, f.copy('saved'));
+        assert.notEqual(f.observed[0].id, f.observed[1].id);
+        assert.deepEqual(f.calls.filter(call => call.method !== 'GET').map(call => new URL(call.url).pathname), [savePath, savePath]);
+    });
+}
 
 test('all explicit chain-builder locale keys and interpolation slots match', () => {
     const shape = words => Object.keys(words).sort().map(key => [key, (words[key].match(/\{\w+\}/g) ?? []).sort()]);

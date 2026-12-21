@@ -185,6 +185,8 @@ test('stock L2TP Install MAIN is a byte-pinned predecessor only on an unchanged 
     assert.equal(plan.retainedRawProfiles[`${relay}:main`], digest(main));
     const wrongPins = rawPins.map(row => key(row) === `${relay}:main` ? { ...row, sha256: digest(main + '\n') } : row);
     assert.throws(() => createAppliedLinkScopeSnapshot({ nodes, links, observed: wrongPins, composition: previous, candidates: before }), refusal);
+    assert.throws(() => createAppliedLinkScopeSnapshot({ nodes, links, observed: wrongPins, composition: previous,
+        candidates: before, diagnoseMismatch: true }), { code: 'REBUILD_APPLIED_SNAPSHOT_PROFILE_MISMATCH' });
     const forgedBase = links.map(row => row.portalNode === relay ? { ...row, rebuildAppliedMainSha256: 'e'.repeat(64) } : row);
     assert.throws(() => createAppliedLinkScopeSnapshot({ nodes, links: forgedBase, observed: rawPins, composition: previous, candidates: before }), refusal);
     const after = structuredClone(input.after);
@@ -194,7 +196,7 @@ test('stock L2TP Install MAIN is a byte-pinned predecessor only on an unchanged 
 
 test('snapshot store uses primary majority reads and writes inside the owning transaction', async () => {
     const { input, observed, settledLinks } = fixture();
-    let stored, reads = 0, writes = 0;
+    let stored = null, reads = 0, writes = 0;
     const client = {};
     const session = { client, inTransaction: () => true };
     const collection = {
@@ -218,10 +220,13 @@ test('snapshot store uses primary majority reads and writes inside the owning tr
     };
     const store = createLinkScopeSnapshotStore({ Link: { db: { getClient: () => client, collection: () => collection } } });
     assert.equal(await store.read(input), null);
+    stored = undefined;
+    await assert.rejects(store.read(input), refusal);
+    stored = null;
     await assert.rejects(store.stage({ ...input, links: settledLinks, observed, composition: input.previous }), refusal);
     assert.equal(writes, 0);
     await store.stage({ ...input, links: settledLinks, observed, composition: input.previous, session });
     assert.deepEqual(await store.read(input), input.snapshot);
     assert.equal(writes, 1);
-    assert.equal(reads, 3);
+    assert.equal(reads, 4);
 });

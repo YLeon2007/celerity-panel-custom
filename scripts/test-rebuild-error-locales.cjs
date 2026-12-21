@@ -19,6 +19,7 @@ const params = text => [...new Set(text.match(/\{\w+\}/g))].sort();
 const installCode = 'REBUILD_L2TP_KCP_LISTENER_UNSUPPORTED';
 const id = 'a'.repeat(24);
 const marker = '<private config>\u202e';
+const snapshotKeys = ['snapshotRequired', 'snapshotProfileMismatch', 'snapshotAccountState'];
 const runtimeChecks = ['runtime-deadline', 'runtime-snapshot', 'runtime-routes', 'runtime-plan', 'runtime-proof-file',
     'runtime-unit', 'runtime-pid', 'runtime-process', 'runtime-listener', 'runtime-proof-exec', 'runtime-proof-reply',
     'runtime-resample', 'runtime-xray', 'runtime-agent', 'runtime-plan-size', 'runtime-proof-input', 'runtime-proof-api',
@@ -31,6 +32,8 @@ test('explicit RU/EN/ZH keys and placeholder parity on the rebuild reason surfac
         ...l.network.rebuildPreview.portalRestart,
         ...Object.fromEntries(Object.entries(l.network.rebuildPreview.reserveRestart).map(([key, value]) => [`reserveRestart.${key}`, value])),
         ...l.network.removeUnreachable.reasons,
+        ...Object.fromEntries(snapshotKeys.map(key => [`relayReserve.${key}`, l.network.relayReserve[key]])),
+        'stage.applied-profile-snapshot': l.network.rebuildProgress.stage['applied-profile-snapshot'],
         ...l.network.rebuildPreview.mainCutover.reason,
         ...Object.fromEntries(installCheckIds.map(id => [id, l.rebuildL2tp.installChecks[id]])),
         ...Object.fromEntries(['rebuildKcpVersionTooOld', 'rebuildKcpVersionUnknown', 'rebuildKcpL2tpListenerUnsupported',
@@ -43,6 +46,9 @@ test('explicit RU/EN/ZH keys and placeholder parity on the rebuild reason surfac
             assert.ok(typeof value === 'string' && value.trim(), `${lang}: ${key}`);
             assert.deepEqual(params(value), params(en[key]), `${lang}: ${key}`);
         }
+        const snapshot = snapshotKeys.map(key => current[`relayReserve.${key}`]);
+        assert.equal(new Set(snapshot).size, snapshotKeys.length, lang);
+        for (const value of snapshot) assert.ok(value.length <= 512 && !/[\p{Cc}\p{Bidi_Control}]/u.test(value), lang);
         for (const code of Object.keys(copy.en.network.rebuildPreview.operationErrors)) {
             assert.equal(publicOperationErrorCode(code), code);
             const message = operationErrorMessage(code, lang);

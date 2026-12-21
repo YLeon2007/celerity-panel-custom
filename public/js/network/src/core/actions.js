@@ -211,7 +211,9 @@ export function createActions(store) {
                     try { client.assertSession(); store.setLinkSshRefusal?.(linkId, node); } catch { /* Session changed. */ }
                 }
             }
-            const info = removing && err instanceof RebuildRequestError && dialog.describeRemovalFailure?.(err.status, err.body, lookupNode)
+            const info = err instanceof RebuildRequestError && (removing
+                ? dialog.describeRemovalFailure?.(err.status, err.body, lookupNode)
+                : dialog.describePreviewFailure?.(err.status, err.body?.error))
                 || refusalInfo(err);
             await refuse(info.message || t('map.rebuild.previewUnavailable'), info.title);
             return false;

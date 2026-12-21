@@ -29,6 +29,9 @@ const {assertRealityFingerprint,realityEndpoints}=require('./rebuildRealityFinge
 const {readKcpAdmission,kcpListenerId,hasDirectLifecycle,assertKcpVersionsUnchanged}=require('./rebuildKcpAdmission');
 const {prepareLinks}=require('./rebuildLinkKeys');
 const {fullLinkRead,keyEnvelopeField,linkSnapshotBytes}=require('./rebuildLinkSnapshot');
+const { createAppliedLinkScopeSnapshot, createLinkScopeSnapshotStore, appliedPortPredecessor,
+    reserveSnapshotRefusalFor, reserveSnapshotMissing, snapshotProfileMismatch, snapshotAccountState, snapshotRefusal,
+    snapshotWriteUnknown, isSnapshotWriteUnknown } = require('./rebuildShortLinkScope');
 const {isIpv6Link}=require('../utils/cascadeTransport');
 const {physicalHostConflict}=require('./rebuildRelayReserveHostIsolation');
 const {planIpv6Pairs,ipv6AddressRefusal,inspectIpv6Admission}=require('./rebuildIpv6Admission');
@@ -262,7 +265,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
 
     const controlPlaneFor = nodes => [...new Set([env.PANEL_DOMAIN,...nodes.flatMap(n=>[n.ip,n.domain])].filter(Boolean))];
 
-    async function prepareComposition({nodes,links,ids,states,appliedRelayStates,endpointVersions,readBridgeMain,appliedBridgeClients,keyStore=Link}){
+    async function prepareComposition({nodes,links,ids,states,appliedRelayStates,endpointVersions,readBridgeMain,appliedBridgeClients,keyStore=Link,projectPrepared}){
         const followRelayStates=appliedRelayStates??[...states.values()].map(row=>({...row,routingMode:'follow-relay',routingVersion:1}));
         const panelTls=panelTLS(), usersByNode=new Map();
         // _getUsersForNode merges explicit and group assignments using only
@@ -282,7 +285,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             const main=await readBridgeMain(id);
             if(hasProtectedClientInbound(main,node.xray?.inboundTag||'vless-in'))bridgesWithClientInbound.add(id);
         }
-        return {nodes,links:prepared,dialerVersions:endpointVersions,affectedNodeIds:ids,usersByNode,
+        return {nodes,links:projectPrepared ? projectPrepared(prepared) : prepared,dialerVersions:endpointVersions,affectedNodeIds:ids,usersByNode,
             bridgesWithClientInbound,panelTls,followRelayStates,controlPlaneAddresses};
     }
 
@@ -754,16 +757,192 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         const query=Link.find({},null,fullLinkRead).read('primary');
         return (session?query.session(session):query.readConcern('majority')).lean();
     };
-    async function checkLinksSettled(links,session){
+    async function checkLinksSettled(links,session,priorPortLinkId){
         // fullLinkRead excludes the edit badge. A matching set of profiles
         // does not prove settlement of a saved link edit with no profile delta.
         const ids=new Set(links.map(link=>String(link._id)));
         const query=Link.find({_id:{$in:[...ids]}}).select('_id status +rebuildDesiredEdited').read('primary').maxTimeMS(5000);
         const rows=await (session?query.session(session):query.readConcern('majority')).lean();
         if(rows.length!==ids.size||!rows.every(row=>ids.delete(String(row._id))&&
-            ['deployed','online','offline'].includes(row.status)&&
-            (row.rebuildDesiredEdited===undefined||row.rebuildDesiredEdited===false)))throw fail('REBUILD_LINK_CHANGED');
+            (String(row._id)===priorPortLinkId ? row.rebuildDesiredEdited===true &&
+                ['pending','deployed','online','offline'].includes(row.status) : ['deployed','online','offline'].includes(row.status)&&
+                (row.rebuildDesiredEdited===undefined||row.rebuildDesiredEdited===false))))throw fail('REBUILD_LINK_CHANGED');
     }
+    const snapshotError = () => fail('REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+    const snapshotStep = 'applied-profile-snapshot';
+    const servedSnapshotKeyMismatches = (node, config) => inconsistentKeyTags(node)
+        .filter(tag => config.inbounds.some(inbound => inbound.tag === tag && inbound.protocol === 'vless'));
+
+    // Shared stock capture; automatic capture inserts only, never refreshes.
+    async function captureScope({ nodes, links, composition, candidates, transports, verify, check,
+        progress, insertOnly = false, priorPortLinkId, qualify, verifySession = verify, beforeStage }) {
+        const snapshots = createLinkScopeSnapshotStore({ Link });
+        await check();
+        await assertNoRelayAccountIntent();
+        if (!insertOnly) progress?.advance?.('profiles');
+        const { observeProfilePins } = require('./rebuildOrdinaryLifecycle');
+        const observe = async () => {
+            const observed = [];
+            for (const nodeId of nodes.map(node => String(node._id)).sort()) {
+                await verify();
+                const transport = transports.get(nodeId);
+                if (await verifyScopedConnection(transport, nodeId) !== true) throw snapshotError();
+                const pins = await observeProfilePins(transport);
+                for (const [index, profile] of ['main', 'bridge'].entries()) {
+                    const [sha256, generation] = pins[index];
+                    observed.push({ nodeId, profile, sha256, generation });
+                }
+            }
+            return observed;
+        };
+        const observed = await observe();
+        if (!isDeepStrictEqual(observed, await observe())) throw snapshotError();
+        if (insertOnly) {
+            const candidate = createAppliedLinkScopeSnapshot({ nodes, links, observed, composition, candidates,
+                priorPortLinkId, diagnoseMismatch: true });
+            await qualify?.(candidate);
+        }
+        let preparedSnapshot, commitAttempted = false;
+        try {
+            await transactOnce(Link, Node, async session => {
+                await verifySession({ session });
+                await check(session);
+                await checkLinksSettled(links, session, priorPortLinkId);
+                await beforeStage?.(session);
+                if (!insertOnly) progress?.advance?.('settle');
+                preparedSnapshot = await snapshots.stage({ nodes, links, observed, composition, candidates, session,
+                    insertOnly, priorPortLinkId });
+                await verifySession({ session });
+            }, () => { commitAttempted = true; });
+            if (!insertOnly) progress?.advance?.('verify');
+            await verify();
+            await check();
+            if (!isDeepStrictEqual(preparedSnapshot, await snapshots.read({ nodes, links }))) throw snapshotError();
+            await verify();
+        } catch (error) {
+            if (insertOnly && commitAttempted) throw snapshotWriteUnknown();
+            throw error;
+        }
+        if (!insertOnly) progress?.advance?.('finish');
+        return preparedSnapshot;
+    }
+
+    // Borrow the original owner. Compose only the detached or reconstructed
+    // applied inputs and close these read channels before the caller proceeds.
+    async function captureMissingStock({ nodes: selected, links, sourceLinks = links, verify, check, progress, priorPortLinkId, qualify }) {
+        gate();
+        if (!scopedMode(env) || !stockSerialAvailable || typeof prepareOrdinaryScopedNative !== 'function' ||
+            connectBoundRelay !== createBoundRelayTransport || compose !== composeRebuildProfiles ||
+            typeof env.ENCRYPTION_KEY !== 'string' || env.ENCRYPTION_KEY.trim().length < 32 ||
+            Link.db !== Node.db || Link.db !== State.db || !links.length || links.some(isKcp)) throw snapshotError();
+        const ids = selected.map(card => String(card._id)).sort();
+        const readCards = session => {
+            const query = Node.find({ _id: { $in: ids } }).select(`+xray.manualKey ${PRIVATE_KEY_SELECT} +${extraRelayPinField} +${cascadePublicationField} +${publicationField}`)
+                .read('primary').maxTimeMS(5000);
+            return (session ? query.session(session) : query.readConcern('majority')).lean();
+        };
+        const root = env.ENCRYPTION_KEY;
+        const owner = applyWriterVerifier(Link.db);
+        const ownsNodes = ids.map(nodeLockVerifier);
+        const transports = new Map(), bindings = new Map();
+        const verifyOwner = async note => {
+            if (env.ENCRYPTION_KEY !== root || !scopedMode(env) || !ownsNodes.every(owns => owns())) throw snapshotError();
+            await verify(note);
+            await owner();
+        };
+        let writeConfirmed = false;
+        try {
+            return await usingTransports(transports, async () => {
+                progress?.advance?.(snapshotStep);
+                await verifyOwner();
+                await check();
+                await checkLinksSettled(sourceLinks, undefined, priorPortLinkId);
+                await assertNoRelayAccountIntent();
+                const nodes = await readCards();
+                const { mainCardIdentity } = require('./rebuildMainAuthority');
+                if (nodes.length !== ids.length || nodes.some(node => {
+                    const pin = mainCardIdentity(node);
+                    const card = selected.find(row => String(row._id) === String(node._id));
+                    return !pin.machineId || !pin.sshHostKeySha256 || !card || !isDeepStrictEqual(mainCardIdentity(card), pin) ||
+                        card.ip !== node.ip || card.ipv6 !== node.ipv6 || card.ssh?.port !== node.ssh?.port ||
+                        card.ssh?.username !== node.ssh?.username || card.active !== node.active || card.type !== node.type ||
+                        card.useCustomConfig !== node.useCustomConfig || card.cascadeRole !== node.cascadeRole || card.role !== node.role;
+                })) throw snapshotError();
+                const appliedLinks = priorPortLinkId === undefined ? links : appliedPortPredecessor(links, priorPortLinkId);
+                if (captureCascadePublication(nodes, appliedLinks)?.changes.length) throw snapshotError();
+                const { withoutNodeTelemetry } = require('./rebuildMainPublicationEvidence');
+                const cardEvidence = rows => rows.map(withoutNodeTelemetry).sort((a,b)=>String(a._id).localeCompare(String(b._id)));
+                const initialCards = cardEvidence(nodes);
+                const states = await installedStates(ids, {});
+                const assertAccounts = async active => {
+                    if ([...active.values()].some(row => Object.hasOwn(row, accountMapField)) ||
+                        await hasStoredAccountExit(L2tpUser, active, verifyOwner)) throw snapshotRefusal(snapshotAccountState);
+                };
+                await assertAccounts(states);
+                const verifyBinding = await openTransports(nodes, states, transports, bindings, verifyOwner,
+                    undefined, true, undefined, true);
+                const verifyCapture = async note => {
+                    await verifyOwner(note);
+                    if (bindings.size) {
+                        const authority = await readRelayAuthority(env, [...bindings.values()].some(binding => binding.merged) ? relayGrantStore : undefined);
+                        for (const [id, binding] of bindings) await verifyBinding(id, binding, authority);
+                    }
+                };
+                if ((await readRelayAccountExits(L2tpUser, { states, bindings, verifyLock: verifyCapture })).size)
+                    throw snapshotRefusal(snapshotAccountState);
+                const roles = new Map(nodes.map(node => [String(node._id), node.role ?? node.cascadeRole]));
+                const { endpointVersions } = await observeCompositionCores({ ids, links: appliedLinks, roles, transports,
+                    preflight: (_, read) => read() });
+                // Verify the key envelopes against the actual rows, then
+                // project only the independently admitted stock topology.
+                const projection = new Map(appliedLinks.map(row => [String(row._id), row]));
+                const composition = await prepareComposition({ nodes, links: sourceLinks, ids, states, endpointVersions,
+                    readBridgeMain: id => transports.get(id).read('main'), projectPrepared: prepared => prepared.map(row => {
+                        const { rebuildApplied, rebuildAppliedExit, classicLifecycleGrant, [keyEnvelopeField]: envelope, ...copy } =
+                            projection.get(String(row._id));
+                        if (row._rebuildVless) Object.defineProperty(copy, '_rebuildVless', { value: row._rebuildVless });
+                        return copy;
+                    }) });
+                const candidates = compose(composition);
+                await verifyTunnelTrust(composition.links, composition.panelTls, transports);
+                if (candidates.some(p => p.profile === 'main' && servedSnapshotKeyMismatches(nodes.find(n => String(n._id) === p.nodeId), p.config).length))
+                    throw snapshotRefusal(snapshotProfileMismatch);
+                const snapshot = await captureScope({ nodes, links, candidates, composition, transports,
+                    verify: verifyCapture, progress, insertOnly: true, priorPortLinkId,
+                    qualify: candidate => qualify?.({ candidate, composition, candidates }), async check(session) {
+                        await check(session);
+                        if (!isDeepStrictEqual(cardEvidence(await readCards(session)), initialCards)) throw snapshotError();
+                        const current = await installedStates(ids, { session });
+                        if (!isDeepStrictEqual(current, states)) throw snapshotError();
+                        await assertAccounts(current);
+                        await assertNoRelayAccountIntent();
+                        const credentials = rows => rows.filter(u=>u.xrayUuid).map(u=>[u.userId,u.xrayUuid])
+                            .sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)));
+                        for (const node of nodes) if (!isDeepStrictEqual(credentials(await sync._getUsersForNode(node)),
+                            credentials(composition.usersByNode.get(String(node._id))))) throw snapshotError();
+                    } });
+                writeConfirmed = true;
+                return snapshot;
+            });
+        } catch (error) {
+            if (writeConfirmed) throw snapshotWriteUnknown();
+            if (isSnapshotWriteUnknown(error) || reserveSnapshotRefusalFor(error)) throw error;
+            throw snapshotError();
+        }
+    }
+
+    async function captureMissingReserveStock({ nodes, links, reserveId, verify, check, progress }, continuation) {
+        if (env.C3_REBUILD_RELAY_RESERVE !== '1' || !heldVerifiers.has(verify)) throw snapshotError();
+        return withNodes([...nodes.map(node => String(node._id)), reserveId], async () => {
+            const ownsReserve = nodeLockVerifier(reserveId);
+            await captureMissingStock({ nodes, links, verify, progress, async check(session) {
+                if (!ownsReserve() || env.C3_REBUILD_RELAY_RESERVE !== '1') throw snapshotError();
+                await check(session);
+            } });
+            return continuation();
+        });
+    }
+
     async function settleMembership({links,roles,nodeId,mainSha256,card,update,session}){
         const pins=update.$set?.[extraRelayPinField];
         if(pins)await checkLinksSettled(links,session);
@@ -1065,7 +1244,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         requireProof(pin.machineId && pin.sshHostKeySha256);
                     }
                     checkStockOpening();
-                    const { activeStates } = await checkStockStates();
+                    const { activeStates } = await checkStockStates(true);
                     return [...activeStates.values()].filter(row => cards.has(String(row.node)));
                 };
                 if (diagnoseStock && !machineIds.every(Boolean)) throw await reserveIdentityRefusal(snapshotInput, proveReserveStock);
@@ -1080,7 +1259,23 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     requireProof(false);
                 };
                 await uniquePhysicalHosts();
-                const snapshot = await linkSnapshots.read({ ...snapshotInput, ...(diagnoseStock && { proveReserveStock }) });
+                let snapshot;
+                try { snapshot = await linkSnapshots.read({ ...snapshotInput, ...(diagnoseStock && { proveReserveStock }) }); }
+                catch (error) {
+                    if (!diagnoseStock || reserveSnapshotRefusalFor(error)?.code !== reserveSnapshotMissing) throw error;
+                    const { rawStates: beforeStates, activeStates } = await checkStockStates(true);
+                    const evidence = cards => cards.sort((a,b)=>String(a._id).localeCompare(String(b._id))).map(withoutNodeTelemetry);
+                    const admittedCards = evidence(nodes.slice());
+                    const sourceLinks = snapshotInput.links.map(link => rows.find(row => String(row._id) === String(link._id)));
+                    snapshot = await captureMissingStock({ ...snapshotInput, sourceLinks, verify: verifyOwner, progress: req.progress, async check(session) {
+                        requireProof(isDeepStrictEqual(evidence(await readCards(session)), admittedCards) &&
+                            isDeepStrictEqual(await readStates(session), beforeStates) &&
+                            sameReserveLinkRows(await readScope(session), rows), 'REBUILD_PREVIEW_CHANGED');
+                        await uniquePhysicalHosts(session);
+                        if (await hasStoredAccountExit(L2tpUser, activeStates, verifyOwner)) throw snapshotRefusal(snapshotAccountState);
+                    } });
+                    req.progress?.advance?.('profiles');
+                }
                 requireProof(snapshot);
                 const hints = linkScopeCompositionHints(snapshot);
                 const owned = checkStockOpening();
@@ -1107,7 +1302,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     return (await primaryRead(State.find({node:{$in:ids}},null,{schemaLevelProjections:false}),session))
                         .sort((a,b)=>String(a.node).localeCompare(String(b.node)));
                 }
-                async function checkStockStates() {
+                async function checkStockStates(diagnoseAccounts = false) {
                     const rawStates = await readStates();
                     const activeStates = await installedStates(ids, {});
                     const rawR2 = rawStates.find(row=>String(row.node)===opening.reserveId);
@@ -1120,9 +1315,12 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         Object.keys(directState).every(field=>isDeepStrictEqual(directState[field],rawR2[field])) &&
                         directState.rebuildMachineId===machineId(liveCards.find(card=>String(card._id)===opening.reserveId)) ||
                         !opening.roles.has(String(row.node)) && row.status==='installed' && row.desiredState==='installed' &&
-                        row.routingMode==='follow-relay' && row.routingVersion===1 && row.routeGroup==null && row.activePathKey==null &&
-                        row[accountMapField]===undefined));
-                    requireProof(!await hasStoredAccountExit(L2tpUser,activeStates,verifyOwner));
+                        row.routingMode==='follow-relay' && row.routingVersion===1 && row.routeGroup==null && row.activePathKey==null));
+                    if ([...activeStates.values()].some(row => Object.hasOwn(row, accountMapField)) ||
+                        await hasStoredAccountExit(L2tpUser,activeStates,verifyOwner)) {
+                        if (diagnoseAccounts) throw snapshotRefusal(snapshotAccountState);
+                        requireProof(false);
+                    }
                     return { rawStates, activeStates, directState };
                 }
                 const { rawStates, activeStates, directState } = await checkStockStates();
@@ -1274,13 +1472,13 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         return result;
                     }};
             } }),
-            links:retire?observedLinks:(session,ipv6)=>{
+            links:retire?observedLinks:(session,ipv6,capture)=>{
                 if(reserveEnabled||reserveConfirmation){
                     const query=Link.find({},null,{schemaLevelProjections:false}).read('primary');
                     return (session?query.session(session):query.readConcern('majority')).lean();
                 }
                 const projection=scopedRead?{schemaLevelProjections:false}:fullLinkRead;
-                const query=Link.find(nodeSelected||req.ordinaryObservation||captureAppliedProfileScope?{}:{$or:[{active:true},{rebuildDelete:true}]},null,projection);
+                const query=Link.find(capture||nodeSelected||req.ordinaryObservation||captureAppliedProfileScope?{}:{$or:[{active:true},{rebuildDelete:true}]},null,projection);
                 return (session?query.read('primary').session(session):
                     nodeSelected||scopedRead||req.ordinaryObservation||exactRemoval||publicationConfirmed||ipv6?query.read('primary').readConcern('majority'):query).lean();
             },
@@ -1327,7 +1525,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     if(isDefaultExitRefusal(error))throw error;
                 }
             },
-            async build(ids,links,retirement,singleton,anchor,removalPlan,removed,isolatedRelaySelection){
+            async build(ids,links,retirement,singleton,anchor,removalPlan,removed,isolatedRelaySelection,checkCapture){
                 const needsIpv6=links.some(row=>row.dualStack===true||isIpv6Link(row));
                 const readNodes=(majority,session)=>{
                     const query=Node.find({_id:{$in:ids}}).select(`+xray.manualKey ${PRIVATE_KEY_SELECT} +${extraRelayPinField} +${cascadePublicationField}${exactRemoval||!retire&&!req.remove?` +${publicationField}`:''}${nodeSelected&&!retire&&!req.remove?` +${subscriberFingerprintDraft}`:''}`);
@@ -1448,7 +1646,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const scopedMainRefusal=scopedReadRefusal??(!extraRelayScoped&&!nodeControllerRead ? scopedReason.SCOPE_MISSING
                     : singleton||ids.length<(pathScope?2:3)||ids.length>128||!links.length||links.length>128 ? scopedReason.COMPONENT_SCOPE : undefined);
                 const scopedMain=scopedMainRefusal===undefined;
-                let admittedProfileSnapshot;
+                let admittedProfileSnapshot, linkScopeBinding;
                 const stageLinkSnapshot=async(session,observed)=>{
                     const fresh=await Link.find({_id:{$in:links.map(row=>row._id)}},null,fullLinkRead)
                         .read('primary').session(session).lean();
@@ -1461,7 +1659,30 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     links.every(row=>!isKcp(row)&&row.tunnelSecurity!=='tls');
                 if(linkSnapshotCandidate){
                     const {linkScopeCompositionHints,priorLinkScopeComposition,planShortLinkScope}=require('./rebuildShortLinkScope');
-                    const snapshot=await linkSnapshots.read({nodes,links});
+                    const linkId = String(anchor._id);
+                    let snapshot=await linkSnapshots.read({nodes,links});
+                    // Missing sparse evidence only supports the independently
+                    // recorded old port. Other edits still use the guarded
+                    // live predecessor lane; they cannot seed a snapshot here.
+                    if (snapshot === null && req.preview === true && !req.ordinaryObservation && !captureAppliedProfileScope && !plan?.changes.length &&
+                        anchor.rebuildApplied?.port != null && anchor.rebuildApplied.port !== anchor.tunnelPort) {
+                        snapshot = await captureMissingStock({ nodes, links, verify: verifyLock, check: checkCapture,
+                            progress: req.progress, priorPortLinkId: linkId, async qualify({ candidate, composition: previous, candidates: before }) {
+                                const { links: prepared } = previous;
+                                // The only restored input is the old port; the
+                                // key material was checked on the real row.
+                                const current = { ...previous, links: prepared.map(row => {
+                                    if (String(row._id) !== linkId) return row;
+                                    const next = { ...row, tunnelPort: anchor.tunnelPort };
+                                    if (row._rebuildVless) Object.defineProperty(next, '_rebuildVless', { value: row._rebuildVless });
+                                    return next;
+                                }) };
+                                const after = compose(current);
+                                const transition = require('./rebuildPinnedFamily').planPinnedFamily({ composition: current, anchor, links,
+                                    preimages: before, candidates: after, pathMode: pathCutover });
+                                planShortLinkScope({ nodes, links, linkId, previous, current, before, after, snapshot: candidate, transition });
+                            } });
+                    }
                     if(snapshot){
                         let changesProfiles=false;
                         try {
@@ -1474,10 +1695,18 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                             changesProfiles=!isDeepStrictEqual(before.map(row=>row.config),after.map(row=>row.config));
                             const transition=require('./rebuildPinnedFamily').planPinnedFamily({composition:current,anchor,links,
                                 preimages:before,candidates:after,pathMode:pathCutover});
-                            shortScope=planShortLinkScope({nodes,links,linkId:String(anchor._id),previous,current,before,after,snapshot,transition});
-                            priorProfiles=new Map(before.map(row=>[`${row.nodeId}:${row.profile}`,row.config]));
-                            snapshotInput=current;
+                            const proved = planShortLinkScope({nodes,links,linkId,previous,current,before,after,snapshot,transition});
+                            if (Object.hasOwn(snapshot, 'capturedPredecessor') && snapshot.capturedPredecessor !== true) throw snapshotError();
+                            if (snapshot.capturedPredecessor !== true) {
+                                shortScope=proved;
+                                priorProfiles=new Map(before.map(row=>[`${row.nodeId}:${row.profile}`,row.config]));
+                                snapshotInput=current;
+                            }
+                            // A seed from this edit must not change its
+                            // original full-component live read/fingerprint
+                            // into a short read that misses peer drift.
                             admittedProfileSnapshot=snapshot;
+                            linkScopeBinding=proved.binding;
                         }catch(error){
                             // Keep controller-only maintenance on its existing path.
                             // A profile edit with an unproven snapshot stops before host reads.
@@ -1668,43 +1897,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         candidates.some(p=>p.profile==='main'&&servedKeyMismatches(p).length))
                         throw fail('REBUILD_SHORT_LINK_SCOPE_UNPROVED');
                     captureSnapshot = async check => {
-                        const { observeProfilePins } = require('./rebuildOrdinaryLifecycle');
-                        const scopeError = () => fail('REBUILD_SHORT_LINK_SCOPE_UNPROVED');
-                        await check();
-                        await assertNoRelayAccountIntent();
-                        req.progress?.advance?.('profiles');
-                        const observe = async () => {
-                            const observed = [];
-                            for (const nodeId of ids) {
-                                await verifyApply();
-                                const transport = transports.get(nodeId);
-                                if (await verifyScopedConnection(transport, nodeId) !== true) throw scopeError();
-                                const pins = await observeProfilePins(transport);
-                                for (const [index, profile] of ['main', 'bridge'].entries()) {
-                                    const [sha256, generation] = pins[index];
-                                    observed.push({ nodeId, profile, sha256, generation });
-                                }
-                            }
-                            return observed;
-                        };
-                        const observed = await observe();
-                        if (!isDeepStrictEqual(observed, await observe())) throw scopeError();
-                        let preparedSnapshot;
-                        await transactOnce(Link, Node, async session => {
-                            await verifyLock({ session });
-                            await check(session);
-                            await checkLinksSettled(links, session);
-                            await checkClientAuthority(true, { membershipWindow: true, session });
-                            // The full DB component is still fenced. Use only independently read pins.
-                            req.progress?.advance?.('settle');
-                            preparedSnapshot = await linkSnapshots.stage({ nodes, links, observed, composition, candidates, session });
-                            await verifyLock({ session });
-                        });
-                        req.progress?.advance?.('verify');
-                        await verifyApply();
-                        await check();
-                        if (!isDeepStrictEqual(preparedSnapshot, await linkSnapshots.read({ nodes, links }))) throw scopeError();
-                        req.progress?.advance?.('finish');
+                        await captureScope({ nodes, links, composition, candidates, transports, verify: verifyApply,
+                            progress: req.progress, check, verifySession: verifyLock,
+                            beforeStage: session => checkClientAuthority(true, { membershipWindow: true, session }) });
                         return { status: 'prepared' };
                     };
                 }
@@ -1802,7 +1997,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     cascadePublication:cascadePlan,
                     ...(exactRemoval&&{removal:removalProjection}),
                     accountNetwork,accountMaps,clientAuthority:publicationAuthority,extraClientRoster,extraNamingChanges,subscriberFingerprints,
-                    ...(shortScope&&{shortLinkScope:shortScope.binding}),
+                    ...(linkScopeBinding&&{shortLinkScope:linkScopeBinding}),
                     ...(ordinaryMainComposition&&{ordinaryMain:true,lifecycleCard:card,...(membershipEligible&&{ordinaryMembership:true,mayPreserveScopedMembership,relayMembership})}),candidates:candidates.map(p=>{
                     if(p.profile!=='main')return p;
                     const tags=servedKeyMismatches(p);
@@ -2891,7 +3086,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         }
         return unreachable;
     };
-    return {execute,prepareAppliedProfileSnapshot,recomposeLegacy,retireGraph,verifyDraftKcp,verifyDraftTls,verifyDraftRealityFingerprint,locks:guardedLocks,installRelay,recoverRelayInstall,reattestRelayMain,...relayRemoval,...relayRetire,
+    return {execute,prepareAppliedProfileSnapshot,captureMissingReserveStock,recomposeLegacy,retireGraph,verifyDraftKcp,verifyDraftTls,verifyDraftRealityFingerprint,locks:guardedLocks,installRelay,recoverRelayInstall,reattestRelayMain,...relayRemoval,...relayRetire,
         observeOrdinaryApply:observation=>runGraph({...observation.selector,preview:true,ordinaryObservation:observation}),
         resolveMainCutover:(id,report)=>mainRecovery(id,false,report),getMainCutover:id=>mainRecovery(id,true),
         resolveMembershipOperation:(id,binding)=>{gate();return membershipRecovery.resolve(id,binding);},

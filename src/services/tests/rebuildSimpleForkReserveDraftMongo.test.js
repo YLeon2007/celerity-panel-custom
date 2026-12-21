@@ -9,7 +9,8 @@ const { compileRebuildGraph } = require('../../modules/relay-l2tp/domain/rebuild
 const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
 const { saveRebuildChainDraft, readRebuildChainDraft, cancelRebuildChainDraft } = require('../rebuildChainDraft');
 const { readRelayReserveDraft, saveRelayReserveDraft } = require('../rebuildRelayReserveDraft');
-const { createAppliedLinkScopeSnapshot, COLLECTION } = require('../rebuildShortLinkScope');
+const { createAppliedLinkScopeSnapshot, createLinkScopeSnapshotStore, COLLECTION } = require('../rebuildShortLinkScope');
+const { transactOnce } = require('../rebuildRelayInstallTransaction');
 const { appliedLink } = require('../rebuildAppliedLink');
 const { makeLocks } = require('../rebuildLocks');
 
@@ -80,14 +81,29 @@ test('simple fork draft and dedicated reserve save/read/withdraw use native Mong
     const stockGeo = stock.find(row => text(row._id) === geoId).geoRouting;
     // Verify the actual Mongo null result and the real private-field query
     // projection before any snapshot record is seeded.
-    assert.equal((await readRelayReserveDraft(models, R1)).chains[0].snapshotMissing, true);
+    assert.equal(Object.hasOwn((await readRelayReserveDraft(models, R1)).chains[0], 'snapshotMissing'), false);
     await assert.rejects(saveRelayReserveDraft(models, linkId, { nodeId: R2 }), { code: 'REBUILD_RESERVE_SNAPSHOT_MISSING' });
     assert.deepEqual(await rows(), stock);
     assert.equal(await Link.db.db.collection(COLLECTION).findOne({}, read), null);
     const installed = cards.filter(row => text(row._id) !== R2);
-    const snapshot = createAppliedLinkScopeSnapshot({ nodes: installed, links: stock, observed: installed.flatMap(card =>
-        ['main', 'bridge'].map(profile => ({ nodeId: text(card._id), profile, sha256: 'e'.repeat(64) }))) });
-    await Link.db.db.collection(COLLECTION).insertOne(snapshot, write);
+    const snapshotInput = { nodes: installed, links: stock, observed: installed.flatMap(card =>
+        ['main', 'bridge'].map(profile => ({ nodeId: text(card._id), profile, sha256: 'e'.repeat(64) }))) };
+    const snapshot = createAppliedLinkScopeSnapshot(snapshotInput);
+    const snapshots = createLinkScopeSnapshotStore({ Link });
+    const firstCommand = mongo.commands.length;
+    assert.equal(await snapshots.read(snapshotInput), null);
+    assert.deepEqual(await transactOnce(Link, Node, session => snapshots.stage({ ...snapshotInput, session, insertOnly:true })), snapshot);
+    assert.deepEqual(await snapshots.read(snapshotInput), snapshot);
+    await assert.rejects(transactOnce(Link, Node, session => snapshots.stage({ ...snapshotInput, session, insertOnly:true })), refused);
+    assert.deepEqual(await snapshots.read(snapshotInput), snapshot);
+    const captureCommands = mongo.commands.slice(firstCommand);
+    assert.equal(captureCommands.filter(c => c.name === 'insert' && c.collection === COLLECTION).length,1);
+    assert.equal(captureCommands.filter(c => c.name === 'commitTransaction').length,1);
+    assert.equal(captureCommands.filter(c => c.name === 'abortTransaction').length,1);
+    const majorityFinds = captureCommands.filter(c => c.collection === COLLECTION && c.name === 'find' && c.autocommit === undefined);
+    assert.equal(majorityFinds.length,3);
+    assert.ok(majorityFinds.every(c => c.readConcern?.level === 'majority' &&
+        (c.readPreference === undefined || c.readPreference.mode === 'primary') && c.filterFields.join(',') === '_id'));
     const { allowSimpleFork: _optIn, ...legacyOnly } = models;
     assert.deepEqual(await readRelayReserveDraft(legacyOnly, R1), { chains: [] });
     await assert.rejects(saveRelayReserveDraft(legacyOnly, linkId, { nodeId: R2 }), refused);

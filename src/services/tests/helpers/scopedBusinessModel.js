@@ -66,7 +66,7 @@ function dbModel(cards, links, fault) {
                 const rows = table(opts);
                 if (rows.has(doc._id)) throw Object.assign(Error('duplicate fixture row'), { code: 11000 });
                 rows.set(doc._id, copy(doc));
-                return { acknowledged: true };
+                return { acknowledged: true, insertedId: doc._id };
             },
             async replaceOne(filter, doc, opts) {
                 assert.equal(name,'c3_rebuild_applied_profile_snapshots');

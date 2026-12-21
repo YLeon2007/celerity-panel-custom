@@ -1100,6 +1100,23 @@
         return progress.observe(id, kind, () => send(headers), acknowledge);
     }
 
+    async function withModalProgress(dialog, action) {
+        if (!dialog?.open) return action();
+        const meter = document.getElementById('rebuildOperationProgress');
+        const parent = meter?.parentNode;
+        if (!parent || parent === dialog) return action();
+        const next = meter.nextSibling;
+        const inConfirmation = meter.hasAttribute('data-in-confirmation');
+        // A fixed element outside a native modal is still behind its top layer.
+        dialog.append(meter);
+        meter.setAttribute('data-in-confirmation', '');
+        try { return await action(); }
+        finally {
+            parent.insertBefore(meter, next?.parentNode === parent ? next : null);
+            if (!inConfirmation) meter.removeAttribute('data-in-confirmation');
+        }
+    }
+
     function withPreviewRequest(send, acknowledge) {
         return observeRequest('preview', headers => previewDeadline(send, headers), acknowledge);
     }
@@ -2020,18 +2037,26 @@
                 options.set(option.nodeId, option.name);
             }
             chains.set(row.linkId, { ...row, gatewayName: oneLine(row.gatewayName),
-                snapshotMissing: Object.hasOwn(row, 'snapshotMissing') && row.snapshotMissing === true,
                 ...(hasGeo && { geoGatewayName: oneLine(row.geoGatewayName) }), options });
         }
         return chains;
     }
 
-    // Only the reserve Save and its link-selected Preview trust these two public messages.
-    function reserveRefusalText(status, error) {
-        if (status !== 409 || !['REBUILD_RESERVE_IDENTITY_UNPINNED', 'REBUILD_RESERVE_SNAPSHOT_MISSING'].includes(error?.code)) return '';
+    const snapshotRefusals = new Set(['REBUILD_RESERVE_SNAPSHOT_MISSING',
+        'REBUILD_APPLIED_SNAPSHOT_PROFILE_MISMATCH', 'REBUILD_APPLIED_SNAPSHOT_ACCOUNT_STATE']);
+
+    // These 409s are pre-effect refusals on the original Save/Preview request.
+    // Do not interpret them in the shared Apply or removal error formatters.
+    function captureRefusalText(status, error, reserve) {
+        if (status !== 409 || !(snapshotRefusals.has(error?.code) || reserve && error?.code === 'REBUILD_RESERVE_IDENTITY_UNPINNED')) return '';
         const { message } = error;
         return typeof message === 'string' && message.length <= 512 && message.trim() &&
             !/[\p{Cc}\p{Bidi_Control}]/u.test(message) ? message : '';
+    }
+
+    function describePreviewFailure(status, error) {
+        const message = captureRefusalText(status, error, true);
+        return message ? { message, title: window._networkRebuildPreviewI18n?.operationErrorTitle } : null;
     }
 
     let openChainRelayReserve;
@@ -2049,8 +2074,6 @@
         const close = dialog.querySelector('[data-reserve-close]');
         const setStatus = message => { status.textContent = message; };
         const path = id => `/rebuild/relay-reserve/${id}`;
-        // A stale list or a lost reply cannot authorize repeating the POST in this page.
-        const snapshotAttempts = new Map();
         let busy = false;
         let active = false;
         close.onclick = () => { if (!busy) dialog.close(); };
@@ -2096,8 +2119,6 @@
                 row.select.disabled = !!intent || busy || !readable;
                 row.save.setAttribute('aria-disabled', String(!canEdit() || !changed || !!intent && chainReserveSaves.has(intent)));
                 row.preview.setAttribute('aria-disabled', String(!canEdit() || changed || !pending));
-                row.snapshot.hidden = !row.chain.snapshotMissing;
-                row.snapshot.disabled = row.snapshot.hidden || !canEdit() || snapshotAttempts.has(row.chain.linkId);
             }
             async function duringAction(action) {
                 const focused = document.activeElement;
@@ -2127,10 +2148,9 @@
                         const form = template.content.firstElementChild.cloneNode(true);
                         form.dataset.reserveChain = id;
                         const control = { form, select: form.elements.nodeId, save: form.querySelector('[data-reserve-save]'),
-                            preview: form.querySelector('[data-reserve-preview]'), snapshot: form.querySelector('[data-reserve-snapshot]') };
+                            preview: form.querySelector('[data-reserve-preview]') };
                         form.onsubmit = event => { event.preventDefault(); void save(control); };
                         control.preview.onclick = () => preview(control);
-                        control.snapshot.onclick = () => createSnapshot(control);
                         control.select.onchange = () => sync(control);
                         row = control;
                         rows.set(id, row);
@@ -2158,51 +2178,6 @@
                 }
             }
 
-            async function createSnapshot(row) {
-                const { linkId, snapshotMissing } = row.chain;
-                if (!canEdit() || !snapshotMissing || rows.get(linkId) !== row || snapshotAttempts.has(linkId)) return;
-                snapshotAttempts.set(linkId, false);
-                await duringAction(async () => {
-                    setStatus(copy.loading);
-                    // A modal is in the top layer; the shared progress meter must be inside it.
-                    const meter = document.getElementById('rebuildOperationProgress');
-                    const parent = meter?.parentNode, next = meter?.nextSibling;
-                    if (parent) {
-                        dialog.append(meter);
-                        meter.setAttribute('data-in-confirmation', '');
-                    }
-                    let prepared = false;
-                    try {
-                        const acknowledged = ({ status, data }) => status === 200 && data?.status === 'prepared' && !Object.hasOwn(data, 'error');
-                        const result = await observeRequest('preview', progressHeaders =>
-                            cascadeJson('/rebuild/applied-profile-snapshot', { method: 'POST', csrf, body: { linkId },
-                                timeout: previewTimeoutMs, progressHeaders }), acknowledged);
-                        prepared = acknowledged(result);
-                        snapshotAttempts.set(linkId, prepared);
-                    } catch (_) {
-                        // The original request may have succeeded. Only refresh the reserve list.
-                    } finally {
-                        if (parent) {
-                            parent.insertBefore(meter, next);
-                            meter.removeAttribute('data-in-confirmation');
-                        }
-                    }
-                    if (!current()) return;
-                    if (!sameSession()) return setStatus(labels.clientChanges.sessionChanged);
-                    const message = prepared ? copy.snapshotPrepared : copy.snapshotUnconfirmed;
-                    try {
-                        const chains = await read();
-                        if (!current()) return;
-                        render(chains);
-                        setStatus(message);
-                    } catch (_) {
-                        if (!current()) return;
-                        readable = false;
-                        setStatus(prepared ? `${message} ${copy.refreshUnavailable}` : message);
-                    }
-                });
-            }
-
             async function save(row) {
                 const { linkId, options, reserveNodeId } = row.chain;
                 const nodeId = choice(row);
@@ -2216,11 +2191,12 @@
                     const savedReply = ({ status, data }) => status === 204 ||
                         status === 200 && !!data && !Object.hasOwn(data, 'error') && data.success !== false;
                     try {
-                        const result = await observeRequest('reserve-draft', progressHeaders =>
-                            cascadeJson(path(linkId), { method: 'PUT', csrf, body: { nodeId }, allowNoContent: true, progressHeaders }), savedReply);
+                        const result = await withModalProgress(dialog, () => observeRequest('reserve-draft', progressHeaders =>
+                            cascadeJson(path(linkId), { method: 'PUT', csrf, body: { nodeId },
+                                allowNoContent: true, timeout: previewTimeoutMs, progressHeaders }), savedReply));
                         const { status, data } = result;
                         if (csrfRejected(status, data)) return setStatus(labels.clientChanges.sessionChanged);
-                        prerequisite = reserveRefusalText(status, data?.error);
+                        prerequisite = captureRefusalText(status, data?.error, true);
                         // Only the typed pre-save refusal lets the handoff accept a later explicit Save.
                         if (prerequisite && intent) chainReserveSaves.delete(intent);
                         if ([400, 404, 422, 429].includes(status)) return setStatus(operationErrorText(data?.error) || copy.saveRefused);
@@ -2247,7 +2223,7 @@
                 const { linkId, reserveNodeId, appliedReserveNodeId, geoGatewayId } = row.chain;
                 if (!canEdit() || choice(row) !== reserveNodeId || appliedReserveNodeId === reserveNodeId) return;
                 await duringAction(() => runCardApply(row.preview, {
-                    linkId, setStatus, requireReserveRestart: Boolean(geoGatewayId),
+                    linkId, setStatus, dialog, requireReserveRestart: Boolean(geoGatewayId),
                     lookupNode: id => ({ label: id === relayId ? opener.dataset.nodeName : id === row.chain.gatewayId ? row.chain.gatewayName
                         : id === geoGatewayId ? row.chain.geoGatewayName : row.chain.options.get(id) }),
                     refresh: async (message = row.form.dataset.applied) => {
@@ -2267,10 +2243,9 @@
                 if (!current()) return;
                 render(chains);
                 const retained = intent && chains.get(intent.linkId);
-                const snapshotUnconfirmed = [...chains.values()].some(row => row.snapshotMissing && snapshotAttempts.get(row.linkId) === false);
                 setStatus(!chains.size ? intent?.unavailable || copy.noChains
                     : retained && chainReserveSaves.has(intent) && retained.reserveNodeId !== intent.reserveId ? copy.saveUnconfirmed
-                    : snapshotUnconfirmed ? copy.snapshotUnconfirmed : '');
+                    : '');
             } catch (_) { if (current()) setStatus(copy.unavailable); }
             return true;
         }
@@ -2339,10 +2314,10 @@
             setStatus('');
             try {
                 if (!panelToken(csrf)) return setStatus(copy.sessionChanged);
-                const { status, data: report } = await requestPreview(selector, csrf);
+                const { status, data: report } = await withModalProgress(reserve?.dialog, () => requestPreview(selector, csrf));
                 if (!sameSession() || csrfRejected(status, report)) return setStatus(copy.sessionChanged);
                 if (status !== 200 || !matchesTarget(report) || !isPreviewId(report.previewId) || (!linkId && report.previewId.length !== 128)) {
-                    const prerequisite = reserve && reserveRefusalText(status, report?.error);
+                    const prerequisite = captureRefusalText(status, report?.error, Boolean(reserve));
                     if (prerequisite) return await showRefusal(prerequisite, labels.operationErrorTitle);
                     const failure = describeOperationFailure(status, report?.error, lookupNode);
                     const publicationError = publicationCodes.has(report?.error?.code) && operationErrorText(report.error);
@@ -2412,7 +2387,7 @@
         allPortalRelayReserve: true,
         openChainRelayReserve: (...args) => openChainRelayReserve?.(...args) ?? false,
         publicationDraft, publicationSettings, publicationRouteId,
-        observeRequest, withPreviewRequest, previewTimeoutMessage,
+        observeRequest, withPreviewRequest, previewTimeoutMessage, describePreviewFailure,
         beginApply, finishApply, applyRefused, applySucceeded, applyReceipt, deleteReceipt, showApplyUnknown, applyPending,
         defaultExitHint, adjustedPriorityText, pathStatusControl, relayReserveControls,
         removeUnreachable, onRemoveReadback, isRemovingUnreachable: () => removingUnreachable });

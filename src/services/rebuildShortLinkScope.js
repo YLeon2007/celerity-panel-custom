@@ -11,7 +11,10 @@ const COLLECTION = 'c3_rebuild_applied_profile_snapshots';
 const UNPROVED = 'REBUILD_SHORT_LINK_SCOPE_UNPROVED';
 const reserveIdentityUnpinned = 'REBUILD_RESERVE_IDENTITY_UNPINNED';
 const reserveSnapshotMissing = 'REBUILD_RESERVE_SNAPSHOT_MISSING';
+const snapshotProfileMismatch = 'REBUILD_APPLIED_SNAPSHOT_PROFILE_MISMATCH';
+const snapshotAccountState = 'REBUILD_APPLIED_SNAPSHOT_ACCOUNT_STATE';
 const reserveRefusals = new WeakMap();
+const snapshotUnknowns = new WeakSet();
 const PROFILES = ['main', 'bridge'];
 const MAX = 128;
 const TIMEOUT = 5000;
@@ -111,12 +114,24 @@ async function checkReserveStock({ cards, edges }, proveStock) {
 
 async function reserveRefusal(code, scope, proveStock) {
     await checkReserveStock(scope, proveStock);
+    if (code !== reserveIdentityUnpinned) return snapshotRefusal(code);
     const error = Object.assign(new Error(code), { code });
     reserveRefusals.set(error, { code, names: [...new Set(scope.unpinned.map(card => reserveNodeName(card.name)).filter(Boolean))] });
     return error;
 }
 
 const reserveSnapshotRefusalFor = error => reserveRefusals.get(error);
+function snapshotRefusal(code) {
+    const error = Object.assign(new Error(code), { code });
+    reserveRefusals.set(error, { code, names: [] });
+    return error;
+}
+function snapshotWriteUnknown() {
+    const error = fail();
+    snapshotUnknowns.add(error);
+    return error;
+}
+const isSnapshotWriteUnknown = error => snapshotUnknowns.has(error);
 
 // Preview also has an earlier all-card machine gate. Diagnose that refusal
 // without looking up a snapshot for an unpinned component.
@@ -153,6 +168,22 @@ function options(row) {
         } else need(typeof value === 'string' && value.length <= 1024);
     }
     return entries;
+}
+
+// The applied tuple proves the old port, not family, path or REALITY options.
+// Reuse other inputs only if the complete stock output matches observed bytes.
+function appliedPortPredecessor(links, linkId) {
+    need(links.filter(row => rowId(row) === linkId).length === 1);
+    return links.map(row => {
+        if (rowId(row) !== linkId) return row;
+        const previous = row.rebuildApplied?.port;
+        need(row.rebuildDesiredEdited === true && (row.status === 'pending' || confirmed.has(row.status)) &&
+            row.mode === 'reverse' && ['none', 'reality'].includes(row.tunnelSecurity ?? 'none') &&
+            (row.tunnelTransport ?? 'tcp') === 'tcp' && port(previous) && port(row.tunnelPort) && previous !== row.tunnelPort);
+        applied(row, { editingPort: true });
+        need(equal(require('./rebuildPathCutover').groupReceipt(row), row.rebuildAppliedPathGroup));
+        return { ...row, tunnelPort: previous };
+    });
 }
 
 function restore(row, entries) {
@@ -252,8 +283,16 @@ function proveInstalledMain({ row, cards, sourcePins, composition, candidates, r
 
 // Call at verified settlement with complete independent readback pins and
 // settled DB rows under the component fence. Never infer pins from candidates.
-function createAppliedLinkScopeSnapshot({ nodes, links, observed, composition, candidates, retainedSourcePins = new Map() }) {
+function createAppliedLinkScopeSnapshot({ nodes, links, observed, composition, candidates, retainedSourcePins = new Map(),
+    priorPortLinkId, diagnoseMismatch = false }) {
+    if (priorPortLinkId !== undefined) links = appliedPortPredecessor(links, priorPortLinkId);
     const { cards, edges, nodePins, scopeId } = inventory(nodes, links);
+    for (const row of edges.values()) {
+        need(rowId(row) === priorPortLinkId || confirmed.has(row.status) &&
+            (row.rebuildDesiredEdited === undefined || row.rebuildDesiredEdited === false));
+        applied(row);
+        options(row);
+    }
     const profiles = observedProfiles(observed, cards);
     const pins = new Map(profiles.map(row => [slot(row), row.sha256]));
     const candidateBySlot = candidates && profileIndex(candidates, cards);
@@ -266,18 +305,25 @@ function createAppliedLinkScopeSnapshot({ nodes, links, observed, composition, c
     const installed = new Map();
     if (candidateBySlot) for (const row of profiles) {
         if (digest(json(candidateBySlot.get(slot(row)).config)) === row.sha256) continue;
-        const base = proveInstalledMain({ row, cards, sourcePins, composition, candidates: candidateBySlot, rawPins: pins });
+        let base;
+        try {
+            base = proveInstalledMain({ row, cards, sourcePins, composition, candidates: candidateBySlot, rawPins: pins });
+        } catch (error) {
+            // Both the ordinary image and the only supported installed MAIN
+            // predecessor failed to match the independently observed bytes.
+            if (diagnoseMismatch) throw snapshotRefusal(snapshotProfileMismatch);
+            throw error;
+        }
         row.installBaseMainSha256 = base;
         installed.set(row.nodeId, base);
     }
     const linkPins = [...edges].sort(byId).map(([, row]) => {
-        need(confirmed.has(row.status) && (row.rebuildDesiredEdited === undefined || row.rebuildDesiredEdited === false));
         const descriptor = applied(row);
         need((retainedSourcePins.get(rowId(row)) ?? installed.get(String(row.portalNode)) ?? pins.get(`${row.portalNode}:main`)) === descriptor[2]);
         return [...descriptor, fingerprint(workingSnapshot(row)), options(row)];
     });
     return structuredClone({ _id: scopeId, version: VERSION, nodes: nodePins, links: linkPins, profiles,
-        ...compositionHints(composition, cards) });
+        ...compositionHints(composition, cards), ...(priorPortLinkId !== undefined && { capturedPredecessor: true }) });
 }
 
 function linkScopeCompositionHints(snapshot) {
@@ -413,29 +459,30 @@ function createLinkScopeSnapshotStore({ Link }) {
             try {
                 if (scope.unpinned.length) refusal = await reserveRefusal(reserveIdentityUnpinned, scope, proveReserveStock);
                 else if (record === null && proveReserveStock) refusal = await reserveRefusal(reserveSnapshotMissing, scope, proveReserveStock);
-            } catch { throw fail(); }
+            } catch (error) {
+                if (record === null && reserveSnapshotRefusalFor(error)?.code === snapshotAccountState) throw error;
+                throw fail();
+            }
             if (refusal) throw refusal;
-            return record ?? null;
-        },
-        // Advisory only: validate before the lookup and read just the exact
-        // key, never the stored snapshots or an alternate component's record.
-        async provesReserveSnapshotMissing({ nodes, links, proveReserveStock }) {
-            try {
-                const scope = inventory(nodes, links);
-                await checkReserveStock(scope, proveReserveStock);
-                return await store().findOne({ _id: scope.scopeId }, { ...majority, projection: { _id: 1 } }) === null;
-            } catch { return false; }
+            need(record === null || record && typeof record === 'object' && !Array.isArray(record));
+            return record;
         },
         // The existing settlement owns verification, fencing and commit.
         // observed must be independent host or authorized archive readback.
-        async stage({ nodes, links, observed, composition, candidates, session }) {
+        async stage({ nodes, links, observed, composition, candidates, session, insertOnly = false, priorPortLinkId }) {
             try {
                 checkSession(session);
-                const snapshot = createAppliedLinkScopeSnapshot({ nodes, links, observed, composition, candidates });
+                const snapshot = createAppliedLinkScopeSnapshot({ nodes, links, observed, composition, candidates, priorPortLinkId });
                 const filter = { _id: snapshot._id }, read = { session, timeoutMS: TIMEOUT };
-                const ack = await store().replaceOne(filter, snapshot, { ...read, upsert: true });
-                need(ack.acknowledged === true && (ack.matchedCount === 1 && ack.upsertedCount === 0 ||
-                    ack.matchedCount === 0 && ack.upsertedCount === 1 && ack.upsertedId === snapshot._id));
+                if (insertOnly) {
+                    need(await store().findOne(filter, read) === null);
+                    const ack = await store().insertOne(snapshot, read);
+                    need(ack.acknowledged === true && ack.insertedId === snapshot._id);
+                } else {
+                    const ack = await store().replaceOne(filter, snapshot, { ...read, upsert: true });
+                    need(ack.acknowledged === true && (ack.matchedCount === 1 && ack.upsertedCount === 0 ||
+                        ack.matchedCount === 0 && ack.upsertedCount === 1 && ack.upsertedId === snapshot._id));
+                }
                 need(equal(await store().findOne(filter, read), snapshot));
                 checkSession(session);
                 return snapshot;
@@ -448,4 +495,5 @@ function createLinkScopeSnapshotStore({ Link }) {
 
 module.exports = { createAppliedLinkScopeSnapshot, createLinkScopeSnapshotStore, linkScopeCompositionHints,
     priorLinkScopeComposition, planShortLinkScope, reserveIdentityRefusal, reserveSnapshotRefusalFor, reserveSnapshotMissing,
+    snapshotProfileMismatch, snapshotAccountState, snapshotRefusal, snapshotWriteUnknown, isSnapshotWriteUnknown, appliedPortPredecessor,
     COLLECTION, UNPROVED };

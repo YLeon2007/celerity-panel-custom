@@ -110,7 +110,7 @@ previewLabels.close = t('common.close');
 if (locals.canEditRelayReserve) {
     previewLabels.relayReserve = Object.fromEntries([
         'loading', 'noChains', 'unavailable', 'none', 'appliedChoice', 'pending', 'anchor',
-        'saved', 'saveRefused', 'saveUnconfirmed', 'refreshUnavailable', 'snapshotPrepared', 'snapshotUnconfirmed',
+        'saved', 'saveRefused', 'saveUnconfirmed', 'refreshUnavailable',
     ].map(key => [key, t('network.relayReserve.' + key)]));
 }
 %>
@@ -256,7 +256,6 @@ if (locals.canEditRelayReserve) {
             <div class="rebuild-preview-actions">
                 <button type="submit" class="btn btn-primary" data-reserve-save><%= t('common.save') %></button>
                 <button type="button" class="btn btn-outline" data-reserve-preview><%= t('network.relayReserve.preview') %></button>
-                <button type="button" class="btn btn-outline" data-reserve-snapshot hidden><%= t('network.relayReserve.createSnapshot') %></button>
             </div>
         </form>
     </template>
@@ -266,4 +265,4 @@ if (locals.canEditRelayReserve) {
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
 <%- include('rebuild-operation-progress') %>
-<script src="/js/rebuild-preview.js?v=eccdee207a44261d"></script>
+<script src="/js/rebuild-preview.js?v=134d64a45ca581d5"></script>

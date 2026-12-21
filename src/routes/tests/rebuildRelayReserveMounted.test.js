@@ -3,7 +3,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const Module = require('node:module');
-const { createHash } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
+const { persistence } = require('../../services/tests/helpers/rebuildOperationFixture');
 const { Resolver } = require('node:dns/promises');
 const { readFileSync } = require('node:fs');
 const { resolve } = require('node:path');
@@ -103,10 +104,15 @@ async function fixture(t, fault = {}) {
         const session = store.session;
         session.startTransaction(options);
         try {
-            await fn(session);
-            assert.fail('a reserve prerequisite refusal must not commit');
+            const result = await fn(session);
+            assert.ok(fault.autoStock, 'a reserve prerequisite refusal must not commit');
+            const { ok } = await db.getClient().db('admin').command({ commitTransaction:1,
+                writeConcern:{w:'majority',wtimeout:5000} }, { session });
+            assert.equal(ok,1);
+            session.transaction.transition('TRANSACTION_COMMITTED');
+            return result;
         } finally {
-            await session.abortTransaction();
+            if (session.inTransaction()) await session.abortTransaction();
             await session.endSession();
         }
     };
@@ -121,19 +127,37 @@ async function fixture(t, fault = {}) {
     });
     const table = (name,filter={},tx) => [...(tx?.rows??store.current)[name].values()].map(plainCopy)
         .filter(row=>matches(row,filter));
-    const Link = { ...store.Link, find: f=>query(tx=>table('links',f,tx)) };
+    const CascadeLink = require('../../models/cascadeLinkModel');
+    const Link = Object.assign(function FixtureLink(row) { return new CascadeLink(row); }, store.Link, {
+        find: f=>query(tx=>table('links',f,tx)),
+        async insertMany(docs, { session }) {
+            assert.equal(session, store.session);
+            const insertedIds = {};
+            for (const [index, doc] of docs.entries()) {
+                await doc.validate();
+                session.rows.links.set(String(doc._id), copy(doc.toObject({ transform:false })));
+                insertedIds[index] = doc._id;
+            }
+            return { acknowledged:true, insertedCount:docs.length, insertedIds };
+        },
+        async updateOne(filter, delta, options) { return store.Link.collection.updateOne(filter,delta,options); },
+    });
     const NodeModel = require('../../models/hyNodeModel');
     const Node = { ...store.Node, find: f=>query(tx=>{
         // Exercise the production query caster before matching the fixture rows.
         NodeModel.find(f).cast(NodeModel);
         return table('nodes',f,tx);
     }), findOne: f=>query(tx=>table('nodes',f,tx)[0]) };
-    const State = { db, find: f=>query(()=>hasInstalledSibling && matches(state,f)?[plainCopy(state)]:[]) };
+    const State = { db, find: f=>query(()=>[
+        ...(hasInstalledSibling ? [state] : []),
+        ...(fault.accountMap ? [{...state,node:M,rebuildAppliedAccountMap:[{ipAddress:'192.0.2.120',port:32120}]}] : []),
+    ].filter(row=>matches(row,f)).map(plainCopy)) };
     const snapshotStore = db.collection(COLLECTION);
     const findSnapshot = snapshotStore.findOne.bind(snapshotStore);
     snapshotStore.findOne = async (filter, options) => {
         assert.ok(options.session === store.session || options.readPreference === 'primary' && options.readConcern.level === 'majority');
         if (fault.snapshotDBFailure) throw Error('private database connection details');
+        await fault.beforeSnapshotRead?.(filter, options);
         return findSnapshot(filter, options);
     };
     const insert = snapshotStore.insertOne.bind(snapshotStore);
@@ -150,11 +174,12 @@ async function fixture(t, fault = {}) {
             });
         }
     }
-    const getSnapshot = () => [...store.current[COLLECTION].values()].map(plainCopy)[0];
+    const getSnapshot = key => key === undefined ? [...store.current[COLLECTION].values()].map(plainCopy)[0]
+        : plainCopy(store.current[COLLECTION].get(key));
     const clear = () => { store.current.links.get(ANCHOR).rebuildRelayReserve=null; };
     const scoped = sharedPortal ? new Set([P,M,G,S,T]) : new Set([P,M,G]);
     const snapshotNodes = nodes.filter(row=>scoped.has(row._id));
-    const controlCards = fault.installedSibling
+    const controlCards = fault.autoStock ? snapshotNodes : fault.installedSibling
         ? nodes.filter(row=>scoped.has(row._id) || fault.siblingKnowsReserve && row._id===R) : nodes;
     const composition = { nodes, links:await prepareLinks(Link,base,{env,privateInventory:true}),
         followRelayStates:hasInstalledSibling?[state]:[], controlPlaneAddresses:controlCards.map(row=>row.ip), dialerVersions, panelTls };
@@ -192,18 +217,21 @@ async function fixture(t, fault = {}) {
     let statusReads = 0;
     let nextGeneration = 50;
     const generation = n => ['1','2',String(n)];
+    const loadingStock = () => Boolean(fault.autoStock);
     const assertOwner = () => {
         assert.ok(store.owner);
-        for (const id of [P,M,R,G,...(sharedPortal?[S,T]:[])]) assert.ok(nodeLockVerifier(id)());
+        for (const id of [P,M,G,...(loadingStock() ? [] : [R]),...(sharedPortal?[S,T]:[])]) assert.ok(nodeLockVerifier(id)());
     };
     function transport(node, _identity, verifyCard) {
         const key = node._id;
-        assert.ok([P,R,G].includes(key), `unexpected SSH ${key}`);
+        assert.ok((loadingStock() ? [P,M,R,G,S,T] : [P,R,G]).includes(key), `unexpected SSH ${key}`);
         contacts.push(key);
         const connected = {
             async attest(){assertOwner();await verifyCard();},
             async close(){},
             async verifyMainConnection(){await verifyCard();return true;},
+            async read(profile) { assertOwner(); return JSON.parse(runtime.get(slot(key,profile)).bytes); },
+            async requireSupportedCore() { return (await connected.requireSupportedCoreIdentity()).version; },
             async requireSupportedCoreIdentity(){
                 assertOwner();
                 if (key===P && store.session.active) {
@@ -232,6 +260,7 @@ async function fixture(t, fault = {}) {
             },
             async observeMain(command){
                 assertOwner();
+                await fault.onPinRead?.(key);
                 const selected = [...command.matchAll(/\/usr\/local\/etc\/xray(-bridge)?\/config\.json/g)].map(value=>value[1]?'bridge':'main');
                 assert.ok(selected.length);
                 if (key === (fault.pinReadNode ?? R) && fault.pinReadFailure) {
@@ -357,7 +386,7 @@ async function fixture(t, fault = {}) {
             if(name==='./rebuildTransport') return {...stockTransport,createMainApplyTransport:transport,
                 createTransport(){assert.fail('ordinary fallback opened a transport');}};
             if(name==='./cascadeService') return {_invalidateTopologyCache(){publications.push('topology');}};
-            if(name==='./rebuildRelayAccountInventory') return {...load.call(this,name,parent,main),async hasStoredAccountExit(){return false;}};
+            if(name==='./rebuildRelayAccountInventory') return {...load.call(this,name,parent,main),async hasStoredAccountExit(){return fault.accountExit === true;}};
         }
         return load.call(this,name,parent,main);
     });
@@ -369,13 +398,14 @@ async function fixture(t, fault = {}) {
     t.mock.method(require('../../services/configGenerator'), 'buildPanelInlineCertificate', () => panelTls ?? null);
     const service=createRebuildService({Link,Node,State,env:fixtureEnv,locks:store.locks,proveIpv6Pair,assertNoRelayAccountIntent:async()=>{},
         sync:{async _getUsersForNode(){return [];}}, L2tpUser:{db}, cache:{async invalidateAllSubscriptions(){publications.push('subscriptions');}}});
+    const journal = persistence();
     const app=express();
     // Mount the entrypoint's actual response sanitizer without starting its services.
     const sanitizer = readFileSync(resolve(root, 'index.js'), 'utf8')
         .split('// Sanitize error details from 500 responses in production\n')[1]?.split('\n\n')[0];
     assert.ok(sanitizer?.startsWith('app.use('));
     runInNewContext(sanitizer, { app, process:{ env:{ NODE_ENV:'production' } } });
-    app.use('/api/cascade',auth,routerForRebuild({env:fixtureEnv,service,Link,Node,State}));
+    app.use('/api/cascade',auth,routerForRebuild({env:fixtureEnv,service,Link,Node,State,operations:journal.operations,operationSessionSecret:'fixture-only'}));
     const session={authenticated:true,adminUsername:'fixture'};
     const headers={'x-csrf-token':issuePanelCsrfToken({session}),origin:'http://panel.fixture.invalid',
         'content-type':'application/json','content-length':'1'};
@@ -391,7 +421,7 @@ async function fixture(t, fault = {}) {
     const applyTopology=(expectedPreview, operationId)=>send('/topology/deploy',{linkId:ANCHOR,expectedPreview},operationId);
     const status=(operationId,options)=>send(`/rebuild/operations/${operationId}`,undefined,undefined,options);
     return {preview,apply,applyTopology,status,send,csrfToken:headers['x-csrf-token'],clear,effects,contacts,store,getSnapshot,runtime,original,sibling,dispatches,
-        probes,publications,businessWrites,pendingProbes,readController:()=>plainCopy(controller)};
+        probes,publications,businessWrites,pendingProbes,journal,readController:()=>plainCopy(controller)};
 }
 
 const allowed = result => {
@@ -472,41 +502,243 @@ test('reserve diagnostic: Save and Preview identify only missing pinned stock ca
     assert.deepEqual([f.contacts,f.dispatches,f.publications],[[],[],[]]);
 });
 
-test('reserve diagnostic: absent exact snapshot differs from a DB failure or corrupt proof on Save and Preview', async t => {
+test('reserve Add Preview captures the missing stock baseline while its pending branch stays untouched', async t => {
+    for (const log of [false,true]) await t.test(log ? 'journal on' : 'journal off', async t => {
+        const f = await fixture(t, {autoStock:true});
+        allowed(await f.preview());
+        assert.deepEqual(f.store.commits, []);
+        const { testMetadata, ...snapshot } = f.getSnapshot();
+        f.store.current[COLLECTION].clear();
+        const other = { _id:SIBLING, version:'unrelated' };
+        f.store.current[COLLECTION].set(SIBLING,copy(other));
+        const before = reserveEstate(f);
+        const id = randomUUID();
+        const options = log ? { headers:{'x-rebuild-operation-id':id,'x-rebuild-operation-journal':'1'} } : {};
+        allowed(await f.preview(ANCHOR,options));
+        assert.deepEqual(f.store.current[COLLECTION].get(SIBLING),other);
+        assert.deepEqual(f.getSnapshot(ANCHOR), snapshot);
+        assert.deepEqual(reserveEstate(f), { ...before, snapshots: reserveEstate(f).snapshots });
+        assert.equal(f.store.commits.length, 1);
+        assert.deepEqual([f.effects,f.dispatches,f.publications],[[],[],[]]);
+        assert.equal(f.store.owner, undefined);
+        if (log) {
+            const terminal = await waitJournal(f,id,'succeeded');
+            assert.equal(terminal.kind,'preview');
+            assert.equal(terminal.percent,100);
+            assert.ok(terminal.events.some(row=>row.step==='applied-profile-snapshot'&&row.result==='succeeded'));
+            assert.equal(f.journal.rows.size,1);
+        } else assert.equal(f.journal.rows.size,0);
+    });
+});
+
+test('reserve Save keeps a present stock snapshot unchanged and makes no SSH reads', async t => {
+    const f = await fixture(t,{autoStock:true});
+    detachDraft(f);
+    const { testMetadata, ...snapshot } = f.getSnapshot();
+    f.store.current[COLLECTION].set(ANCHOR,copy(snapshot));
+    const {status,body} = await reserveDraftRequest(f);
+    assert.equal(status,200,JSON.stringify(body));
+    assert.equal(body.reserveNodeId,R);
+    assert.deepEqual(f.getSnapshot(),snapshot);
+    assert.equal(f.store.commits.length,1);
+    assert.deepEqual([f.contacts,f.effects,f.dispatches,f.publications],[[],[],[],[]]);
+});
+
+test('reserve Save captures only exact absence and then commits the original draft, journal off and on', async t => {
+    for (const log of [false,true]) await t.test(log ? 'journal on' : 'journal off', async t => {
+        const f = await fixture(t,{autoStock:true});
+        detachDraft(f);
+        const { testMetadata, ...stock } = f.getSnapshot();
+        f.store.current[COLLECTION].clear();
+        const before = reserveEstate(f);
+        const id = randomUUID();
+        const options = log ? { headers:{ 'x-rebuild-operation-id':id, 'x-rebuild-operation-journal':'1' } } : {};
+        const saved = await reserveDraftRequest(f,options);
+        assert.equal(saved.status,200,JSON.stringify(saved));
+        assert.equal(saved.body.reserveNodeId,R);
+        assert.equal(saved.body.appliedReserveNodeId,null);
+        assert.equal(f.store.commits.length,2);
+        assert.deepEqual(f.getSnapshot(),stock);
+        const rows = [...f.store.current.links.values()].map(plainCopy);
+        const branch = rows.filter(row => String(row.rebuildRelayReserveFor) === ANCHOR);
+        assert.deepEqual(branch.map(row => [String(row.portalNode),String(row.bridgeNode),row.status,row.rebuildApplied]),
+            [[P,R,'pending',null],[R,G,'pending',null]]);
+        assert.deepEqual(rows.filter(row => !row.rebuildRelayReserveFor && row._id !== ANCHOR).map(row => BSON.serialize(row)),
+            before.links.filter(bytes => BSON.deserialize(bytes)._id !== ANCHOR));
+        assert.deepEqual(reserveEstate(f).nodes,before.nodes);
+        assert.deepEqual(reserveEstate(f).profiles,before.profiles);
+        assert.deepEqual([...new Set(f.contacts)].sort(),[P,M,G]);
+        assert.deepEqual([f.effects,f.dispatches,f.publications],[[],[],[]]);
+        assert.equal(f.store.owner,undefined);
+        if (log) {
+            const terminal = await waitJournal(f,id,'succeeded');
+            assert.equal(terminal.kind,'reserve-draft');
+            assert.equal(terminal.percent,100);
+            assert.ok(terminal.events.some(row=>row.step==='applied-profile-snapshot'&&row.result==='succeeded'));
+            assert.equal(f.journal.rows.size,1);
+        } else assert.equal(f.journal.rows.size,0);
+        f.contacts.length = 0;
+        const again = await reserveDraftRequest(f);
+        assert.deepEqual(again,saved);
+        assert.deepEqual(f.getSnapshot(),stock);
+        assert.deepEqual(f.contacts,[]);
+    });
+});
+
+async function waitJournal(f,id,verdict) {
+    const deadline = performance.now()+1500;
+    do {
+        const result = await f.send(`/rebuild/operations/${id}/journal`);
+        if (result.status===200 && result.body.status===verdict) return result.body;
+        await new Promise(resolve=>setTimeout(resolve,10));
+    } while (performance.now()<deadline);
+    assert.fail(`missing ${verdict} original-operation journal`);
+}
+
+test('reserve diagnostics: match typed profile drift and account refusal in each locale without effects', async t => {
+    for (const kind of ['Save','Preview']) await t.test(kind, async t => {
+        const fault = {autoStock:true};
+        const f = await fixture(t,fault);
+        if (kind === 'Save') detachDraft(f);
+        f.store.current[COLLECTION].clear();
+        const action = options => kind === 'Save' ? reserveDraftRequest(f,options) : f.preview(ANCHOR,options);
+        const run = async (key, code) => {
+            const before = reserveEstate(f);
+            for (const lang of ['en','ru','zh-CN']) {
+                const expected = translate(`network.relayReserve.${key}`, lang);
+                assert.notEqual(expected,`network.relayReserve.${key}`);
+                assert.deepEqual(await action({headers:{'accept-language':lang}}),{status:409,body:{error:{code,message:expected}}});
+                assert.deepEqual(reserveEstate(f),before);
+            }
+            assert.deepEqual([f.effects,f.dispatches,f.publications,f.store.commits],[[],[],[],[]]);
+            assert.equal(f.store.owner,undefined);
+        };
+        fault.accountExit = true;
+        await run('snapshotAccountState','REBUILD_APPLIED_SNAPSHOT_ACCOUNT_STATE');
+        assert.deepEqual(f.contacts,[]);
+        fault.accountExit = false;
+        fault.accountMap = true;
+        await run('snapshotAccountState','REBUILD_APPLIED_SNAPSHOT_ACCOUNT_STATE');
+        assert.deepEqual(f.contacts,[]);
+        fault.accountMap = false;
+        const live = f.runtime.get(slot(G,'bridge'));
+        live.bytes = Buffer.concat([live.bytes,Buffer.from(' ')]);
+        await run('snapshotProfileMismatch','REBUILD_APPLIED_SNAPSHOT_PROFILE_MISMATCH');
+        assert.deepEqual([...new Set(f.contacts)].sort(),[P,M,G]);
+    });
+});
+
+test('reserve diagnostics: DB read failure and malformed presence never trigger capture', async t => {
     const fault = {};
     const f = await fixture(t,fault);
     const restoreDraft = detachDraft(f);
-    const snapshots = f.store.current[COLLECTION];
-    snapshots.clear();
-    const cases = [
-        ['ru', /нет снимка применённых профилей.+создайте снимок/i],
-        ['en', /no applied-profile snapshot.+create a snapshot/i],
-        ['zh-CN', /缺少已应用配置的快照.+请先创建快照/],
-    ];
     async function check(action) {
-        const before = reserveEstate(f);
-        for (const [lang, instruction] of cases) {
-            const { status, body } = await action({headers:{'accept-language':lang}});
-            assert.equal(status,409);
-            assert.equal(body.error.code,'REBUILD_RESERVE_SNAPSHOT_MISSING');
-            assert.match(body.error.message,instruction);
-            assert.deepEqual(Object.keys(body.error).sort(),['code','message']);
-        }
+        const refuse = expected => assert.deepEqual(expected,{status:409,body:{error:{code:'REBUILD_SHORT_LINK_SCOPE_UNPROVED'}}});
+        f.store.current[COLLECTION].clear();
         fault.snapshotDBFailure = true;
-        assert.deepEqual(await action(),{status:409,body:{error:{code:'REBUILD_SHORT_LINK_SCOPE_UNPROVED'}}});
+        const before = reserveEstate(f);
+        refuse(await action());
         fault.snapshotDBFailure = false;
         assert.deepEqual(reserveEstate(f),before);
-        snapshots.set(ANCHOR,{_id:ANCHOR,version:'unknown'});
-        assert.deepEqual(await action(),{status:409,body:{error:{code:'REBUILD_SHORT_LINK_SCOPE_UNPROVED'}}});
-        snapshots.clear();
+        f.store.current[COLLECTION].set(ANCHOR,{_id:ANCHOR,version:'unknown'});
+        const malformed = reserveEstate(f);
+        refuse(await action());
+        assert.deepEqual(reserveEstate(f),malformed);
+        f.store.current[COLLECTION].clear();
     }
-    await t.test('Save', () => check(options => reserveDraftRequest(f,options)));
+    await check(() => reserveDraftRequest(f));
     restoreDraft();
-    await t.test('Preview', () => check(options => f.preview(ANCHOR,options)));
-    assert.deepEqual([f.contacts,f.dispatches,f.publications],[[],[],[]]);
+    await check(() => f.preview());
+    assert.deepEqual([f.contacts,f.effects,f.dispatches,f.publications,f.store.commits],[[],[],[],[],[]]);
 });
 
-test('reserve diagnostic: GET advertises the snapshot action only on a pinned exact stock opening with no record', async t => {
+test('automatic Save stays parked in its original journal through exact majority readback', async t => {
+    const fault = {autoStock:true};
+    const f = await fixture(t,fault);
+    detachDraft(f);
+    const before = reserveEstate(f);
+    f.store.current[COLLECTION].clear();
+    const reached = Promise.withResolvers(), release = Promise.withResolvers();
+    let reads = 0;
+    fault.beforeSnapshotRead = async (_filter, options) => {
+        if (!options.session && f.store.commits.length === 1) {
+            for (const node of [P,M,G,R]) assert.ok(nodeLockVerifier(node)());
+            reads++;
+            reached.resolve();
+            await release.promise;
+        }
+    };
+    const id = randomUUID();
+    const post = reserveDraftRequest(f,{headers:{'x-rebuild-operation-id':id,'x-rebuild-operation-journal':'1'}});
+    try {
+        assert.equal(await Promise.race([post,reached.promise]),undefined);
+        const running = await waitJournal(f,id,'running');
+        assert.equal(running.current.step,'applied-profile-snapshot');
+        assert.equal(running.kind,'reserve-draft');
+        assert.equal(running.operationId,id);
+        assert.ok(f.store.owner);
+        assert.deepEqual(reserveEstate(f).links,before.links);
+        assert.equal((await f.preview()).body.error?.code,'REBUILD_BUSY');
+        assert.ok([404,503].includes((await f.send(`/rebuild/operations/${id}/journal`,undefined,undefined,{sessionID:'other-fixture-session'})).status));
+    } finally {
+        release.resolve();
+        await post;
+    }
+    assert.equal((await post).status,200);
+    assert.equal(reads,1);
+    assert.equal(f.store.commits.length,2);
+    assert.equal((await waitJournal(f,id,'succeeded')).percent,100);
+});
+
+test('reserve Add Preview does not replace a competing component snapshot', async t => {
+    const fault = {autoStock:true};
+    const f = await fixture(t,fault);
+    const winner = { ...f.getSnapshot(), testMetadata:{ winner:true } };
+    f.store.current[COLLECTION].clear();
+    fault.onPinRead = () => {
+        fault.onPinRead = undefined;
+        f.store.current[COLLECTION].set(ANCHOR,copy(winner));
+    };
+    const before = reserveEstate(f);
+    const refused = await f.preview();
+    assert.deepEqual(refused,{status:409,body:{error:{code:'REBUILD_SHORT_LINK_SCOPE_UNPROVED'}}});
+    assert.deepEqual(f.getSnapshot(),winner);
+    assert.deepEqual(reserveEstate(f),{...before,snapshots:reserveEstate(f).snapshots});
+    assert.deepEqual([f.effects,f.dispatches,f.publications,f.store.commits],[[],[],[],[]]);
+});
+
+test('automatic snapshot commit or readback uncertainty never resumes the original request', async t => {
+    for (const effects of ['lost-commit','lost-readback']) await t.test(effects, async t => {
+        const fault = { autoStock:true, commit:effects === 'lost-commit' };
+        const f = await fixture(t,fault);
+        if (effects === 'lost-readback') detachDraft(f);
+        f.store.current[COLLECTION].clear();
+        const before = reserveEstate(f);
+        let confirmationReads = 0;
+        fault.beforeSnapshotRead = (_filter,options) => {
+            if (!options.session && f.store.commits.length) {
+                confirmationReads++;
+                throw Error('private failed majority confirmation');
+            }
+        };
+        const id = randomUUID();
+        const options = { headers:{'x-rebuild-operation-id':id,'x-rebuild-operation-journal':'1'} };
+        const response = effects === 'lost-readback' ? await reserveDraftRequest(f,options) : await f.preview(ANCHOR,options);
+        assert.deepEqual(response,{status:409,body:{error:{code:'REBUILD_SHORT_LINK_SCOPE_UNPROVED'}}});
+        assert.equal(f.store.commits.length,1);
+        assert.equal(confirmationReads,effects === 'lost-readback' ? 1 : 0);
+        assert.deepEqual(reserveEstate(f),{...before,snapshots:reserveEstate(f).snapshots});
+        assert.deepEqual(f.getSnapshot().nodes.map(([id])=>id),[P,M,G]);
+        assert.deepEqual([...new Set(f.contacts)].sort(),[P,M,G]);
+        assert.deepEqual([f.effects,f.dispatches,f.publications],[[],[],[]]);
+        const receipt = await waitJournal(f,id,'unknown');
+        assert.equal(receipt.current.step,'applied-profile-snapshot');
+        assert.equal(receipt.error,'unconfirmed');
+        assert.equal(f.journal.rows.size,1);
+    });
+});
+
+test('reserve GET has no snapshot advisory or snapshot-store dependency', async t => {
     const fault = {};
     const f = await fixture(t,fault);
     const restoreDraft = detachDraft(f);
@@ -522,7 +754,7 @@ test('reserve diagnostic: GET advertises the snapshot action only on a pinned ex
     snapshots.set(ANCHOR,{_id:ANCHOR,version:'unknown'});
     assert.deepEqual(await get(),original);
     snapshots.clear();
-    assert.deepEqual(await get(),{...original,snapshotMissing:true});
+    assert.deepEqual(await get(),original);
     fault.snapshotDBFailure = true;
     assert.deepEqual(await get(),original);
     fault.snapshotDBFailure = false;
