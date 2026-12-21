@@ -223,7 +223,7 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false, certMtime }
             if (method === 'DELETE') runtime.delete(decodeURIComponent(path.split('/').at(-1)));
             return { status: 200, data: path === '/xray-health' ? { xray_status: 'online' } : {} };
         },
-    }, ['https', 'node:perf_hooks', './rebuildLocks', './rebuildMode']);
+    }, ['https', 'node:perf_hooks', './rebuildLocks', './rebuildMode', './agentPollTransport']);
     const gate = () => ({ entered: Promise.withResolvers(), release: Promise.withResolvers() });
     return { node, ssh, setup, sync, guard, events, fixtureToken, user, runtime, blockedRead,
         setRetained(value) { retained = value; }, setCurrent(value) { current = value; },

@@ -88,6 +88,7 @@ function fixture() {
     const load = id => {
         if (Object.hasOwn(dependencies, id)) return dependencies[id];
         if (inert.has(id)) return {};
+        if (id === './agentPollTransport') return require('../agentPollTransport');
         if (id === './nodeSSH') return class { constructor() { assert.fail('SSH must not be constructed'); } };
         if (['https', 'node:perf_hooks', 'node:net', '../utils/agentOnlineState', '../utils/xrayClientConnections'].includes(id)) {
             return id.startsWith('../') ? require(`../../${id.slice(3)}`) : require(id);
