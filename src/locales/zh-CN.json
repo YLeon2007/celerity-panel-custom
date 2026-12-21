@@ -1681,7 +1681,7 @@
     "SETUP_IDENTITY_SESSION_REQUIRED": "请先登录面板再启动自动设置。",
     "SETUP_IDENTITY_APPROVAL_REQUIRED": "启动自动配置前，请检查并确认已保存节点的 SSH 身份。",
     "SETUP_IDENTITY_LOCK_REQUIRED": "自动设置需要节点与级联共用的写入锁。如果无法使用此锁，请手动配置服务器。",
-    "SETUP_IDENTITY_LINKED": "自动设置无法保留此节点或其别名上已应用的级联配置。请使用级联维护流程。",
+    "SETUP_IDENTITY_LINKED": "此节点或具有相同 SSH 身份的节点属于一条级联链路。请通过该链路的 Preview/Apply 修改配置；完整重装前须先将节点移出链路。",
     "SETUP_IDENTITY_CLASSIC_LINKED": "此节点或其别名仍有关联的 Classic 级联链路，暂时无法自动设置。",
     "SETUP_IDENTITY_REVIEW": "请先核查已保存的 SSH 身份和端点，再启动自动设置。",
     "SETUP_IDENTITY_CREDENTIALS": "未配置 SSH 凭据。",

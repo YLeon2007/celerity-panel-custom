@@ -8,7 +8,7 @@ const errors = Object.freeze({
     LOCK_REQUIRED: [409, 'Auto Setup requires a shared node and cascade writer lock, which is unavailable in this mode.'],
     FENCE_LOST: [409, 'The Auto Setup writer is no longer held. Review the node before retrying.'],
     CLASSIC_LINKED: [409, 'Auto Setup is unavailable while this Classic node or an alias has a cascade dependency.'],
-    LINKED: [409, 'Auto Setup cannot preserve the applied cascade profile of this node or an alias. Use the cascade maintenance workflow.'],
+    LINKED: [409, 'This node or a node with the same SSH identity belongs to a chain. Use the link’s Preview/Apply to change its configuration. Remove the node from the chain before reinstalling it.'],
     REVIEW: [409, 'The node identity or SSH endpoint requires review in the node card.'],
     CREDENTIALS: [400, 'SSH credentials are not configured.'],
     STALE: [412, 'The node card changed. Reload it before running Auto Setup.'],

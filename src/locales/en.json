@@ -1541,7 +1541,7 @@
     "SETUP_IDENTITY_SESSION_REQUIRED": "Sign in to the panel before starting Auto Setup.",
     "SETUP_IDENTITY_APPROVAL_REQUIRED": "Review and confirm the saved node’s SSH identity before starting Auto Setup.",
     "SETUP_IDENTITY_LOCK_REQUIRED": "Auto Setup requires the shared node and cascade writer lock. If it is unavailable, configure the server manually.",
-    "SETUP_IDENTITY_LINKED": "Auto Setup cannot preserve an applied cascade configuration on this node or an alias. Use the cascade maintenance workflow.",
+    "SETUP_IDENTITY_LINKED": "This node or a node with the same SSH identity belongs to a chain. Use the link's Preview/Apply to change its configuration. Remove the node from the chain before reinstalling it.",
     "SETUP_IDENTITY_CLASSIC_LINKED": "Auto Setup is unavailable while this node or an alias has a Classic cascade dependency.",
     "SETUP_IDENTITY_REVIEW": "Review the saved SSH identity and endpoint before starting Auto Setup.",
     "SETUP_IDENTITY_CREDENTIALS": "SSH credentials are not configured.",

@@ -331,6 +331,13 @@ test('only exact session, actor and task member reach the canonical read or guar
     assert.equal(view.nodes[0].code, 'SETUP_IDENTITY_APPROVAL_REQUIRED');
     assert.equal(view.nodes[0].state, 'failed');
     assert.equal(state.ssh, 0);
+    const skipPath = '/panel/wizard/skip';
+    assert.notEqual((await request(skipPath, { _csrf: csrf }, { sid: 'foreign' })).location, '/panel/nodes');
+    assert.equal((await request(skipPath, { _csrf: csrf })).location, '/panel/nodes');
+    assert.equal(state.rows.get(id).active, false);
+    assert.equal(state.deployment.setupTask.phase, 'abandoned');
+    assert.equal((await request(`${location}/status`)).status, 404);
+    assert.equal(state.ssh, 0);
 });
 
 test('a typed dependency refusal after explicit consent does not open SSH or call Setup', async t => {
