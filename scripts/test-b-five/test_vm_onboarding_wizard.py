@@ -3,6 +3,7 @@ import copy
 import json
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qsl, urlencode
@@ -43,7 +44,9 @@ def snapshot(installed=False):
             'mainSha256': '4'*64 if installed else None, 'agentSha256': identity.AGENT_SHA if installed else None,
             'agentConfigSha256': '6'*64 if installed else None, 'xray': unit(10) if installed else 'loaded',
             'agent': unit(11) if installed else 'not-found'}
-    return {'native': host, 'accountSha256': wizard.sha(['admin', ACCOUNT, wizard.FLOW]) if installed else None}
+    account = wizard.sha(['admin', ACCOUNT, wizard.FLOW]) if installed else None
+    return {'native': host, 'accountSha256': account,
+            'persisted': {'accountSha256': account, 'generation': '7:8:9:10'} if installed else None}
 
 
 def view(state, code=None):
@@ -182,6 +185,36 @@ class WizardWire(unittest.TestCase):
             self.assertEqual(wire.call_count, 2)
 
 
+class WizardPersistence(unittest.TestCase):
+    def test_waits_for_exact_client_bound_to_main_file_then_rejects_rewrite(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)/'config.json'
+            def install(clients):
+                other = path.with_suffix('.tmp')
+                other.write_text(json.dumps({'inbounds': [
+                    {'tag': 'api', 'protocol': 'dokodemo-door'},
+                    {'tag': wizard.TAG, 'protocol': 'vless', 'settings': {'clients': clients}},
+                ]}))
+                other.replace(path)
+            client = {'email': 'admin', 'id': ACCOUNT, 'flow': wizard.FLOW, 'level': 0}
+            account = wizard.sha(['admin', ACCOUNT, wizard.FLOW])
+            install([])
+            self.assertIsNone(wizard.main_account(path)['accountSha256'])
+            with patch.object(wizard.time, 'sleep', side_effect=lambda _: install([client])) as sleep:
+                persisted = wizard.wait_main_account(path, account, 1)
+            sleep.assert_called_once()
+            self.assertEqual(persisted['accountSha256'], account)
+            self.assertEqual(persisted['mainSha256'], wizard.hashlib.sha256(path.read_bytes()).hexdigest())
+            install([client])
+            rewritten = wizard.main_account(path)
+            self.assertEqual(persisted['mainSha256'], rewritten['mainSha256'])
+            self.assertNotEqual(persisted['generation'], rewritten['generation'])
+            for clients in ([{**client, 'id': BOOT}], [client, client]):
+                install(clients)
+                with self.assertRaisesRegex(RuntimeError, '^WIZARD_MAIN_ACCOUNT_TIMEOUT$'):
+                    wizard.wait_main_account(path, account, 0)
+
+
 class WizardScenario(unittest.TestCase):
     def exercise(self, no_consent):
         csrf = 'fixture-csrf'
@@ -287,6 +320,13 @@ class WizardScenario(unittest.TestCase):
         bad = copy.deepcopy(serial)
         bad[-1]['snapshot']['native']['xray']['invocation'] = 'd'*32
         with self.assertRaisesRegex(RuntimeError, 'REPLAY_NATIVE_JOIN'):
+            joined(bad, journal)
+        bad = copy.deepcopy(serial)
+        bad[-1]['snapshot']['persisted']['generation'] = '7:11:12:13'
+        with self.assertRaisesRegex(RuntimeError, 'REPLAY_NATIVE_JOIN'):
+            joined(bad, journal)
+        bad[-1]['snapshot']['persisted']['accountSha256'] = 'e'*64
+        with self.assertRaisesRegex(RuntimeError, 'WITNESS_DTO'):
             joined(bad, journal)
         bad = copy.deepcopy(journal)
         bad[5]['sha256'] = '0'*64

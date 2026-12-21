@@ -4,12 +4,14 @@ import hashlib
 import http.client
 import json
 from html.parser import HTMLParser
+import os
 from pathlib import Path
 import re
 import secrets
 import socket
 import socketserver
 import ssl
+import stat
 import subprocess
 import tempfile
 import threading
@@ -531,11 +533,51 @@ def account_roster(cmd):
     return sha([row['email'], account['id'], FLOW])
 
 
+def file_generation(st):
+    return f'{st.st_dev}:{st.st_ino}:{st.st_mtime_ns}:{st.st_ctime_ns}'
+
+
+def main_account(path):
+    # All bytes stay in the guest. Bind the digest and account to the same
+    # opened inode, and detect replacement even when the new bytes are equal.
+    limit = 128 * 1024
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as file:
+        st = os.fstat(file.fileno())
+        need(stat.S_ISREG(st.st_mode) and 0 < st.st_size < limit, 'MAIN_FILE')
+        raw = file.read(limit)
+        current = file_generation(st)
+        if not (len(raw) == st.st_size and current == file_generation(os.fstat(file.fileno())) ==
+                file_generation(path.lstat())):
+            return None
+    inbound, = (i for i in json.loads(raw)['inbounds'] if i.get('tag') == TAG)
+    need(inbound['protocol'] == 'vless', 'MAIN_INBOUND')
+    clients = inbound['settings']['clients']
+    need(type(clients) is list, 'MAIN_CLIENTS')
+    account = None
+    if len(clients) == 1:
+        row = clients[0]
+        if (native.matches(row.get('email'), USER_ID) and native.matches(row.get('id'), native.BOOT) and
+                row.get('flow') == FLOW and row.get('level', 0) == 0):
+            account = sha([row['email'], row['id'], FLOW])
+    return {'mainSha256': hashlib.sha256(raw).hexdigest(), 'accountSha256': account, 'generation': current}
+
+
+def wait_main_account(path, account, seconds):
+    end = time.monotonic() + seconds
+    while True:
+        persisted = main_account(path)
+        if persisted is not None and persisted['accountSha256'] == account:
+            return persisted
+        remaining = end - time.monotonic()
+        need(remaining > 0, 'MAIN_ACCOUNT_TIMEOUT')
+        time.sleep(min(.1, remaining))
+
+
 def guest_snapshot(manifest, phase):
     from vm_guest import cmd
     need(manifest['role'] == ROLE, 'NATIVE_ROLE')
     row = native.guest_snapshot(manifest)
-    account = None
+    account = persisted = None
     if phase in ('terminal', 'unchanged'):
         pid = row['xray']['pid']
         def epoch():
@@ -543,14 +585,30 @@ def guest_snapshot(manifest, phase):
         start = epoch()
         before = [listener(pid, port) for port in (API_PORT, VLESS_PORT)]
         account = account_roster(cmd)
+        # The agent ACKs the in-memory update before its debounced MAIN flush.
+        # Take the terminal/replay baseline only after the full account lands
+        # on disk. The closing witness must observe immediately, not wait.
+        path = Path(native.MAIN)
+        persisted = wait_main_account(path, account, scaled(3) if phase == 'terminal' else 0)
+        if persisted['mainSha256'] != row['mainSha256'] and phase == 'terminal':
+            reread = native.guest_snapshot(manifest)
+            need(reread == {**row, 'mainSha256': persisted['mainSha256']}, 'MAIN_BASELINE_DRIFT')
+            row = reread
+        need(persisted.pop('mainSha256') == row['mainSha256'] and persisted['generation'] ==
+             file_generation(path.lstat()), 'MAIN_BASELINE_DRIFT')
         need([listener(pid, port) for port in (API_PORT, VLESS_PORT)] == before and epoch() == start,
              'NATIVE_GENERATION')
-    return {'native': row, 'accountSha256': account}
+    return {'native': row, 'accountSha256': account, 'persisted': persisted}
 
 
 def validate_snapshot(row, role, boot):
-    need(role == ROLE and type(row) is dict and row.keys() == {'native', 'accountSha256'} and
+    need(role == ROLE and type(row) is dict and row.keys() == {'native', 'accountSha256', 'persisted'} and
          (row['accountSha256'] is None or native.hexd(row['accountSha256'], 64)), 'WITNESS_DTO')
+    persisted = row['persisted']
+    need((row['accountSha256'] is None and persisted is None) or
+         (row['accountSha256'] is not None and type(persisted) is dict and
+          persisted.keys() == {'accountSha256', 'generation'} and persisted['accountSha256'] == row['accountSha256'] and
+          native.matches(persisted['generation'], r'[0-9]{1,20}(?::[0-9]{1,20}){3}')), 'WITNESS_DTO')
     native.validate_snapshot(row['native'], role, boot)
 
 
@@ -773,11 +831,12 @@ def run(session, context):
     record('repeat-form')
     code, meta, _ = request('POST', SELF_HOST, form=form, timeout=left(20))
     http['formReplay'] = code
-    need(code in (302, 303) and meta.get('location') in (base, '/panel'), 'REPLAY_FORM')
+    need(code in (302, 303) and meta.get('location') == '/panel', 'REPLAY_FORM')
     progress_shell()
     closing = status()
-    need(closing['state'] == 'succeeded' and closing['subscription'] == sub and read(left(15)) == before and
-         witness('unchanged') == installed, 'REPLAY_EFFECT')
+    need(closing['state'] == 'succeeded' and closing['subscription'] == sub, 'REPLAY_STATUS')
+    need(read(left(15)) == before, 'REPLAY_MAJORITY')
+    need(witness('unchanged') == installed, 'REPLAY_NATIVE')
     record('unchanged')
     result = {'schema': SCHEMA, 'taskId': task, 'majority': db, 'http': http, 'midRun': mid, 'dataPlane': data_plane}
     check_projection(result)
