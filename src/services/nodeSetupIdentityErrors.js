@@ -19,20 +19,41 @@ const errors = Object.freeze({
     OUTCOME_UNKNOWN: [503, 'The identity write was not confirmed. Do not retry before reviewing the node and held writer lock.'],
 });
 
+const linkContext = new WeakMap();
+const MAX_LINK_NAME = 96;
+
+function projectLink(row) {
+    const { _id, name } = row ?? {};
+    const { Types: { ObjectId } } = require('mongoose');
+    const id = _id instanceof ObjectId ? _id.toHexString() : _id;
+    if (typeof id !== 'string' || id.length !== 24 || !/^[0-9a-f]{24}$/i.test(id)) return;
+    // A link title is untrusted display text. Do not coerce objects, pass
+    // markup/control characters, or cut an emoji in the middle of a pair.
+    const title = typeof name === 'string' ? name
+        .replace(/[<>\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu, ' ')
+        .replace(/\s+/g, ' ').trim().slice(0, MAX_LINK_NAME).replace(/\p{Cs}$/u, '').trimEnd() : '';
+    return { id, name: title || id };
+}
+
 class NodeSetupIdentityError extends Error {
-    constructor(kind) {
+    constructor(kind, link) {
         const [status, message] = errors[kind];
         super(message);
         this.code = `SETUP_IDENTITY_${kind}`;
         this.status = status;
+        if (link != null && (kind === 'LINKED' || kind === 'CLASSIC_LINKED')) {
+            const projected = projectLink(link);
+            if (projected) linkContext.set(this, projected);
+        }
     }
 }
 
-const identityError = kind => new NodeSetupIdentityError(kind);
+const identityError = (kind, link) => new NodeSetupIdentityError(kind, link);
 
 function describeSetupIdentityError(error) {
     if (!(error instanceof NodeSetupIdentityError)) return null;
-    return { status: error.status, code: error.code, error: error.message };
+    const link = linkContext.get(error);
+    return { status: error.status, code: error.code, error: error.message, ...(link && { links: [{ ...link }] }) };
 }
 
 // The outer production response sanitizer may project only these known-safe

@@ -301,10 +301,12 @@ async function assertSetupUnlinked(ids, rebuild) {
     let link;
     try {
         link = await Link.collection.findOne(cascadeDependencies(ids, rebuild), {
-            ...readOptions, projection: { _id: 1 },
+            ...readOptions, projection: { _id: 1, name: 1 },
         });
     } catch { throw fail('UNAVAILABLE'); }
-    if (link !== null) throw fail(rebuild ? 'LINKED' : 'CLASSIC_LINKED');
+    // Report only the witness that refused Setup. Never look up a label in a
+    // separate read or make a missing label evidence that Setup is safe.
+    if (link !== null) throw fail(rebuild ? 'LINKED' : 'CLASSIC_LINKED', link);
 }
 
 async function verifyFence(held) {

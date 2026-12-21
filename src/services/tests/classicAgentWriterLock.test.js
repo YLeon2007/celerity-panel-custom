@@ -139,7 +139,7 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false, certMtime }
                 assert.ok(row, 'Setup dependency read must hold Apply');
                 assert.equal(options.readPreference, 'primary');
                 assert.equal(options.readConcern.level, 'majority');
-                assert.deepEqual(options.projection, { _id: 1 });
+                assert.deepEqual(options.projection, { _id: 1, name: 1 });
                 event('setup dependency read');
                 return null;
             } } },
