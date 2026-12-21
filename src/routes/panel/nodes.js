@@ -45,6 +45,8 @@ const { rebuildL2tpScriptVersion } = require('./rebuildL2tpObservation');
 const { ACCOUNT_EXIT_ASSIGNED, ACCOUNT_EXIT_ASSIGNED_KEY } = require('../../services/rebuildAccountExitGuard');
 const { identityChanged } = require('./rebuildRelayAdmission');
 const portalIdentity = require('../../services/rebuildPortalIdentity');
+const setupIdentity = require('../../services/nodeSetupIdentity');
+const { describeSetupIdentityError, identityError: setupIdentityError } = require('../../services/nodeSetupIdentityErrors');
 const nodeIpv6 = require('../../services/rebuildNodeIpv6');
 const { eligibleSource: pathControllerCandidate } = require('../../services/rebuildPathStatus');
 
@@ -743,6 +745,7 @@ router.get('/nodes/:id', async (req, res) => {
         } : null;
 
         const exitPortal = node.$isDefault?.('active') ? { ...renderNode, active: undefined } : renderNode;
+        const portalIdentityEnabled = rebuild && portalIdentity.eligible(exitPortal);
         const exitOptions = rebuild && renderNode.type === 'xray' && renderNode.cascadeRole === 'portal' && !renderNode.useCustomConfig
             ? [...projectExtraInboundExitOptions(exitPortal, cascadeLinks || []),
                 ...await readRelayExitOptions(exitPortal, cascadeLinks || [])] : undefined;
@@ -751,7 +754,8 @@ router.get('/nodes/:id', async (req, res) => {
             page: 'nodes',
             node: renderNode,
             setupTabScope,
-            portalIdentityEnabled: rebuild && portalIdentity.eligible(exitPortal),
+            portalIdentityEnabled,
+            portalIdentityRotationOnly: rebuild && !portalIdentityEnabled && portalIdentity.setupCandidate(exitPortal),
             pathControllerEnabled: rebuild && pathControllerCandidate(exitPortal),
             realityGuardView: realityGuardView(guardEnabled, guardRows),
             l2tpRoleBlock: roleBlock ? describeRoleError(roleBlock, res.locals.t).message : '',
@@ -775,7 +779,7 @@ router.get('/nodes/:id', async (req, res) => {
 const portalIdentityPath = /^\/nodes\/([a-f0-9]{24})\/portal-identity$/;
 const portalIdentityProbePath = /^\/nodes\/([a-f0-9]{24})\/portal-identity\/probe$/;
 const portalIdentityBindings = new Set(['node-card-alias', 'relay-grant', 'relay-environment', 'topology-owner',
-    'topology-enrollment', 'relay-state', 'relay-account']);
+    'topology-enrollment', 'relay-state', 'relay-account', 'cascade-link']);
 const publicFingerprint = value => typeof value === 'string' && /^SHA256:[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048](?![\s\S])/.test(value);
 const portalIdentityStatuses = new Map([
     ['PORTAL_IDENTITY_BUSY', 409],
@@ -787,6 +791,7 @@ const portalIdentityStatuses = new Map([
     ['PORTAL_IDENTITY_ENDPOINT_CHANGED', 412],
     ['PORTAL_IDENTITY_ALREADY_SET', 409],
     ['PORTAL_IDENTITY_KEY_MISMATCH', 409],
+    ['PORTAL_IDENTITY_MACHINE_MISMATCH', 409],
     ['REBUILD_BUSY', 409],
     ['REBUILD_LOCK_LOST', 409],
     ['REBUILD_L2TP_ACCOUNTS_BLOCKED', 409],
@@ -1141,12 +1146,32 @@ router.post('/nodes/:id', requireSensitiveNodeFormCsrf, async (req, res) => {
     }
 });
 
+function requireSetupSession(req, res, next) {
+    res.set('Cache-Control', 'no-store');
+    if (req.session?.authenticated !== true || typeof req.sessionID !== 'string' || !req.sessionID
+        || typeof req.session.adminUsername !== 'string' || !req.session.adminUsername.trim()) {
+        const { status, ...body } = describeSetupIdentityError(setupIdentityError('SESSION_REQUIRED'));
+        return res.status(status).json(body);
+    }
+    next();
+}
+
+// Read only. The operator confirms this exact card, not a separately probed key.
+router.get('/nodes/:id/setup-identity', requireSetupSession, async (req, res) => {
+    try { return res.json(await setupIdentity.readSetupIdentity(req.params.id)); }
+    catch (error) {
+        const { status, ...body } = describeSetupIdentityError(error) ?? describeSetupIdentityError(setupIdentityError('UNAVAILABLE'));
+        return res.status(status).json(body);
+    }
+});
+
 // POST /panel/nodes/:id/setup - Auto-setup node via SSH
-router.post('/nodes/:id/setup', async (req, res) => {
+router.post('/nodes/:id/setup', requireSetupSession, portalIdentityCsrf, async (req, res) => {
     const progress = observePanelOperation(req, 'node-setup', { firstStep: 'snapshot' });
-    let setupStarted = false;
+    let setupStarted = false, confirmed;
     try {
-        const reply = (status, body) => ({ status, body });
+        const approval = setupIdentity.parseSetupApproval(req.body, req.get('If-Match'), req.is('application/json'));
+        const reply = (status, body) => ({ status, body: { ...body, ...(confirmed && { identity: confirmed }) } });
         const result = await withNodeWrite(req.params.id, async (options, current, verify, nodeLock) => {
             const node = current ?? await HyNode.findById(req.params.id);
 
@@ -1158,74 +1183,63 @@ router.post('/nodes/:id/setup', async (req, res) => {
                 return reply(400, { success: false, error: 'Virtual nodes have no remote service to set up', logs: [] });
             }
 
-            if (!node.ssh?.password && !node.ssh?.privateKey) {
-                return reply(400, { success: false, error: 'SSH данные не настроены', logs: [] });
-            }
-
             logger.info(`[Panel] Starting setup for node ${node.name} (type: ${node.type || 'hysteria'}, role: ${node.cascadeRole || 'standalone'})`);
 
-            setupStarted = true;
-            let result;
-            if (node.type === 'xray') {
-                result = await setupXrayForRole(node, { nodeLock, ...(progress && { progress }) });
-            } else {
-                const skipHopping = isSameVpsAsPanel(node);
-                result = await nodeSetup.setupNode(node, {
-                    installHysteria: true,
-                    setupPortHopping: !skipHopping,
-                    restartService: true,
-                    ...(progress && { progress }),
-                });
-            }
-
-            if (result.success) {
-                let completion;
-                if (node.type === 'xray' && !isXrayBridge(node)) {
-                    completion = await syncService.finishXraySetup(node, result.logs, {
-                        agentToken: result.agentToken, writeOptions: options, verify,
+            return setupIdentity.withSetupIdentity(node, async () => {
+                const result = node.type === 'xray'
+                    ? await setupXrayForRole(node, { nodeLock, ...(progress && { progress }) })
+                    : await nodeSetup.setupNode(node, {
+                        installHysteria: true,
+                        setupPortHopping: !isSameVpsAsPanel(node),
+                        restartService: true,
+                        ...(progress && { progress }),
                     });
-                    if (completion.success) progress?.advance('finish', node.name);
-                } else {
-                    progress?.advance('finish', node.name);
-                    const updateFields = { status: node.cascadeRole === 'bridge' ? 'offline' : 'online',
-                        lastSync: new Date(), lastError: '', healthFailures: 0 };
-                    if (node.type !== 'xray') updateFields.useTlsFiles = result.useTlsFiles;
-                    await verify();
-                    await HyNode.findByIdAndUpdate(req.params.id, { $set: updateFields }, options);
-                }
-                await invalidateNodesCache();
-                if (completion && !completion.success) return reply(502, completion);
+                if (setupStarted) await setupIdentity.verifySetupIdentity(node);
 
-                if (completion?.xray_status === 'online' && !current) {
-                    const CascadeLink = require('../../models/cascadeLinkModel');
-                    const linkCount = await CascadeLink.countDocuments({
-                        $or: [{ portalNode: node._id }, { bridgeNode: node._id }],
-                        active: true,
-                    });
-                    if (linkCount > 0) {
-                        completion.logs.push(`[Cascade] Re-deploying ${linkCount} cascade link(s)...`);
-                        cascadeService.redeployAllLinksForNode(node._id).catch(err => {
-                            logger.error(`[Cascade] Auto-redeploy after setup: ${err.message}`);
+                if (result.success) {
+                    let completion;
+                    if (node.type === 'xray' && !isXrayBridge(node)) {
+                        completion = await syncService.finishXraySetup(node, result.logs, {
+                            agentToken: result.agentToken, writeOptions: options, verify: () => setupIdentity.verifySetupIdentity(node),
                         });
+                        if (completion.success) progress?.advance('finish', node.name);
+                    } else {
+                        progress?.advance('finish', node.name);
+                        const updateFields = { status: node.cascadeRole === 'bridge' ? 'offline' : 'online',
+                            lastSync: new Date(), lastError: '', healthFailures: 0 };
+                        if (node.type !== 'xray') updateFields.useTlsFiles = result.useTlsFiles;
+                        await verify();
+                        await HyNode.findByIdAndUpdate(req.params.id, { $set: updateFields }, options);
                     }
-                }
+                    await invalidateNodesCache();
+                    if (completion && !completion.success) return reply(502, completion);
 
-                return reply(200, completion?.warning ? completion : {
-                    success: true, message: 'Нода успешно настроена', logs: result.logs || [], ...completion,
-                });
-            } else {
-                await verify();
-                await HyNode.findByIdAndUpdate(req.params.id, {
-                    $set: { status: 'error', lastError: result.error, healthFailures: 0 }
-                }, options);
-                await invalidateNodesCache();
-                return reply(500, { success: false, error: result.error, logs: result.logs || [] });
-            }
+                    // Do not launch a detached classic redeploy here: it opens
+                    // additional SSH sessions outside this Setup identity scope.
+                    return reply(200, completion?.warning ? completion : {
+                        success: true, message: 'Нода успешно настроена', logs: result.logs || [], ...completion,
+                    });
+                } else {
+                    await verify();
+                    await HyNode.findByIdAndUpdate(req.params.id, {
+                        $set: { status: 'error', lastError: result.error, healthFailures: 0 }
+                    }, options);
+                    await invalidateNodesCache();
+                    return reply(500, { success: false, error: result.error, logs: result.logs || [] });
+                }
+            }, { ...approval, onVerified(identity) { confirmed = identity; setupStarted = true; } });
         }, { fullSetup: true });
         const response = result ? res.status(result.status).json(result.body) : res.status(404).json({ success: false, error: 'Нода не найдена', logs: [] });
         progress?.finish(!setupStarted ? 'refused' : result?.body.success === true ? 'succeeded' : 'unknown');
         return response;
     } catch (error) {
+        const identityFailure = describeSetupIdentityError(error);
+        if (identityFailure) {
+            const { status, ...body } = identityFailure;
+            const response = res.status(status).json({ success: false, ...body, logs: [], ...(confirmed && { identity: confirmed }) });
+            progress?.finish(setupStarted || body.code === 'SETUP_IDENTITY_OUTCOME_UNKNOWN' ? 'unknown' : 'refused');
+            return response;
+        }
         const conflict = describeRoleError(error, res.locals.t);
         if (conflict) {
             const { status, message, ...details } = conflict;
@@ -1233,8 +1247,8 @@ router.post('/nodes/:id/setup', async (req, res) => {
             progress?.finish(setupStarted ? 'unknown' : 'refused');
             return response;
         }
-        logger.error(`[Panel] Setup error: ${error.message}`);
-        res.status(500).json({ success: false, error: error.message, logs: [`Exception: ${error.message}`] });
+        logger.error('[Panel] Setup error');
+        res.status(500).json({ success: false, error: 'Auto Setup failed', logs: [], ...(confirmed && { identity: confirmed }) });
         progress?.finish('unknown');
     }
 });

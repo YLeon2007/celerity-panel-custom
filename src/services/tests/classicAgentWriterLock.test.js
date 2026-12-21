@@ -14,6 +14,7 @@ const { setImmediate: tick } = require('node:timers/promises');
 const mongoose = require('mongoose');
 const locks = require('../rebuildLocks');
 const { buildAgentConfig } = require('../buildAgentConfig');
+const identity = require('./helpers/setupIdentityFixture');
 const { withNodes, nodeLockVerifier } = locks;
 const id = '507f1f77bcf86cd799439011';
 const peer = '507f1f77bcf86cd799439012';
@@ -39,6 +40,7 @@ function load(path, deps, real = [], PromiseImpl = Promise) {
 
 function fixture(t, { managed = false, loseCutoverDeleteAck = false, certMtime } = {}) {
     t.mock.method(require('../rebuildMode'), 'isRebuildEnabled', () => true);
+    t.mock.method(require('../rebuildMode'), 'validateRebuildMode', () => true);
     const events = [];
     let row, retained = null, current, applyCard, uploadGate, socketGate, syncGate, kitFailure, statusAck = true;
 
@@ -47,7 +49,7 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false, certMtime }
     const runtime = new Set([user.userId]);
     const fixtureToken = 'fixture-agent-bearer';
     const node = { _id: id, type: 'xray', active: true, cascadeRole: managed ? 'relay' : 'standalone', ip: '192.0.2.1',
-        name: 'fixture', ssh: { password: 'fixture-only' }, xray: { agentToken: fixtureToken, extraInbounds: [] } };
+        name: 'fixture', ...identity.pair, ssh: { password: 'fixture-only' }, xray: { agentToken: fixtureToken, extraInbounds: [] } };
     if (certMtime !== undefined) Object.assign(node.xray, { security: 'tls', tlsSource: 'panel' });
     current = node;
     const event = label => {
@@ -107,6 +109,7 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false, certMtime }
         async lean() { return value; }, async populate() { return value; },
     });
     const Node = {
+        db: mongoose.connection,
         findById(key) { assert.equal(String(key), id); if (nodeLockVerifier(id)()) event('fresh card'); return query(current); },
         find(filter) { return query(filter.type === 'xray' && filter.active ? [current] : []); },
         async updateOne() { event('sync admission'); return { acknowledged: statusAck, matchedCount: 1 }; },
@@ -129,6 +132,20 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false, certMtime }
     const setup = load('../nodeSetup', {
         ssh2: { Client: class { constructor() { unused(); } } }, '../utils/logger': logger,
         '../../config': {}, './cryptoService': {}, '../models/settingsModel': {}, './configGenerator': {},
+        './nodeSetupIdentity': load('../nodeSetupIdentity', {
+            ssh2: { Client: class { constructor() { unused(); } } },
+            '../models/hyNodeModel': identity.cards(key => key === id ? current : null),
+            '../models/cascadeLinkModel': { collection: { async findOne(_filter, options) {
+                assert.ok(row, 'Setup dependency read must hold Apply');
+                assert.equal(options.readPreference, 'primary');
+                assert.equal(options.readConcern.level, 'majority');
+                assert.deepEqual(options.projection, { _id: 1 });
+                event('setup dependency read');
+                return null;
+            } } },
+            get './rebuildRelayRoleGuard'() { return guard; },
+        }, ['node:async_hooks', 'node:crypto', 'node:util', './nodeSetupIdentityErrors', './rebuildRelayAuthorization',
+            './rebuildPortalIdentityReferences', './rebuildMode']),
         './xraySetupRuntime': {}, './offlineAgentKit': { async loadSelectedKit() { event('install admission'); throw kitFailure; } },
         './accessLogs/provisionService': { async buildNodeAccessLogsConfig() { event('access logs read'); return { enabled: false }; } },
         net: { createConnection() {
@@ -214,7 +231,7 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false, certMtime }
         setCertMtime(value) { certMtime = value; },
         pauseUpload() { return uploadGate = gate(); }, pauseSocket() { return socketGate = gate(); },
         pauseSync() { return syncGate = gate(); }, unackStatus() { statusAck = false; },
-        failKit() { kitFailure = new Error('fixture kit refused'); },
+        failKit(error) { kitFailure = error; },
         mountSync(PromiseImpl) {
             const express = require('express');
             const auth = load('../../middleware/auth', { '../utils/logger': logger, '../services/cacheService': {} });
@@ -223,6 +240,7 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false, certMtime }
                 '../services/rebuildClientConfigOwnership', './panel/helpers', '../services/xrayNodeAutoSetup',
                 '../services/rebuildNodeDeleteGuard', '../services/rebuildExtraInboundExitStore',
                 '../services/rebuildExtraInboundPublication', '../services/rebuildExtraInboundExits']),
+                '../services/panelOperationObserver': { observePanelOperation: () => undefined },
                 '../services/rebuildNodeIpv6': { hasIpv6Edit: () => false, describeNodeIpv6Error: () => null },
                 '../services/rebuildSubscriberFingerprint': require('../rebuildSubscriberFingerprint'),
                 '../services/rebuildPathStatus': require('../rebuildPathStatus'),
@@ -422,17 +440,21 @@ test('retained cutover blocks setup, refresh, and both Sync branches before effe
     f.setRetained({ cutoverNodes: [id] });
     await assert.rejects(f.setup.reloadCcAgent(f.node, f.ssh), blocked);
     await assert.rejects(f.setup.setupXrayNodeWithAgent(f.node), blocked);
-    await assert.rejects(f.setup.installCCAgent({}, f.node, f.fixtureToken, '', false, unused), blocked);
+    await assert.rejects(f.setup.installCCAgent(f.node, f.fixtureToken, '', false, unused), blocked);
     await assert.rejects(f.sync.updateNodeConfig(f.node), blocked);
     f.setCurrent({ ...f.node, cascadeRole: 'relay' });
     await assert.rejects(f.sync.updateNodeConfig(f.node), blocked);
     assert.deepEqual(f.events, []);
     f.setRetained(null);
-    f.failKit();
-    await withNodes([id], async nodeLockFor => {
-        assert.equal((await f.setup.setupXrayNodeWithAgent(f.node, { nodeLock: nodeLockFor(id) })).success, false);
-    });
-    assert.deepEqual(f.events, ['install admission']);
+    const kitError = new Error('fixture kit refused');
+    f.failKit(kitError);
+    f.setCurrent(f.node);
+    await locks.makeLocks().run(() => withNodes([id], async nodeLockFor => {
+        assert.deepEqual(await f.setup.setupXrayNodeWithAgent(f.node, { nodeLock: nodeLockFor(id) }), {
+            success: false, error: kitError.message, logs: [kitError.message],
+        });
+    }));
+    assert.deepEqual(f.events, ['apply acquire', 'setup dependency read', 'install admission', 'apply release']);
 });
 
 test('retained cutover drops stock disable fanout; clearance alone does not reconcile', bounded, async t => {

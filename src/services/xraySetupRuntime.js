@@ -1,5 +1,7 @@
 'use strict';
 
+const { NodeSetupIdentityError } = require('./nodeSetupIdentityErrors');
+
 // POSIX SSH login shells need an explicit Bash invocation; a shebang in an
 // SSH exec string does not select the interpreter. No config bytes in argv.
 const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
@@ -36,7 +38,8 @@ async function checkedExec(exec, command, fallback, options = {}) {
     let result;
     try {
         result = await exec(command, { timeoutMs: 45000, ...options });
-    } catch {
+    } catch (error) {
+        if (error instanceof NodeSetupIdentityError) throw error;
         throw new XraySetupError(fallback);
     }
     if (!result.success) throw new XraySetupError(options.usePhaseCodes === false ? fallback : errors.get(result.code) || fallback);

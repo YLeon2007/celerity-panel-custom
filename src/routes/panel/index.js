@@ -64,6 +64,12 @@ function createPanelRouter({
         next();
     });
 
+    // Also cover refusals before the node router (IP/session/onboarding).
+    router.all(['/nodes/:id/setup-identity', '/nodes/:id/setup'], (_req, res, next) => {
+        res.set('Cache-Control', 'no-store');
+        next();
+    });
+
     // IP whitelist applies to all panel routes
     router.use(checkIpWhitelist);
 

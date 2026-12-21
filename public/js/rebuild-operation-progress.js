@@ -25,7 +25,7 @@
     const stageText = (current, showPosition) => current ? [step(current), node(current, showPosition)].filter(Boolean).join(' · ') : '';
     let generation = 0, lastDetail, waitingTimer;
     const waitSteps = new Set(['servers', 'probe-endpoints', 'profiles', 'publish', 'controller', 'wait-paths', 'traffic',
-        'xray-restart', 'agent-reconcile', 'verify', 'ssh-connect', 'core-install', 'service-start', 'agent-install',
+        'xray-restart', 'agent-reconcile', 'verify', 'ssh-connect', 'identity', 'core-install', 'service-start', 'agent-install',
         'l2tp-packages', 'l2tp-install', 'l2tp-restart', 'l2tp-verify', 'l2tp-remove', 'l2tp-recover']);
     const statusText = status => words.status[status] ?? words.status.running;
     const format = (template, values) => template?.replace(/\{(\w+)\}/g, (_, key) => String(values[key] ?? '')) ?? '';
@@ -167,7 +167,7 @@
     }
 
     const setupNodeId = id => typeof id === 'string' && /^[a-f0-9]{24}(?![\s\S])/.test(id);
-    const setupSteps = new Set(['snapshot', 'ssh-connect', 'core-install', 'node-config', 'service-start', 'agent-install', 'verify', 'finish']);
+    const setupSteps = new Set(['snapshot', 'ssh-connect', 'identity', 'core-install', 'node-config', 'service-start', 'agent-install', 'verify', 'finish']);
     const setupStage = value => setupSteps.has(value?.step) && integer(value.index) && integer(value.count) &&
         value.index >= 1 && value.index <= value.count;
     const setupWork = value => value && (value.stepNumber === null || integer(value.stepNumber)) &&

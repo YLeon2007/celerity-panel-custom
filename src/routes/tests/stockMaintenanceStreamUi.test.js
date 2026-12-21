@@ -84,24 +84,18 @@ test('rendered Marzban client paints only the accepted task, with one unchanged 
     assert.deepEqual(allPosts[0], allPosts[1]);
 });
 
-test('rendered wizard preserves the native valid form and exact-task stream handling', async () => {
-    const file = path.join(views, 'wizard.ejs');
-    const html = await ejs.renderFile(file, { t, step: 'progress', taskId: id, panelDomain: '', error: null, defaults: null });
-    for (const widget of [false, true]) {
-        const page = dom(html, { widget });
-        const [stream] = page.streams;
-        assert.equal(stream.url, '/panel/wizard/progress/' + id + '/stream?progress=1');
-        const detail = delivered(stream, 'onboarding-wizard', 'sync-xray');
-        assert.deepEqual(page.painted, widget ? [detail] : []);
-        stream.send({ type: 'done', success: false, starterSubscription: null });
-        assert.match(page.find('progress-status').innerHTML, /wizard\.installPartial/);
-        assert.equal(stream.closed, true);
-    }
-    const form = await ejs.renderFile(file, { t, step: 'self-host', taskId: null, panelDomain: '', error: null,
-        csrfToken: 'fixture-csrf', defaults: { hyPort: 443, hyPortRange: '', hyDomain: '', xrayPort: 8443 } });
+test('rendered wizard submits only its native save-cards form', async () => {
+    const form = await ejs.renderFile(path.join(views, 'wizard.ejs'), { t, step: 'self-host', panelDomain: '', error: null,
+        csrfToken: 'fixture-csrf', defaults: { hyPort: 443, hyDomain: '', xrayPort: 8443 } });
     assert.match(form, /<form method="POST" action="\/panel\/wizard\/self-host" id="selfhost-form"/);
-    const page = dom(form);
-    page.find('chk-hy').checked = true;
-    page.find('selfhost-form').listeners.get('submit')({ preventDefault: () => assert.fail('valid native POST was intercepted') });
-    assert.equal(page.streams.length, 0);
+    assert.match(form, /name="selfHostAction" value="save-cards"/);
+    assert.equal(/new EventSource|setup-pinned|\/nodes\/[^/]+\/setup/.test(form), false);
+    const submit = { addEventListener(event, listener) { assert.equal(event, 'submit'); this.listener = listener; } };
+    const elements = { 'selfhost-form': submit, 'chk-hy': { checked: true, addEventListener() {} },
+        'chk-xray': { checked: false, addEventListener() {} } };
+    const script = [...form.matchAll(/<script>([\s\S]*?)<\/script>/g)].find(match => match[1].includes('selfhost-form'));
+    assert.ok(script);
+    vm.runInNewContext(script[1], { window: {}, document: { getElementById: id => elements[id] },
+        fetch: () => assert.fail('wizard must not issue scripted requests') });
+    submit.listener({ preventDefault: () => assert.fail('valid native save was intercepted') });
 });

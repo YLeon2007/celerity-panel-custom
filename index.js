@@ -309,11 +309,17 @@ app.use((req, res, next) => {
     const chainDraft = (req.method === 'POST' && req.originalUrl === '/api/cascade/rebuild/chain-drafts') ||
         (['GET', 'DELETE'].includes(req.method) &&
         /^\/api\/cascade\/rebuild\/chain-drafts\/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\s\S])$/.test(req.originalUrl));
+    const setupIdentityPath = (req.method === 'GET' && /^\/panel\/nodes\/[a-f0-9]{24}\/setup-identity$/.test(req.path)) ||
+        (req.method === 'POST' && /^\/panel\/nodes\/[a-f0-9]{24}\/setup$/.test(req.path)) ||
+        (req.method === 'POST' && /^\/api\/nodes\/[a-f0-9]{24}\/setup$/.test(req.path));
     res.json = function(body) {
         if (res.statusCode >= 500 && process.env.NODE_ENV !== 'development') {
             const recheck = 'REBUILD_L2TP_INSTALL_RECOVERY_RECHECK';
             // Project the one safe recovery signal; never forward a backend message or details.
-            body = res.statusCode === 503 && recoveryNode && body?.nodeId === recoveryNode
+            const setupError = res.statusCode === 503 && setupIdentityPath &&
+                require('./src/services/nodeSetupIdentityErrors').publicSetupUnavailable(body?.code);
+            body = setupError ? { code: body.code, error: setupError }
+                : res.statusCode === 503 && recoveryNode && body?.nodeId === recoveryNode
                 && body.error?.code === recheck && body.error.retryAllowed === false
                 && body.error.outcome === undefined && body.outcome === undefined
                 ? { error: { code: recheck, retryAllowed: false }, nodeId: recoveryNode }

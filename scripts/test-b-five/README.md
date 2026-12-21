@@ -50,6 +50,23 @@ The generated boot oneshot only queues `c3-testb-seed.service` and then exits wi
 
 The `fork-ppp-r1-baseline-main` event joins the confirmed Apply ID, both panel-published R1 MAIN pins (one per reverse leg) and the exact R1 MAIN file SHA-256. Each read is bracketed in Unix nanoseconds on P's clock. The comparison is recorded before it can reject a byte mismatch and before PPP admission.
 
+## Auto Setup SSH identity (VM-only exercise)
+
+After separate authorization, invoke the launcher from the **final candidate checkout** with its exact commit and tree:
+
+```sh
+export TMPDIR=/home/leon/.hermes/cache/scratch
+commit=$(git rev-parse --verify HEAD)
+tree=$(git rev-parse --verify "$commit^{tree}")
+/usr/bin/python3 -BsE scripts/test-b-five/launcher.py test-b "$commit" "$tree" --backend vm --exercise setup-identity
+```
+
+The launcher takes the original dispatch flock itself. The same kernel watcher, stop marker, disposable VM inputs, panel dependency pins, Xray, offline cc-agent kit, scope limits, and cleanup gates apply. No relay/LAC packages, PPP, or cascade writes are used. Use `--exercise-pins` only for an explicitly approved harness-only overlay; prefer a candidate containing the committed harness.
+
+The mounted UI API is exercised only after the original authenticated panel and majority gates. B is saved without Auto Setup; R1 proves no-consent/stale-tag refusal, TOFU, and a repeat without pin rotation; R2 refuses R1's fingerprint before accepting its own, independently read fingerprint. Read back each card from the UI and directly from the primary with majority read concern, including the exact terminal Setup journal. The host joins guest-serial observations of SSH connection/authentication outcomes, machine identity, and stock Xray/cc-agent state. Those counters are **not** packet-level evidence of absent USERAUTH; the exact ordering is a separate offline product test (`src/services/tests/nodeSetupIdentity.test.js`).
+
+`vm/activation-progress.jsonl`, `vm/setup-identity-witness.json`, and `vm/setup-identity-case.json` hold the joined exercise projections, without raw auth material or SSH logs. Native PASS additionally requires `vm/waits.json`, `vm-joined.json`, `creator-wait.json`, `host-after.json`, and outer `result.json`. Offline tests do not produce that PASS.
+
 ## Offline regression
 
 The reverse observer uses the baseline Mongo links, then reads the same TEST primary after settled Add and Remove. It joins `tunnelPort` to the applied port, physical listener/dialer and exact link-derived tags. The simple fork has one VLESS reverse client per link; Add introduces one listener on P MAIN and two on R2 MAIN, with dialers on R2 MAIN and the A/B BRIDGE profiles. `SIMPLE_FORK_TRAFFIC_REVERSE_INBOUND` retains role, profile, port, client count, bounded tags and the failed check; non-stock tag strings and client UUIDs are not retained.

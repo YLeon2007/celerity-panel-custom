@@ -18,6 +18,8 @@ const nodes = require('../../routes/nodes');
 const requireAuth = require('../../middleware/auth');
 const nodeSetup = require('../nodeSetup');
 const { manageNode } = require('../../mcp/tools/nodes');
+const { issuePanelCsrfToken } = require('../../routes/panel/csrf');
+const setupIdentity = require('./helpers/setupIdentityFixture');
 const TOKEN = 'fixture-only-authorization';
 const SECRET = 'not-for-response-or-cache';
 const ZERO_STATS = { users: {}, node: { tx: 0, rx: 0 } };
@@ -76,6 +78,7 @@ async function fixture(t, { status = 'online', agent = true, ssh = false, readOn
         ...(ssh ? { ssh: { password: 'fixture-only-encrypted-value' } } : {}),
         xray: { agentTls: false, agentPort: port, agentToken: agent ? TOKEN : '' },
     }).toObject();
+    if (ssh === 'pinned') Object.assign(stored, setupIdentity.pair);
     const decode = value => HyNode.base.mongo.BSON.deserialize(HyNode.base.mongo.BSON.serialize({ value })).value;
     const get = (obj, key) => key.split('.').reduce((row, part) => row?.[part], obj);
     const set = (key, value) => {
@@ -148,19 +151,50 @@ async function fixture(t, { status = 'online', agent = true, ssh = false, readOn
     return { wire, read, id: String(stored._id), invalidations, published, events };
 }
 
-async function mountedApi(t, f) {
+function admitPinnedSetup(t, f) {
+    const locks = setupIdentity.classicWriterFixture(t);
+    const originalCollection = HyNode.db.collection.bind(HyNode.db);
+    t.mock.method(HyNode.db, 'collection', (name, ...args) => name === HyNode.collection.name
+        ? { findOne: async (filter, options) => {
+            assert.equal(String(filter._id), f.id);
+            assert.equal(options.readPreference, 'primary');
+            assert.deepEqual(options.readConcern, { level: 'majority' });
+            const row = await f.read();
+            assert.equal(row.machineId, setupIdentity.pair.machineId);
+            assert.equal(row.sshHostKeySha256, setupIdentity.pair.sshHostKeySha256);
+            return row;
+        } } : originalCollection(name, ...args));
+    t.mock.method(HyNode, 'distinct', () => setupIdentity.classicQuery([]));
+    t.mock.method(require('../../models/cascadeLinkModel').collection, 'findOne', async () => null);
+    const install = t.mock.method(nodeSetup, 'setupXrayNodeWithAgent', async node => {
+        assert.equal(String(node._id), f.id);
+        assert.equal(locks.get(f.id)?.owner, 'classic-portal-bridge');
+        return { success: true, logs: ['systemd verified active'], agentToken: TOKEN };
+    });
+    return { locks, install };
+}
+
+async function mountedApi(t, f, { panel = false } = {}) {
     const app = express();
+    const session = { authenticated: true, adminUsername: 'health-operator' };
+    const csrf = issuePanelCsrfToken({ session });
     app.use((req, res, next) => {
-        if (req.headers['x-fixture-session'] === 'authenticated') req.session = { authenticated: true };
+        if (req.headers['x-fixture-session'] === 'authenticated') {
+            req.session = session;
+            req.sessionID = 'health-fixture';
+        }
         next();
     });
     app.use(express.json());
     app.use('/api/nodes', requireAuth, nodes);
+    if (panel) app.use('/panel', require('../../routes/panel/nodes'));
     const port = await listen(t, app);
-    return async (path, method = 'GET', authenticated = true, body) => {
-        const res = await fetch(`http://127.0.0.1:${port}/api/nodes/${f.id}/${path}`, {
-            method, redirect: 'manual', body: JSON.stringify(body),
-            headers: { 'content-type': 'application/json', ...(authenticated && { 'x-fixture-session': 'authenticated' }) },
+    const origin = `http://127.0.0.1:${port}`;
+    return async (path, method = 'GET', authenticated = true, body, withCsrf = true) => {
+        const res = await fetch(`${origin}/${panel ? 'panel' : 'api'}/nodes/${f.id}/${path}`, {
+            method, redirect: 'manual', body: JSON.stringify(body), signal: AbortSignal.timeout(3000),
+            headers: { 'content-type': 'application/json', origin, ...(authenticated && { 'x-fixture-session': 'authenticated' }),
+                ...(method === 'POST' && withCsrf && { 'x-csrf-token': csrf }) },
         });
         const text = await res.text();
         assert.ok(!text.includes(TOKEN) && !text.includes(SECRET), 'no credentials or raw agent diagnostics');
@@ -379,11 +413,14 @@ test('classic sync with successful restart and empty user reconciliation cannot 
 });
 
 test('REST and MCP setup distinguish down, deferred activation, unavailable verification and healthy Xray', async t => {
-    const f = await fixture(t, { ssh: true });
-    const setupCall = t.mock.method(nodeSetup, 'setupXrayNodeWithAgent', async () => ({
-        success: true, logs: ['systemd verified active'], agentToken: TOKEN,
-    }));
+    const f = await fixture(t, { ssh: 'pinned' });
+    const { locks, install } = admitPinnedSetup(t, f);
     const request = await mountedApi(t, f);
+    const noCsrf = await request('setup', 'POST', true, {}, false);
+    assert.equal(noCsrf.status, 403);
+    assert.equal(noCsrf.body.code, 'CSRF_TOKEN_INVALID');
+    assert.equal(install.mock.callCount(), 0);
+    assert.deepEqual(f.wire.requests, []);
     const mcp = (setupOptions) => manageNode({ action: 'setup', id: f.id, setupOptions }, () => {});
     for (const [health, restartService, status, xrayStatus] of [
         ['offline', undefined, 502, 'offline'],
@@ -410,8 +447,9 @@ test('REST and MCP setup distinguish down, deferred activation, unavailable veri
             }
         }
         assert.equal((await f.read()).status, xrayStatus);
+        assert.equal(locks.size, 0, 'no remote installer mutation in this fixture');
     }
-    assert.deepEqual(setupCall.mock.calls.map(call => call.arguments[1].restartService), [true, true, false, false, true, true, true, true]);
+    assert.deepEqual(install.mock.calls.map(call => call.arguments[1].restartService), [true, true, false, false, true, true, true, true]);
     assert.ok(f.wire.requests.every(request => request.startsWith('GET ')));
 });
 
@@ -433,84 +471,71 @@ test('MCP reset refuses to certify offline or unknown Xray and verifies healthy 
     assert.ok(f.wire.requests.every(request => request.startsWith('GET ')));
 });
 
-test('panel setup redeploys links only with verified Xray', async t => {
-    const f = await fixture(t, { ssh: true });
-    t.mock.method(nodeSetup, 'setupXrayNodeWithAgent', async () => ({ success: true, logs: [], agentToken: TOKEN }));
+test('panel Setup verifies Xray under the shared writer without a detached link redeploy', async t => {
+    const f = await fixture(t, { ssh: 'pinned' });
+    const { locks, install } = admitPinnedSetup(t, f);
     const count = t.mock.method(require('../../models/cascadeLinkModel'), 'countDocuments', async () => 1);
     const redeploy = t.mock.method(require('../cascadeService'), 'redeployAllLinksForNode', async () => {});
-    const app = express();
-    app.use('/panel', require('../../routes/panel/nodes'));
-    const port = await listen(t, app);
-    for (const [health, status, redeploys] of [['offline', 502, 0], ['legacy', 200, 0], ['online', 200, 1]]) {
+    const request = await mountedApi(t, f, { panel: true });
+    const noCsrf = await request('setup', 'POST', true, {}, false);
+    assert.equal(noCsrf.status, 403);
+    assert.equal(noCsrf.body.code, 'CSRF_TOKEN_INVALID');
+    assert.equal(install.mock.callCount(), 0);
+    assert.deepEqual(f.wire.requests, []);
+    for (const [health, status] of [['offline', 502], ['legacy', 200], ['online', 200]]) {
         f.wire.health = health;
-        const res = await fetch(`http://127.0.0.1:${port}/panel/nodes/${f.id}/setup`, { method: 'POST' });
-        const body = await res.json();
+        const res = await request('setup', 'POST', true, {});
+        const { body } = res;
         assert.equal(res.status, status);
         assert.equal(body.success, status === 200);
-        assert.equal(body.xray_status, health === 'legacy' ? 'unknown' : health);
-        assert.equal(count.mock.callCount(), redeploys);
-        assert.equal(redeploy.mock.callCount(), redeploys);
+        const xrayStatus = health === 'legacy' ? 'unknown' : health;
+        assert.equal(body.xray_status, xrayStatus);
+        assert.equal(body.xray_verification, health === 'legacy' ? 'unavailable' : 'available');
+        assert.equal((await f.read()).status, xrayStatus);
+        assert.equal(locks.size, 0);
         if (health === 'legacy') assert.match(body.warning, /does not support/);
         if (health === 'offline') assert.match(body.error, /Xray runtime API unavailable/);
     }
+    assert.equal(install.mock.callCount(), 3);
+    assert.equal(count.mock.callCount(), 0);
+    assert.equal(redeploy.mock.callCount(), 0);
     assert.ok(f.wire.requests.every(request => request.startsWith('GET ')));
 });
 
-test('wizard progress blocks onboarding for verified down Xray but completes with an explicit legacy warning', async t => {
-    const f = await fixture(t, { ssh: true });
-    t.mock.method(nodeSetup, 'setupXrayNodeWithAgent', async () => ({ success: true, logs: [], agentToken: TOKEN }));
+test('save-only wizard cannot start or resume the retired Xray Setup stream', async t => {
+    const f = await fixture(t, { ssh: 'pinned' });
+    const mode = process.env.C3_REBUILD_ENABLED;
+    process.env.C3_REBUILD_ENABLED = 'true';
+    t.after(() => { if (mode === undefined) delete process.env.C3_REBUILD_ENABLED; else process.env.C3_REBUILD_ENABLED = mode; });
     const settings = require('../../models/settingsModel');
     t.mock.method(settings, 'get', async () => ({ deployment: { completed: false } }));
-    const update = t.mock.method(settings, 'update', async () => {});
-    t.mock.method(HyNode, 'updateMany', async () => {});
-    t.mock.method(cache, 'invalidateGroups', async () => {});
-    t.mock.method(require('../../models/serverGroupModel'), 'findOneAndUpdate', async () => ({ _id: f.id, name: 'fixture group' }));
-    const user = require('../../models/hyUserModel');
-    t.mock.method(user, 'findOne', async () => ({ _id: f.id, userId: 'admin' }));
-    t.mock.method(user, 'updateOne', async () => {});
-    t.mock.method(user, 'findById', async () => ({ userId: 'admin', subscriptionToken: 'fixture-subscription' }));
-    const setTimeout = global.setTimeout;
-    const timers = [];
-    t.mock.method(global, 'setTimeout', (callback, delay, ...args) => {
-        const timer = setTimeout(callback, delay, ...args);
-        if (delay === 10 * 60 * 1000) timers.push(timer);
-        return timer;
-    });
-    t.after(() => timers.forEach(timer => clearTimeout(timer)));
-
+    const complete = t.mock.method(settings, 'update', async () => assert.fail('legacy Setup cannot complete onboarding'));
+    const save = t.mock.method(settings, 'updateOne', async () => assert.fail('legacy Setup cannot save cards'));
+    const install = t.mock.method(nodeSetup, 'setupXrayNodeWithAgent', async () => assert.fail('legacy Setup cannot dispatch'));
+    const before = await f.read();
     const app = express();
     app.use(express.json());
+    const session = { authenticated: true };
+    const _csrf = issuePanelCsrfToken({ session });
+    app.use((req, _res, next) => { req.session = session; next(); });
     app.use('/panel', require('../../routes/panel/wizard'));
     const port = await listen(t, app);
-    for (const [health, success, completed] of [['offline', false, 0], ['legacy', true, 1], ['online', true, 2]]) {
-        f.wire.health = health;
-        const res = await fetch(`http://127.0.0.1:${port}/panel/wizard/self-host`, {
-            method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ installXray: 'on', 'ssh.ip': '127.0.0.1', 'ssh.password': 'fixture' }),
-        });
-        const location = res.headers.get('location');
-        assert.match(location, /^\/panel\/wizard\/progress\/[^/]+$/);
-        const stream = await fetch(`http://127.0.0.1:${port}${location}/stream`, { signal: AbortSignal.timeout(3000) });
-        const text = await stream.text();
-        const events = text.split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
-        const done = events.at(-1);
-        assert.equal(done.type, 'done');
-        assert.equal(done.success, success);
-        assert.equal(done.xray_status, health === 'legacy' ? 'unknown' : health);
-        assert.equal(done.xray_verification, health === 'legacy' ? 'unavailable' : 'available');
-        assert.equal(Boolean(done.starterSubscription), success);
-        assert.equal(update.mock.callCount(), completed);
-        assert.equal((await f.read()).status, health === 'legacy' ? 'unknown' : health);
-        if (health === 'offline') {
-            assert.match(text, /\[FAIL\] Xray runtime API unavailable/);
-            assert.doesNotMatch(text, /Xray node setup completed|fixture-subscription/i);
-        } else if (health === 'legacy') {
-            assert.match(text, /\[Warning\].*does not support/);
-        } else {
-            assert.match(text, /\[OK\] Xray runtime API verified/);
-        }
-    }
-    assert.ok(f.wire.requests.every(request => request.startsWith('GET ')));
+    const base = `http://127.0.0.1:${port}/panel/wizard`;
+    const retired = await fetch(`${base}/self-host`, {
+        method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(3000), headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ selfHostAction: 'setup-pinned', _csrf, installXray: 'on', 'ssh.ip': '127.0.0.1' }),
+    });
+    assert.equal(retired.status, 302);
+    assert.match(decodeURIComponent(retired.headers.get('location')), /This wizard action is unavailable/);
+    const progress = await fetch(`${base}/progress/fixture`, { redirect: 'manual', signal: AbortSignal.timeout(3000) });
+    assert.equal(progress.status, 303);
+    assert.equal(progress.headers.get('location'), '/panel/wizard');
+    const stream = await fetch(`${base}/progress/fixture/stream`, { signal: AbortSignal.timeout(3000) });
+    assert.equal(stream.status, 404);
+    assert.doesNotMatch(stream.headers.get('content-type'), /text\/event-stream/);
+    assert.equal(install.mock.callCount() + save.mock.callCount() + complete.mock.callCount(), 0);
+    assert.deepEqual(f.wire.requests, []);
+    assert.deepEqual(await f.read(), before);
 });
 
 test('a delayed old healthy observation cannot overwrite confirmed Xray failure', { timeout: 3000 }, async t => {

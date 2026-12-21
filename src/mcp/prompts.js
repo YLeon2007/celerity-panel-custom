@@ -81,7 +81,7 @@ Ask if any action should be taken (extend, reset traffic, enable/disable).`,
 
     {
         name: 'setup_new_node',
-        description: 'Interactive guide to add and configure a new Hysteria or Xray node from scratch.',
+        description: 'Guide the operator to save a node and approve first SSH trust in the web panel.',
         arguments: [
             {
                 name: 'nodeType',
@@ -91,33 +91,11 @@ Ask if any action should be taken (extend, reset traffic, enable/disable).`,
         ],
         template: ({ nodeType = 'hysteria' }) => `You are helping set up a new ${nodeType} VPN node on C³ CELERITY panel.
 
-Walk through these steps interactively, asking for missing info before each step:
-
-**Step 1 — Gather info**
-Ask the user for:
-- Server IP address
-- Domain name (optional, for TLS)
-- Country/location (for display)
-- SSH credentials (username, password or private key)
-- Which server groups to assign
-
-**Step 2 — Create the node**
-Use manage_node with action="create" and the collected data.
-
-**Step 3 — Auto-setup via SSH**
-Ask if they want to run automatic setup (installs ${nodeType}, configures firewall, starts service).
-If yes, use manage_node with action="setup" on the new node ID.
-Stream the setup logs and explain each step.
-
-**Step 4 — Verify**
-After setup, call query with resource="nodes", id=<newNodeId> to check status.
-If status is "online" — success!
-If not — run execute_ssh to check: systemctl status ${nodeType === 'xray' ? 'xray' : 'hysteria-server'}
-
-**Step 5 — Assign users**
-Ask which users or groups should get access to this node.
-
-Guide the user through each step, explaining what you're doing and why.`,
+1. Discuss only non-secret details, such as the server address, domain and protocol. Never ask for an SSH password or private key in chat, and never send SSH credentials in MCP tool calls. Tell the operator to enter them directly in the authenticated web panel.
+2. Have the operator save the node card in the web panel. Saving does not connect over SSH, install services, or establish host identity. A Rebuild onboarding wizard can save cards; it does not run Auto Setup.
+3. Direct the operator to Auto Setup on the saved card. Where first enrollment is supported, the operator checks the saved endpoint and enters an independently obtained host-key fingerprint or explicitly accepts trust on first use in the panel. Only that separate action can start setup. If unavailable or refused, stop; do not bypass it, retry automatically, or use another transport to enroll the host.
+4. Do not call manage_node action="setup" or execute_ssh for first enrollment. MCP Setup is for already pinned cards, subject to the existing permissions and setup guards.
+5. After the operator reports a confirmed result, ask for the saved node ID and offer the read-only query with resource="nodes" to check its panel status. A status alone does not prove that setup or SSH enrollment succeeded.`,
     },
 
     {
@@ -157,7 +135,7 @@ Run these diagnostic checks in order using execute_ssh (confirm each command wit
 After each command, analyze the output and explain what it means.
 If you find the issue, suggest a fix and ask permission before executing it.
 Common fixes:
-- Service not running → manage_node with action="setup" (restartService only)
+- Service not running → consider manage_node with action="setup" only for an already pinned card; first enrollment must be done on the saved card in the web panel.
 - Config missing → manage_node with action="update_config"
 - Port conflict → check what's using the port`,
     },

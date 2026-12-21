@@ -2,7 +2,6 @@
  * Hysteria node auto-setup service via SSH
  */
 
-const { Client } = require('ssh2');
 const fs = require('fs');
 const path = require('path');
 const net = require('net');
@@ -15,7 +14,8 @@ const xraySetupRuntime = require('./xraySetupRuntime');
 const offlineAgentKit = require('./offlineAgentKit');
 const { buildAgentConfig } = require('./buildAgentConfig');
 const { writeExecStdin, discardLateExecStream } = require('./sshExecStdin');
-const { writeSftpFile, grantConfigAccess } = require('./sftpWrite');
+const { writeSetupSftpFile, grantConfigAccess } = require('./sftpWrite');
+const { withSetupIdentity, connectSetupSSH, verifySetupIdentity, NodeSetupIdentityError } = require('./nodeSetupIdentity');
 
 /**
  * Check if a node is on the same VPS as the panel
@@ -398,32 +398,13 @@ fi
 `;
 
 function connectSSH(node) {
-    return new Promise((resolve, reject) => {
-        const conn = new Client();
-        
-        const connConfig = {
-            host: node.ip,
-            port: node.ssh?.port || 22,
-            username: node.ssh?.username || 'root',
-            readyTimeout: 30000,
-        };
-        
-        if (node.ssh?.privateKey) {
-            connConfig.privateKey = cryptoService.decryptPrivateKey(node.ssh.privateKey);
-        } else if (node.ssh?.password) {
-            connConfig.password = cryptoService.decryptSafe(node.ssh.password);
-        } else {
-            return reject(new Error('SSH credentials not provided'));
-        }
-        
-        conn.on('ready', () => resolve(conn));
-        conn.on('error', (err) => reject(err));
-        conn.connect(connConfig);
-    });
+    return require('./nodeSetupIdentity').connectMaintenanceSSH(node);
 }
 
 function execSSH(conn, command, { stdin, timeoutMs } = {}) {
     return new Promise((resolve, reject) => {
+        const guarded = typeof conn.sendStdin === 'function';
+        const deadline = timeoutMs ? performance.now() + timeoutMs : Infinity;
         let settled = false;
         let stream;
         let writer;
@@ -439,15 +420,16 @@ function execSSH(conn, command, { stdin, timeoutMs } = {}) {
         const fail = error => {
             if (settled) return;
             finish(reject, error);
-            discardLateExecStream(stream);
+            discardLateExecStream(stream, guarded);
         };
+        const canDispatch = () => !settled && performance.now() < deadline;
         if (timeoutMs) timer = setTimeout(() => fail(new Error('SSH command timed out')), timeoutMs);
         try {
             conn.exec(command, (err, stream) => {
-                if (settled) return discardLateExecStream(stream);
+                if (settled) return discardLateExecStream(stream, guarded);
                 if (err) return finish(reject, err);
                 onChannel(stream);
-            });
+            }, canDispatch);
         } catch (error) {
             fail(error);
         }
@@ -475,8 +457,12 @@ function execSSH(conn, command, { stdin, timeoutMs } = {}) {
                 stream.stderr.on('error', fail);
             }
             if (stdin !== undefined) {
-                writer = writeExecStdin(stream, stdin, { onComplete: () => { inputEnded = true; }, onError: fail });
-                if (settled) writer.cancel();
+                const onComplete = () => { inputEnded = true; };
+                if (guarded) void conn.sendStdin(stream, stdin, canDispatch, onComplete).catch(fail);
+                else {
+                    writer = writeExecStdin(stream, stdin, { onComplete, onError: fail });
+                    if (settled) writer.cancel();
+                }
             }
         }
     });
@@ -581,7 +567,7 @@ function uploadFile(conn, content, remotePath) {
         conn.sftp((err, sftp) => {
             if (err) return reject(err);
             
-            writeSftpFile(sftp, remotePath, content).then(resolve, reject);
+            writeSetupSftpFile(sftp, remotePath, content).then(resolve, reject);
         });
     });
 }
@@ -624,13 +610,18 @@ async function runInitScript(conn, node, log, logs, { includeOutput = true } = {
             log(`Init script exited with code ${result.code} (non-fatal, continuing setup)`);
         }
     } catch (err) {
+        if (err instanceof NodeSetupIdentityError) throw err;
         log(`Init script error${includeOutput ? `: ${err.message}` : ''} (non-fatal, continuing setup)`);
     }
 }
 
-async function setupNode(node, options = {}) {
+function setupNode(node, options = {}) {
+    return withSetupIdentity(node, () => setupNodeLocked(node, options));
+}
+
+async function setupNodeLocked(node, options) {
     const { installHysteria = true, setupPortHopping = true, restartService = true, progress } = options;
-    progress?.plan(['snapshot', 'ssh-connect', ...(installHysteria ? ['core-install'] : []),
+    progress?.plan(['snapshot', 'ssh-connect', 'identity', ...(installHysteria ? ['core-install'] : []),
         'node-config', ...(restartService ? ['service-start'] : []), 'finish']);
     
     const logs = [];
@@ -654,13 +645,13 @@ async function setupNode(node, options = {}) {
     try {
         progress?.advance('ssh-connect', node.name);
         log('Connecting via SSH...');
-        conn = await connectSSH(node);
+        conn = await connectSetupSSH(node, () => progress?.advance('identity', node.name));
         log('SSH connected');
 
+        progress?.advance(installHysteria ? 'core-install' : 'node-config', node.name);
         await runInitScript(conn, node, log, logs);
-        
+
         if (installHysteria) {
-            progress?.advance('core-install', node.name);
             log('Running system diagnostics and installing Hysteria...');
             const installResult = await execSSH(conn, INSTALL_SCRIPT);
             logs.push(installResult.output);
@@ -675,7 +666,7 @@ async function setupNode(node, options = {}) {
             log('System diagnostics passed, Hysteria installed');
         }
         
-        progress?.advance('node-config', node.name);
+        if (installHysteria) progress?.advance('node-config', node.name);
         // Determine TLS mode: same-VPS (copy panel certs), ACME, or self-signed
         // Use improved detection: checks domain match, localhost, and PANEL_IP env
         const isSameVpsSetup = isSameVpsAsPanel(node);
@@ -859,13 +850,9 @@ journalctl -u hysteria-server -n 20 --no-pager || true
         return { success: true, logs, useTlsFiles };
         
     } catch (error) {
+        if (error instanceof NodeSetupIdentityError) throw error;
         log(`Error: ${error.message}`);
         return { success: false, error: error.message, logs, useTlsFiles: false };
-        
-    } finally {
-        if (conn) {
-            conn.end();
-        }
     }
 }
 
@@ -1059,7 +1046,11 @@ echo "ACME setup completed for \${DOMAIN}"
  * @param {Object} options - { restartService, exitOnly }
  * @returns {{ success, serviceVerified, logs, realityKeys? }}
  */
-async function setupXrayNode(node, options = {}) {
+function setupXrayNode(node, options = {}) {
+    return withSetupIdentity(node, () => setupXrayNodeLocked(node, options));
+}
+
+async function setupXrayNodeLocked(node, options) {
     const { restartService = true, exitOnly = false, progress } = options;
 
     const logs = [];
@@ -1107,12 +1098,13 @@ async function setupXrayNode(node, options = {}) {
     try {
         progress?.advance('ssh-connect', node.name);
         log('Connecting via SSH...');
-        conn = await connectSSH(node);
+        conn = await connectSetupSSH(node, () => progress?.advance('identity', node.name));
         log('SSH connected');
 
+        await options.beforeInstall?.();
+        progress?.advance('core-install', node.name);
         await runInitScript(conn, node, log, logs, { includeOutput: false });
 
-        progress?.advance('core-install', node.name);
         if (exitOnly) {
             await checkedExec(exec, seedBridgeMainCommand, 'Не удалось подготовить начальный профиль Xray для bridge.');
         }
@@ -1171,6 +1163,7 @@ async function setupXrayNode(node, options = {}) {
             // Save to DB
             if (needsUpdate) {
                 const HyNode = require('../models/hyNodeModel');
+                await verifySetupIdentity(node);
                 await HyNode.updateOne({ _id: node._id }, { $set: updates });
                 log('Reality settings saved to database');
             }
@@ -1284,12 +1277,10 @@ echo "Done: Firewall configured"
         return { success: true, serviceVerified: Boolean(restartService), logs, realityKeys: generatedKeys };
 
     } catch (error) {
+        if (error instanceof NodeSetupIdentityError) throw error;
         const message = error instanceof XraySetupError ? error.message : 'Не удалось завершить настройку Xray. Проверьте SSH и настройки ноды.';
         log(`Error: ${message}`);
         return { success: false, serviceVerified: false, error: message, logs, realityKeys: generatedKeys };
-
-    } finally {
-        if (conn) conn.end();
     }
 }
 
@@ -1401,13 +1392,16 @@ async function ensureXrayAgentToken(node) {
  * @param {Function} log - Logging callback
  * @returns {{ success, agentVersion }}
  */
-async function installCCAgent(conn, node, token, panelSource, sameVps, log, nodeLock) {
+async function installCCAgent(node, token, panelSource, sameVps, log, nodeLock) {
     const { withClassicAgentWriter } = require('./rebuildLocks');
     return withClassicAgentWriter(node._id, async () => {
         let kit;
         try { kit = await offlineAgentKit.loadSelectedKit(); }
         catch (error) { return { success: false, agentVersion: '', output: error.message }; }
-        return installCCAgentFromSource(conn, node, token, panelSource, sameVps, log, kit);
+        return withSetupIdentity(node, async () => {
+            const conn = await connectSetupSSH(node);
+            return installCCAgentFromSource(conn, node, token, panelSource, sameVps, log, kit);
+        });
     }, nodeLock);
 }
 
@@ -1579,32 +1573,25 @@ fi
  */
 async function setupXrayNodeWithAgent(node, { nodeLock, ...options } = {}) {
     const { withClassicAgentWriter } = require('./rebuildLocks');
-    return withClassicAgentWriter(node._id, () => setupXrayNodeWithAgentLocked(node, options), nodeLock);
+    return withClassicAgentWriter(node._id,
+        () => withSetupIdentity(node, () => setupXrayNodeWithAgentLocked(node, options)), nodeLock);
 }
 
 async function setupXrayNodeWithAgentLocked(node, options) {
-    let preparedNode = node;
-    let agentToken = '';
+    let agentToken;
     // Validate the whole selected kit before even provisioning a token or starting Xray setup.
     let kit;
     try { kit = await offlineAgentKit.loadSelectedKit(); }
     catch (error) { return { success: false, error: error.message, logs: [error.message] }; }
 
-    try {
-        const ensured = await ensureXrayAgentToken(node);
-        preparedNode = ensured.node;
-        agentToken = ensured.token;
-    } catch (error) {
-        const line = `[${new Date().toISOString()}] Agent token error: ${error.message}`;
-        logger.error(`[AgentSetup] ${error.message}`);
-        return { success: false, error: error.message, logs: [line] };
-    }
-
-    const result = await setupXrayNode(preparedNode, options);
-
-    if (!result.success) {
-        return result;
-    }
+    const result = await setupXrayNodeLocked(node, { ...options, async beforeInstall() {
+        await options.beforeInstall?.();
+        // Token persistence can update the card version; it must not run before
+        // the first-session identity readback and compare-and-set.
+        await verifySetupIdentity(node);
+        ({ token: agentToken } = await ensureXrayAgentToken(node));
+    } });
+    if (!result.success) return result;
 
     const log = (msg) => {
         const line = `[${new Date().toISOString()}] ${msg}`;
@@ -1612,18 +1599,16 @@ async function setupXrayNodeWithAgentLocked(node, options) {
         logger.info(`[AgentSetup] ${msg}`);
     };
 
-    let conn;
     try {
-        options.progress?.advance('agent-install', preparedNode.name);
+        options.progress?.advance('agent-install', node.name);
         if ((node.xray || {}).agentToken !== agentToken) {
             log('Agent token ensured in database');
         }
 
-        log('Connecting via SSH for agent installation...');
-        conn = await connectSSH(preparedNode);
+        const conn = await connectSetupSSH(node); // reuse the attested Setup session
 
         // Same-VPS setups must allow Docker bridge traffic to reach the host agent.
-        const sameVps = isSameVpsAsPanel(preparedNode);
+        const sameVps = isSameVpsAsPanel(node);
         const panelSourceRaw = process.env.PANEL_IP || config.BASE_URL || '';
         const panelSource = panelSourceRaw.replace(/^https?:\/\//, '').split(':')[0].split('/')[0];
         log(`Agent firewall mode: ${sameVps ? 'same-vps' : 'remote'}`);
@@ -1632,7 +1617,7 @@ async function setupXrayNodeWithAgentLocked(node, options) {
         }
 
         log('Installing CC Agent...');
-        const agentResult = await installCCAgentFromSource(conn, preparedNode, agentToken, panelSource, sameVps, log, kit);
+        const agentResult = await installCCAgentFromSource(conn, node, agentToken, panelSource, sameVps, log, kit);
         if (agentResult.output) {
             result.logs.push(agentResult.output);
         }
@@ -1642,7 +1627,7 @@ async function setupXrayNodeWithAgentLocked(node, options) {
         }
         log(`Agent installed: ${agentResult.agentVersion}`);
         // The route continues this phase with the existing agent health check.
-        options.progress?.advance('verify', preparedNode.name);
+        options.progress?.advance('verify', node.name);
         if (result.serviceVerified) {
             // Agent startup can reconcile on-disk users and restart Xray.
             // Recheck the composed setup's final state; never restart a second time here.
@@ -1659,18 +1644,18 @@ async function setupXrayNodeWithAgentLocked(node, options) {
             agentVersion: agentResult.agentVersion,
             agentStatus: 'unknown', // will be updated on first health check
         };
-        await HyNode.updateOne({ _id: preparedNode._id }, { $set: updates });
+        await verifySetupIdentity(node);
+        await HyNode.updateOne({ _id: node._id }, { $set: updates });
         log('Agent metadata saved to database');
 
         result.agentToken = agentToken;
 
     } catch (error) {
+        if (error instanceof NodeSetupIdentityError) throw error;
         const line = `[${new Date().toISOString()}] Agent install error: ${error.message}`;
         result.logs.push(line);
         logger.error(`[AgentSetup] ${error.message}`);
         return { ...result, success: false, error: error.message };
-    } finally {
-        if (conn) conn.end();
     }
 
     return result;

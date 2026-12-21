@@ -36,7 +36,9 @@ const writeShape = (kind, route) => ({ expectedPreview: token,
 
 for (const lang of ['en', 'ru', 'zh-CN']) test(`complete explicit journal locale: ${lang}`, async () => {
     const { rebuildProgress: dict, rebuildPreview } = require(`../src/locales/${lang}.json`).network;
-    assert.deepEqual(Object.keys(dict.stage).sort(), [...steps, ...resolveSteps].sort());
+    // The browser and server ship together; allow this UI slice to be tested on its pinned base too.
+    assert.deepEqual(Object.keys(dict.stage).sort(), [...new Set([...steps, ...resolveSteps, 'identity'])].sort());
+    assert.ok(dict.stage.identity?.trim());
     assert.ok(dict.status['rolled-back']);
     assert.deepEqual(dict.position.match(/\{\w+\}/g).sort(), ['{count}', '{index}']);
     for (const key of ['resolveApply', 'resolveMismatch', 'resolveEvidenceMissing', 'resolveUnconfirmed', 'resolveBusy']) {

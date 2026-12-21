@@ -273,7 +273,8 @@ vm.l.save(vm.WORK/'fixture-seeds.json', {'data':data, 'inodes':list(tracked.valu
     def test_native_seed_loader_refuses_wrong_pin_and_writable_media(self):
         # No guest/VM or write-enabled provisioning. Run the exact loader and
         # a marker worker behind a synthetic sysfs/block node in private bwrap.
-        worker = b'def main(t,c,w):\n assert t.next().name=="bin" and c["role"]=="R2"; print("SEED LOADER OK")\n'
+        worker = (b'import sys\ndef main(t,c,w):\n assert sys.modules[__name__].__dict__ is globals()\n'
+                  b' assert t.next().name=="bin" and c["role"]=="R2"; print("SEED LOADER OK")\n')
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             node, disk = root/'vdb', root/'R2.seed'

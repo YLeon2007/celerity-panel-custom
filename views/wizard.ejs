@@ -12,7 +12,7 @@
     <style>
         .wizard-steps {
             display: grid;
-            grid-template-columns: repeat(3, minmax(0, 1fr));
+            grid-template-columns: repeat(2, minmax(0, 1fr));
             gap: 10px;
             margin-bottom: 24px;
         }
@@ -188,82 +188,6 @@
             color: white;
         }
 
-        .progress-log {
-            background: rgba(10, 10, 11, 0.78);
-            border: 1px solid var(--border);
-            border-radius: 18px;
-            padding: 16px;
-            height: 360px;
-            overflow-y: auto;
-            font-family: 'JetBrains Mono', monospace;
-            font-size: 11px;
-            color: var(--text-secondary);
-            white-space: pre-wrap;
-            word-break: break-all;
-        }
-        .progress-log .log-ok   { color: var(--success); }
-        .progress-log .log-fail { color: var(--danger);  }
-        .progress-log .log-info { color: var(--accent);  }
-
-        .credentials-card {
-            display: none;
-            margin-top: 18px;
-            padding: 18px;
-            border-radius: 18px;
-            border: 1px solid rgba(234, 179, 8, 0.32);
-            background: linear-gradient(135deg, rgba(234, 179, 8, 0.12) 0%, rgba(99, 102, 241, 0.08) 100%);
-        }
-
-        .credentials-card h3 {
-            margin-bottom: 8px;
-            font-size: 14px;
-        }
-
-        .credentials-card p {
-            color: var(--text-secondary);
-            font-size: 13px;
-            line-height: 1.6;
-            margin-bottom: 14px;
-        }
-
-        .credentials-grid {
-            display: grid;
-            grid-template-columns: 1fr;
-            gap: 12px;
-        }
-
-        .credentials-item label {
-            display: block;
-            margin-bottom: 6px;
-            font-size: 12px;
-            font-weight: 600;
-            color: var(--text-secondary);
-        }
-
-        .credentials-item code {
-            display: block;
-            width: 100%;
-            padding: 12px 14px;
-            border-radius: 12px;
-            background: rgba(10, 10, 11, 0.65);
-            border: 1px solid rgba(255, 255, 255, 0.08);
-            color: var(--text-primary);
-            font-size: 12px;
-            word-break: break-all;
-        }
-
-        .progress-spinner {
-            display: inline-block;
-            width: 16px; height: 16px;
-            border: 2px solid var(--border);
-            border-top-color: var(--accent);
-            border-radius: 50%;
-            animation: spin 0.6s linear infinite;
-            vertical-align: middle;
-            margin-right: 6px;
-        }
-        @keyframes spin { to { transform: rotate(360deg); } }
-
         .wizard-skip {
             text-align: center;
             margin-top: 20px;
@@ -279,29 +203,6 @@
 
         .wizard-skip a:hover { color: var(--text-primary); }
 
-        #progress-actions {
-            margin-top: 20px;
-        }
-
-        #progress-actions.is-visible {
-            display: grid !important;
-            gap: 10px;
-        }
-
-        #progress-actions > a,
-        #progress-actions > form {
-            width: 100%;
-            margin: 0 !important;
-        }
-
-        #progress-actions form {
-            display: block;
-        }
-
-        #progress-actions .btn {
-            width: 100%;
-        }
-
         @media (max-width: 600px) {
             .scenario-cards { grid-template-columns: 1fr; }
             .protocol-choices { grid-template-columns: 1fr; }
@@ -314,13 +215,12 @@
 <body class="onboarding-page">
 <div class="onboarding-shell">
 <div class="onboarding-card">
-    <%- include('partials/maintenance-progress') %>
 
     <div class="onboarding-header">
         <span class="logo-icon">⚡</span>
         <h1>C³ CELERITY</h1>
         <a class="onboarding-brand" href="https://t.me/First_VPN_Click_bot" target="_blank" rel="noopener noreferrer">by Click Connect</a>
-        <p class="onboarding-subtitle"><%= typeof t !== 'undefined' ? t('wizard.subtitle') : 'Prepare the panel, the first nodes, and the initial access bundle in one guided flow.' %></p>
+        <p class="onboarding-subtitle"><%= typeof t !== 'undefined' ? t('wizard.subtitle') : 'Choose how to add your first nodes. This wizard does not install services.' %></p>
     </div>
 
     <div style="text-align:center;">
@@ -332,11 +232,13 @@
         </div>
     </div>
 
+    <% const canPrepare = typeof canPrepareCards !== 'undefined' && canPrepareCards; %>
+    <% if (canPrepare || step === 'self-host') { %>
     <div class="wizard-steps">
         <div class="wizard-step-chip <%= step === 'scenario' ? 'active' : 'done' %>"><%= typeof t !== 'undefined' ? t('wizard.stepScenario') : 'Deployment' %></div>
-        <div class="wizard-step-chip <%= step === 'self-host' ? 'active' : (step === 'progress' ? 'done' : '') %>"><%= typeof t !== 'undefined' ? t('wizard.stepNodes') : 'Infrastructure' %></div>
-        <div class="wizard-step-chip <%= step === 'progress' ? 'active' : '' %>"><%= typeof t !== 'undefined' ? t('wizard.stepFinish') : 'Provisioning' %></div>
+        <div class="wizard-step-chip <%= step === 'self-host' ? 'active' : '' %>"><%= t('wizard.stepNodes') %></div>
     </div>
+    <% } %>
 
     <% if (typeof error !== 'undefined' && error) { %>
     <div class="alert alert-error" style="margin-bottom: 20px;"><i class="ti ti-alert-circle"></i> <%= error %></div>
@@ -355,34 +257,37 @@
     </div>
 
     <form method="POST" action="/panel/wizard/scenario" id="scenario-form">
+        <input type="hidden" name="_csrf" value="<%= typeof csrfToken === 'undefined' ? '' : csrfToken %>">
         <div class="scenario-cards">
 
+            <% if (canPrepare) { %>
             <label class="choice-card" id="card-selfhost" for="radio-selfhost">
                 <input type="radio" name="scenario" value="self-host" id="radio-selfhost">
                 <span class="choice-icon"><i class="ti ti-server-bolt"></i></span>
                 <div class="choice-title">
-                    <%= typeof t !== 'undefined' ? t('wizard.selfHostTitle') : 'Deploy on this server' %>
+                    <%= t('wizard.prepareCardsTitle') %>
                 </div>
                 <div class="choice-desc">
-                    <%= typeof t !== 'undefined' ? t('wizard.selfHostDesc') : 'Install Hysteria 2 and / or Xray on the same server as the panel and let the wizard prepare the starter access bundle.' %>
+                    <%= t('wizard.prepareCardsDesc') %>
                 </div>
             </label>
 
+            <% } %>
             <label class="choice-card" id="card-remote" for="radio-remote">
-                <input type="radio" name="scenario" value="remote" id="radio-remote">
+                <input type="radio" name="scenario" value="remote" id="radio-remote" <%= canPrepare ? '' : 'checked' %>>
                 <span class="choice-icon"><i class="ti ti-topology-star-3"></i></span>
                 <div class="choice-title">
-                    <%= typeof t !== 'undefined' ? t('wizard.remoteTitle') : 'Manage remote nodes' %>
+                    <%= t(canPrepare ? 'wizard.remoteTitle' : 'wizard.manualCardsTitle') %>
                 </div>
                 <div class="choice-desc">
-                    <%= typeof t !== 'undefined' ? t('wizard.remoteDesc') : 'Use the panel as a control plane for proxy nodes running on separate VPS or dedicated servers.' %>
+                    <%= t(canPrepare ? 'wizard.remoteDesc' : 'wizard.classicManualHint') %>
                 </div>
             </label>
 
         </div>
 
         <div class="onboarding-actions">
-            <button type="submit" class="btn btn-primary" id="scenario-submit" disabled>
+            <button type="submit" class="btn btn-primary" id="scenario-submit" <%= canPrepare ? 'disabled' : '' %>>
                 <%= typeof t !== 'undefined' ? t('wizard.continue') : 'Continue' %> &rarr;
             </button>
         </div>
@@ -390,6 +295,7 @@
 
     <div class="wizard-skip">
         <form method="POST" action="/panel/wizard/skip" style="display:inline;">
+            <input type="hidden" name="_csrf" value="<%= typeof csrfToken === 'undefined' ? '' : csrfToken %>">
             <%= typeof t !== 'undefined' ? t('wizard.skipPrompt') : 'Want to configure everything manually?' %>
             <button type="submit" style="background:none;border:none;padding:0;cursor:pointer;color:var(--text-secondary);text-decoration:underline;text-underline-offset:2px;font:inherit;">
                 <%= typeof t !== 'undefined' ? t('wizard.skipLink') : 'Skip wizard' %>
@@ -402,19 +308,21 @@
     <div class="onboarding-section" style="margin-bottom: 22px;">
         <div class="onboarding-section-title">
             <i class="ti ti-settings-cog"></i>
-            <%= typeof t !== 'undefined' ? t('wizard.selfHostTitle') : 'Deploy on this server' %>
+            <%= t('wizard.prepareCardsTitle') %>
         </div>
         <div class="onboarding-section-copy">
-            <%= typeof t !== 'undefined' ? t('wizard.selfHostHint') : 'Choose the protocols to deploy, provide SSH access to the target server, and the wizard will prepare the first group and starter user automatically.' %>
+            <%= t('wizard.prepareCardsHint') %>
         </div>
     </div>
 
     <form method="POST" action="/panel/wizard/self-host" id="selfhost-form" class="onboarding-stack">
+        <input type="hidden" name="_csrf" value="<%= typeof csrfToken === 'undefined' ? '' : csrfToken %>">
+        <input type="hidden" name="selfHostAction" value="save-cards">
 
         <div class="onboarding-section">
             <div class="onboarding-section-title">
                 <i class="ti ti-layers-subtract"></i>
-                <%= typeof t !== 'undefined' ? t('wizard.protocols') : 'Protocols to install' %>
+                <%= t('wizard.cardProtocols') %>
             </div>
 
             <div class="protocol-choices">
@@ -432,16 +340,6 @@
                         <div class="protocol-choice-sub"><%= typeof t !== 'undefined' ? t('wizard.xrayChoiceDesc') : 'TCP transport with REALITY camouflage and managed runtime updates through the agent.' %></div>
                     </div>
                 </label>
-            </div>
-        </div>
-
-        <div class="onboarding-section">
-            <div class="onboarding-section-title">
-                <i class="ti ti-users-group"></i>
-                <%= typeof t !== 'undefined' ? t('wizard.starterBundleTitle') : 'Starter access bundle' %>
-            </div>
-            <div class="onboarding-section-copy">
-                <%= typeof t !== 'undefined' ? t('wizard.starterBundleDesc') : 'The wizard will create a starter server group, attach the new nodes to it, and prepare the first VPN user admin so the subscription layout is ready immediately after deployment.' %>
             </div>
         </div>
 
@@ -531,7 +429,7 @@
                 <%= typeof t !== 'undefined' ? t('wizard.sshAccess') : 'SSH access to the target server' %>
             </div>
             <div class="onboarding-section-copy" style="margin-bottom: 16px;">
-                <%= typeof t !== 'undefined' ? t('wizard.sshAccessHint') : 'Use an address that the panel can reach over SSH. Root access is recommended for unattended installation.' %>
+                <%= t('wizard.saveSshHint') %>
             </div>
 
             <div class="wizard-grid" style="grid-template-columns: 2fr 1fr;">
@@ -571,7 +469,7 @@
             <div id="ssh-key-section" style="display:none;">
                 <div class="form-group" style="margin-bottom:0;">
                     <textarea name="ssh.privateKey" rows="5"
-                        placeholder="-----BEGIN OPENSSH PRIVATE KEY-----&#10;...&#10;-----END OPENSSH PRIVATE KEY-----"
+                        placeholder="<%= t('wizard.sshPrivateKey') %>"
                         style="font-family: 'JetBrains Mono', monospace; font-size: 11px; resize: vertical;"></textarea>
                 </div>
             </div>
@@ -581,58 +479,12 @@
             <a href="/panel/wizard" class="btn btn-secondary" style="flex: 0 0 auto;">
                 &larr; <%= typeof t !== 'undefined' ? t('common.back') : 'Back' %>
             </a>
-            <button type="submit" class="btn btn-primary" id="install-btn">
-                <i class="ti ti-rocket"></i>
-                <%= typeof t !== 'undefined' ? t('wizard.install') : 'Install & Continue' %>
+            <button type="submit" class="btn btn-primary" id="save-cards-btn">
+                <i class="ti ti-device-floppy"></i>
+                <%= t('wizard.saveCards') %>
             </button>
         </div>
     </form>
-
-    <% } else if (step === 'progress') { %>
-
-    <div class="onboarding-progress-meta">
-        <p id="progress-status">
-            <span class="progress-spinner"></span>
-            <%= typeof t !== 'undefined' ? t('wizard.installing') : 'Provisioning nodes, preparing starter access, and validating services. Please wait...' %>
-        </p>
-    </div>
-
-    <div class="progress-log" id="progress-log"></div>
-
-    <div class="credentials-card" id="starter-subscription-card">
-        <h3><%= typeof t !== 'undefined' ? t('wizard.credentialsTitle') : 'Starter credentials' %></h3>
-        <p><%= typeof t !== 'undefined' ? t('wizard.credentialsDesc') : 'Use this subscription link for the automatically prepared admin access bundle.' %></p>
-        <div class="credentials-grid">
-            <div class="credentials-item">
-                <label><%= typeof t !== 'undefined' ? t('wizard.credentialsUserLabel') : 'User ID' %></label>
-                <code id="starter-user-id">admin</code>
-            </div>
-            <div class="credentials-item">
-                <label><%= typeof t !== 'undefined' ? t('wizard.credentialsPasswordLabel') : 'Subscription link' %></label>
-                <code id="starter-subscription-url"></code>
-            </div>
-        </div>
-        <div class="onboarding-actions" style="margin-top: 16px;">
-            <button type="button" class="btn btn-secondary" id="copy-starter-subscription">
-                <i class="ti ti-copy"></i>
-                <%= typeof t !== 'undefined' ? t('wizard.copyCredentials') : 'Copy subscription link' %>
-            </button>
-        </div>
-    </div>
-
-    <div id="progress-actions" style="display:none; margin-top: 20px;">
-        <a href="/panel" class="btn btn-primary btn-block" id="btn-dashboard" style="display:none;">
-            <%= typeof t !== 'undefined' ? t('wizard.goToDashboard') : 'Go to Dashboard' %>
-        </a>
-        <a href="/panel/nodes" class="btn btn-secondary btn-block" id="btn-nodes" style="display:none; margin-top:8px;">
-            <%= typeof t !== 'undefined' ? t('wizard.goToNodes') : 'View Nodes' %>
-        </a>
-        <form method="POST" action="/panel/wizard/skip" id="btn-manual-form" style="display:none; margin-top:8px;">
-            <button type="submit" class="btn btn-secondary btn-block">
-                <%= typeof t !== 'undefined' ? t('wizard.continueManual') : 'Continue manually' %>
-            </button>
-        </form>
-    </div>
 
     <% } %>
 
@@ -714,92 +566,6 @@
         }
     };
 
-    // ── Step 3: SSE progress stream ───────────────────────────────────────────
-    const logEl      = document.getElementById('progress-log');
-    const statusEl   = document.getElementById('progress-status');
-    const actionsEl  = document.getElementById('progress-actions');
-    const btnDash    = document.getElementById('btn-dashboard');
-    const btnNodes   = document.getElementById('btn-nodes');
-    const btnManual  = document.getElementById('btn-manual-form');
-    const credsCard  = document.getElementById('starter-subscription-card');
-    const credsUser  = document.getElementById('starter-user-id');
-    const credsUrl   = document.getElementById('starter-subscription-url');
-    const copyCredsBtn = document.getElementById('copy-starter-subscription');
-    const taskId     = '<%= typeof taskId !== "undefined" ? taskId : "" %>';
-
-    if (logEl && taskId) {
-        const es = new EventSource('/panel/wizard/progress/' + encodeURIComponent(taskId) + '/stream?progress=1');
-
-        es.onmessage = function (event) {
-            const data = JSON.parse(event.data);
-            if ((data.type === 'maintenance-progress' || data.type === 'done') &&
-                data.progress?.operationId === taskId && data.progress.kind === 'onboarding-wizard') {
-                window.C3Maintenance?.paint?.(data.progress);
-            }
-
-            if (data.type === 'log') {
-                const msg = data.message || '';
-                const line = document.createElement('span');
-
-                if (msg.startsWith('[FAIL]') || msg.includes('[Error]') || msg.includes('ERROR')) {
-                    line.className = 'log-fail';
-                } else if (msg.startsWith('[Warning]') || msg.startsWith('---')) {
-                    line.className = 'log-info';
-                } else if (msg.startsWith('[OK]') || msg.includes('completed') || msg.includes('Done')) {
-                    line.className = 'log-ok';
-                }
-                line.textContent = msg + '\n';
-                logEl.appendChild(line);
-                logEl.scrollTop = logEl.scrollHeight;
-            }
-
-            if (data.type === 'done') {
-                es.close();
-                if (statusEl) {
-                    if (!data.success) {
-                        statusEl.innerHTML = '<i class="ti ti-alert-circle" style="color:var(--warning);"></i> <%= typeof t !== "undefined" ? t("wizard.installPartial") : "Finished with some errors. Check the log above." %>';
-                    } else if (data.xray_verification === 'unavailable') {
-                        statusEl.innerHTML = '<i class="ti ti-alert-circle" style="color:var(--warning);"></i> <%= typeof t !== "undefined" ? t("wizard.installUnverified") : "Provisioned, but Xray could not be verified. Check the log above." %>';
-                    } else {
-                        statusEl.innerHTML = '<i class="ti ti-circle-check" style="color:var(--success);"></i> <%= typeof t !== "undefined" ? t("wizard.installSuccess") : "Installation complete!" %>';
-                    }
-                }
-                if (data.starterSubscription && credsCard && credsUser && credsUrl) {
-                    credsUser.textContent = data.starterSubscription.userId || 'admin';
-                    credsUrl.textContent = data.starterSubscription.url || '';
-                    credsCard.style.display = 'block';
-                }
-                if (actionsEl) actionsEl.classList.add('is-visible');
-                if (data.success) {
-                    if (btnDash)   btnDash.style.display = 'block';
-                    if (btnNodes)  btnNodes.style.display = 'block';
-                } else {
-                    if (btnManual) btnManual.style.display = 'block';
-                }
-            }
-
-            if (data.type === 'error') {
-                es.close();
-                if (statusEl) statusEl.innerHTML = '<i class="ti ti-alert-circle" style="color:var(--danger);"></i> ' + (data.message || 'Error');
-            }
-        };
-
-        es.onerror = function () {
-            es.close();
-            if (statusEl) statusEl.innerHTML = '<i class="ti ti-wifi-off" style="color:var(--danger);"></i> <%= typeof t !== "undefined" ? t("wizard.streamError") : "Connection lost. Refresh to check status." %>';
-        };
-    }
-
-    if (copyCredsBtn && credsUrl) {
-        copyCredsBtn.addEventListener('click', async function () {
-            const value = credsUrl.textContent || '';
-            if (!value) return;
-            try {
-                await navigator.clipboard.writeText(value);
-                copyCredsBtn.innerHTML = '<i class="ti ti-check"></i> <%= typeof t !== "undefined" ? t("common.copied") : "Copied" %>';
-            } catch (_) {}
-        });
-    }
 })();
 </script>
 </body>

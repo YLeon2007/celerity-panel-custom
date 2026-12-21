@@ -437,9 +437,9 @@ def exercise_need(ok, code):
 
 class PanelSession:
     """Scoped JSON wire for the original operator. No credentials or raw headers in receipts."""
-
-    def __init__(self, verify, cookie, csrf):
+    def __init__(self, verify, cookie, csrf, *, setup_identity=False):
         self._verify, self._cookie, self._csrf = verify, cookie, csrf
+        self._setup_identity = setup_identity
         self._thread = get_ident()
         self._spent, self._operations = set(), set()
         self._unknown = False
@@ -461,16 +461,23 @@ class PanelSession:
             raise _ExerciseRefusal('PANEL_EXERCISE_CLOSED')
         return verify()
 
-    def request(self, method, path, *, expect, json_body=None, operation_id=None, timeout=None):
+    def request(self, method, path, *, expect, json_body=None, operation_id=None, timeout=None, if_match=None):
         """No redirects or retries. Caller must check exact product reply and independent readback."""
         self.check()
         timeout = scaled(8) if timeout is None else timeout
-        exercise_need(type(method) is str and type(path) is str and len(path) <= 180 and
-                      any(re.fullmatch(p, path) for p in EXERCISE_ROUTES.get(method, ())), 'ROUTE')
+        exercise_need(type(method) is str and type(path) is str and len(path) <= 180, 'ROUTE')
+        setup = self._setup_identity and method == 'POST' and re.fullmatch(r'/panel/nodes/[a-f0-9]{24}/setup', path)
+        if self._setup_identity:
+            exercise_need(setup or method == 'POST' and path == '/api/nodes' or
+                          method == 'GET' and re.fullmatch(r'/panel/nodes/[a-f0-9]{24}/setup-identity', path), 'ROUTE')
+        else:
+            exercise_need(any(re.fullmatch(p, path) for p in EXERCISE_ROUTES.get(method, ())), 'ROUTE')
+        exercise_need(type(if_match) is str and re.fullmatch(r'"[a-f0-9]{64}"', if_match) if setup
+                      else if_match is None, 'CARD_TAG')
         exercise_need(type(expect) is int and 200 <= expect < 600 and not 300 <= expect < 400 and
                       type(timeout) in (int, float) and 0 < timeout <= scaled(180), 'REQUEST')
         write = method != 'GET'
-        journal = any(re.fullmatch(p, path) for p in JOURNALED.get(method, ()))
+        journal = setup or not self._setup_identity and any(re.fullmatch(p, path) for p in JOURNALED.get(method, ()))
         exercise_need((type(operation_id) is str and re.fullmatch(OPERATION_ID, operation_id))
                       if journal else operation_id is None, 'OPERATION_ID')
         exercise_need(json_body is None or write and type(json_body) is dict and '_csrf' not in json_body,
@@ -487,10 +494,14 @@ class PanelSession:
             headers['Content-Type'] = 'application/json'
         if operation_id is not None:
             headers.update({'X-Rebuild-Operation-Id': operation_id, 'X-Rebuild-Operation-Journal': '1'})
+        if setup:
+            headers['If-Match'] = if_match
         budget = min(timeout, self.check())
         if write:
             exercise_need(not self._unknown, 'WRITE_UNKNOWN')
             sent = method, path, hashlib.sha256(body or b'').digest()
+            if setup:
+                sent += (if_match,)
             exercise_need(sent not in self._spent and operation_id not in self._operations, 'REPLAY')
             self._spent.add(sent)
             if operation_id is not None:
@@ -558,7 +569,7 @@ def health_ps(children):
 
 
 def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: None, cancelled=lambda: False,
-          exercise=None, exercise_environment=None, report_log=None, report_http_error=None):
+          exercise=None, exercise_environment=None, report_log=None, report_http_error=None, setup_identity=False):
     """After exact opening checks, optionally run a trusted synchronous ``exercise(PanelSession)``.
 
     Only the fenced P worker (or the isolated offline TEST) may opt in. No
@@ -570,10 +581,12 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
     timeout = scaled(45) if timeout is None else timeout
     need(re.fullmatch(r'[0-9a-f]{32}', nonce) and 1 <= timeout <= limit, 'PANEL_CHALLENGE')
     need(exercise is None or callable(exercise), 'PANEL_EXERCISE_CALLBACK')
-    need(exercise_environment is None or (exercise is not None and exercise_environment == {
+    agent_env = {'CC_AGENT_OFFLINE_KIT_DIR': '/var/lib/c3-testb-agent'}
+    need((setup_identity and exercise is not None and exercise_environment == agent_env) or
+         (not setup_identity and (exercise_environment is None or (exercise is not None and exercise_environment == {
         'CC_AGENT_OFFLINE_KIT_DIR':'/var/lib/c3-testb-agent', 'C3_REBUILD_L2TP_INSTALL_ENABLED':'true',
         'C3_REBUILD_SIMPLE_FORK_PROBES':'{"default":{"host":"default.fixture.invalid"},"geo":{"host":"geo.fixture.invalid"}}',
-    }), 'PANEL_EXERCISE_ENVIRONMENT')
+    }))), 'PANEL_EXERCISE_ENVIRONMENT')
     progress('STATE')
     need(not cancelled(), 'PANEL_CANCELLED')
     need(not any(listeners(PORTS.values()).values()), 'PANEL_PORT_OCCUPIED')
@@ -698,7 +711,8 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
                'SESSION_COOKIE_SECURE': 'false', 'C3_REBUILD_ENABLED': 'true', 'C3_REBUILD_L2TP_RELAYS_JSON': '[]',
                'MONGO_URI': uri, 'REDIS_URL': f"redis://{LO}:{PORTS['redis']}/0", 'LOG_LEVEL': 'info' if report_log is not None else 'warn',
                'AWS_EC2_METADATA_DISABLED': 'true',
-               **({'C3_REBUILD_RELAY_RESERVE': '1'} if exercise is not None else {}), **(exercise_environment or {})},
+               **({'C3_REBUILD_RELAY_RESERVE': '1'} if exercise is not None and not setup_identity else {}),
+               **(exercise_environment or {})},
               serve)
         enter('HEALTH')
         phase_end = health_deadline(time.monotonic(), end)
@@ -770,7 +784,8 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
                 owned(children['panel'], 'panel')
                 return budget(limit)
 
-            session = PanelSession(verify_session, cookies[0], token)
+            session = PanelSession(verify_session, cookies[0], token, setup_identity=True) if setup_identity else \
+                PanelSession(verify_session, cookies[0], token)
             def observer_options(factory, scope):
                 def owner():
                     session.check()

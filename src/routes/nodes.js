@@ -959,8 +959,9 @@ router.post('/:id/update-config', requireScope('nodes:write'), async (req, res) 
 /**
  * POST /nodes/:id/setup - Auto-setup node via SSH
  *
- * Installs Hysteria, generates certs, configures port hopping, opens firewall ports
- * and starts the service — same as the one-click setup in the web panel.
+ * Runs Setup only for an already pinned SSH identity. First enrollment
+ * requires an explicit approval on the saved card in the web panel.
+ * A session needs panel CSRF; an explicit API key with nodes:write does not.
  *
  * This is a long-running operation (30s–2min). The response is returned only after
  * all steps complete. Set your HTTP client timeout accordingly (e.g. 3–5 minutes).
@@ -974,7 +975,13 @@ router.post('/:id/update-config', requireScope('nodes:write'), async (req, res) 
  *   200 { success: true,  logs: string[] }
  *   500/502 { success: false, error: string, logs: string[] }
  */
-router.post('/:id/setup', requireScope('nodes:write'), async (req, res) => {
+const setupScope = 'nodes:write';
+router.post('/:id/setup', requireScope(setupScope), (req, res, next) => {
+    // A key that does not grant the scope cannot exempt the admin cookie
+    // that actually authorized the request from CSRF validation.
+    if (req.apiKey?.scopes?.includes(setupScope)) return next();
+    return requirePanelCsrf(req, res, next);
+}, async (req, res) => {
     const progress = observePanelOperation(req, 'node-setup', { firstStep: 'snapshot' });
     let setupStarted = false;
     try {
@@ -1004,52 +1011,60 @@ router.post('/:id/setup', requireScope('nodes:write'), async (req, res) => {
 
             const nodeSetup = require('../services/nodeSetup');
 
-            setupStarted = true;
-            let result;
-            if (node.type === 'xray') {
-                result = await setupXrayForRole(node, { restartService, nodeLock, ...(progress && { progress }) });
-            } else {
-                result = await nodeSetup.setupNode(node, {
-                    installHysteria,
-                    setupPortHopping,
-                    restartService,
-                    ...(progress && { progress }),
-                });
-            }
-
-            if (result.success) {
-                if (node.type === 'xray' && !isXrayBridge(node)) {
-                    const completion = await syncService.finishXraySetup(node, result.logs, {
-                        restartService, agentToken: result.agentToken, writeOptions: options, verify,
+            const { withSetupIdentity, verifySetupIdentity } = require('../services/nodeSetupIdentity');
+            return withSetupIdentity(node, async () => {
+                const result = node.type === 'xray'
+                    ? await setupXrayForRole(node, { restartService, nodeLock, ...(progress && { progress }) })
+                    : await nodeSetup.setupNode(node, {
+                        installHysteria,
+                        setupPortHopping,
+                        restartService,
+                        ...(progress && { progress }),
                     });
-                    if (completion.success) progress?.advance('finish', node.name);
+                if (setupStarted) await verifySetupIdentity(node);
+
+                if (result.success) {
+                    if (node.type === 'xray' && !isXrayBridge(node)) {
+                        const completion = await syncService.finishXraySetup(node, result.logs, {
+                            restartService, agentToken: result.agentToken, writeOptions: options,
+                            verify: () => verifySetupIdentity(node),
+                        });
+                        if (completion.success) progress?.advance('finish', node.name);
+                        await invalidateNodesCache();
+                        return reply(completion.success ? 200 : 502, completion);
+                    } else {
+                        progress?.advance('finish', node.name);
+                        await verify();
+                        await HyNode.findByIdAndUpdate(req.params.id, { $set: {
+                            status: isXrayBridge(node) ? 'offline' : 'online',
+                            lastSync: new Date(), lastError: '', healthFailures: 0,
+                            ...(node.type !== 'xray' && { useTlsFiles: result.useTlsFiles }),
+                        } }, options);
+                    }
                     await invalidateNodesCache();
-                    return reply(completion.success ? 200 : 502, completion);
+                    logger.info(`[Nodes API] Auto-setup completed for ${node.name} (${node.type})`);
+                    return reply(200, { success: true, logs: result.logs });
                 } else {
-                    progress?.advance('finish', node.name);
                     await verify();
-                    await HyNode.findByIdAndUpdate(req.params.id, { $set: {
-                        status: isXrayBridge(node) ? 'offline' : 'online',
-                        lastSync: new Date(), lastError: '', healthFailures: 0,
-                        ...(node.type !== 'xray' && { useTlsFiles: result.useTlsFiles }),
-                    } }, options);
+                    await HyNode.findByIdAndUpdate(req.params.id, {
+                        $set: { status: 'error', lastError: result.error, healthFailures: 0 },
+                    }, options);
+                    logger.warn(`[Nodes API] Auto-setup failed for ${node.name}: ${result.error}`);
+                    return reply(500, { success: false, error: result.error, logs: result.logs });
                 }
-                await invalidateNodesCache();
-                logger.info(`[Nodes API] Auto-setup completed for ${node.name} (${node.type})`);
-                return reply(200, { success: true, logs: result.logs });
-            } else {
-                await verify();
-                await HyNode.findByIdAndUpdate(req.params.id, {
-                    $set: { status: 'error', lastError: result.error, healthFailures: 0 },
-                }, options);
-                logger.warn(`[Nodes API] Auto-setup failed for ${node.name}: ${result.error}`);
-                return reply(500, { success: false, error: result.error, logs: result.logs });
-            }
+            }, { onVerified() { setupStarted = true; } });
         }, { fullSetup: true });
         const response = result ? res.status(result.status).json(result.body) : res.status(404).json({ error: 'Node not found' });
         progress?.finish(!setupStarted ? 'refused' : result?.body.success === true ? 'succeeded' : 'unknown');
         return response;
     } catch (error) {
+        const identityFailure = require('../services/nodeSetupIdentityErrors').describeSetupIdentityError(error);
+        if (identityFailure) {
+            const { status, ...body } = identityFailure;
+            res.status(status).json({ success: false, ...body, logs: [] });
+            progress?.finish(setupStarted ? 'unknown' : 'refused');
+            return;
+        }
         if (sendNodeWriteConflict(res, error)) {
             progress?.finish(setupStarted ? 'unknown' : 'refused');
             return;

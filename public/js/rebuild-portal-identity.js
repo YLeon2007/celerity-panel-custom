@@ -3,6 +3,8 @@
     if (!card) return;
     const { nodeId, csrf } = card.dataset;
     if (!/^[a-f0-9]{24}$/.test(nodeId) || !csrf) return;
+    const rotationOnly = card.dataset.rotationOnly !== undefined;
+    const setupSummary = document.getElementById('setupIdentityCard');
     const url = `/panel/nodes/${nodeId}/portal-identity`;
     const messages = JSON.parse(card.dataset.messages);
     const status = card.querySelector('[data-identity-status]');
@@ -20,6 +22,7 @@
 
     const refusals = new Map([
         ['PORTAL_IDENTITY_INVALID', 'invalid'], ['PORTAL_IDENTITY_KEY_MISMATCH', 'mismatch'],
+        ['PORTAL_IDENTITY_MACHINE_MISMATCH', 'machineMismatch'],
         ['PORTAL_IDENTITY_ENDPOINT_CHANGED', 'changed'], ['PORTAL_IDENTITY_BUSY', 'busy'],
         ['REBUILD_BUSY', 'busy'], ['REBUILD_L2TP_ACCOUNTS_BLOCKED', 'pendingAccounts'],
         ['REBUILD_LOCK_LOST', 'changed'],
@@ -28,8 +31,8 @@
     const fingerprint = value => typeof value === 'string'
         && /^SHA256:[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048](?![\s\S])/.test(value);
     const endpointTag = value => typeof value === 'string' && /^"[a-f0-9]{64}"(?![\s\S])/.test(value);
-    const actionable = () => view?.status === 'unbound' || view?.status === 'pinned';
-    let view = null, working = false;
+    const actionable = () => view?.status === 'pinned' || (!rotationOnly && view?.status === 'unbound');
+    let view = null, working = false, refreshPending = false;
 
     const show = (key, binding) => {
         const label = binding && messages.bindingIdentifier.replace('{id}', binding);
@@ -60,6 +63,11 @@
     }
 
     function render({ key, recheckOnly = false, binding } = {}) {
+        // Reveal the extra control only after a canonical pinned read. Once
+        // visible, keep its recheck available instead of falling back to a
+        // possibly stale Auto Setup summary after a failed readback.
+        if (rotationOnly && view?.status === 'pinned') card.hidden = false;
+        if (setupSummary) setupSummary.hidden = !card.hidden;
         show(key ?? view?.status ?? 'unavailable', binding);
         form.hidden = recheckOnly || !actionable();
         recheck.hidden = !recheckOnly && view !== null;
@@ -88,6 +96,10 @@
         finally {
             setWorking(false);
             render(result);
+            if (refreshPending) {
+                refreshPending = false;
+                void refresh();
+            }
         }
     }
 
@@ -207,7 +219,7 @@
 
     form.addEventListener('submit', event => {
         event.preventDefault();
-        if (working || form.hidden || !actionable()) return;
+        if (rotationOnly || working || form.hidden || !actionable()) return;
         const value = input.value;
         if (value !== '' && !fingerprint(value)) return show('invalid');
         const original = view;
@@ -220,5 +232,9 @@
         void run('probing', () => probe(original), { key: 'probeUnavailable' });
     });
     recheckButton.addEventListener('click', refresh);
+    card.addEventListener('c3:identity-refresh', () => {
+        if (working) refreshPending = true;
+        else void refresh();
+    });
     void refresh();
 })();

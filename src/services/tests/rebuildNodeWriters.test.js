@@ -8,7 +8,7 @@ const express = require('express');
 const mongoose = require('mongoose');
 const id = 'a'.repeat(24), relayId = 'b'.repeat(24);
 const ip = '192.0.2.10';
-const session = { authenticated: true };
+const session = { authenticated: true, adminUsername: 'fixture-operator' };
 
 function request(app, method, url, body = {}) {
     return new Promise((resolve, reject) => {
@@ -16,7 +16,11 @@ function request(app, method, url, body = {}) {
         const socket = new Duplex({ read() {}, write(chunk, _, done) { chunks.push(chunk.toString()); done(); } });
         socket.remoteAddress = '192.0.2.1';
         const req = new IncomingMessage(socket);
-        Object.assign(req, { method, url, headers: { host: 'fixture.invalid' }, body, session, sessionID: 'fixture' });
+        const headers = { host: 'fixture.invalid' };
+        if (/^\/(panel|api)\/nodes\/[a-f0-9]{24}\/setup$/.test(url)) {
+            headers['x-csrf-token'] = require('../../routes/panel/csrf').issuePanelCsrfToken({ session });
+        }
+        Object.assign(req, { method, url, headers, body, session, sessionID: 'fixture' });
         req.push(null);
         const res = new ServerResponse(req);
         res.assignSocket(socket);
@@ -50,18 +54,25 @@ test('mounted rebuild node writers cooperate with the real Apply lock and pendin
     t.after(invalidateOnboardingCache);
     t.after(() => require('../sshPoolService').closeAll());
     let onboarded = true;
-    t.mock.method(require('../../models/settingsModel'), 'get', async () => ({ deployment: { completed: onboarded } }));
+    const Settings = require('../../models/settingsModel');
+    t.mock.method(Settings, 'get', async () => ({ deployment: { completed: onboarded } }));
+    const readWizardSettings = t.mock.method(Settings, 'findById', () => assert.fail('blocked Save must not read settings under the writer'));
     for (const method of ['invalidateNodes', 'invalidateAllSubscriptions', 'invalidateDashboardCounts']) t.mock.method(cache, method, async () => {});
 
     const rows = [
         { id, name: 'Sibling', type: 'hysteria', cascadeRole: 'standalone' },
         { id: relayId, name: 'Relay', type: 'xray', cascadeRole: 'relay', xray: { agentToken: 'fixture' } },
-    ].map(({ id, ...row }) => ({ ...row, _id: new mongoose.Types.ObjectId(id), ip, active: true, ssh: { port: 22, username: 'root', password: 'fixture' } }));
+    ].map(({ id, ...row }) => ({ ...row, _id: new mongoose.Types.ObjectId(id), ip, active: true,
+        machineId: 'a'.repeat(32), sshHostKeySha256: 'b'.repeat(64), ssh: { port: 22, username: 'root', password: 'fixture' } }));
     let held, pending = true, inRebuild = true, expectUserSync = false, relayState = 'installed';
     let incident, grant, replica, selectedExit, portalIngress;
     const effects = [];
     const lockStore = {
-        async insertOne(row) { if (held) throw Object.assign(new Error('busy'), { code: 11000 }); held = row; },
+        async insertOne(row) {
+            if (held) throw Object.assign(new Error('busy'), { code: 11000 });
+            held = row;
+            return { acknowledged: true, insertedId: row._id };
+        },
         async findOne({ _id, token }) { return held?._id === _id && held.token === token ? held : null; },
         async deleteMany(filter) { assert.deepEqual(filter, { _id: 'apply', token: held.token }); held = null; return { acknowledged: true, deletedCount: 1 }; },
     };
@@ -105,6 +116,12 @@ test('mounted rebuild node writers cooperate with the real Apply lock and pendin
     }
     const copy = row => row && { ...row, ssh: { ...row.ssh }, ...(row.xray && { xray: { ...row.xray } }) };
     fixture(Node, {
+        async distinct(key, filter, options) {
+            assert.equal(key, '_id');
+            assert.equal(!!held, inRebuild);
+            assert.equal(options.readConcern.level, 'majority');
+            return matching(filter.$or.find(part => Object.hasOwn(part, 'ip'))).map(row => row._id);
+        },
         async findOne(filter, options) {
             if (!filter.$or) return copy(matching(filter)[0]) ?? null;
             assert.ok(held, 'extra inbound dependency read must hold Apply');
@@ -181,6 +198,12 @@ test('mounted rebuild node writers cooperate with the real Apply lock and pendin
             return { toArray: async () => [selectedExit, portalIngress].filter(row => row && matches(row, filter)) };
         },
         async findOne(filter, options) {
+            if (filter.$nor) {
+                assert.ok(held, 'Setup cascade census holds Apply');
+                assert.equal(options.readConcern.level, 'majority');
+                assert.equal(filter.$or.length, 7);
+                return incident ?? null;
+            }
             if (!incident) return null;
             assert.ok(held, 'incident check holds the same lock as deletion');
             assert.equal(options.readConcern.level, 'majority');
@@ -220,19 +243,35 @@ test('mounted rebuild node writers cooperate with the real Apply lock and pendin
         'MCP delete': tool(() => mcp('delete', relayId)),
         'REST setup': http(() => api('POST', relayId, '/setup')),
         'panel setup': http(() => panel(relayId, '/setup')),
-        'MCP setup': tool(() => mcp('setup', relayId)),
+        'MCP setup': async reason => {
+            const reply = await mcp('setup', relayId);
+            if (reason.startsWith('SETUP_IDENTITY_')) {
+                assert.equal(reply.code, reason);
+                assert.equal(reply.status, 409);
+            } else {
+                assert.equal(reply.code, 409);
+                assert.equal(reply.reason, reason);
+            }
+        },
         'MCP SSH replacement': tool(() => mcp('update', relayId, { ssh: { port: 22, username: 'root' } })),
         'MCP update': tool(() => mcp('update', relayId, { type: 'hysteria' })),
         'REST disable': http(() => api('POST', relayId, '/disable')),
         'REST enable': http(() => api('POST', relayId, '/enable')),
         'panel SSH key': http(() => panel(relayId, '/generate-ssh-key')),
-        'wizard reused Xray card': http(async () => {
-            onboarded = false;
-            try {
-                return await request(app, 'POST', '/panel/wizard/self-host', { installXray: 'on', 'ssh.ip': ip, 'ssh.password': 'fixture' });
-            } finally { onboarded = true; }
-        }, 302),
     };
+    await t.test('wizard save-only refuses a pending operation without attempting to reuse the card', async () => {
+        const _csrf = require('../../routes/panel/csrf').issuePanelCsrfToken({ session });
+        onboarded = false;
+        try {
+            const res = await request(app, 'POST', '/panel/wizard/self-host', { selfHostAction: 'save-cards', _csrf,
+                installXray: 'on', 'ssh.ip': ip, 'ssh.password': 'synthetic' });
+            assert.equal(res.status, 302);
+            assert.match(res.location, /^\/panel\/wizard\/self-host\?error=/);
+            assert.equal(readWizardSettings.mock.callCount(), 0);
+            assert.deepEqual(effects, []);
+            assert.equal(held, null);
+        } finally { onboarded = true; }
+    });
     for (const [name, refuse] of Object.entries(writers)) await t.test(`pending: ${name}`, async () => {
         effects.length = 0;
         await refuse('REBUILD_L2TP_ACCOUNTS_BLOCKED');
@@ -282,6 +321,9 @@ test('mounted rebuild node writers cooperate with the real Apply lock and pendin
     assert.deepEqual(effects, ['setupXrayNodeWithAgent', 'edit', 'setupXrayNodeWithAgent', 'edit']);
     effects.length = 0;
     incident = { _id: rows[0]._id, active: false, rebuildDelete: true };
+    await writers['REST setup']('SETUP_IDENTITY_LINKED');
+    await writers['panel setup']('SETUP_IDENTITY_LINKED');
+    await writers['MCP setup']('SETUP_IDENTITY_LINKED');
     await writers['REST delete']('REBUILD_NODE_HAS_LINKS');
     await writers['MCP delete']('REBUILD_NODE_HAS_LINKS');
     assert.deepEqual(effects, []);
@@ -388,7 +430,7 @@ test('mounted rebuild node writers cooperate with the real Apply lock and pendin
     relayState = 'installed';
     process.env.C3_REBUILD_ENABLED = 'false';
     effects.length = 0;
-    assert.equal((await api('POST', relayId, '/setup')).status, 200);
+    await writers['REST setup']('SETUP_IDENTITY_LOCK_REQUIRED');
     assert.equal((await mcp('delete', relayId)).success, true);
-    assert.deepEqual(effects, ['setupXrayNodeWithAgent', 'edit', 'delete', 'user unlink']);
+    assert.deepEqual(effects, ['delete', 'user unlink']);
 });

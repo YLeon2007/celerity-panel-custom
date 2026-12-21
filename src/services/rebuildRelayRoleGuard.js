@@ -1,7 +1,7 @@
 'use strict';
 
 const { isRebuildEnabled, validateRebuildMode } = require('./rebuildMode');
-const { makeLocks, withNode, nodeLockVerifier } = require('./rebuildLocks');
+const { makeLocks, withNode, nodeLockVerifier, applyWriterVerifier } = require('./rebuildLocks');
 const { t: translate } = require('../middleware/i18n');
 const { readAccountCount, formatRelayCounts } = require('./rebuildRelayCounts');
 const { assertNoPendingRelayAccounts } = require('./rebuildRelayAccountsStore');
@@ -70,6 +70,74 @@ async function relayRoleBlock(nodeId, preview, code = BLOCKED, bareDelete = fals
 
 const currentWrites = new WeakMap();
 const nodeWriteVerifier = node => currentWrites.get(node);
+const setupIdentityFences = new WeakMap();
+const nodeSetupIdentityFence = node => setupIdentityFences.get(node);
+
+// The wizard holds the existing singleton and per-node lease around its
+// awaited dispatch. Borrow that owner for pinned Setup only (no enrollment).
+function borrowPinnedSetupWriter(node) {
+    const ownsNode = nodeLockVerifier(node._id);
+    if (!ownsNode()) return undefined;
+    let verifyWriter;
+    try { verifyWriter = applyWriterVerifier(require('../models/hyNodeModel').db); }
+    catch { return undefined; }
+    return Object.freeze({ async verify() {
+        if (!ownsNode() || !validateRebuildMode()) throw fail('REBUILD_LOCK_LOST');
+        await verifyWriter();
+        if (!ownsNode()) throw fail('REBUILD_LOCK_LOST');
+    } });
+}
+
+async function withClassicSetupWriter(node, ids, work) {
+    const { identityError, NodeSetupIdentityError } = require('./nodeSetupIdentityErrors');
+    const { resolveL2tpExecutionAuthorization } = require('../modules/relay-l2tp/domain/l2tpExecutionAuthorization');
+    const { withScopedClassicNodeLocks } = require('./classicPortalBridgeAdmission');
+    const env = Object.freeze({ ...process.env });
+    const { executionContext, enableInstallAdmission } = resolveL2tpExecutionAuthorization(env);
+    // Outside this selection the legacy config writers bypass the node lock.
+    // Acquiring a private lease there would only look like shared exclusion.
+    if (!enableInstallAdmission || validateRebuildMode(env)) throw identityError('LOCK_REQUIRED');
+    const id = String(node._id);
+    const { randomUUID } = require('node:crypto');
+    try {
+        return await withScopedClassicNodeLocks({ nodeIds: ids, operationId: `classic:setup:${randomUUID()}` }, async held => {
+            const verify = async () => {
+                if (validateRebuildMode() || resolveL2tpExecutionAuthorization(process.env).executionContext !== executionContext) {
+                    throw identityError('FENCE_LOST');
+                }
+                await held.verify();
+            };
+            const { topologyManagesNodeConfig } = require('./topologyConfigOwnership');
+            for (const alias of held.nodeIds) {
+                if (await topologyManagesNodeConfig({ _id: alias }, env)) throw identityError('CLASSIC_LINKED');
+            }
+            await verify();
+            let dispatch = false;
+            const result = await work(Object.freeze({ verify, beforeDatabaseMutation: held.beforeDatabaseMutation,
+                async beforeSetupEffects() {
+                    await verify();
+                    await held.beforeRemoteMutation({ nodeId: id, phase: 'auto-setup' });
+                    dispatch = true;
+                },
+            }), held.nodeIds);
+            // The three surfaces return either the operation body itself or a
+            // status/body envelope. A failed or missing receipt retains the
+            // generation; a pre-dispatch refusal needs no remote settlement.
+            const receipt = result?.body ?? result;
+            if (dispatch && receipt?.success === true && receipt.xray_verification !== 'unavailable') {
+                await verify();
+                await held.settleVerified();
+            }
+            return result;
+        });
+    } catch (error) {
+        if (error instanceof NodeSetupIdentityError) throw error;
+        if (error?.code === 'NODE_OPERATION_LOCK_CONFLICT' || /^CLASSIC_CONFIG_WRITE_/.test(error?.code ?? '')) {
+            throw identityError('FENCE_LOST');
+        }
+        throw identityError('UNAVAILABLE');
+    }
+}
 
 async function withNodeWriterFence(write, lockOptions) {
     if (!isRebuildEnabled()) return write({}, async () => {});
@@ -145,7 +213,7 @@ async function withNodeWrite(nodeId, write, { bareDelete = false, requireRemoval
     // admit from a route's previously loaded card or from a pending read made
     // outside the lock. Keep it held through host actions and related writes.
     const Node = require('../models/hyNodeModel');
-    return withNodeWriterFence((options, verify) => withNode(nodeId, async nodeLock => {
+    return withNodeWriterFence((options, verify, retain) => withNode(nodeId, async nodeLock => {
         const query = primary(Node.findById(nodeId));
         if (select) query.select(select);
         query.select(`+${PIN_FIELD}`);
@@ -165,9 +233,21 @@ async function withNodeWrite(nodeId, write, { bareDelete = false, requireRemoval
         if (bareDelete) await assertNoRelayEnrollment(Node, require('../modules/relay-l2tp/models/l2tpUserModel'), nodeId);
         await verify();
         currentWrites.set(node, verify);
+        if (fullSetup) {
+            const ownsNode = nodeLockVerifier(nodeId);
+            const verifyWriter = applyWriterVerifier(Node.db);
+            setupIdentityFences.set(node, Object.freeze({ retain, async verify() {
+                if (!ownsNode() || !validateRebuildMode()) throw fail('REBUILD_LOCK_LOST');
+                await verifyWriter();
+                if (!ownsNode()) throw fail('REBUILD_LOCK_LOST');
+            } }));
+        }
         try { return await write(options, node, verify, nodeLock); }
-        finally { currentWrites.delete(node); }
-    }));
+        finally {
+            setupIdentityFences.delete(node);
+            currentWrites.delete(node);
+        }
+    }), fullSetup ? { allowStaleUnlock: false } : undefined);
 }
 
 async function assertRelayNodeWritable(nodeId, code = WRITE_BLOCKED, bareDelete = false) {
@@ -315,4 +395,4 @@ function describeRoleError(error, t = translate) {
         ...(error.retryAllowed === false && { retryAllowed: false }) };
 }
 
-module.exports = { relayRoleBlock, withNodeWriterFence, withNodeWrite, deleteStockNode, nodeWriteVerifier, assertNodeEditAllowed, assertNodeExitsUnused, assertRelaySetupAllowed, describeRoleError };
+module.exports = { relayRoleBlock, withNodeWriterFence, withNodeWrite, deleteStockNode, nodeWriteVerifier, nodeSetupIdentityFence, borrowPinnedSetupWriter, withClassicSetupWriter, assertNodeEditAllowed, assertNodeExitsUnused, assertRelaySetupAllowed, describeRoleError };

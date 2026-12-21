@@ -22,7 +22,10 @@ function equality(a, b) { return b instanceof RegExp ? typeof a === 'string' && 
     : b instanceof ObjectId ? a instanceof ObjectId && a.equals(b) : a === b; }
 function expression(row, expr) {
     if (typeof expr === 'string' && expr.startsWith('$')) return field(row, expr.slice(1));
-    if (expr.$type) return expression(row, expr.$type) === undefined ? 'missing' : typeof expression(row, expr.$type);
+    if (expr.$type) {
+        const value = expression(row, expr.$type);
+        return value === undefined ? 'missing' : value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
+    }
     if (expr.$eq) return equality(...expr.$eq.map(value => expression(row, value)));
     if (expr.$in) return expr.$in[1].some(value => equality(expression(row, expr.$in[0]), value));
     if (expr.$and) return expr.$and.every(value => expression(row, value));
@@ -33,6 +36,7 @@ function expression(row, expr) {
 function matches(row, filter) {
     return Object.entries(filter).every(([key, test]) => {
         if (key === '$or') return test.some(part => matches(row, part));
+        if (key === '$nor') return !test.some(part => matches(row, part));
         if (key === '$and') return test.every(part => matches(row, part));
         if (key === '$expr') return expression(row, test);
         const found = values(row, key.split('.'));
@@ -64,6 +68,18 @@ const refusal = (code, ...bindings) => error => {
     assert.deepEqual(error.detail, { bindings });
     return true;
 };
+
+test('key rotation refuses installed and ambiguous cascade references but not an explicit Rebuild draft', async () => {
+    const draft = { portalNode: new ObjectId(nodeId), bridgeNode: new ObjectId(other), active: true,
+        status: 'pending', rebuildApplied: null };
+    await assertReplaceAllowed(fixture({ cascadelinks: [draft] }).db, identity);
+    const { rebuildApplied, ...legacy } = draft;
+    for (const row of [legacy, { ...draft, status: ['pending'] }, { ...draft, active: false },
+        { ...draft, rebuildDelete: true }, { ...draft, rebuildApplied: {} },
+        { ...draft, rebuildApplied: { listener: new ObjectId(nodeId) }, portalNode: other }]) {
+        await assert.rejects(assertReplaceAllowed(fixture({ cascadelinks: [row] }).db, identity), refusal(IN_USE, 'cascade-link'));
+    }
+});
 
 test('live physical references match by either old digest or node, with a deduplicated public inventory', async () => {
     const db = fixture({

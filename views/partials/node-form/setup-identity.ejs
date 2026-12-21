@@ -1,0 +1,55 @@
+<%
+const si = key => t('nodes.setupIdentity.' + key);
+const states = Object.fromEntries(['loading', 'unavailable', 'unbound', 'pinned', 'review', 'tofu', 'fingerprint']
+    .map(key => [key, si(key)]));
+const reasons = Object.fromEntries(['INVALID', 'NOT_FOUND', 'SESSION_REQUIRED', 'APPROVAL_REQUIRED', 'LOCK_REQUIRED', 'LINKED', 'CLASSIC_LINKED',
+    'REVIEW', 'CREDENTIALS', 'STALE', 'KEY_MISMATCH', 'MACHINE_MISMATCH', 'MACHINE_UNAVAILABLE', 'UNAVAILABLE', 'OUTCOME_UNKNOWN']
+    .map(kind => {
+        const code = 'SETUP_IDENTITY_' + kind;
+        return [code, t('errors.' + code)];
+    }));
+%>
+<style>
+    #setupIdentityDialog { position: fixed; inset: 0; margin: auto; width: min(32rem, calc(100vw - 2rem));
+        max-height: calc(100dvh - 2rem); overflow: auto; padding: 1.25rem; color: var(--text); }
+    #setupIdentityDialog::backdrop { background: rgba(0, 0, 0, .55); }
+    #setupIdentityDialog:not([open]), #setupIdentityDialog [hidden], #setupIdentityCard[hidden], #setupIdentityCard [hidden] { display: none; }
+    #setupIdentityDialog p, #setupIdentityDialog .form-group { margin-block: .8rem; }
+    #setupIdentityDialog code, #setupIdentityCard code { overflow-wrap: anywhere; }
+</style>
+<div id="setupIdentityCard" class="form-section" data-status="loading"
+     <% if (locals.c3Rebuild && locals.portalIdentityEnabled && locals.csrfToken) { %>hidden<% } %>
+     data-states="<%= JSON.stringify(states) %>" data-reasons="<%= JSON.stringify(reasons) %>">
+    <strong><%= si('title') %></strong>
+    <p data-setup-identity-status role="status"><%= states.loading %></p>
+    <p data-setup-identity-pin hidden><code dir="ltr"></code> <span></span></p>
+</div>
+<dialog id="setupIdentityDialog" class="card" aria-labelledby="setupIdentityTitle" aria-describedby="setupIdentityStatus">
+    <h3 id="setupIdentityTitle"><%= t('nodes.autoSetup') %></h3>
+    <p id="setupIdentityStatus" data-setup-identity-status role="status"></p>
+    <p data-setup-identity-endpoint hidden>
+        <strong><%= si('endpoint') %></strong><br>
+        <%= si('host') %>: <code data-host dir="ltr"></code> · <%= si('port') %>: <code data-port dir="ltr"></code><br>
+        <%= si('username') %>: <code data-username dir="ltr"></code>
+    </p>
+    <p data-setup-identity-pin hidden><code dir="ltr"></code> <span></span></p>
+    <p data-setup-identity-effects hidden style="white-space: pre-line"><%= t(node.type === 'xray' ? 'nodes.autoSetupConfirmXray' : 'nodes.autoSetupConfirm') %></p>
+    <p data-setup-identity-explain hidden><%= si('beforeAuth') %></p>
+    <div data-setup-identity-choice hidden>
+        <div class="form-group">
+            <label for="setupIdentityFingerprint"><%= si('fingerprintLabel') %></label>
+            <input id="setupIdentityFingerprint" type="text" dir="ltr" autocomplete="off" autocapitalize="off" spellcheck="false"
+                   aria-describedby="setupIdentityFingerprintHelp" placeholder="SHA256:…">
+            <small id="setupIdentityFingerprintHelp"><%= si('fingerprintHint') %></small>
+        </div>
+        <label class="checkbox-label">
+            <input id="setupIdentityTofu" type="checkbox" autocomplete="off">
+            <span class="checkbox-text"><%= si('consent') %></span>
+        </label>
+    </div>
+    <div class="form-actions">
+        <button class="btn" id="setupIdentityCancel" type="button" autofocus><%= t('common.cancel') %></button>
+        <button class="btn btn-primary" id="setupIdentityStart" type="button" disabled><%= si('start') %></button>
+    </div>
+</dialog>
+<script src="/js/node-setup-identity.js?v=f3342639710f3835"></script>

@@ -95,7 +95,7 @@ def dependencies(root, lock, out=None, gate=lambda: None):
     return inventory.hexdigest()
 
 
-def build(output, archive, sources, harness, gate):
+def build(output, archive, sources, harness, gate, *, setup_identity=False):
     l.need(set(sources) == set(INPUTS) and all(p.resolve() == p for p in sources.values()), 'PANEL_INPUTS')
     with output.open('xb') as dest, zipfile.ZipFile(dest, 'w', allowZip64=False) as out, \
             tarfile.open(archive, 'r:') as tar:
@@ -124,6 +124,9 @@ def build(output, archive, sources, harness, gate):
                     if item.name == 'index.js':
                         entry_sha = sha
         l.need(tops == APP and lock is not None and lock['packages']['']['version'] == version, 'PANEL_APP_ROSTER')
+        if setup_identity:
+            l.need({'src/routes/panel/nodes.js', 'src/services/nodeSetupIdentity.js',
+                    'public/js/node-setup-identity.js'} <= seen, 'PANEL_SETUP_IDENTITY_ARCHIVE')
         dep_sha = dependencies(sources['node_modules'], lock, out, gate)
         l.need(dep_sha == DEPENDENCY_PIN, 'PANEL_DEPS_PIN')
         for name, pin in INPUT_PINS.items():

@@ -1,13 +1,14 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { EventEmitter } = require('node:events');
 const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const Module = require('node:module');
 const { test } = require('node:test');
+const { classicWriterFixture, unlinkedSetupCard } = require('./helpers/setupClassicFixture');
+const { setupTransport } = require('./helpers/setupTransportFixture');
 
 const secret = 'fixture-secret-not-for-logs';
 const configBytes = JSON.stringify({ privateKey: secret, padding: 'ж'.repeat(80000) });
@@ -19,9 +20,9 @@ const accessDrop = '90-celerity-config-access.conf';
 const logsDrop = '90-celerity-logs-directory.conf';
 const mode = file => fs.statSync(file).mode & 0o7777;
 
-// Real setup entry point and SSH channel helpers; no SSH socket. Mutations run
-// through the actual command in a temp tree, with fixture systemd, NSS and ownership.
-function fixture(t, options = {}) {
+// Real setup entry point and SSH/SFTP on loopback. Shell mutations run in a
+// temp tree with fixture systemd, NSS and (except the optional DAC test) ownership.
+async function fixture(t, options = {}) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xray-setup-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const at = name => path.join(root, name);
@@ -175,7 +176,7 @@ while (( $# )); do
     esac
     shift
 done`, { mode: 0o755 });
-    const env = { ...process.env, HOME: home, PATH: `${bin}:/usr/bin:/bin`, FIXTURE_CALLS: journal, FIXTURE_UNIT: unit,
+    const env = { HOME: home, PATH: `${bin}:/usr/bin:/bin`, LC_ALL: 'C', FIXTURE_CALLS: journal, FIXTURE_UNIT: unit,
         FIXTURE_DIR: dir, FIXTURE_DIR_GID: at('gid'), FIXTURE_CONFIG_ARG: options.configArg || conf,
         FIXTURE_CONFIG_GID: at('config-gid'),
         FIXTURE_NO_XRAY: options.noXray ? '1' : '0', FIXTURE_MODE: options.scenario || 'normal' };
@@ -184,34 +185,38 @@ done`, { mode: 0o755 });
     const logs = [];
     const translate = cmd => cmd.replaceAll('/usr/local/etc/xray', dir)
         .replaceAll('/etc/systemd/system', units);
-    let connections = 0, execCount = 0;
-    class FakeClient extends EventEmitter {
-        connect() { this.agentPhase = ++connections === 2 && options.withAgent; queueMicrotask(() => this.emit('ready')); }
-        end() {}
-        sftp(callback) {
-            if (this.agentPhase) {
-                const expected = target => target === '/etc/cc-agent/config.json' ? 0o600 : 0o644;
-                return callback(null, {
-                    lstat(_path, done) { done(null, {isFile: () => true, mode: 0o666}); },
-                    chmod(target, mode, done) { assert.equal(mode, expected(target)); done(); },
-                    createWriteStream(target, {mode}) {
-                        assert.equal(mode, expected(target));
-                        return new (require('node:stream').Writable)({ write: (_chunk, _enc, done) => done() });
-                    },
-                });
-            }
-            callback(null, {
-                lstat(target, done) { fs.lstat(translate(target), (err, st) => done(err?.code === 'ENOENT' ? {code: 2} : err, st)); },
-                createWriteStream: (target, options) => fs.createWriteStream(translate(target), options),
-                chmod(target, mode, done) { fs.chmod(translate(target), mode, done); },
-            });
+    const id = 'a'.repeat(24);
+    const locks = classicWriterFixture(t);
+    const agentConfig = at('/etc/cc-agent/config.json');
+    const agentUnit = at('/etc/systemd/system/cc-agent.service');
+    const files = new Map([[unitPath, { path: unit, mode: 0o644 }]]);
+    if (options.withAgent) {
+        // Model the download result here; the offline suite checks exact binary bytes.
+        t.mock.method(require('../offlineAgentKit'), 'loadSelectedKit', async () => undefined);
+        fs.mkdirSync(path.dirname(agentConfig), { recursive: true });
+        for (const [target, file, mode] of [
+            ['/etc/cc-agent/config.json', agentConfig, 0o600],
+            ['/etc/systemd/system/cc-agent.service', agentUnit, 0o644],
+        ]) {
+            fs.writeFileSync(file, 'previous fixture bytes');
+            fs.chmodSync(file, 0o666);
+            files.set(target, { path: file, mode });
         }
-        exec(command, callback) {
+    }
+    let execCount = 0;
+    const remote = await setupTransport(t, {
+        files,
+        beforeEffect() { assert.equal(locks.get(id)?.remoteUncertain, true, 'SSH requires the held Classic generation'); },
+        spawnCommand(command) {
             execCount++;
             assert.equal(command.includes(secret), false, 'secrets must not appear in SSH argv');
             let local = command;
-            if (this.agentPhase && !command.includes('NRestarts')) {
-                local = command.includes('systemctl restart cc-agent') ? "printf 'OK: cc-agent running\\n'" : ':';
+            if (options.withAgent && (command.includes('cc-agent.new') || command === 'mkdir -p /etc/cc-agent /var/lib/cc-agent')) {
+                local = ':';
+            } else if (options.withAgent && command === 'chmod 600 /etc/cc-agent/config.json') {
+                local = `chmod 600 '${agentConfig}'`;
+            } else if (options.withAgent && command.includes('systemctl restart cc-agent')) {
+                local = "printf 'OK: cc-agent running\\n'";
             } else if (command.includes('Installing Xray-core')) {
                 // Exercise the existing SSH output boundary, never the real installer.
                 local = 'printf "%s" "$FIXTURE_INSTALL_STDOUT"; printf "%s" "$FIXTURE_INSTALL_STDERR" >&2';
@@ -224,28 +229,19 @@ done`, { mode: 0o755 });
             } else if (!(options.acme && command.includes('--install-cert'))) {
                 assert.doesNotMatch(command, /curl |apt-get|github\.com|iptables|modprobe/);
             }
-            const child = spawn('/bin/sh', ['-c', translate(local)], { env, cwd: root, stdio: ['pipe', 'pipe', 'pipe'] });
-            const channel = new EventEmitter();
-            channel.stderr = child.stderr;
-            channel.write = chunk => child.stdin.write(options.truncate ? chunk.subarray(0, 1) : chunk);
-            channel.end = callback => child.stdin.end(callback);
-            channel.destroy = () => child.kill();
-            child.stdin.on('drain', () => channel.emit('drain'));
-            child.stdin.on('error', error => channel.emit('error', error));
-            child.stdout.on('data', chunk => channel.emit('data', chunk));
-            child.on('close', code => channel.emit('close', code));
-            callback(null, channel);
-        }
-    }
+            const child = spawn('/bin/sh', ['-c', translate(local)], { env, cwd: root });
+            return { child, transformInput: options.truncate ? chunk => chunk.subarray(0, 1) : undefined };
+        },
+    });
     const original = Module._load;
     const source = require.resolve('../nodeSetup');
+    let card;
+    const run = (operation, options) => { card = { _id: id, type: 'xray', ...remote, ...options }; return operation(card); };
+    unlinkedSetupCard(t, id => card?._id === id ? card : null);
     Module._load = function (id, parent, isMain) {
         if (parent?.filename === source) {
-            if (id === 'ssh2') return { Client: FakeClient };
             if (id === '../../config') return { PANEL_DOMAIN: 'panel.invalid' };
-            if (id === '../utils/logger') return { info: line => logs.push(line), error: line => logs.push(line) };
-            if (id === '../models/hyNodeModel') return { updateOne: async () => ({}) };
-            if (id === './cryptoService') return { decryptSafe: () => 'fixture' };
+            if (id === '../utils/logger') return { info: line => logs.push(line), error: line => logs.push(line), debug() {} };
             if (id === '../models/settingsModel') return {};
             if (id === './syncService') return { _getUsersForNode: async () => [] };
             if (id === './configGenerator') return {
@@ -259,14 +255,14 @@ done`, { mode: 0o755 });
         return original.call(this, id, parent, isMain);
     };
     delete require.cache[source];
-    const setup = require(source);
     t.after(() => { Module._load = original; delete require.cache[source]; });
-    return { dir, unit, conf, dropdir, adminDropIn, logs, home, env, execCount: () => execCount,
+    const setup = require(source);
+    return { dir, unit, conf, dropdir, adminDropIn, logs, home, env, agentConfig, agentUnit, locks, execCount: () => execCount,
         calls: () => fs.readFileSync(journal, 'utf8').trim().split('\n'),
-        fullSetup: () => setup.setupXrayNodeWithAgent({ type: 'xray', ip: '192.0.2.5', port: 8443,
-            name: 'fixture', ssh: { password: 'fixture' }, xray: { security: 'none', agentToken: 'fixture', agentTls: false } }),
-        run: (opts, xray = { security: 'none' }) => setup.setupXrayNode({ ip: '192.0.2.5', name: 'fixture', port: 8443,
-            domain: options.acme ? 'node.invalid' : undefined, ssh: { password: 'fixture' }, xray }, opts) };
+        fullSetup: () => run(row => setup.setupXrayNodeWithAgent(row), { port: 8443,
+            name: 'fixture', xray: { security: 'none', agentToken: 'fixture', agentTls: false } }),
+        run: (opts, xray = { security: 'none' }) => run(row => setup.setupXrayNode(row, opts), { name: 'fixture', port: 8443,
+            domain: options.acme ? 'node.invalid' : undefined, xray }) };
 }
 
 function noSecrets(f, result) {
@@ -286,7 +282,7 @@ for (const [name, stdout, stderr, warn] of [
     ['marker only on stderr', '', installed('26.11.9'), false],
 ]) {
     test(`setup compatibility notice: ${name}`, async t => {
-        const f = fixture(t);
+        const f = await fixture(t);
         f.env.FIXTURE_INSTALL_STDOUT = `${secret}\n${stdout}\nDone: Directory /usr/local/etc/xray ready\n`;
         f.env.FIXTURE_INSTALL_STDERR = `${stderr}\n${secret}`;
         const result = await f.run({ restartService: false });
@@ -302,7 +298,7 @@ for (const [name, stdout, stderr, warn] of [
 
 // Optional kernel-DAC probe in a private multi-ID user namespace and tmpfs.
 if (process.env.C3_XRAY_REAL_DAC === '1') test('kernel enforces Debian xray access before and after setup', async t => {
-    const f = fixture(t, { realDac: true, stock: true });
+    const f = await fixture(t, { realDac: true, stock: true });
     fs.writeFileSync(f.conf, 'existing fixture', { mode: 0o600 });
     const canRead = group => spawnSync('/usr/bin/setpriv', [
         '--reuid', '65534', '--regid', '402', ...(group ? ['--groups', '401'] : ['--clear-groups']),
@@ -320,7 +316,7 @@ if (process.env.C3_XRAY_REAL_DAC === '1') test('kernel enforces Debian xray acce
 });
 
 test('Debian layout is private before a deferred restart and existing units are preserved', async t => {
-    const f = fixture(t);
+    const f = await fixture(t);
     const r = await f.run({ restartService: false });
     assert.equal(r.success, true, r.error);
     assert.equal(r.serviceVerified, false);
@@ -338,7 +334,7 @@ test('Debian layout is private before a deferred restart and existing units are 
 });
 
 test('no dedicated group: prepares a missing unit and uses the effective primary group', async t => {
-    const f = fixture(t, { noXray: true, noUnit: true });
+    const f = await fixture(t, { noXray: true, noUnit: true });
     const r = await f.run();
     assert.equal(r.success, true, r.error);
     assert.equal(r.serviceVerified, true);
@@ -358,7 +354,7 @@ for (const [scenario, expected] of [
     ['counter-decreases', /NRestarts.*изменился/], ['overflow', /NRestarts/],
 ]) {
     test(`normal setup is unsuccessful for ${scenario}`, async t => {
-        const f = fixture(t, { scenario });
+        const f = await fixture(t, { scenario });
         const r = await f.run();
         assert.equal(r.success, false);
         assert.match(r.error, expected);
@@ -367,17 +363,22 @@ for (const [scenario, expected] of [
 }
 
 test('agent installation followed by a late Xray crash-loop fails setup without another restart', async t => {
-    const f = fixture(t, { withAgent: true, scenario: 'late-loop' });
+    const f = await fixture(t, { withAgent: true, scenario: 'late-loop' });
     const result = await f.fullSetup();
     assert.equal(result.success, false);
-    assert.equal(result.serviceVerified, false);
+    assert.equal(result.serviceVerified, false, result.error);
     assert.match(result.error, /NRestarts/);
     assert.equal(f.calls().filter(c => c === 'restart').length, 1);
+    assert.equal(mode(f.agentConfig), 0o600);
+    assert.equal(JSON.parse(fs.readFileSync(f.agentConfig, 'utf8')).token, 'fixture');
+    assert.equal(mode(f.agentUnit), 0o644);
+    assert.match(fs.readFileSync(f.agentUnit, 'utf8'), /^ExecStart=\/usr\/local\/bin\/cc-agent$/m);
+    assert.equal(f.locks.size, 1, 'late verification failure retains the Classic generation');
     noSecrets(f, result);
 });
 
 test('bridge without a normal unit prepares one but leaves config absent and defers activation', async t => {
-    const f = fixture(t, { noUnit: true, installOnly: true });
+    const f = await fixture(t, { noUnit: true, installOnly: true });
     const r = await f.run({ exitOnly: true, restartService: false });
     assert.equal(r.success, true, r.error);
     assert.equal(r.serviceVerified, false);
@@ -388,7 +389,7 @@ test('bridge without a normal unit prepares one but leaves config absent and def
 });
 
 test('first bridge setup supplies an idle MAIN that Rebuild can read', async t => {
-    const f = fixture(t, { noUnit: true, installOnly: true, freshBridgeInstaller: true });
+    const f = await fixture(t, { noUnit: true, installOnly: true, freshBridgeInstaller: true });
     fs.unlinkSync(path.join(f.dir, 'unrelated'));
     fs.rmdirSync(f.dir);
     const result = await f.run({ exitOnly: true });
@@ -410,7 +411,7 @@ test('first bridge setup supplies an idle MAIN that Rebuild can read', async t =
 });
 
 test('bridge setup preserves a previously installed empty object', async t => {
-    const f = fixture(t, { installOnly: true, freshBridgeInstaller: true });
+    const f = await fixture(t, { installOnly: true, freshBridgeInstaller: true });
     fs.writeFileSync(f.conf, '{}\n', { mode: 0o640 });
     const inode = fs.statSync(f.conf).ino;
     assert.equal((await f.run({ exitOnly: true })).success, true);
@@ -419,7 +420,7 @@ test('bridge setup preserves a previously installed empty object', async t => {
 });
 
 test('bridge repairs existing main config in place and leaves the cascade sidecar untouched', async t => {
-    const f = fixture(t, { installOnly: true, dirGid: '401' }); // root:xray 0750, unit runs as nobody
+    const f = await fixture(t, { installOnly: true, dirGid: '401' }); // root:xray 0750, unit runs as nobody
     const sidecar = `${f.dir}-bridge`;
     fs.mkdirSync(sidecar);
     fs.writeFileSync(path.join(sidecar, 'config.json'), 'sidecar', { mode: 0o600 });
@@ -446,7 +447,7 @@ test('bridge repairs existing main config in place and leaves the cascade sideca
 });
 
 test('bridge refuses handoff when the service identity cannot access the prepared paths', async t => {
-    const f = fixture(t, { installOnly: true, scenario: 'access-denied' });
+    const f = await fixture(t, { installOnly: true, scenario: 'access-denied' });
     const r = await f.run({ exitOnly: true, restartService: false });
     assert.equal(r.success, false);
     assert.match(r.error, /доступ/);
@@ -455,7 +456,7 @@ test('bridge refuses handoff when the service identity cannot access the prepare
 
 for (const type of ['symlink', 'hardlink']) {
     test(`bridge refuses a ${type} at config.json without modifying its target`, async t => {
-        const f = fixture(t, { installOnly: true });
+        const f = await fixture(t, { installOnly: true });
         const target = path.join(f.dir, 'unrelated');
         if (type === 'symlink') fs.symlinkSync(target, f.conf);
         else fs.linkSync(target, f.conf);
@@ -469,7 +470,7 @@ for (const type of ['symlink', 'hardlink']) {
 }
 
 test('normal setup on the stock single-config unit retains LogsDirectory with an additive drop-in', async t => {
-    const f = fixture(t, { stock: true });
+    const f = await fixture(t, { stock: true });
     assert.equal(fs.existsSync(f.conf), false);
     const xray = { accessLogs: { enabled: true } };
     const r = await f.run({ restartService: false }, xray);
@@ -482,7 +483,7 @@ test('normal setup on the stock single-config unit retains LogsDirectory with an
 });
 
 test('a later LogsDirectory reset fails without leaving an ineffective managed drop-in', async t => {
-    const f = fixture(t, { scenario: 'later-logs-reset' });
+    const f = await fixture(t, { scenario: 'later-logs-reset' });
     const r = await f.run({ restartService: false });
     assert.equal(r.success, false);
     assert.match(r.error, /LogsDirectory/);
@@ -491,7 +492,7 @@ test('a later LogsDirectory reset fails without leaving an ineffective managed d
 });
 
 test('logs drop-in collision is refused without overwriting it or uploading config', async t => {
-    const f = fixture(t);
+    const f = await fixture(t);
     const drop = path.join(f.dropdir, logsDrop);
     fs.writeFileSync(drop, '[Service]\nLogsDirectory=admin\n');
     const r = await f.run({ restartService: false });
@@ -502,7 +503,7 @@ test('logs drop-in collision is refused without overwriting it or uploading conf
 });
 
 test('an administrator-owned same-name drop-in is not changed', async t => {
-    const f = fixture(t);
+    const f = await fixture(t);
     const drop = path.join(f.dropdir, '90-celerity-config-access.conf');
     fs.writeFileSync(drop, '# custom admin content\n');
     const r = await f.run({ restartService: false });
@@ -513,7 +514,7 @@ test('an administrator-owned same-name drop-in is not changed', async t => {
 });
 
 test('a later override removing the group fails before config upload', async t => {
-    const f = fixture(t, { scenario: 'later-reset' });
+    const f = await fixture(t, { scenario: 'later-reset' });
     const r = await f.run({ restartService: false });
     assert.equal(r.success, false);
     assert.match(r.error, /drop-in/);
@@ -522,7 +523,7 @@ test('a later override removing the group fails before config upload', async t =
 });
 
 test('a unit reading a different config is preserved and rejected', async t => {
-    const f = fixture(t, { configArg: '/foreign/config.json' });
+    const f = await fixture(t, { configArg: '/foreign/config.json' });
     const r = await f.run();
     assert.equal(r.success, false);
     assert.match(r.error, /не использует управляемый/);
@@ -531,7 +532,7 @@ test('a unit reading a different config is preserved and rejected', async t => {
 });
 
 test('incomplete stdin does not replace the existing config or leave a stage', async t => {
-    const f = fixture(t, { truncate: true });
+    const f = await fixture(t, { truncate: true });
     fs.writeFileSync(f.conf, 'old config', { mode: 0o640 });
     const r = await f.run();
     assert.equal(r.success, false);
@@ -543,7 +544,7 @@ test('incomplete stdin does not replace the existing config or leave a stage', a
 });
 
 test('self-signed TLS generates and reuses a private service-readable pair', async t => {
-    const f = fixture(t);
+    const f = await fixture(t);
     const tls = { security: 'tls', tlsSource: 'self-signed' };
     const key = path.join(f.dir, 'key.pem');
     const cert = path.join(f.dir, 'cert.pem');
@@ -561,7 +562,7 @@ test('self-signed TLS generates and reuses a private service-readable pair', asy
 });
 
 test('ACME hook secures the pair without restarting deferred setup; renewal may reload', async t => {
-    const f = fixture(t, { acme: true, noXray: true });
+    const f = await fixture(t, { acme: true, noXray: true });
     const r = await f.run({ restartService: false }, { security: 'tls', tlsSource: 'acme', acmeEmail: 'fixture@node.invalid' });
     assert.equal(r.success, true, r.error);
     assert.equal(r.serviceVerified, false);

@@ -195,8 +195,10 @@ curl -X POST https://your-panel.com/api/mcp \
 
 **Available Actions:** `create` | `update` | `delete` | `sync` | `setup` | `reset_status` | `update_config`
 
+`setup` runs only on an already pinned SSH identity and is subject to the existing Setup guards. Neither MCP nor REST Setup can enroll an SSH identity for the first time. Use **Auto Setup** on the saved card in the authenticated web panel when first enrollment is available. Do not share SSH passwords or private keys in chat or pass them through MCP for onboarding.
+
 <details>
-<summary>📖 Example: Setup node via SSH</summary>
+<summary>📖 Example: Run Setup on an already pinned node</summary>
 
 ```json
 {
@@ -345,10 +347,10 @@ AI will use the `setup_new_node` prompt:
 
 | Step | Action |
 |------|--------|
-| 1 | 📋 Collect data (IP, domain, SSH credentials) |
-| 2 | 🆕 Create node via `manage_node` |
-| 3 | ⚙️ Run auto-setup via `manage_node action=setup` |
-| 4 | ✅ Verify status |
+| 1 | Discuss non-secret details (IP address, domain, protocol). |
+| 2 | In the web panel, enter SSH credentials and save the node card. Saving does not connect or install anything. |
+| 3 | If available, open the saved card and separately confirm **Auto Setup** and the SSH identity. Stop on refusal; do not use MCP or another transport for first enrollment. |
+| 4 | After confirmed panel completion, optionally use the read-only `query` to check the saved node's status. |
 
 ---
 

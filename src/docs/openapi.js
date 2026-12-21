@@ -801,7 +801,7 @@ Management API for [C³ CELERITY custom](https://github.com/YLeon2007/celerity-p
 ## Common Use Cases
 
 1. Create a user with \`POST /users\`, then return \`subscriptionToken\` as \`https://your-domain/api/files/{token}\`.
-2. Add a node with \`POST /nodes\`, then provision it with \`POST /nodes/{id}/setup\`.
+2. For first SSH enrollment use **Auto Setup** on the saved card in the web panel, where available. Use \`POST /nodes/{id}/setup\` only with an already pinned SSH identity.
 3. Read panel totals with \`GET /stats\` and node health with \`GET /nodes/{id}/status\`.
 4. Disable an expired user with \`POST /users/{userId}/disable\` and clear devices with \`DELETE /users/{userId}/devices\`.
 5. Build a versioned multi-hop topology with \`POST /cascade/links\`. Deployment requests use \`POST /cascade/topology/deploy\` with the exact draft revision; the boundary fails closed until typed node deployment capabilities are registered.
@@ -2279,8 +2279,10 @@ See the request body examples panel for both flavours.`,
             parameters: [{ $ref: '#/components/parameters/nodeId' }],
             post: {
                 tags: ['Nodes'],
-                summary: 'Auto-setup node via SSH',
-                description: `One-click provisioning via SSH — same as **⚙️ Auto Setup** in the panel.
+                summary: 'Run Setup with an already pinned SSH identity',
+                description: `Provision via SSH with an already pinned identity. This endpoint cannot approve first SSH trust. Where available, approve first enrollment separately from **Auto Setup** on the saved card in the web panel.
+
+**Authentication:** A valid explicit API key with \`nodes:write\` does not need CSRF. Authorization by the admin session requires the panel's same-origin checks and a session CSRF token (\`X-CSRF-Token\` header or \`_csrf\` body field).
 
 **Hysteria nodes** (\`type=hysteria\`, default): optional body flags \`installHysteria\`, \`setupPortHopping\`, \`restartService\` (all default \`true\`). Installs/updates Hysteria, uploads config, configures port hopping, restarts \`hysteria-server\`.
 

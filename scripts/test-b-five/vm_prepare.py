@@ -44,7 +44,7 @@ RELAY_PINS = {
 # The disk is a raw TAR, not a filesystem mount or a writable host share.
 # Wait for the serial-numbered read-only block device; authenticate the fixed
 # worker and role manifest before the latter can write to the disposable root.
-LOADER = '''import hashlib,json,os,pathlib,sys,tarfile,time
+LOADER = '''import hashlib,json,os,pathlib,sys,tarfile,time,types
 os.environ["TCG_SLOWDOWN"] = sys.argv[5]
 for _ in range(100*int(sys.argv[5])):
  for p in pathlib.Path('/sys/block').glob('vd*'):
@@ -57,8 +57,9 @@ for _ in range(100*int(sys.argv[5])):
      b=t.extractfile(m).read()
      if hashlib.sha256(b).hexdigest()!=sha: raise RuntimeError('seed pin')
      return b
-    w=read('worker.py',sys.argv[3]); cfg=json.loads(read('manifest',sys.argv[4])); ns={'__name__':'vm_seed_worker'}
+    w=read('worker.py',sys.argv[3]); cfg=json.loads(read('manifest',sys.argv[4]))
     if cfg['role']!=sys.argv[2]: raise RuntimeError('seed role')
+    module=types.ModuleType('vm_seed_worker');sys.modules[module.__name__]=module;ns=module.__dict__
     exec(compile(w,'vm_seed_worker','exec'),ns);ns['main'](t,cfg,w)
    sys.exit(0)
  time.sleep(.1)
@@ -164,11 +165,12 @@ def put_seed(path, worker, role, files, tracked):
             'slot': guest.slot(role), 'filesSha256': sha(json.dumps({k: v[1] for k, v in meta.items()}, sort_keys=True).encode())}
 
 
-def exercise_sources(harness, directory):
+def exercise_sources(harness, directory, exercise=l.VM_EXERCISE):
     # The host's staged, verified harness is the sole source of executable
     # exercise bytes. Put this closed projection on P's existing seed disk.
     result = {}
-    for name in ('launcher.py', 'vm_fabric.py', *l.exercise_modules(harness)):
+    helpers = ('launcher.py', 'vm_fabric.py') if exercise == l.VM_EXERCISE else ()
+    for name in (*helpers, *l.exercise_modules(harness, exercise)):
         file = directory/name
         l.need(name in harness and file.resolve() == file and stat.S_ISREG(file.lstat().st_mode), 'VM_EXERCISE_SOURCE')
         data = file.read_bytes()
@@ -189,6 +191,8 @@ def exercise_inputs(archive, sources):
         l.need(stat.S_ISREG(file.lstat().st_mode) and 0 < file.stat().st_size < 32*1024**2 and
                l.digest(file) == rows[file.name], 'VM_AGENT_KIT_PIN')
         result[name] = file
+    if set(sources) == {guest.SETUP_SOURCE}:
+        return {**sources, **result}
     with tarfile.open(archive,'r:') as tar:
         unit = tar.getmember('src/services/rebuildPathControllerRuntime.py')
         l.need(unit.isreg() and 0 < unit.size <= guest.EXERCISE_MEMBER_MAX, 'VM_CONTROLLER_SOURCE')
@@ -205,7 +209,9 @@ def prepare(work, archive, zip_path, tracked, gate, panel=None, relay=None, *, e
     gate()
     l.verify(Path(XKEYGEN), KEYGEN_SHA)
     worker = timing.embed(Path(__file__).with_name('vm_guest.py').read_bytes())
-    l.need(exercise is None or (panel is not None and relay is not None and bool(exercise)), 'VM_EXERCISE_SEED')
+    identity = exercise is not None and guest.SETUP_SOURCE in exercise
+    l.need(exercise is None or (panel is not None and bool(exercise) and
+           (relay is None if identity else relay is not None)), 'VM_EXERCISE_SEED')
     stock = native.read_candidate_units(archive)
     assets_bytes = assets(zip_path)
     bridge_main = stock_bridge_main(archive)
@@ -222,10 +228,13 @@ def prepare(work, archive, zip_path, tracked, gate, panel=None, relay=None, *, e
                      if role == 'P' and panel is not None else {})
             if role == 'P' and exercise is not None:
                 extra.update(exercise)
-                extra['lac_debs'] = relay
+                if not identity:
+                    extra['lac_debs'] = relay
+            if identity and role in ('R1', 'R2', 'B'):
+                extra[guest.SETUP_SOURCE] = exercise[guest.SETUP_SOURCE]
             if role == 'R1' and relay is not None:
                 extra['relay_debs'] = relay
-            if guest.slot(role) == 'xray-bridge':
+            if guest.slot(role) == 'xray-bridge' and not (identity and role == 'B'):
                 extra['bridge_main'] = bridge_main
             seeds[role] = put_seed(work/(role+'.seed'), worker, role,
                                    {**assets_bytes, 'unit': stock[guest.slot(role)], 'host_key': host_keys[role][0],

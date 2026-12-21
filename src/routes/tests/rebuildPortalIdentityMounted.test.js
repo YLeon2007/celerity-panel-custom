@@ -398,7 +398,7 @@ test('rendered card ships the localized isolated form and reads back via the rea
     const card = query({ '[data-identity-status]': status, '[data-identity-endpoint]': endpoint,
         '[data-identity-confirm]': form, '[data-identity-recheck]': recheck, '[data-identity-probe]': el(),
         '[data-identity-pinned]': query({ code: el() }, el(true)), '[data-identity-observed]': query({ code: el() }, el(true)),
-        '[data-identity-rotation]': el() }, { dataset: {
+        '[data-identity-rotation]': el() }, { ...el(), dataset: {
         nodeId: section.match(/data-node-id="([^"]+)"/)[1], csrf: section.match(/data-csrf="([^"]+)"/)[1],
         messages: JSON.stringify(messages),
     } });
@@ -408,7 +408,7 @@ test('rendered card ships the localized isolated form and reads back via the rea
     let resolveReadback;
     const readback = new Promise(resolve => { resolveReadback = resolve; });
     runInNewContext(readFileSync(join(__dirname, '../../../public', source), 'utf8'), {
-        document: query({ '[data-portal-identity]': card }),
+        document: { ...query({ '[data-portal-identity]': card }), getElementById: () => null },
         async fetch(url, options) {
             assert.equal(url, path);
             assert.equal(options.cache, 'no-store');

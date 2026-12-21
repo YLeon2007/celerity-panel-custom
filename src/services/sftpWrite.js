@@ -19,7 +19,7 @@ async function grantConfigAccess(remotePath, exec) {
     if (result?.code !== 0) throw new Error('Cannot set Hysteria configuration owner');
 }
 
-async function writeSftpFile(sftp, remotePath, content, node) {
+async function writeWithMode(sftp, remotePath, content, node, writeContents) {
     const target = path.normalize(remotePath);
     const secret = privateFiles.has(target) || isHysteriaConfig(target, node) ||
         (node?.paths?.key && target === path.normalize(node.paths.key));
@@ -35,7 +35,12 @@ async function writeSftpFile(sftp, remotePath, content, node) {
         // ssh2 treats its own pre-WRITE fchmod and fallback chmod as best effort.
         if ((prior.mode & 0o7777) & ~mode) await chmod(remotePath, mode);
     }
-    await new Promise((resolve, reject) => {
+    await writeContents(sftp, remotePath, content, mode);
+    await chmod(remotePath, mode);
+}
+
+function writeSftpFile(sftp, remotePath, content, node) {
+    return writeWithMode(sftp, remotePath, content, node, (sftp, remotePath, content, mode) => new Promise((resolve, reject) => {
         const stream = sftp.createWriteStream(remotePath, { mode });
         let written = false, closed = false;
         const complete = () => { if (written && closed) resolve(); };
@@ -48,8 +53,23 @@ async function writeSftpFile(sftp, remotePath, content, node) {
             complete();
         });
         stream.end();
-    });
-    await chmod(remotePath, mode);
+    }));
 }
 
-module.exports = { writeSftpFile, grantConfigAccess };
+async function writeSetupSftpFile(sftp, remotePath, content) {
+    try {
+        await writeWithMode(sftp, remotePath, content, undefined, async (sftp, remotePath, content, mode) => {
+            const bytes = Buffer.from(content);
+            const handle = await promisify(sftp.open)(remotePath, mode);
+            await promisify(sftp.fchmod)(handle, mode);
+            const write = promisify(sftp.writeChunk);
+            for (let offset = 0; offset < bytes.length;) offset = await write(handle, bytes, offset);
+            await promisify(sftp.close)(handle);
+        });
+    } finally {
+        // Channel disposal, not an unchecked SFTP CLOSE after lost authority.
+        sftp.dispose();
+    }
+}
+
+module.exports = { writeSftpFile, writeSetupSftpFile, grantConfigAccess };

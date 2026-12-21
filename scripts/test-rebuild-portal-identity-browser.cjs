@@ -336,13 +336,26 @@ async function main() {
             assert.equal(f.writes, 0);
             await passed('ambiguous replacement reconciles with GET only');
 
-            const bindings = ['relay-grant', 'topology-owner'];
+            await navigate({ pin: oldPin, observed: newPin }, msg.pinned);
+            await browser.click(selectors.probe);
+            await checkDialog();
+            f.writeError = { code: 'PORTAL_IDENTITY_MACHINE_MISMATCH' };
+            await browser.click(selectors.yes);
+            await status(msg.machineMismatch);
+            await dialogOpen(false);
+            assertRequests('enrolls', [[{ replace: true, expectedPin: oldPin, sshHostKeySha256: newPin }, tag('a')]]);
+            assert.equal(f.pin, oldPin);
+            assert.equal(f.writes, 0);
+            await passed('localized machine mismatch after explicit rotation consent');
+
+            // The server sends sorted codes; the card lists them in display order.
+            const bindings = ['relay-grant', 'topology-owner', 'cascade-link'];
             const refusals = [
                 ['BUSY', msg.busy],
                 ['KEY_MISMATCH', msg.mismatch],
                 ['ALREADY_SET', msg.alreadySet],
                 ['ENDPOINT_CHANGED', msg.changed],
-                ['IN_USE', `${msg.inUse} ${msg.bindingIdentifier.replace('{id}', bindings.map(type => msg.bindingTypes[type]).join(', '))}`, { bindings }],
+                ['IN_USE', `${msg.inUse} ${msg.bindingIdentifier.replace('{id}', bindings.map(type => msg.bindingTypes[type]).join(', '))}`, { bindings: [...bindings].sort() }],
                 ['IN_USE', msg.inUse, { bindings: ['unknown-type'] }],
             ];
             for (const [code, text, detail] of refusals) {

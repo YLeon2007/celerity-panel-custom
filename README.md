@@ -441,7 +441,7 @@ Modern protocol with Reality support and various transports.
    - Security: Reality (recommended)
    - Transport: TCP (recommended for Reality)
 
-2. Click "⚙️ Auto Setup"
+2. Save the card, then open **⚙️ Auto Setup** from it. For a fresh node, proceed only where first SSH trust is supported and confirm the saved endpoint and SSH identity there.
 
 3. Panel will automatically:
    - Install Xray-core
@@ -504,7 +504,7 @@ Auto-setup downloads `cc-agent` from this custom repository's GitHub Releases (`
 ### Automatic Setup (Recommended)
 
 1. Add node in panel (IP, SSH credentials)
-2. Click "⚙️ Auto Setup"
+2. Save the card, then open **⚙️ Auto Setup** from it. For a fresh node, proceed only where first SSH trust is supported and confirm the saved endpoint and SSH identity there.
 3. Panel will automatically:
    - Install Hysteria 2
    - Configure ACME or self-signed certificates
@@ -644,11 +644,13 @@ Required scope: `nodes:read` (GET) / `nodes:write` (POST, PUT, DELETE)
 | GET | `/api/nodes/:id/users` | Get users on node |
 | POST | `/api/nodes/:id/sync` | Sync specific node |
 | POST | `/api/nodes/:id/update-config` | Push config via SSH |
-| POST | `/api/nodes/:id/setup` | Auto-setup node via SSH |
+| POST | `/api/nodes/:id/setup` | Run Setup with an already pinned SSH identity |
 | POST | `/api/nodes/:id/setup-port-hopping` | Setup port hopping |
 | POST | `/api/nodes/:id/groups` | Add node to groups |
 | DELETE | `/api/nodes/:id/groups/:groupId` | Remove from group |
 | GET | `/api/nodes/:id/agent-info` | Get CC Agent info (Xray) |
+
+`POST /api/nodes/:id/setup` accepts an explicit API key with `nodes:write` without CSRF. Requests authorized by the admin session must pass the panel’s same-origin and session CSRF checks (`X-CSRF-Token` or `_csrf`). For first SSH enrollment, use **Auto Setup** on the saved node card in the web panel where available.
 
 ### Stats & Sync
 

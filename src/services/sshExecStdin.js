@@ -15,11 +15,12 @@ function createExecStdinError() {
 
 // Only dispose the late channel, not the shared connection. The exec request
 // may already have reached the server: this is not cancellation or no-dispatch.
-function discardLateExecStream(stream) {
+function discardLateExecStream(stream, closeOnly = false) {
     if (!stream) return;
     stream.on('error', () => {});
     stream.stderr.on('error', () => {});
-    try { stream.destroy(); } catch { /* caller's timeout is already final */ }
+    // ssh2 Channel.destroy() calls end() first, which can send stdin EOF.
+    try { closeOnly ? stream.close() : stream.destroy(); } catch { /* caller's timeout is already final */ }
 }
 
 function stdinBuffer(input) {
@@ -94,5 +95,6 @@ module.exports = {
     createExecStdinError,
     discardLateExecStream,
     hasExecStdin,
+    stdinBuffer,
     writeExecStdin,
 };

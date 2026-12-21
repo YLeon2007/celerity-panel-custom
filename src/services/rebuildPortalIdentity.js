@@ -25,8 +25,9 @@ const legacyPinFields = ['ssh.machineId', 'ssh.hostKeySha256'];
 const pinFields = ['machineId', 'sshHostKeySha256', ...legacyPinFields];
 const endpointFields = ['ip', 'ssh.port', 'ssh.username', 'type', 'active', 'cascadeRole', 'role', 'useCustomConfig'];
 const credentialFields = ['ssh.password', 'ssh.privateKey'];
-const publicFields = [...endpointFields, ...pinFields];
-const writeFields = [...publicFields, ...credentialFields];
+const trustSourceField = 'setupIdentityTrustSource';
+const cardFields = [...endpointFields, ...pinFields, trustSourceField];
+const writeFields = [...cardFields, ...credentialFields];
 const field = (row, key) => key.startsWith('ssh.') ? row.ssh?.[key.slice(4)] : row[key];
 const sameFields = (left, right, fields) => fields.every(key => isDeepStrictEqual(field(left, key), field(right, key)));
 const readOptions = { readPreference: 'primary', readConcern: { level: 'majority' }, timeoutMS: 5000 };
@@ -63,8 +64,21 @@ const identityRoles = new Set(['portal', 'bridge', 'relay']);
 const eligible = row => row?.type === 'xray' && row.active === true && identityRoles.has(row.cascadeRole)
     && (row.role == null || row.role === row.cascadeRole) && (row.useCustomConfig == null || row.useCustomConfig === false);
 
-function endpointFor(row, nodeId) {
-    if (!eligible(row) || String(row._id) !== nodeId) throw ineligible();
+// Match the physical card shapes accepted by Auto Setup. Shape alone is only
+// a hint to render the initially hidden rotation control, not admission.
+const setupCandidate = row => !!row && ['xray', 'hysteria'].includes(row.type ?? 'hysteria')
+    && (row.cascadeRole == null || row.cascadeRole === 'standalone' || identityRoles.has(row.cascadeRole))
+    && (row.role == null || row.role === row.cascadeRole)
+    && (row.active == null || typeof row.active === 'boolean')
+    && (row.useCustomConfig == null || typeof row.useCustomConfig === 'boolean');
+const setupTrustSources = new Set(['tofu', 'fingerprint', 'rotated']);
+const setupEnrolled = row => setupCandidate(row) && setupTrustSources.has(row[trustSourceField])
+    && validMachine(row.machineId) && validPin(row.sshHostKeySha256)
+    && legacyPinFields.every(key => field(row, key) === undefined)
+    && row.ssh?.port !== null && row.ssh?.username !== null;
+
+function endpointFor(row, nodeId, allowSetup = false) {
+    if ((!eligible(row) && !(allowSetup && setupEnrolled(row))) || String(row._id) !== nodeId) throw ineligible();
     const { ip: host, ssh } = row;
     if (ssh != null && Object.getPrototypeOf(ssh) !== Object.prototype) throw ineligible();
     const port = ssh?.port ?? 22;
@@ -98,7 +112,7 @@ function validateTarget(nodeId) {
     throw fail('PORTAL_IDENTITY_DISABLED');
 }
 
-async function readCard(cards, _id, fields = publicFields) {
+async function readCard(cards, _id, fields = cardFields) {
     const projection = Object.fromEntries(fields.map(key => [key, 1]));
     try { return await cards.findOne({ _id }, { ...readOptions, projection }); }
     catch { throw unavailable(); }
@@ -117,7 +131,7 @@ function readIdentity(row) {
 async function readPortalIdentity(nodeId) {
     const _id = validateTarget(nodeId);
     const row = await readCard(connection.collection(Node.collection.name), _id);
-    const endpoint = endpointFor(row, nodeId);
+    const endpoint = endpointFor(row, nodeId, true);
     const { status, pin } = readIdentity(row);
     return { nodeId, endpoint, endpointTag: endpointTag(nodeId, row), status,
         ...(status === 'pinned' && { pinnedFingerprint: fingerprint(pin) }) };
@@ -139,13 +153,13 @@ async function probePortalIdentity(nodeId) {
     const _id = validateTarget(nodeId);
     const cards = connection.collection(Node.collection.name);
     const initial = await readCard(cards, _id);
-    const endpoint = endpointFor(initial, nodeId);
+    const endpoint = endpointFor(initial, nodeId, true);
     const identity = readIdentity(initial);
     if (identity.status === 'review') throw alreadySet();
 
     const observed = await probePin(sshProbe.createRelayIdentityProbe(), probeTransport(endpoint));
     const current = await readCard(cards, _id);
-    if (!current || !sameFields(initial, current, publicFields)) throw changed();
+    if (!current || !sameFields(initial, current, cardFields)) throw changed();
     return { fingerprint: fingerprint(observed), endpointTag: endpointTag(nodeId, initial),
         pinnedFingerprint: identity.pin ? fingerprint(identity.pin) : null,
         changed: Boolean(identity.pin && identity.pin !== observed) };
@@ -168,7 +182,7 @@ async function enrollPortalIdentity(nodeId, tag, input) {
         await verifyHeld();
         await assertNoPendingRelayAccounts(connection);
         const initial = await readCard(cards, _id, writeFields);
-        const endpoint = endpointFor(initial, nodeId);
+        const endpoint = endpointFor(initial, nodeId, replace === true);
         if (endpointTag(nodeId, initial) !== tag) throw changed();
         const identity = readIdentity(initial);
         if (replace && (identity.status !== 'pinned' || identity.pin !== expectedPin)) throw mismatch();
@@ -195,7 +209,7 @@ async function enrollPortalIdentity(nodeId, tag, input) {
             ({ invalidateIdentityConnections } = require('./nodeSSH'));
             if (typeof assertReplaceAllowed !== 'function' || typeof invalidateIdentityConnections !== 'function') throw unavailable();
             await verifyHeld();
-            await assertReplaceAllowed(connection, oldIdentity);
+            await assertReplaceAllowed(connection, oldIdentity, endpoint.host);
             await assertStillCurrent(initial);
         }
         const { privateKey, password } = initial.ssh ?? {};
@@ -211,16 +225,24 @@ async function enrollPortalIdentity(nodeId, tag, input) {
             throw unavailable();
         }
         if (!validMachine(machineId)) throw unavailable();
+        // `replace` confirms the old and new SSH keys, not a change of host.
+        // A different machine must use a separately authorized workflow.
+        if (replace && machineId !== identity.machineId) throw fail('PORTAL_IDENTITY_MACHINE_MISMATCH');
 
         // The existing writer excludes cooperating edits. Also fence all raw
         // endpoint, credential and legacy identity fields in the atomic write.
         const predicate = { _id, $expr: { $and: writeFields.map(key => exactField(initial, key)) } };
         const update = { $set: { machineId, sshHostKeySha256: pin } };
         const aliases = legacyPinFields.filter(key => field(initial, key) !== undefined);
+        // Preserve Setup provenance, not the trust method of the old key.
+        // Mark only replacements of complete pairs actually enrolled by Setup.
+        const trustSource = replace && setupEnrolled(initial) ? 'rotated' : undefined;
+        if (trustSource) update.$set[trustSourceField] = trustSource;
+        else if (initial[trustSourceField] !== undefined) aliases.push(trustSourceField);
         if (aliases.length) update.$unset = Object.fromEntries(aliases.map(key => [key, '']));
         await verifyHeld();
         await assertNoPendingRelayAccounts(connection);
-        if (replace) await assertReplaceAllowed(connection, oldIdentity);
+        if (replace) await assertReplaceAllowed(connection, oldIdentity, endpoint.host);
         await verifyHeld();
         let ack;
         try { ack = await cards.updateOne(predicate, update, writeOptions); }
@@ -242,6 +264,7 @@ async function enrollPortalIdentity(nodeId, tag, input) {
         }
         if (!persisted || persisted.machineId !== machineId || persisted.sshHostKeySha256 !== pin
             || persisted.ssh?.machineId !== undefined || persisted.ssh?.hostKeySha256 !== undefined
+            || persisted[trustSourceField] !== trustSource
             || !sameFields(initial, persisted, [...endpointFields, ...credentialFields])) throw unavailable();
         // Keep an ambiguous write response even when the readback proves the new pin.
         if (!acknowledged) throw unavailable();
@@ -255,4 +278,4 @@ async function enrollPortalIdentity(nodeId, tag, input) {
     }
 }
 
-module.exports = { eligible, readPortalIdentity, probePortalIdentity, enrollPortalIdentity };
+module.exports = { eligible, setupCandidate, readPortalIdentity, probePortalIdentity, enrollPortalIdentity };

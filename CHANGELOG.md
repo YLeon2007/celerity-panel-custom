@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.6.85 · Идентичность узла при Auto Setup / Auto Setup node identity
+
+### RU
+
+- Auto Setup сверяет закреплённый SSH-ключ до аутентификации и `machineId` до записи на узел в каждом сеансе, включая установку cc-agent. Повторный Setup не меняет пару. Для ротации по-прежнему нужно отдельное действие.
+- На первом Setup в режиме Rebuild панель предлагает сверить независимый отпечаток или явно довериться первому подключению. Панель записывает только пустую пару и читает её из БД до первой записи на узел. Сохранение карточки без Setup не открывает SSH. Статус и публичный отпечаток видны в карточке, этап «Закрепление идентичности» виден в общем прогрессе Setup.
+- Auto Setup отказывает до SSH, если установка может перезаписать применённый профиль каскада. В Classic для Auto Setup нужна общая блокировка записи узлов и каскадов. Явная ротация ключа сохраняет прежний `machineId` и недоступна при действующих зависимостях.
+
+### EN
+
+- Every Auto Setup SSH session, including cc-agent installation, checks the pinned host key before authentication and `machineId` before writing to the node. Running Setup again does not change the pair. Rotation remains an explicit separate action.
+- On first Setup in Rebuild mode, enter an independently obtained fingerprint or explicitly trust the first connection. The panel fills only an empty pair and reads it back from the database before writing to the node. Saving a node card without running Setup does not open SSH. The card shows the identity status and public fingerprint, and Setup progress includes an identity step.
+- Auto Setup refuses before opening SSH if installation could overwrite an applied cascade profile. Classic mode requires the shared node and cascade writer lock. Explicit key rotation preserves the existing `machineId` and is blocked while dependencies are active.
+
+### zh-CN
+
+- Auto Setup 的每个 SSH 会话（包括安装 cc-agent）都会在认证前核对已固定的主机密钥，并在写入节点前核对 `machineId`。再次运行 Setup 不会改动这组标识。轮换仍需单独确认。
+- 在 Rebuild 模式下首次运行 Setup 时，可输入从独立渠道获得的指纹，或明确同意信任首次连接。面板仅在两个标识均为空时写入，并在首次写入节点之前从数据库读回确认。仅保存节点卡片不会打开 SSH 连接。卡片显示身份状态和公开指纹，Setup 进度包含身份确认步骤。
+- 如果安装可能覆盖已应用的级联配置，Auto Setup 会在打开 SSH 连接前拒绝操作。Classic 模式要求节点与级联共用的写入锁。显式轮换主机密钥会保留原有的 `machineId`；存在活动依赖时禁止轮换。
+
 ## v1.6.84 · Подсказки мастера цепочки / Chain wizard suggestions
 
 ### RU

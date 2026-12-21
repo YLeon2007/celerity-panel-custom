@@ -112,7 +112,7 @@ Object.assign(locals, {
         <h2><%= node?._id ? t('nodes.editNode') : t('nodes.newNode') %></h2>
     </div>
     <div class="card-body">
-        <% if (locals.c3Rebuild && locals.portalIdentityEnabled && locals.csrfToken) { %>
+        <% if (locals.c3Rebuild && (locals.portalIdentityEnabled || locals.portalIdentityRotationOnly) && locals.csrfToken) { %>
             <%- include('partials/node-form/portal-identity') %>
         <% } %>
         <% if (locals.pathControllerEnabled) { %>

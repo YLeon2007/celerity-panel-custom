@@ -356,6 +356,7 @@ function hidePhysicalIdentity(_doc, plain) {
     delete plain.rebuildAppliedCascadePortal;
     delete plain.machineId;
     delete plain.sshHostKeySha256;
+    delete plain.setupIdentityTrustSource;
     if (plain.ssh) {
         delete plain.ssh.machineId;
         delete plain.ssh.hostKeySha256;
@@ -434,6 +435,7 @@ const hyNodeSchema = new mongoose.Schema({
     // these leaves. Legacy cards remain sparse until an operator enrolls them.
     machineId: { type: String, match: /^[a-f0-9]{32}(?![\s\S])/ },
     sshHostKeySha256: { type: String, match: /^[a-f0-9]{64}(?![\s\S])/ },
+    setupIdentityTrustSource: { type: String, enum: ['tofu', 'fingerprint', 'rotated'], select: false },
 
     ssh: {
         port: { type: Number, default: 22 },

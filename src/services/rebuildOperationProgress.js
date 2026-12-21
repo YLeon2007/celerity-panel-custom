@@ -9,7 +9,7 @@ const resolveSteps = Object.freeze(['resolve-prepare', 'resolve-observe', 'resol
 const weights = Object.freeze({ snapshot: 1, servers: 3, prepare: 2, keys: 1, publish: 5, verify: 2, finish: 1,
     'account-activation': 4, 'agent-stop': 2, 'main-publication': 5, 'xray-restart': 5, 'agent-start': 2,
     'agent-reconcile': 3, rollback: 0, recheck: 2, profiles: 5, controller: 3, 'wait-paths': 4, traffic: 3,
-    settle: 2, 'applied-profile-snapshot': 5, 'draft-save': 2, 'probe-endpoints': 3, 'ssh-connect': 2, 'core-install': 5, 'node-config': 3,
+    settle: 2, 'applied-profile-snapshot': 5, 'draft-save': 2, 'probe-endpoints': 3, 'ssh-connect': 2, identity: 2, 'core-install': 5, 'node-config': 3,
     'service-start': 4, 'agent-install': 5, 'l2tp-preflight': 2, 'l2tp-reserve': 1, 'l2tp-packages': 5,
     'l2tp-prepare': 3, 'l2tp-install': 4, 'l2tp-cleanup': 2, 'l2tp-restart': 4, 'l2tp-verify': 3,
     'l2tp-remove': 4, 'l2tp-recover': 4, 'l2tp-accounts': 3, 'l2tp-admission': 2, 'l2tp-retire': 3 });

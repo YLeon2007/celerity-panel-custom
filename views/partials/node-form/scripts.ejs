@@ -441,11 +441,9 @@
 </style>
 
 <script>
-const nodeType = '<%= node?.type || "hysteria" %>';
 const lastInitScript = <%- JSON.stringify(lastInitScript || '').replace(/</g, '\\u003c') %>;
 const i18n = {
-    autoSetupConfirm: <%- JSON.stringify(t("nodes.autoSetupConfirm")) %>,
-    autoSetupConfirmXray: <%- JSON.stringify(t("nodes.autoSetupConfirmXray")) %>,
+    setupOutcomeUnconfirmed: <%- JSON.stringify(t("network.rebuildProgress.error.unconfirmed")) %>,
     setupRunning: <%- JSON.stringify(t("nodes.setupRunning")) %>,
     setupObservationUnavailable: <%- JSON.stringify(t("nodes.setupObservationUnavailable")) %>,
     loadingLogs: <%- JSON.stringify(t("nodes.loadingLogs")) %>,
@@ -1455,13 +1453,20 @@ function clearLogs() {
 const setupButton = document.getElementById('btnSetup');
 const setupDisabled = setupButton?.disabled;
 const setupProgress = window.C3RebuildProgress;
+const setupIdentity = window.C3SetupIdentity;
+const setupCsrf = document.querySelector('#nodeForm input[name="_csrf"]')?.value;
 const { setupNode: setupNodeId, setupScope } = setupButton?.dataset ?? {};
 const setupMarker = /^[a-f0-9]{24}(?![\s\S])/.test(setupNodeId) && /^[a-f0-9]{64}(?![\s\S])/.test(setupScope)
     ? `c3.rebuild.pendingSetup:${setupScope}:${setupNodeId}` : null;
-let setupPending, setupSending = false;
+let setupPending, setupSending = false, setupConfirming = false;
 
 function updateSetupButton() {
     setupButton.disabled = setupDisabled || setupSending || !!setupPending;
+}
+
+function refreshSetupIdentity() {
+    void setupIdentity?.refresh(setupNodeId);
+    document.querySelector('[data-portal-identity]')?.dispatchEvent(new Event('c3:identity-refresh'));
 }
 
 function observeSetup(id) {
@@ -1471,9 +1476,11 @@ function observeSetup(id) {
         catch { /* Storage is local only. */ }
         setupPending = null;
         updateSetupButton();
+        if (!setupSending) refreshSetupIdentity();
     }, () => setupSending);
 }
 
+if (setupButton) void setupIdentity?.refresh(setupNodeId);
 if (setupMarker && setupProgress?.watchSetup) {
     let id;
     try { id = sessionStorage.getItem(setupMarker); } catch { /* No recoverable local marker. */ }
@@ -1484,46 +1491,70 @@ if (setupMarker && setupProgress?.watchSetup) {
     }
 }
 
+function renderSetupResult(message, tone = '') {
+    const alert = document.createElement('div');
+    alert.className = tone ? `alert alert-${tone}` : 'alert';
+    alert.textContent = message;
+    document.getElementById('setupResult').replaceChildren(alert);
+}
+
 async function setupNode() {
-    if (!setupButton || setupButton.disabled || setupSending || setupPending) return;
-    const confirmMsg = nodeType === 'xray' ? i18n.autoSetupConfirmXray : i18n.autoSetupConfirm;
-    if (!confirm(confirmMsg)) return;
+    if (!setupButton || setupButton.disabled || setupSending || setupPending || setupConfirming) return;
+    if (!setupIdentity || !setupCsrf || !setupMarker || !setupProgress?.watchSetup) {
+        renderSetupResult(i18n.setupObservationUnavailable, 'error');
+        return;
+    }
+    setupConfirming = true;
+    let approval;
+    try { approval = await setupIdentity.confirm(setupNodeId); }
+    finally { setupConfirming = false; }
+    if (!approval || setupSending || setupPending) return;
     const id = setupProgress?.newId();
     const headers = id && setupProgress.headers(id);
     try {
-        if (!setupMarker || !setupProgress?.watchSetup || !headers?.['X-Rebuild-Operation-Id']) throw new Error();
+        if (!headers?.['X-Rebuild-Operation-Id']) throw new Error();
         sessionStorage.setItem(setupMarker, id);
     } catch {
-        document.getElementById('setupResult').textContent = i18n.setupObservationUnavailable;
+        renderSetupResult(i18n.setupObservationUnavailable, 'error');
         return;
+    }
+    headers['X-CSRF-Token'] = setupCsrf;
+    headers['If-Match'] = approval.cardTag;
+    headers.Accept = 'application/json';
+    const options = { method: 'POST', headers, credentials: 'same-origin', mode: 'same-origin', redirect: 'error' };
+    if (approval.identity) {
+        headers['Content-Type'] = 'application/json';
+        options.body = JSON.stringify({ identity: approval.identity });
     }
     setupPending = id;
     setupSending = true;
     updateSetupButton();
     setupButton.innerHTML = '<span class="action-icon"><i class="ti ti-loader-2"></i></span><span>...</span>';
-    document.getElementById('setupResult').innerHTML = '<div class="alert">' + i18n.setupRunning + '</div>';
+    renderSetupResult(i18n.setupRunning);
     try {
         const acknowledge = observeSetup(id);
-        const res = await fetch('/panel/nodes/<%= node._id %>/setup', { method: 'POST', headers });
+        const res = await fetch(`/panel/nodes/${setupNodeId}/setup`, options);
         const data = await res.json();
-        if (res.ok && data?.success === true) acknowledge();
-        if (data.logs) showLogs(data.logs);
-        if (res.ok && data.success && data.warning) {
-            const alert = document.createElement('div');
-            alert.className = 'alert alert-warning';
-            alert.textContent = data.warning;
-            document.getElementById('setupResult').replaceChildren(alert);
-        } else if (res.ok && data.success) {
-            document.getElementById('setupResult').innerHTML = '<div class="alert alert-success"><i class="ti ti-check"></i> ' + data.message + '</div>';
+        const code = data?.code ?? data?.error?.code;
+        if (res.ok && data?.success === true) {
+            acknowledge();
+            if (Array.isArray(data.logs) && data.logs.every(line => typeof line === 'string')) showLogs(data.logs);
+            renderSetupResult(data.warning || data.message || i18n.autoSetup, data.warning ? 'warning' : 'success');
+        } else if (typeof code === 'string' && code.startsWith('SETUP_IDENTITY_')) {
+            renderSetupResult(setupIdentity.reason(code) ?? i18n.setupOutcomeUnconfirmed, 'error');
         } else {
-            document.getElementById('setupResult').innerHTML = '<div class="alert alert-error"><i class="ti ti-x"></i> ' + (data.error || i18n.error) + '</div>';
+            if (Array.isArray(data?.logs) && data.logs.every(line => typeof line === 'string')) showLogs(data.logs);
+            renderSetupResult(typeof data?.error === 'string' ? data.error : i18n.setupOutcomeUnconfirmed, 'error');
         }
-    } catch (err) {
-        document.getElementById('setupResult').innerHTML = '<div class="alert alert-error"><i class="ti ti-x"></i> ' + err.message + '</div>';
+    } catch {
+        renderSetupResult(i18n.setupOutcomeUnconfirmed, 'error');
     } finally {
         setupSending = false;
         updateSetupButton();
-        setupButton.innerHTML = '<span class="action-icon"><i class="ti ti-settings"></i></span><span>' + i18n.autoSetup + '</span>';
+        setupButton.innerHTML = '<span class="action-icon"><i class="ti ti-settings"></i></span><span></span>';
+        setupButton.lastElementChild.textContent = i18n.autoSetup;
+        // Setup can fail after committing the identity. Only a new GET can update the card.
+        refreshSetupIdentity();
     }
 }
 

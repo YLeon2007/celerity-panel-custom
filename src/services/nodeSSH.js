@@ -1436,5 +1436,8 @@ NodeSSH._waitQueue = [];
 
 const stdinNotAttempted = new WeakSet();
 module.exports = NodeSSH;
-module.exports.invalidateIdentityConnections = (nodeId, oldPin) => managementPool().invalidateIdentityConnections(nodeId, oldPin);
+module.exports.invalidateIdentityConnections = (nodeId, oldPin) => {
+    require('./nodeSetupIdentity').invalidateSetupConnections(nodeId, oldPin);
+    return managementPool().invalidateIdentityConnections(nodeId, oldPin);
+};
 module.exports.execStdinWasNotAttempted = error => stdinNotAttempted.has(error);

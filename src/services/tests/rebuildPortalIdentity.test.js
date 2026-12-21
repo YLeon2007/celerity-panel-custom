@@ -31,7 +31,10 @@ function fixture(t) {
     const _id = new Types.ObjectId(nodeId);
     const f = { row: { _id, type: 'xray', active: true, cascadeRole: 'portal', ip: endpoint.ip,
         ssh: { ...endpoint.ssh, password: secret } }, events: [], key: newPin };
-    f.useLegacyIdentity = () => Object.assign(f.row.ssh, { machineId: oldMachine, hostKeySha256: oldPin });
+    f.useLegacyIdentity = () => {
+        f.machine = oldMachine;
+        Object.assign(f.row.ssh, { machineId: oldMachine, hostKeySha256: oldPin });
+    };
     let lock;
     const held = () => {
         assert.equal(lock?.allowStaleUnlock, false);
@@ -105,7 +108,7 @@ function fixture(t) {
             f.events.push('machine');
             if (f.machineError) throw f.machineError;
             f.afterMachine?.();
-            return newMachine;
+            return f.machine ?? newMachine;
         },
     }));
     const load = Module._load;
@@ -181,6 +184,18 @@ test('populated TOFU reports the two fingerprints and preserves the previous ide
     assert.equal(f.row.ssh.hostKeySha256, oldPin);
 });
 
+test('explicit SSH key rotation cannot rebind a legacy card to a different machine', async t => {
+    const f = fixture(t);
+    f.useLegacyIdentity();
+    f.machine = newMachine;
+    const before = structuredClone(f.row.ssh);
+    await assert.rejects(f.enroll(replacement), refusal('MACHINE_MISMATCH'));
+    assert.deepEqual(f.events, ['lock', 'probe', 'guard', 'machine']);
+    assert.deepEqual(f.row.ssh, before);
+    assert.equal(f.row.machineId, undefined);
+    assert.equal(f.row.sshHostKeySha256, undefined);
+});
+
 test('rotation checks both old and fresh pins, moves legacy fields atomically, and invalidates the old cached pin', async t => {
     const f = fixture(t);
     f.useLegacyIdentity();
@@ -194,7 +209,7 @@ test('rotation checks both old and fresh pins, moves legacy fields atomically, a
     f.key = newPin;
     assert.deepEqual(await f.enroll(replacement), { nodeId, status: 'pinned' });
     assert.deepEqual(f.events, ['lock', 'probe', 'guard', 'machine', 'guard', 'cas', 'invalidate']);
-    assert.equal(f.row.machineId, newMachine);
+    assert.equal(f.row.machineId, oldMachine);
     assert.equal(f.row.sshHostKeySha256, newPin);
     assert.equal(Object.hasOwn(f.row.ssh, 'hostKeySha256'), false);
     assert.equal(Object.hasOwn(f.row.ssh, 'machineId'), false);

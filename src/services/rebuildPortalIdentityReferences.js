@@ -28,6 +28,21 @@ const options = { readPreference: 'primary', readConcern: { level: 'majority' },
     collation: { locale: 'simple' }, maxTimeMS: 3500, timeoutMS: 5000 };
 const anyField = (fields, value) => fields.map(field => ({ [field]: value }));
 
+function cascadeDependencies(nodeIds, rebuild) {
+    return {
+        $or: anyField(['portalNode', 'bridgeNode', 'source', 'target', 'rebuildApplied.listener',
+            'rebuildRelayReserve.nodeId', 'rebuildAppliedRelayReserve.nodeId'], refs(nodeIds)),
+        // Only the explicit, unambiguous Rebuild draft is not an installed
+        // dependency. `pending` alone also occurs during legacy writes and
+        // edits; inactive and delete-in-progress rows can still own MAIN.
+        ...(rebuild && { $nor: [{ $expr: { $and: [{ $eq: ['$status', 'pending'] }, { $eq: ['$active', true] },
+            { $eq: [{ $type: '$rebuildApplied' }, 'null'] }] },
+            ...Object.fromEntries(['lifecycle', 'rebuildDelete', 'rebuildApplyEpoch', 'rebuildAppliedMainSha256',
+                'rebuildAppliedExit', 'rebuildAppliedPathGroup', 'rebuildAppliedRelayReserve', 'rebuildKcpApplied']
+                .map(key => [key, { $exists: false }])) }] }),
+    };
+}
+
 function pathValues(row, path) {
     const [field, ...rest] = path.split('.');
     if (!plain(row)) throw new Error('Invalid stored record');
@@ -53,7 +68,7 @@ function referenceIds(row, scalars, lists = []) {
 // CAS/readback. Classic topology/L2TP writers use separate transactions and are
 // disabled in the strict Rebuild process. External maintenance writers must be
 // quiescent as well; snapshot reads alone could not fence a concurrent insert.
-async function assertReplaceAllowed(connection, { nodeId, machineId, sshHostKeySha256 } = {}) {
+async function assertReplaceAllowed(connection, { nodeId, machineId, sshHostKeySha256 } = {}, host) {
     if (!hex(nodeId, 24) || nodeId !== nodeId.toLowerCase() || !hex(machineId, 32) || !hex(sshHostKeySha256, 64)) {
         throw refusal(BUSY, ['identity-reference']);
     }
@@ -127,6 +142,11 @@ async function assertReplaceAllowed(connection, { nodeId, machineId, sshHostKeyS
     });
 
     await witness('l2tpusers', 'relay-account', { relayNode: refs([...scope]) }, inUse);
+    await check('cascade-link', async () => {
+        const siblings = host === undefined ? [] : await read('hynodes', { ip: host }, '', 128);
+        await witness('cascadelinks', 'cascade-link', cascadeDependencies([...new Set([...scope,
+            ...siblings.map(row => id(row._id))])], true), inUse);
+    });
     // Progress rows do not have a complete node roster. While such work is
     // unresolved, disjointness from this card cannot be established.
     await witness('rebuild_operations', 'rebuild-operation', { status: { $in: ['running', 'unknown'] } }, busy);
@@ -243,4 +263,4 @@ async function assertReplaceAllowed(connection, { nodeId, machineId, sshHostKeyS
     if (inUse.size) throw refusal(IN_USE, inUse);
 }
 
-module.exports = { assertReplaceAllowed };
+module.exports = { assertReplaceAllowed, cascadeDependencies };

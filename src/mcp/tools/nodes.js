@@ -335,6 +335,10 @@ async function manageNode(args, emit, translate) {
         if (error?.code === EXTRA_INBOUND_EXIT_INVALID) return { code: 400, error: 'Extra inbound exits can only be edited on the Rebuild portal card.' };
         if (error instanceof RealityGuardConflictError) return { error: error.message, code: 409 };
         if (error instanceof RealityGuardInputError) return { error: error.message, code: 400 };
+        if (args?.action === 'setup') {
+            const refusal = require('../../services/nodeSetupIdentityErrors').describeSetupIdentityError(error);
+            if (refusal) return { success: false, error: refusal.error, code: refusal.code, status: refusal.status };
+        }
         const conflict = nodeIpv6.describeNodeIpv6Error(error, translate)
             ?? describeRoleError(error, [PROTECTED, UNAVAILABLE].includes(error?.code) ? translate : undefined);
         if (!conflict) throw error;
@@ -668,36 +672,38 @@ async function manageNodeAction(args, emit, translate) {
 
                 emit('progress', { step: 1, total: 3, message: `Connecting to ${node.name} via SSH...` });
 
-                let result;
-                if (node.type === 'xray') {
-                    result = await setupXrayForRole(node, { restartService: opts.restartService, nodeLock });
-                } else {
-                    result = await nodeSetup.setupNode(node, opts);
-                }
+                const { withSetupIdentity, verifySetupIdentity } = require('../../services/nodeSetupIdentity');
+                return withSetupIdentity(node, async () => {
+                    const result = node.type === 'xray'
+                        ? await setupXrayForRole(node, { restartService: opts.restartService, nodeLock })
+                        : await nodeSetup.setupNode(node, opts);
+                    await verifySetupIdentity(node);
 
-                if (result.success) {
-                    if (node.type === 'xray' && !isXrayBridge(node)) {
-                        const completion = await getSyncService().finishXraySetup(node, result.logs, {
-                            restartService: opts.restartService, agentToken: result.agentToken, writeOptions: options, verify,
-                        });
+                    if (result.success) {
+                        if (node.type === 'xray' && !isXrayBridge(node)) {
+                            const completion = await getSyncService().finishXraySetup(node, result.logs, {
+                                restartService: opts.restartService, agentToken: result.agentToken, writeOptions: options,
+                                verify: () => verifySetupIdentity(node),
+                            });
+                            await invalidateNodesCache();
+                            return completion.success ? completion : { ...completion, code: 502 };
+                        } else {
+                            await verify();
+                            await HyNode.findByIdAndUpdate(id, { $set: {
+                                status: isXrayBridge(node) ? 'offline' : 'online',
+                                lastSync: new Date(), lastError: '', healthFailures: 0,
+                                ...(node.type !== 'xray' && { useTlsFiles: result.useTlsFiles }),
+                            } }, options);
+                        }
                         await invalidateNodesCache();
-                        return completion.success ? completion : { ...completion, code: 502 };
+                        logger.info(`[MCP] Setup completed for ${node.name}`);
+                        return { success: true, logs: result.logs };
                     } else {
                         await verify();
-                        await HyNode.findByIdAndUpdate(id, { $set: {
-                            status: isXrayBridge(node) ? 'offline' : 'online',
-                            lastSync: new Date(), lastError: '', healthFailures: 0,
-                            ...(node.type !== 'xray' && { useTlsFiles: result.useTlsFiles }),
-                        } }, options);
+                        await HyNode.findByIdAndUpdate(id, { $set: { status: 'error', lastError: result.error } }, options);
+                        return { success: false, error: result.error, logs: result.logs };
                     }
-                    await invalidateNodesCache();
-                    logger.info(`[MCP] Setup completed for ${node.name}`);
-                    return { success: true, logs: result.logs };
-                } else {
-                    await verify();
-                    await HyNode.findByIdAndUpdate(id, { $set: { status: 'error', lastError: result.error } }, options);
-                    return { success: false, error: result.error, logs: result.logs };
-                }
+                });
             }, { fullSetup: true }) ?? { error: `Node '${id}' not found`, code: 404 };
         }
 

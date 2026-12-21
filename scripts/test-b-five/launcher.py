@@ -54,6 +54,9 @@ VM_SCOPE_SECONDS = VM_WATCHDOG_SECONDS + 10
 VM_HARNESS = ('launcher.py', 'vm_timing.py', 'native.py', 'vm.py', 'vm_fabric.py', 'vm_guest.py', 'vm_prepare.py',
               'vm_panel.py', 'vm_panel_seed.py', 'vm_panel_bootstrap.cjs', 'vm_panel_opening.cjs')
 VM_EXERCISE = 'simple-fork'
+VM_SETUP_IDENTITY = 'setup-identity'
+VM_EXERCISES = (VM_EXERCISE, VM_SETUP_IDENTITY)
+VM_SETUP_MODULE = 'vm_setup_identity.py'
 VM_EXERCISE_MODULES = ('vm_fork_entry.py', 'simple_fork_baseline.py', 'simple_fork_scenario.py',
                        'subscriber_flow.py', 'r1_ppp.py', 'r1_ppp_runner.py', 'r1_ppp_provision.py',
                        'vm_fork_ppp.py', 'vm_fork_traffic.py')
@@ -219,7 +222,11 @@ def room(path):
     need(s.f_bavail * s.f_frsize >= 12 * (1 << 30) and s.f_favail >= 200000, 'SCRATCH_CAPACITY')
 
 
-def exercise_modules(harness):
+def exercise_modules(harness, exercise=VM_EXERCISE):
+    if exercise == VM_SETUP_IDENTITY:
+        need(set(harness) <= {*VM_HARNESS, VM_SETUP_MODULE}, 'VM_EXERCISE_ROSTER')
+        return (VM_SETUP_MODULE,)
+    need(exercise == VM_EXERCISE, 'VM_EXERCISE_MODE')
     extra = set(harness) - set(VM_HARNESS) - set(VM_EXERCISE_MODULES)
     need(len(extra) <= 6 and all(re.fullmatch(r'(?:simple_fork|vm_fork)_[a-z_]{1,30}\.py', n) for n in extra),
          'VM_EXERCISE_ROSTER')
@@ -228,8 +235,8 @@ def exercise_modules(harness):
 
 def bind_source(run, commit, tree, backend='oci', *, exercise=None, pins=None, factor=1):
     need(all(re.fullmatch(r'[0-9a-f]{40}', x) for x in (commit, tree)), 'LITERAL_COMMIT_AND_TREE_REQUIRED')
-    need(exercise is None or (exercise == VM_EXERCISE and backend == 'vm'), 'VM_EXERCISE_MODE')
-    need(pins is None or (exercise == VM_EXERCISE and type(pins) is dict and all(
+    need(exercise is None or (exercise in VM_EXERCISES and backend == 'vm'), 'VM_EXERCISE_MODE')
+    need(pins is None or (exercise in VM_EXERCISES and type(pins) is dict and all(
          type(k) is str and type(v) is str and re.fullmatch(r'[a-f0-9]{64}', v) for k,v in pins.items())), 'VM_EXERCISE_PINS')
     pins = {} if pins is None else pins
     def git(*args):
@@ -239,7 +246,7 @@ def bind_source(run, commit, tree, backend='oci', *, exercise=None, pins=None, f
     staged.mkdir(mode=0o700)
     names = ('launcher.py', 'vm_timing.py', 'native.py', 'observe.py') if backend == 'oci' else VM_HARNESS
     if exercise:
-        names += exercise_modules(pins)
+        names += exercise_modules(pins, exercise)
     for name in names:
         path = HERE/name
         if name in pins:
@@ -281,7 +288,7 @@ def pulse(run):
 
 def scope_command(work, name, mode, backend, exercise=None, *, factor=None, cap=timing.MAX_RUN_SECONDS):
     need(backend in ('oci', 'vm'), 'UNKNOWN_BACKEND')
-    need(exercise is None or (exercise == VM_EXERCISE and backend == 'vm' and mode == 'test-b'), 'VM_EXERCISE_MODE')
+    need(exercise is None or (exercise in VM_EXERCISES and backend == 'vm' and mode == 'test-b'), 'VM_EXERCISE_MODE')
     if backend == 'vm':
         need(mode == 'test-b', 'VM_TEST_B_ONLY')
         factor = timing.factor() if factor is None else factor
@@ -315,7 +322,7 @@ def launch(commit, tree, mode, backend='oci', *, exercise=None, pins=None):
     accel = timing.host_accel() if backend == 'vm' else None
     factor = timing.host_factor(accel=accel) if accel is not None else 1
     need(backend != 'vm' or mode == 'test-b', 'VM_TEST_B_ONLY')
-    need(exercise is None or (exercise == VM_EXERCISE and backend == 'vm' and mode == 'test-b'), 'VM_EXERCISE_MODE')
+    need(exercise is None or (exercise in VM_EXERCISES and backend == 'vm' and mode == 'test-b'), 'VM_EXERCISE_MODE')
     need(pins is None or exercise is not None, 'VM_EXERCISE_PINS')
     need(os.getuid() == os.geteuid() == 1000 and os.environ.get('TMPDIR') == str(SCRATCH) and SCRATCH.resolve() == SCRATCH, 'OUTER_CONTEXT')
     watch = enroll_kernel_watch()
@@ -392,14 +399,18 @@ def launch(commit, tree, mode, backend='oci', *, exercise=None, pins=None):
         need(closed in ('absent', 'empty') and before == after and stop is None, 'OUTER_TEARDOWN_OR_WATCH_HOLD')
         if rc == 0:
             if backend == 'vm':
-                need(exercise == VM_EXERCISE, 'VM_SCOPE_UNEXPECTED_SUCCESS')
+                need(exercise in VM_EXERCISES, 'VM_SCOPE_UNEXPECTED_SUCCESS')
                 result = load(run/'vm-joined.json')
                 need(result['status'] == 'NATIVE_CASE_JOINED' and result['nonce'] == owner['nonce'] and
                      result['accel'] == accel == load(run/'vm'/'inputs.json')['accel'] and
                      result['archiveSha256'] == load(run/'source.json')['archiveSha256'] and
                      result['originalWaitsSha256'] == digest(run/'vm'/'waits.json'), 'VM_SCOPE_UNEXPECTED_SUCCESS')
+                if exercise == VM_SETUP_IDENTITY:
+                    need(result['exercise'] == exercise and
+                         result['witnessSha256'] == digest(run/'vm'/'setup-identity-witness.json') and
+                         result['caseSha256'] == digest(run/'vm'/'setup-identity-case.json'), 'VM_SETUP_IDENTITY_RECEIPTS')
                 save(run/'result.json', {**result, 'status': 'PASS', 'scope': closed})
-                print('PASS: joined five-VM simple-fork TEST B', flush=True)
+                print(f'PASS: joined five-VM {exercise} TEST B', flush=True)
             else:
                 result = load(run/'bootstrap.json')
                 need(mode == 'bootstrap' and result['status'] == 'BOOTSTRAP_ONLY' and set(result['roles']) == set(ROLES) and
@@ -419,7 +430,7 @@ def main():
     p.add_argument('commit')
     p.add_argument('tree')
     p.add_argument('--backend', choices=['oci', 'vm'], default='oci')
-    p.add_argument('--exercise', choices=[VM_EXERCISE])
+    p.add_argument('--exercise', choices=VM_EXERCISES)
     p.add_argument('--exercise-pins', type=Path, help='JSON exact SHA-256 map of approved harness-only worktree overlays')
     a = p.parse_args()
     os.umask(0o077)

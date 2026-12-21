@@ -53,7 +53,8 @@ const stubs = Object.fromEntries(Object.entries({
     'src/services/cacheService.js': cache,
     'src/services/cryptoService.js': {
         generateNodeSecret: () => '', generateX25519KeysLocal: () => ({}),
-        encrypt: () => '', encryptSshCredentials: v => v,
+        encrypt: value => value === 'synthetic-fixture-value' ? 'sealed-synthetic-fixture' : '',
+        encryptSshCredentials: v => v,
     },
     'src/services/nodeSetup.js': { generateAgentToken: () => '' },
     'src/services/syncService.js': { schedulePush: (_id, fields) => pushes.push(fields) },
@@ -74,16 +75,18 @@ for (const [filename, value] of Object.entries(stubs)) {
     require.cache[filename] = fixture;
 }
 const originalLoad = Module._load;
-let wizardFences = 0;
 Module._load = function(request, parent, isMain) {
     if (request === 'multer') return Object.assign(() => ({ single: () => noop }), { memoryStorage: () => ({}) });
     const resolved = Module._resolveFilename(request, parent);
     if (Object.hasOwn(stubs, resolved)) return stubs[resolved];
     if (parent?.filename === path.join(root, 'src/routes/panel/wizard.js') && resolved.endsWith('/rebuildRelayRoleGuard.js')) {
         return {
-            withNodeWriterFence: fn => ++wizardFences % 2 ? fn({}, allowNoIO) : Promise.reject(new Error('fixture stops before bootstrap')),
+            withNodeWriterFence: fn => fn({ writeConcern: { w: 'majority' } }, allowNoIO),
             describeRoleError: () => null,
         };
+    }
+    if (parent?.filename === path.join(root, 'src/routes/panel/wizard.js') && resolved.endsWith('/rebuildMode.js')) {
+        return { isRebuildEnabled: () => true };
     }
     return originalLoad.call(this, request, parent, isMain);
 };
@@ -515,12 +518,23 @@ test('HTTP and MCP create/update expose only off and notify and never push a gua
 
 test('wizard inserts off; reusing a historical card leaves no policy', async () => {
     reset({ ...legacy, _id: id });
-    const wizard = ip => request('/panel/wizard/self-host', { form: { installXray: 'on', 'ssh.ip': ip, 'ssh.password': 'synthetic-fixture-value' } });
-    assert.match((await wizard(legacy.ip)).location, /^\/panel\/wizard\/progress\//);
+    const wizard = ip => request('/panel/wizard/self-host', { form: { selfHostAction: 'save-cards', _csrf: setId({ session }),
+        installXray: 'on', 'ssh.ip': ip, 'ssh.password': 'synthetic-fixture-value' } });
+    assert.match((await wizard(legacy.ip)).location, /\/panel\/wizard\/self-host\?error=/);
+    assert.deepEqual(writes, [], 'save-only wizard must not fill SSH credentials on an existing card');
+    reset({ ...legacy, _id: id, ssh: { port: 22, username: 'root', password: 'saved-synthetic-fixture-value' } });
+    const before = bson(rows[0]);
+    assert.equal((await wizard(legacy.ip)).location, `/panel/nodes/${id}`);
     assert.equal(rows.length, 1);
     assert.equal(rows[0].xray.realityGuard, undefined);
-    assert.match((await wizard('192.0.2.76')).location, /^\/panel\/wizard\/progress\//);
-    assert.equal(rows[1].xray.realityGuard.mode, 'off');
+    assert.deepEqual(rows[0], before);
+    assert.deepEqual(writes.map(write => Object.keys(write.$set).sort()), [
+        ['deployment.completed', 'deployment.completedAt', 'deployment.profile', 'updatedAt'],
+    ]);
+    reset();
+    assert.match((await wizard('192.0.2.76')).location, /^\/panel\/nodes\/[a-f0-9]{24}$/);
+    assert.equal(rows[0].xray.realityGuard.mode, 'off');
+    assert.equal(rows[0].active, false);
 });
 
 const storedWatchState = {

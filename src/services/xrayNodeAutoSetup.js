@@ -8,12 +8,12 @@ function isXrayBridge(node) {
 async function setupXrayForRole(node, { restartService = true, nodeLock, progress } = {}) {
     const nodeSetup = require('./nodeSetup');
     const bridge = isXrayBridge(node);
-    progress?.plan(['snapshot', 'ssh-connect', 'core-install', 'node-config',
+    progress?.plan(['snapshot', 'ssh-connect', 'identity', 'core-install', 'node-config',
         ...(bridge ? [] : [...(restartService ? ['service-start'] : []), 'agent-install', 'verify']), 'finish']);
     if (!bridge) {
         const { publicationField } = require('./rebuildExtraInboundPublication');
         const verify = require('./rebuildRelayRoleGuard').nodeWriteVerifier(node);
-        if (verify && node.get(publicationField) !== undefined) {
+        const beforeInstall = !verify || node.get(publicationField) === undefined ? undefined : async () => {
             // Full setup can replace MAIN before a later failure is reported.
             // Revoke before handing it the host, not on a success-only path.
             await verify();
@@ -22,8 +22,9 @@ async function setupXrayForRole(node, { restartService = true, nodeLock, progres
             {timestamps:false,writeConcern:{w:'majority'}});
             if (result.acknowledged !== true || result.matchedCount !== 1) throw new Error('Rebuild publication changed');
             node.set(publicationField, undefined);
-        }
-        return nodeSetup.setupXrayNodeWithAgent(node, { restartService, ...(nodeLock && { nodeLock }), ...(progress && { progress }) });
+        };
+        return nodeSetup.setupXrayNodeWithAgent(node, { restartService, ...(beforeInstall && { beforeInstall }),
+            ...(nodeLock && { nodeLock }), ...(progress && { progress }) });
     }
 
     const result = await nodeSetup.setupXrayNode(node, { restartService: false, exitOnly: true, ...(progress && { progress }) });

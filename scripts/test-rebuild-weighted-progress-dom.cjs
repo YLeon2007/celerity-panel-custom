@@ -187,6 +187,27 @@ test('Setup observer exhaustion leaves the last confirmed stage and does not per
     assert.deepEqual(settled, []);
 });
 
+test('Setup renders the weighted identity phase in all locales without exposing unsafe phase metadata', async () => {
+    for (const lang of ['en', 'ru', 'zh-CN']) {
+        const p = await setup(lang), id = randomUUID(), nodeId = 'a'.repeat(24), settled = [];
+        const detail = { operationId: id, kind: 'node-setup', nodeId, status: 'running', percent: 30, completed: 2, total: 9,
+            current: { step: 'identity', index: 1, count: 1, nodeName: '<img src=x onerror=alert(1)>', fingerprint: 'not-for-journal' },
+            work: { stepNumber: 3, stepCount: 9, percent: 12, startedAt: new Date(Date.now() - 8000).toISOString() }, events: [] };
+        p.respond(detail);
+        p.progress.watchSetup(id, nodeId, status => settled.push(status));
+        await tick();
+        const { stage, ordinal } = require(`../src/locales/${lang}.json`).network.rebuildProgress;
+        assert.ok(stage.identity, `${lang}: localized identity stage`);
+        assert.equal(p.stage.textContent, `${ordinal.replace('{index}', '3').replace('{count}', '9')} · ${stage.identity}`);
+        assert.equal(p.percent.textContent, '12%');
+        assert.ok(p.wait.textContent);
+        p.respond({ ...detail, status: 'unknown', work: { ...detail.work, percent: 100 } });
+        await p.advance();
+        assert.equal(p.percent.textContent, '99%');
+        assert.deepEqual(settled, []);
+    }
+});
+
 test('Setup visually waits for a live POST, then accepts the exact journal if the reply was lost', async () => {
     const p = await setup(), id = randomUUID(), nodeId = 'a'.repeat(24), settled = [];
     let sending = true;

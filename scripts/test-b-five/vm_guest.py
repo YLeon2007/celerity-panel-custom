@@ -31,6 +31,7 @@ PANEL_PAYLOAD = Path('/var/lib/c3-testb-panel.zip')
 PANEL_RUNTIME = Path('/var/lib/c3-testb-panel')
 EXERCISE_ROOT = RUN/'exercise'
 SOURCE_PREFIX = 'exercise-'
+SETUP_SOURCE = 'exercise-vm_setup_identity.py'
 EXERCISE_MEMBER_MAX = 128*1024
 EXERCISE_SOURCE_UID = 0
 MAX_ACTIVATION_SECONDS = 1610
@@ -122,11 +123,16 @@ def destinations(role, panel=False, relay=False):
 def seed_destinations(role, files):
     targets = destinations(role, panel='panel_payload' in files, relay='relay_debs' in files)
     sources = sorted(name for name in files if name.startswith(SOURCE_PREFIX))
-    if sources:
+    if SETUP_SOURCE in sources:
+        need(sources == [SETUP_SOURCE] and ('panel_worker' in files if role == 'P' else
+             role in ('R1', 'R2', 'B') and not set(files) & {'relay_debs', 'lac_debs', 'bridge_main'}), 'SEED_SETUP_ROSTER')
+        if role == 'B':
+            del targets['bridge_main']
+    elif sources:
         need(role == 'P' and 'panel_worker' in files and SOURCE_PREFIX+'vm_fork_entry.py' in sources and
              len(sources) <= 15 and all(re.fullmatch(r'exercise-[a-z0-9_]{1,48}\.py', k) for k in sources),
              'SEED_EXERCISE_ROSTER')
-        targets.update({k: (str(EXERCISE_ROOT/k.removeprefix(SOURCE_PREFIX)), 0o400) for k in sources})
+    targets.update({k: (str(EXERCISE_ROOT/k.removeprefix(SOURCE_PREFIX)), 0o400) for k in sources})
     if 'lac_debs' in files:
         need(role == 'P' and sources, 'SEED_LAC_ROLE')
         targets['lac_debs'] = (str(LAC_DEBS), 0o400)
@@ -401,17 +407,13 @@ def install(tar, manifest, worker, root=Path('/')):
             put(path, iter(lambda: data.read(262144), b''), mode, sha if name == 'panel_payload' else None)
         need(name == 'panel_payload' or digest(path) == sha, 'SEED_DIGEST:' + name)
     need(tar.next() is None, 'SEED_TRAILING_MEMBER')
-    # Plain SSH has no service environment. The pinned Xray resolves default
-    # geodata next to its executable. Alias only the two verified seed assets.
+    # Plain SSH resolves Xray geodata beside the executable.
     for name, target in XRAY_ASSET_LINKS.items():
         link = root/'usr/local/bin'/name
         need(link.parent.resolve() == link.parent, 'SEED_ASSET_LINK_PARENT')
         link.symlink_to(target)
     if 'bridge_main' in metadata:
-        # Fresh bridge Setup does not start MAIN, so systemd has not created
-        # LogsDirectory yet. The root-owned syntax probe opens the access log
-        # before the first start. Leave file creation and runtime ownership to
-        # the real Xray probe and stock systemd unit respectively.
+        # The bridge syntax probe uses LogsDirectory before any service start.
         logdir = root/'var/log/xray'
         need(logdir.parent.resolve() == logdir.parent, 'SEED_XRAY_LOG_PARENT')
         for parent in reversed(logdir.parents):
@@ -450,7 +452,7 @@ def network_ok(role, mac, links, v4, v6):
           not r.keys() & {'gateway', 'via', 'nhid', 'nexthops', 'encap', 'newdst'} for r in v4), 'GUEST_ROUTES')
 
 
-def configure(role, mac):
+def configure(role, mac, *, setup_witness=False):
     ip = '/usr/sbin/ip'
     sysctl = '/usr/sbin/sysctl'
     cmd(sysctl, '-qw', 'net.ipv6.conf.all.disable_ipv6=1', 'net.ipv6.conf.default.disable_ipv6=1',
@@ -489,6 +491,8 @@ PrintMotd no
 PrintLastLog no
 Subsystem sftp internal-sftp
 '''
+    if setup_witness:
+        config += 'LogLevel VERBOSE\n'
     staged = sshd.with_name('sshd_config.c3-testb')
     put(staged, (config.encode(),), 0o600)
     staged.replace(sshd)
@@ -506,8 +510,7 @@ def observe(nonce):
         path = Path(path)
         st = path.lstat()
         need(stat.S_ISREG(st.st_mode) and (st.st_uid, stat.S_IMODE(st.st_mode)) == (0, mode), 'GUEST_FILE_MODE:' + name)
-        # This large sealed member was verified while installing and is hashed
-        # again before unpack. The SSH witness checks identity/metadata here.
+        # The large panel payload is hashed on install and before unpack.
         files[name] = manifest['files'][name][1] if name == 'panel_payload' else digest(path)
         need([st.st_size, files[name]] == manifest['files'][name], 'GUEST_FILE_DRIFT:' + name)
     for name, target in XRAY_ASSET_LINKS.items():
@@ -553,8 +556,10 @@ def panel_identity(nonce, manifest):
 
 
 def activation_args(line, manifest, ssh_challenge=None):
+    identity = SETUP_SOURCE in manifest['files']
+    required = {SETUP_SOURCE} if identity else {'lac_debs', SOURCE_PREFIX+'vm_fork_entry.py'}
     need(line.startswith(b'ACTIVATE ') and len(line) < SERIAL_LIMIT and manifest['role'] == 'P' and
-         {'panel_payload', 'lac_debs', SOURCE_PREFIX+'vm_fork_entry.py'} <= set(manifest['files']), 'ACTIVATION_COMMAND')
+         required | {'panel_payload'} <= set(manifest['files']), 'ACTIVATION_COMMAND')
     data = json.loads(line[9:])
     need(type(data) is dict and data.keys() == {'nonce', 'budget', 'roles', 'seeds', 'sshChallenge', 'relay', 'hostBoot'} and
          literal(NONCE, data['nonce']) and literal(NONCE, data['sshChallenge']) and data['nonce'] != data['sshChallenge'] and
@@ -563,8 +568,9 @@ def activation_args(line, manifest, ssh_challenge=None):
          type(data['budget']) is int and 1 <= data['budget'] <= scaled(MAX_ACTIVATION_SECONDS), 'ACTIVATION_IDENTITY')
     roles, seeds, relay = data['roles'], data['seeds'], data['relay']
     need(type(roles) is dict and type(seeds) is dict and roles.keys() == seeds.keys() == ROLES.keys() and
-         type(relay) is dict and relay.keys() == {'role', 'archiveSha256'} and relay['role'] == 'R1' and
-         literal(SHA, relay['archiveSha256']) and relay['archiveSha256'] == manifest['files']['lac_debs'][1], 'ACTIVATION_ROSTER')
+         (relay is None if identity else type(relay) is dict and relay.keys() == {'role', 'archiveSha256'} and
+          relay['role'] == 'R1' and literal(SHA, relay['archiveSha256']) and
+          relay['archiveSha256'] == manifest['files']['lac_debs'][1]), 'ACTIVATION_ROSTER')
     for role, row in roles.items():
         seed = seeds[role]
         mac = '52:54:00:77:57:%02x' % int(ROLES[role].rsplit('.', 1)[1])
@@ -639,8 +645,7 @@ class ActivationContext:
         return self._session.check()
 
     def record(self, row):
-        # Keep every bounded event's digest, but only export closed labels,
-        # operation IDs and typed observations. No transcripts or credentials.
+        # Export only a digest, closed labels and typed proof fields.
         self.remaining()
         need(type(row) is dict and self._record_count < 384, 'PANEL_ACTIVATION_EVENT_BOUND')
         raw = json.dumps(row, sort_keys=True, separators=(',', ':')).encode()
@@ -748,7 +753,7 @@ class WorkerRPC:
         need(not self.broken and not self.cancelled() and self.seq < 24 and seconds > 0, 'PANEL_ACTIVATION_RPC')
         self.seq += 1
         self.broken = True  # transport is spent until the exact synchronous reply joins
-        end = time.monotonic() + min(seconds, scaled(RPC_WAIT_SECONDS))
+        end = time.monotonic() + min(seconds, scaled(8 if op == 'setup-witness' else RPC_WAIT_SECONDS))
         self.emit(serial_frame('FABRIC_REQUEST', {'nonce': self.nonce, 'seq': self.seq, 'op': op, **payload}))
         data = b''
         while not data.endswith(b'\n'):
@@ -798,11 +803,14 @@ def run_activation(panel, data, manifest, session, rpc, emit):
     for name in manifest['files']:
         if name.startswith(SOURCE_PREFIX):
             context.source(name.removeprefix(SOURCE_PREFIX))
-    # The staged modules use ordinary imports, including the exact *same*
-    # vm_panel.PanelSession class created below, not a second loaded copy.
+    # Share the original PanelSession class with the staged exercise.
     sys.modules['vm_panel'] = panel
     sys.modules['vm_guest'] = sys.modules[__name__]
     sys.path.insert(0, str(EXERCISE_ROOT))
+    if SETUP_SOURCE in manifest['files']:
+        entry = importlib.import_module('vm_setup_identity')
+        emit(serial_frame('PANEL_CASE', {'nonce': data['nonce'], 'case': entry.run(session, context)}))
+        return
     entry = importlib.import_module('vm_fork_entry')
     need(callable(getattr(entry, 'run', None)), 'PANEL_ACTIVATION_ENTRY')
     emit(serial_frame('PANEL_CASE', {'nonce': data['nonce'], 'case': case_summary(entry.run(session, context), context)}))
@@ -812,6 +820,7 @@ def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None,
     # Only the original P worker runs this once, after the stock SSH challenge.
     deadline = time.monotonic() + timeout
     receipt = panel_identity(nonce, manifest)
+    identity = SETUP_SOURCE in manifest['files']
     worker_sha = manifest['files']['panel_worker'][1]
     phase = 'NETWORK'
     result = None
@@ -860,13 +869,13 @@ def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None,
                 run_activation(panel, activation, manifest, session, rpc, emit)
             except Exception as exc:
                 code = str(exc)
-                if not literal(r'(?:SIMPLE_FORK|PANEL_ACTIVATION|PPP|R1|SUBSCRIBER|FORK_PPP|FORK_TRAFFIC)_[A-Z0-9_]{1,58}', code):
+                if not literal(r'(?:SIMPLE_FORK|PANEL_ACTIVATION|PPP|R1|SUBSCRIBER|FORK_PPP|FORK_TRAFFIC|SETUP_IDENTITY)_[A-Z0-9_]{1,58}', code):
                     code = 'PANEL_ACTIVATION_FAILED'
                 emit(serial_frame('PANEL_CASE_HOLD', {'nonce': nonce, 'reason': code}))
                 raise
         try:
             options = {}
-            if emit is not None:
+            if emit is not None and not identity:
                 def report_log(name, contents):
                     for frame in panel_log_frames(nonce, name, contents):
                         emit(frame)
@@ -880,18 +889,20 @@ def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None,
                         emit(frame)
                 options['report_http_error'] = report_http_error
             if activation is not None:
-                # Verify kit and entry code before the real panel starts. No
-                # ambient environment, external setup mirror or custom writer.
+                # Verify the offline kit before starting the real panel.
                 for name, file in AGENT_KIT_FILES.items():
                     path = AGENT_KIT_ROOT/file
                     st = path.lstat()
                     need(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and stat.S_IMODE(st.st_mode) == 0o444 and
                          [st.st_size, digest(path)] == manifest['files'][name], 'PANEL_ACTIVATION_AGENT_KIT')
-                panel.install_exercise_traces(Path('/app'))
                 options['exercise'] = exercise
-                options['exercise_environment'] = {'CC_AGENT_OFFLINE_KIT_DIR': str(AGENT_KIT_ROOT),
-                    'C3_REBUILD_L2TP_INSTALL_ENABLED': 'true', 'C3_REBUILD_SIMPLE_FORK_PROBES':
-                    '{"default":{"host":"default.fixture.invalid"},"geo":{"host":"geo.fixture.invalid"}}'}
+                options['exercise_environment'] = {'CC_AGENT_OFFLINE_KIT_DIR': str(AGENT_KIT_ROOT)}
+                if identity:
+                    options['setup_identity'] = True
+                else:
+                    panel.install_exercise_traces(Path('/app'))
+                    options['exercise_environment'].update(C3_REBUILD_L2TP_INSTALL_ENABLED='true',
+                        C3_REBUILD_SIMPLE_FORK_PROBES='{"default":{"host":"default.fixture.invalid"},"geo":{"host":"geo.fixture.invalid"}}')
             result = panel.probe(PANEL_RUNTIME, plan, nonce, timeout=remaining, app=Path('/app'),
                                  progress=progress, cancelled=cancelled, **options)
         except panel.Refusal as exc:
@@ -943,6 +954,7 @@ def panel_log_frames(nonce, name, contents, *, tag='PANEL_LOG'):
 
 def supervise_panel(wire, send, request, manifest, ssh_challenge=None):
     activation = request.startswith(b'ACTIVATE ')
+    ops = ('setup-witness',) if SETUP_SOURCE in manifest['files'] else ('snapshot', 'cut', 'observe', 'restore')
     if activation:
         data = activation_args(request, manifest, ssh_challenge)
         nonce, timeout = data['nonce'], data['budget']
@@ -1007,7 +1019,7 @@ def supervise_panel(wire, send, request, manifest, ssh_challenge=None):
                     request = json.loads(row[15:])
                     need(pending is None and type(request) is dict and request.get('nonce') == nonce and
                          type(request.get('seq')) is int and request['seq'] == seq+1 and seq < 24 and
-                         request.get('op') in ('snapshot', 'cut', 'observe', 'restore'), 'GUEST_FABRIC_REQUEST')
+                         request.get('op') in ops, 'GUEST_FABRIC_REQUEST')
                     seq += 1
                     pending = (seq, request['op'])
                     send(row+b'\n')
@@ -1047,7 +1059,8 @@ def main(tar, manifest, worker):
     role, mac = manifest['role'], manifest['mac']
     os.umask(0o077)
     install(tar, manifest, worker)
-    configure(role, mac)
+    witness = role != 'P' and SETUP_SOURCE in manifest['files']
+    configure(role, mac, setup_witness=witness)
     with open('/dev/ttyS1', 'r+b', buffering=0) as wire:
         tty.setraw(wire.fileno())
         def send(data):
@@ -1064,6 +1077,10 @@ def main(tar, manifest, worker):
             line = wire.readline(SERIAL_LIMIT).rstrip(b'\n')
             if line.startswith((b'PANEL ', b'ACTIVATE ')):
                 line = supervise_panel(wire, send, line, manifest, challenge)
+        if witness:
+            sys.modules['vm_guest'] = sys.modules[__name__]
+            sys.path.insert(0, str(EXERCISE_ROOT))
+            line = importlib.import_module('vm_setup_identity').serve(wire, send, line, manifest)
         need(line == b'POWEROFF', 'GUEST_POWEROFF_COMMAND')
         send(serial_frame('POWERDOWN'))
     if role == 'P':

@@ -114,7 +114,8 @@ def fence(work, owner):
 def sandbox_args(work, output, owner, source, deadline=0, *, accel):
     l.need(accel in ('kvm', 'tcg'), 'VM_ACCEL')
     agent_files = {str(prep.AGENT_ROOT/name): prep.AGENT_DONOR/name for name in prep.guest.AGENT_KIT_FILES.values()}
-    inputs = FILES | PANEL_INPUTS | RELAY_INPUTS | (agent_files if owner.get('exercise') else {})
+    relay_files = {} if owner.get('exercise') == l.VM_SETUP_IDENTITY else RELAY_INPUTS
+    inputs = FILES | PANEL_INPUTS | relay_files | (agent_files if owner.get('exercise') else {})
     for path in (*inputs.values(), TOOLS):
         l.need(path.resolve() == path, 'VM_INPUT_PATH:' + path.name)
     return ['/usr/bin/bwrap', '--unshare-all', '--unshare-user', '--disable-userns', '--die-with-parent',
@@ -230,9 +231,9 @@ def scope_run(work, owner, cg):
     l.need(accel in ('kvm', 'tcg') and (accel != 'kvm' or (timing_env() == {'TCG_SLOWDOWN': '1'} and kvm_rw())),
            'VM_ACCEL')
     l.need(source['backend'] == 'vm' and exercise == owner.get('exercise') and
-           exercise in (None, l.VM_EXERCISE) and
+           (exercise is None or exercise in l.VM_EXERCISES) and
            (exercise is None or re.fullmatch(r'[a-f0-9]{32}', owner.get('nonce', ''))), 'VM_SOURCE')
-    check_harness(source['harness'], exercise is not None)
+    check_harness(source['harness'], exercise is not None, exercise or l.VM_EXERCISE)
     for name, digest in source['harness'].items():
         l.verify(work/'harness'/name, digest)
     l.verify(work/'candidate.tar', source['archiveSha256'])
@@ -340,18 +341,38 @@ def scope_run(work, owner, cg):
                    waits, l.load(output/'seed-plan.json'), owner['boot'], panel, plan, activation=bool(exercise))
     if exercise:
         joined = l.load(output/'activation-receipt.json')
-        ledger = l.load(output/'fabric-control.json')
+        identity = exercise == l.VM_SETUP_IDENTITY
+        ledger = l.load(output/('setup-identity-witness.json' if identity else 'fabric-control.json'))
         opening = l.load(output/'activation-live.json')
         l.need(opening['nonce'] == intent['nonce'] == joined['nonce'] == ledger['nonce'] == owner['nonce'] and
                opening['guests'] == admission['guests'] and
                runtime['atNs'] < opening['atNs'] < intent['atNs'] < joined['atNs'] <= panel['atNs'], 'VM_ACTIVATION_EPOCH')
         l.need(joined['reason'] is None and joined['case'] is not None and panel['status'] == panel_runtime.READY,
                joined['reason'] or (panel.get('reason') if panel['status'] != panel_runtime.READY else None) or 'VM_NATIVE_CASE_MISSING')
-        check_case(joined['case'], ledger, output/'native-evidence', r2=runtime['ssh']['R2'])
-        l.save(work/'vm-joined.json', {'status': 'NATIVE_CASE_JOINED', 'accel': accel, 'nonce': owner['nonce'], 'archiveSha256': source['archiveSha256'],
-                                      'caseSha256': joined['case']['caseSha256'],
-                                      'r2PreparationSha256': joined['case']['r2PreparationSha256'],
-                                      'originalWaitsSha256': l.digest(output/'waits.json')})
+        result = {'status': 'NATIVE_CASE_JOINED', 'accel': accel, 'nonce': owner['nonce'],
+                  'archiveSha256': source['archiveSha256'], 'originalWaitsSha256': l.digest(output/'waits.json')}
+        if identity:
+            from vm_setup_identity import check_case as check_identity_case
+            try:
+                check_identity_case(joined['case'], ledger['witnesses'], runtime['ssh'],
+                                    after=intent['atNs'], before=joined['atNs'])
+                dispatches = [json.loads(line) for line in (output/'activation-progress.jsonl').read_text().splitlines()]
+                marks = {r['phase']: r['atNs'] for r in ledger['witnesses']}
+                order = ('tofu-before', 'no-consent', 'stale', 'tofu', 'expected-before', 'wrong-fingerprint')
+                l.need(len(dispatches) == len(order) and all(
+                    (event['phase'], event['operationId']) == (op['phase'], op['operationId']) and
+                    marks[previous] < event['atNs'] < marks[op['phase']]
+                    for event, op, previous in zip(dispatches, joined['case']['operations'], order)), 'VM_SETUP_IDENTITY_INTENTS')
+            except (RuntimeError, ValueError, KeyError, TypeError):
+                raise l.Hold('VM_SETUP_IDENTITY_CASE') from None
+            case_path = output/'setup-identity-case.json'
+            l.save(case_path, joined['case'])
+            result.update(exercise=exercise, caseSha256=l.digest(case_path),
+                          witnessSha256=l.digest(output/'setup-identity-witness.json'))
+        else:
+            check_case(joined['case'], ledger, output/'native-evidence', r2=runtime['ssh']['R2'])
+            result.update(caseSha256=joined['case']['caseSha256'], r2PreparationSha256=joined['case']['r2PreparationSha256'])
+        l.save(work/'vm-joined.json', result)
         return
     raise l.Hold(admission['reason'])
 
@@ -642,10 +663,10 @@ def panel_http_error(raw):
     return row
 
 
-def check_harness(harness, activation):
+def check_harness(harness, activation, exercise=l.VM_EXERCISE):
     expected = set(l.VM_HARNESS)
     if activation:
-        expected.update(l.exercise_modules(harness))
+        expected.update(l.exercise_modules(harness, exercise))
     l.need(type(harness) is dict and set(harness) == expected and all(type(v) is str and
            re.fullmatch(r'[a-f0-9]{64}', v) for v in harness.values()), 'VM_HARNESS_ROSTER')
 
@@ -813,7 +834,40 @@ def activation_command(nonce, budget, rows, seeds, runtime, relay, host_boot):
     fields = ('role','nonce','boot','dmi','release','pid1','address','mac','slot','filesSha256')
     return serial_frame('ACTIVATE', {'nonce': nonce, 'budget': budget,
         'roles': {r: {k: row[k] for k in fields} for r,row in rows.items()}, 'seeds': seeds,
-        'hostBoot': host_boot, 'sshChallenge': runtime['challenge'], 'relay': {k: relay[k] for k in ('role','archiveSha256')}})
+        'hostBoot': host_boot, 'sshChallenge': runtime['challenge'],
+        'relay': None if relay is None else {k: relay[k] for k in ('role','archiveSha256')}})
+
+
+class SetupIdentityBridge:
+    """Host-owned, read-only witness on the original joined serial channels."""
+    def __init__(self, vms, rows, nonce, deadline):
+        self.vms, self.rows, self.nonce, self.deadline = {vm['role']: vm for vm in vms}, rows, nonce, deadline
+        self.witnesses = []
+
+    def handle(self, row):
+        from vm_setup_identity import WITNESSES, validate_snapshot
+        gate()
+        seq = len(self.witnesses)+1
+        l.need(row.keys() == {'nonce', 'seq', 'op', 'role', 'phase'} and row['nonce'] == self.nonce and
+               type(row['seq']) is int and row['seq'] == seq <= len(WITNESSES) and row['op'] == 'setup-witness' and
+               (row['role'], row['phase']) == WITNESSES[seq-1], 'VM_SETUP_WITNESS_REQUEST')
+        role, phase = row['role'], row['phase']
+        vm = self.vms[role]
+        bound = min(self.deadline, time.monotonic()+scaled(7))
+        l.need(time.monotonic() < bound and vm['proc'].poll() is None, 'VM_SETUP_WITNESS_LIVE')
+        vm['setupWitnessPending'] = {'nonce': self.nonce, 'role': role, 'phase': phase}
+        vm['socket'].sendall(f'SETUP_WITNESS {self.nonce} {phase}\n'.encode('ascii'))
+        reply = decode_frame(serial_line(vm, bound), 'SETUP_WITNESS')
+        l.need(reply.keys() == {'nonce', 'role', 'phase', 'snapshot'} and
+               {k: reply[k] for k in ('nonce', 'role', 'phase')} == vm['setupWitnessPending'], 'VM_SETUP_WITNESS_FRAME')
+        del vm['setupWitnessPending']
+        try:
+            validate_snapshot(reply['snapshot'], role, self.rows[role]['boot'])
+        except (RuntimeError, ValueError, TypeError, KeyError):
+            raise l.Hold('VM_SETUP_WITNESS_REFUSED:' + phase.replace('-', '_')) from None
+        gate()
+        self.witnesses.append({'role': role, 'phase': phase, 'atNs': time.monotonic_ns(), 'snapshot': reply['snapshot']})
+        return {'nonce': self.nonce, 'seq': seq, 'op': row['op'], 'result': reply['snapshot']}
 
 
 def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
@@ -827,6 +881,7 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
     progress = portal['panelProgress'] = {'nonce': nonce, 'phase': None, 'pending': True}
     catalogue = PANEL_PHASES
     joined = {'nonce': nonce, 'case': None, 'reason': None}
+    identity = isinstance(bridge, SetupIdentityBridge)
     if activation is not None:
         catalogue = ACTIVATION_PHASES
         progress['catalogue'] = catalogue
@@ -863,6 +918,7 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
                 os.fsync(log.fileno())
                 continue
             if line.startswith('PANEL_HTTP_ERROR '):
+                l.need(not identity, 'VM_SETUP_IDENTITY_FRAME')
                 http_seq += 1
                 l.need(http_seq <= panel_runtime.HTTP_ERROR_COUNT and progress['phase'] in ('HEALTH', 'AUTH_HTTP', 'EXERCISE'),
                        'VM_PANEL_HTTP_ERROR_PHASE')
@@ -875,6 +931,7 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
                 os.fsync(http_log.fileno())
                 continue
             if line.startswith('PANEL_LOG '):
+                l.need(not identity, 'VM_SETUP_IDENTITY_FRAME')
                 l.need(progress['phase'] in ('BOOTSTRAP', 'HEALTH', 'EXERCISE'), 'VM_PANEL_LOG_PHASE')
                 name, raw = receive_panel_log(decode_frame(line, 'PANEL_LOG'), nonce, lambda: serial_line(portal, deadline))
                 l.need(name != 'health-ps' or progress['phase'] == 'HEALTH', 'VM_PANEL_PS_PHASE')
@@ -916,10 +973,12 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
             l.need(activation is not None and progress['phase'] == 'EXERCISE' and
                    joined['case'] is None and joined['reason'] is None, 'VM_ACTIVATION_FRAME')
             tag = line.partition(' ')[0]
+            l.need(not identity or tag in ('FABRIC_REQUEST', 'PANEL_CASE', 'PANEL_CASE_HOLD', 'PANEL_EVENT'),
+                   'VM_SETUP_IDENTITY_FRAME')
             row = decode_frame(line, tag)
             if tag == 'FABRIC_REQUEST':
                 assert bridge is not None
-                if row.get('op') == 'cut':
+                if not identity and row.get('op') == 'cut':
                     check_listener_evidence(row.get('carrier'), evidence_root)
                 portal['socket'].sendall(serial_frame('FABRIC_REPLY', bridge.handle(row)))
             elif tag == 'PANEL_EVIDENCE':
@@ -949,6 +1008,11 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
                            (('sha256', r'[a-f0-9]{64}'), ('kind', r'[a-z][a-z0-9-]{0,62}'),
                             ('phase', r'[a-z][a-z0-9-]{0,62}'), ('operationId', panel_runtime.OPERATION_ID)) if k in row),
                        'VM_ACTIVATION_EVENT')
+                if identity:
+                    from vm_setup_identity import OPERATIONS
+                    l.need(row.keys() == {'nonce', 'seq', 'sha256', 'kind', 'phase', 'operationId'} and
+                           row['kind'] == 'setup-identity-intent' and events <= len(OPERATIONS) and
+                           row['phase'] == OPERATIONS[events-1][1], 'VM_SETUP_IDENTITY_INTENT')
                 event_log.write(json.dumps({**row, 'atNs': time.monotonic_ns()})+'\n')
                 event_log.flush()
                 os.fsync(event_log.fileno())
@@ -1035,6 +1099,11 @@ def check_receipts(proof, runtime, admission, waits, seeds, host_boot, panel=Non
 
 def powerdown_ack(vm, deadline):
     while (line := serial_line(vm, deadline, exiting=True)) != 'POWERDOWN':
+        if 'setupWitnessPending' in vm:
+            reply = decode_frame(line, 'SETUP_WITNESS')
+            expected = vm.pop('setupWitnessPending')
+            l.need({k: reply.get(k) for k in expected} == expected, 'VM_SETUP_POWEROFF_FRAME')
+            continue  # observe neither this late reply nor another request
         # In-flight, nonce-bound P frames do not acknowledge poweroff and
         # can never become readiness evidence after powerdown was sent.
         progress = vm.get('panelProgress')
@@ -1139,7 +1208,7 @@ def host_routes(deadline=None):
     return links, routes
 
 
-def check_sandbox_mounts(accel):
+def check_sandbox_mounts(accel, *, setup_identity=False):
     l.need(not any(os.path.lexists(p) for p in ('/sys', '/home', '/run', '/dev/net/tun')) and
            os.getuid() == os.geteuid() == 1000 and set(os.listdir('/etc')) == {'passwd'} and
            Path('/etc/passwd').read_bytes() == SANDBOX_PASSWD, 'VM_UNEXPECTED_EXPOSURE')
@@ -1147,7 +1216,8 @@ def check_sandbox_mounts(accel):
         l.need(kvm_rw() and not (os.statvfs(KVM).f_flag & (os.ST_RDONLY | os.ST_NODEV)), 'VM_KVM_MOUNT_ACCESS')
     else:
         l.need(accel == 'tcg' and not os.path.lexists(KVM), 'VM_UNEXPECTED_EXPOSURE')
-    l.need(all(os.statvfs(p).f_flag & os.ST_RDONLY for p in (*FILES, *PANEL_INPUTS, *RELAY_INPUTS, '/tools', '/staged/harness', prep.ARCHIVE,
+    relay_files = () if setup_identity else RELAY_INPUTS
+    l.need(all(os.statvfs(p).f_flag & os.ST_RDONLY for p in (*FILES, *PANEL_INPUTS, *relay_files, '/tools', '/staged/harness', prep.ARCHIVE,
                                                           prep.XKEYGEN, '/etc/passwd')) and
            not os.statvfs(WORK).f_flag & os.ST_RDONLY, 'VM_MOUNT_ACCESS')
 
@@ -1156,19 +1226,23 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel):
     resource.setrlimit(resource.RLIMIT_FSIZE, (320*1024**2, 1024*1024**2))
     private = l.ns(fields=VM_NS)
     l.need(all(private[k] != host_ns[k] for k in private), 'VM_HOST_NAMESPACES_VISIBLE')
-    check_sandbox_mounts(accel)
+    identity = l.VM_SETUP_MODULE in harness
+    check_sandbox_mounts(accel, setup_identity=identity)
     opening = host_routes()
     activation = nonce is not None
     if activation:
         l.need(all(os.statvfs(prep.AGENT_ROOT/name).f_flag & os.ST_RDONLY for name in prep.guest.AGENT_KIT_FILES.values()),
                'VM_AGENT_KIT_MOUNT_ACCESS')
     l.need(not activation or re.fullmatch(r'[a-f0-9]{32}', nonce), 'VM_ACTIVATION_NONCE')
-    check_harness(harness, activation)
+    l.need(not identity or activation, 'VM_SETUP_IDENTITY_ACTIVATION')
+    exercise = l.VM_SETUP_IDENTITY if identity else l.VM_EXERCISE
+    check_harness(harness, activation, exercise)
     for name, digest in harness.items():
         l.verify(l.HERE/name, digest)
     if activation:
-        exercise_sources = prep.exercise_sources(harness, l.HERE)
-        carrier_roster()  # refuse incompatible baseline constants before opening any guest
+        exercise_sources = prep.exercise_sources(harness, l.HERE, exercise)
+        if not identity:
+            carrier_roster()  # refuse incompatible baseline constants before opening any guest
     else:
         exercise_sources = None
     l.verify(Path(prep.ARCHIVE), archive_sha)
@@ -1193,12 +1267,15 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel):
             with tempfile.TemporaryDirectory(prefix='p-payload-', dir=WORK) as staging:
                 payload = Path(staging)/'P.zip'
                 plan = panel_seed.build(payload, Path(prep.ARCHIVE),
-                                        {key: Path('/panel-input')/key for key in panel_seed.INPUTS}, l.HERE, gate)
+                                        {key: Path('/panel-input')/key for key in panel_seed.INPUTS}, l.HERE, gate,
+                                        setup_identity=identity)
                 l.need(plan['candidateSha256'] == archive_sha, 'VM_PANEL_ARCHIVE')
                 l.save(WORK/'panel-seed.json', plan)
-                relay = Path(staging)/'R1.tar'
-                relay_plan = prep.relay_debs(relay, {key: prep.RELAY_ROOT/key for key in prep.RELAY_PINS}, gate)
-                l.save(WORK/'relay-seed.json', relay_plan)
+                relay = relay_plan = None
+                if not identity:
+                    relay = Path(staging)/'R1.tar'
+                    relay_plan = prep.relay_debs(relay, {key: prep.RELAY_ROOT/key for key in prep.RELAY_PINS}, gate)
+                    l.save(WORK/'relay-seed.json', relay_plan)
                 selected = prep.exercise_inputs(Path(prep.ARCHIVE), exercise_sources) if exercise_sources is not None else None
                 seeds = prep.prepare(WORK, Path(prep.ARCHIVE), Path(prep.XRAY_ZIP), media, gate, panel=payload, relay=relay,
                                      exercise=selected)
@@ -1219,7 +1296,16 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel):
             l.save(WORK/'runtime-substrate.json', runtime)
             try:
                 panel_deadline = observation_end-scaled(PANEL_ADMISSION_SECONDS)
-                if activation:
+                if identity:
+                    initial = live_admission(vms, rows, host_boot, runtime, deadline=panel_deadline)
+                    l.save(WORK/'activation-live.json', {'nonce': nonce, 'guests': rows, 'atNs': initial['atNs']})
+                    bridge = SetupIdentityBridge(vms, rows, nonce, panel_deadline)
+                    try:
+                        panel = qualify_panel(vms, rows, plan, panel_deadline,
+                                             activation=(seed_pins, runtime, None, host_boot), bridge=bridge)
+                    finally:
+                        l.save(WORK/'setup-identity-witness.json', {'nonce': nonce, 'witnesses': bridge.witnesses})
+                elif activation:
                     initial = live_admission(vms, rows, host_boot, runtime, deadline=panel_deadline)
                     l.save(WORK/'activation-live.json', {'nonce': nonce, 'guests': rows, 'atNs': initial['atNs']})
                     with (WORK/'fabric-progress.jsonl').open('x', encoding='ascii') as log, l.directory_fd(WORK) as directory:
@@ -1287,7 +1373,7 @@ def controller(work, mode):
         l.save(work/'failure.json', receipt)
         print('HOLD', receipt['error'], receipt['frames'], flush=True)
         return 78
-    l.need(owner.get('exercise') == l.VM_EXERCISE, 'VM_CONTROLLER_UNEXPECTED_SUCCESS')
+    l.need(owner.get('exercise') in l.VM_EXERCISES, 'VM_CONTROLLER_UNEXPECTED_SUCCESS')
     return 0
 
 
