@@ -240,13 +240,10 @@
     </div>
 
     <% const canPrepare = typeof canPrepareCards !== 'undefined' && canPrepareCards; %>
-    <% if (canPrepare || step !== 'scenario') { %>
     <div class="wizard-steps">
         <div class="wizard-step-chip <%= step === 'scenario' ? 'active' : 'done' %>"><%= typeof t !== 'undefined' ? t('wizard.stepScenario') : 'Deployment' %></div>
         <div class="wizard-step-chip <%= step === 'self-host' ? 'active' : step === 'progress' ? 'done' : '' %>"><%= t('wizard.stepNodes') %></div>
     </div>
-    <% } %>
-
     <% if (typeof error !== 'undefined' && error) { %>
     <div class="alert alert-error" style="margin-bottom: 20px;"><i class="ti ti-alert-circle"></i> <%= error %></div>
     <% } %>
@@ -267,19 +264,17 @@
         <input type="hidden" name="_csrf" value="<%= typeof csrfToken === 'undefined' ? '' : csrfToken %>">
         <div class="scenario-cards">
 
-            <% if (canPrepare) { %>
             <label class="choice-card" id="card-selfhost" for="radio-selfhost">
                 <input type="radio" name="scenario" value="self-host" id="radio-selfhost">
                 <span class="choice-icon"><i class="ti ti-server-bolt"></i></span>
                 <div class="choice-title">
-                    <%= t('wizard.prepareCardsTitle') %>
+                    <%= t(canPrepare ? 'wizard.prepareCardsTitle' : 'wizard.classicSelfHostTitle') %>
                 </div>
                 <div class="choice-desc">
-                    <%= t('wizard.prepareCardsDesc') %>
+                    <%= t(canPrepare ? 'wizard.prepareCardsDesc' : 'wizard.classicSaveOnlyHint') %>
                 </div>
             </label>
 
-            <% } %>
             <label class="choice-card" id="card-remote" for="radio-remote">
                 <input type="radio" name="scenario" value="remote" id="radio-remote" <%= canPrepare ? '' : 'checked' %>>
                 <span class="choice-icon"><i class="ti ti-topology-star-3"></i></span>
@@ -315,10 +310,10 @@
     <div class="onboarding-section" style="margin-bottom: 22px;">
         <div class="onboarding-section-title">
             <i class="ti ti-settings-cog"></i>
-            <%= t('wizard.prepareCardsTitle') %>
+            <%= t(canPrepare ? 'wizard.prepareCardsTitle' : 'wizard.classicSelfHostTitle') %>
         </div>
         <div class="onboarding-section-copy">
-            <%= t('wizard.prepareCardsHint') %>
+            <%= t(canPrepare ? 'wizard.prepareCardsHint' : 'wizard.classicSaveOnlyHint') %>
         </div>
     </div>
 
@@ -486,11 +481,13 @@
             <a href="/panel/wizard" class="btn btn-secondary" style="flex: 0 0 auto;">
                 &larr; <%= typeof t !== 'undefined' ? t('common.back') : 'Back' %>
             </a>
+            <% if (canPrepare) { %>
             <button type="submit" name="selfHostAction" value="setup" class="btn btn-primary" id="wizard-setup-btn">
                 <i class="ti ti-settings-cog"></i>
                 <%= t('wizard.setupInWizard') %>
             </button>
-            <button type="submit" name="selfHostAction" value="save-cards" class="btn btn-secondary" id="save-cards-btn">
+            <% } %>
+            <button type="submit" name="selfHostAction" value="save-cards" class="btn <%= canPrepare ? 'btn-secondary' : 'btn-primary' %>" id="save-cards-btn">
                 <i class="ti ti-device-floppy"></i>
                 <%= t('wizard.saveCards') %>
             </button>

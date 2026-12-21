@@ -1,4 +1,5 @@
 const { randomBytes } = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 const express = require('express');
 const rateLimit = require('express-rate-limit');
 const router = express.Router();
@@ -9,6 +10,7 @@ const cryptoService = require('../../services/cryptoService');
 const sshKeyService = require('../../services/sshKeyService');
 const { withNodeWriterFence, describeRoleError } = require('../../services/rebuildRelayRoleGuard');
 const { isRebuildEnabled } = require('../../services/rebuildMode');
+const { transactOnce } = require('../../services/rebuildRelayInstallTransaction');
 const config = require('../../../config');
 const logger = require('../../utils/logger');
 const { invalidateOnboardingCache } = require('./helpers');
@@ -92,6 +94,37 @@ async function saveCards(nodes, owner) {
     return outcome;
 }
 
+// Classic has no shared writer fence here. Use only a database transaction:
+// the Settings CAS serializes onboarding, and Mongo's unique (ip,type) index
+// arbitrates with other card writers. Never adopt or edit a matching card.
+async function saveClassicCards(nodes) {
+    const ids = await transactOnce(HyNode, Settings, async session => {
+        const ack = await Settings.updateOne({ _id: 'settings', $expr: { $eq: ['$deployment.completed', false] },
+            [tasks.key]: { $exists: false } }, { $set: {
+            'deployment.completed': true, 'deployment.profile': 'self-host', 'deployment.completedAt': new Date(),
+        } }, { session, timeoutMS: 5000 });
+        if (ack?.acknowledged !== true || ack.matchedCount !== 1 || ack.modifiedCount !== 1) throw saveOutcomeUnconfirmed();
+
+        const saved = [];
+        for (const data of nodes) {
+            const card = await new HyNode({ ...data, active: false }).save({ session });
+            saved.push(String(card._id));
+        }
+
+        // Check the existing index while the inserts hold transaction write
+        // locks. A schema declaration or an index still building is not proof.
+        // This check neither creates nor repairs database schema.
+        const indexes = await HyNode.db.db.runCursorCommand({ listIndexes: HyNode.collection.name, includeBuildUUIDs: true },
+            { readPreference: 'primary', timeoutMS: 5000 }).toArray();
+        if (!indexes.some(index => index.unique === true && !Object.hasOwn(index, 'buildUUID') && !index.collation
+            && isDeepStrictEqual(Object.entries(index.key ?? {}), [['ip', 1], ['type', 1]])
+            && isDeepStrictEqual(index.partialFilterExpression, { ip: { $type: 'string' } }))) throw saveOutcomeUnconfirmed();
+        return saved;
+    });
+    invalidateOnboardingCache();
+    return { ids };
+}
+
 async function completeOnboarding(req, profile) {
     const abandoned = await withNodeWriterFence(async (options, verify) => {
         const { completed, setupTask } = await tasks.readDeployment();
@@ -141,6 +174,8 @@ async function formError(req, res, err) {
 async function redirectIfCompleted(req, res) {
     const settings = await Settings.get();
     if (settings.deployment?.completed) {
+        // Also recover a stale Classic cache after a lost Save response.
+        if (!isRebuildEnabled()) invalidateOnboardingCache();
         res.redirect('/panel');
         return true;
     }
@@ -181,7 +216,7 @@ router.post('/wizard/scenario', wizardLimiter, requirePanelCsrf, async (req, res
         }
 
         // Choosing a scenario does not save any node or deployment state.
-        return res.redirect(303, isRebuildEnabled() ? '/panel/wizard/self-host' : '/panel/wizard');
+        return res.redirect(303, '/panel/wizard/self-host');
     } catch (err) {
         return formError(req, res, err);
     }
@@ -195,9 +230,9 @@ router.get('/wizard/self-host', async (req, res) => {
     if (isRebuildEnabled() && await resumeTask(req, res)) return;
     if (await redirectIfCompleted(req, res)) return;
 
-    if (!isRebuildEnabled()) return res.redirect(303, '/panel/wizard');
     res.render('wizard', {
         step: 'self-host',
+        canPrepareCards: isRebuildEnabled(),
         error: req.query.error || null,
         panelDomain: config.PANEL_DOMAIN || '',
         defaults: {
@@ -210,15 +245,26 @@ router.get('/wizard/self-host', async (req, res) => {
 
 // POST /panel/wizard/self-host
 router.post('/wizard/self-host', wizardLimiter, requirePanelCsrf, async (req, res) => {
-    if (await redirectIfCompleted(req, res)) return;
-    if (!isRebuildEnabled()) return res.redirect(303, '/panel/wizard');
+    const rebuild = isRebuildEnabled();
+    if (rebuild && await redirectIfCompleted(req, res)) return;
     const t = (key, fallback) => {
         const fullKey = `wizard.${key}`, translated = res.locals.t?.(fullKey);
         return translated && translated !== fullKey ? translated : fallback;
     };
-    const refuse = message => res.redirect('/panel/wizard/self-host?error=' + encodeURIComponent(message));
+    const refuse = message => res.redirect(rebuild ? 302 : 303, '/panel/wizard/self-host?error=' + encodeURIComponent(message));
     try {
-        const action = req.body?.selfHostAction === undefined ? 'setup' : req.body.selfHostAction;
+        const requested = req.body?.selfHostAction;
+        if (!rebuild && requested !== 'save-cards') {
+            return refuse(t('classicSaveOnlyHint', 'Classic can only save inactive cards. Configure the server manually.'));
+        }
+        if (!rebuild) {
+            const settings = await primary(Settings.findById('settings').select('deployment.completed')).lean();
+            if (settings?.deployment?.completed === true) {
+                invalidateOnboardingCache();
+                return res.redirect(303, '/panel');
+            }
+        }
+        const action = rebuild && requested === undefined ? 'setup' : requested;
         if (!['setup', 'save-cards'].includes(action)) {
             return refuse(t('selfHostActionUnavailable', 'This wizard action is unavailable. Reload the form.'));
         }
@@ -314,17 +360,20 @@ router.post('/wizard/self-host', wizardLimiter, requirePanelCsrf, async (req, re
                     realityShortIds:  xrayShortIds,
                     apiPort:          61000,
                     agentPort:        62080,
-                    agentToken:       randomBytes(32).toString('hex'),
+                    agentToken:       rebuild ? randomBytes(32).toString('hex') : '',
                     agentTls:         true,
                 },
             });
         }
 
-        const { ids, task } = await saveCards(nodesToCreate, owner);
+        const { ids, task } = await (rebuild ? saveCards(nodesToCreate, owner) : saveClassicCards(nodesToCreate));
         await invalidateNodesCache();
         if (task) return res.redirect(303, tasks.path(task.id));
         return res.redirect(303, ids?.length === 1 ? `/panel/nodes/${ids[0]}` : '/panel/nodes');
     } catch (err) {
+        if (!rebuild && err.code === 11000) {
+            return refuse(t('classicCardConflict', 'A card conflicts with this selection. Continue manually to manage existing cards.'));
+        }
         const conflict = describeRoleError(err, res.locals.t);
         if (conflict) return refuse(conflict.message);
         if (err.code === 'WIZARD_CARD_ENDPOINT_MISMATCH') {

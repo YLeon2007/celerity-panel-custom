@@ -15,7 +15,7 @@ const { i18nMiddleware } = require('../../middleware/i18n');
 const { cards, pair } = require('../../services/tests/helpers/setupIdentityFixture');
 const { identityError } = require('../../services/nodeSetupIdentityErrors');
 
-async function mount(t, { rebuild, modeledInstaller = false }) {
+async function mount(t, { rebuild, modeledInstaller = false, mongo }) {
     const id = 'a'.repeat(24);
     const hyId = 'b'.repeat(24);
     const setTimeout = global.setTimeout;
@@ -34,7 +34,7 @@ async function mount(t, { rebuild, modeledInstaller = false }) {
         then(resolve, reject) { return Promise.resolve().then(read).then(resolve, reject); },
     });
     const remote = () => { state.ssh++; throw new Error('unexpected Setup or SSH'); };
-    const Node = class {
+    const Node = mongo?.models.HyNode ?? class {
         constructor(row) { Object.assign(this, row, { _id: row.type === 'hysteria' ? hyId : id }); }
         async save(options) {
             assert.equal(underFence, true);
@@ -66,7 +66,7 @@ async function mount(t, { rebuild, modeledInstaller = false }) {
         static find() { return query(() => [...state.rows.values()]); }
         static create() { assert.fail('unfenced card creation'); }
     };
-    Object.assign(Node, cards(id => { state.cardReads++; return state.rows.get(id); }));
+    if (!mongo) Object.assign(Node, cards(id => { state.cardReads++; return state.rows.get(id); }));
     const User = class {
         constructor(doc) { Object.assign(this, doc, { _id: 'd'.repeat(24) }); }
         async save() { assert.ok(underFence); state.user = { ...this }; return this; }
@@ -121,7 +121,7 @@ async function mount(t, { rebuild, modeledInstaller = false }) {
         try { return await fn(majority ? { writeConcern: { w: 'majority' } } : {}, async () => {}); }
         finally { underFence = false; }
     };
-    const Settings = {
+    const Settings = mongo ? require('../../models/settingsModel') : {
         get: async () => ({ deployment: state.deployment }),
         findById: () => query(() => ({ deployment: state.deployment })),
         async update(update) {
@@ -160,6 +160,7 @@ async function mount(t, { rebuild, modeledInstaller = false }) {
         crypto: { encrypt: () => 'fixture-encrypted', generateNodeSecret: () => 'fixture', generateX25519KeysLocal: () => ({}) },
         setup: { generateAgentToken: () => 'fixture', setupNode: modeledInstaller ? install : remote,
             async execSSH(_conn, command) {
+                if (!modeledInstaller) return remote();
                 assert.ok(underFence);
                 assert.match(command, /inbounduser .* -tag=vless-in -email=admin/);
                 return { success: true, output: JSON.stringify({ users: [{ email: 'admin', account: {
@@ -264,7 +265,7 @@ async function mount(t, { rebuild, modeledInstaller = false }) {
             res.on('data', chunk => { text += chunk; });
             res.on('end', () => resolve({ text, location: res.headers.location, status: res.statusCode, headers: res.headers }));
         });
-        req.setTimeout(3000, () => req.destroy(new Error('wizard fixture timed out')));
+        req.setTimeout(mongo ? 12_000 : 3000, () => req.destroy(new Error('wizard fixture timed out')));
         req.on('error', reject);
         req.end(data);
     });
@@ -571,37 +572,188 @@ test('an existing card without saved SSH credentials is not presented as ready f
     assert.equal(state.ssh, 0);
 });
 
-test('Classic offers manual handoff and explains the shared lock prerequisite for card Auto Setup', async t => {
+test('Classic offers self-host save-only and keeps the manual handoff', async t => {
     const { request, state, csrf } = await mount(t, { rebuild: false });
-    const form = await request('/panel/wizard');
-    assert.equal(form.text.includes('name="scenario" value="self-host"'), false);
-    assert.match(form.text, /Classic Auto Setup requires the shared node and cascade writer lock/);
-    assert.doesNotMatch(form.text, /First-time SSH enrollment is unavailable in Classic/);
+    const scenario = '/panel/wizard/scenario';
+    assert.equal((await request(scenario, { scenario: 'self-host', _csrf: csrf })).location, wizard);
     for (const lang of ['en', 'ru', 'zh-CN']) {
         const { wizard: strings } = require(`../../locales/${lang}.json`);
-        const translated = await request('/panel/wizard', null, { lang });
-        assert.equal(translated.status, 200);
-        assert.ok(translated.text.includes(escapeXML(strings.classicManualHint)), lang);
+        const start = await request('/panel/wizard', null, { lang });
+        assert.equal(start.status, 200);
+        assert.match(start.text, /name="scenario" value="self-host"/);
+        assert.ok(start.text.includes(escapeXML(strings.classicManualHint)), lang);
+        const form = await request(wizard, null, { lang });
+        assert.equal(form.status, 200);
+        assert.ok(strings.classicSaveOnlyHint && form.text.includes(escapeXML(strings.classicSaveOnlyHint)), lang);
+        assert.ok(form.text.includes(escapeXML(strings.saveCards)), lang);
+        assert.deepEqual([...form.text.matchAll(/name="selfHostAction" value="([^"]+)"/g)].map(match => match[1]), ['save-cards']);
     }
-    const classicSelfHost = await request(wizard);
-    assert.equal(classicSelfHost.status, 303);
-    assert.equal(classicSelfHost.location, '/panel/wizard');
-    const body = { ...submission, _csrf: csrf, trustOnFirstUse: 'true' };
-    for (const fields of [body, { ...body, selfHostAction: 'save-cards' }, { ...body, selfHostAction: 'setup-pinned' }]) {
-        const result = await request(wizard, fields);
-        assert.equal(result.status, 303);
-        assert.equal(result.location, '/panel/wizard');
-    }
-    assert.equal(state.rows.size, 0);
-    assert.equal(state.deployment.completed, false);
-    assert.equal(state.ssh, 0);
-    const manual = '/panel/wizard/scenario';
-    assert.equal((await request(manual, { scenario: 'remote' })).status, 403);
-    const continued = await request(manual, { _csrf: csrf, scenario: 'remote' });
+    assert.equal((await request(scenario, { scenario: 'remote' })).status, 403);
+    const continued = await request(scenario, { _csrf: csrf, scenario: 'remote' });
     assert.equal(continued.status, 303);
     assert.equal(continued.location, '/panel/nodes/add');
     assert.equal(state.deployment.completed, true);
     assert.equal((await request(continued.location)).status, 200);
     assert.equal(state.rows.size, 0);
     assert.equal(state.ssh, 0);
+});
+
+test('Classic refuses Setup and omitted or malformed actions without starting anything', async t => {
+    const { request, state, csrf } = await mount(t, { rebuild: false });
+    const body = { ...submission, _csrf: csrf, trustOnFirstUse: 'true' };
+    for (const action of [undefined, 'setup', 'setup-pinned', '', ['save-cards', 'setup']]) {
+        const result = await request(wizard, { ...body, selfHostAction: action }, { json: true });
+        assert.match(result.location, /^\/panel\/wizard\/self-host\?error=/);
+    }
+    assert.equal(state.rows.size, 0);
+    assert.deepEqual(state.deployment, { completed: false });
+    assert.deepEqual([state.ssh, state.installs.length, state.agent.length, state.activeWrites, state.user, state.group], [0, 0, 0, 0, null, null]);
+});
+
+test('Classic commits the inactive pair once, with no Setup effects', {
+    skip: !process.env.C3_MONGOD && 'requires a disposable Mongo replica set', timeout: 60_000,
+}, async t => {
+    const { fixture } = require('../../modules/relay-l2tp/tests/helpers/installedEditMongoFixture');
+    const mongo = fixture();
+    t.after(() => mongo.stop());
+    await mongo.start();
+    const { HyNode: Node } = mongo.models;
+    const Settings = require('../../models/settingsModel');
+    await Settings.init();
+    await Settings.get();
+    const { request, state, csrf } = await mount(t, { rebuild: false, mongo });
+    const body = { ...submission, installHysteria: 'on', 'ssh.port': '2222', 'ssh.username': 'fixture-admin',
+        _csrf: csrf, selfHostAction: 'save-cards', active: true, trustOnFirstUse: 'true' };
+    const majority = { readConcern: { level: 'majority' }, readPreference: 'primary' };
+    const snapshot = () => Node.collection.find({}, majority).sort({ type: 1 }).toArray();
+    const deployment = async () => (await Settings.collection.findOne({ _id: 'settings' }, majority)).deployment;
+    const post = (fields = {}, opts) => request(wizard, { ...body, ...fields }, opts);
+    assert.equal((await post({ _csrf: '' })).status, 403);
+    assert.equal((await post({}, { origin: 'http://other.invalid' })).status, 403);
+    await Node.collection.dropIndex('ip_1_type_1');
+    const withoutIndex = mongo.commands.length;
+    assert.match((await post()).location, /^\/panel\/wizard\/self-host\?error=/);
+    assert.deepEqual(await snapshot(), []);
+    assert.equal((await deployment()).completed, false);
+    assert.equal(mongo.commands.slice(withoutIndex).filter(command => command.name === 'commitTransaction').length, 0);
+    await Node.createIndexes();
+
+    const reserved = { phase: 'staging' };
+    await Settings.collection.updateOne({ _id: 'settings' }, { $set: { 'deployment.setupTask': reserved } });
+    assert.match((await post()).location, /^\/panel\/wizard\/self-host\?error=/);
+    assert.deepEqual(await snapshot(), []);
+    assert.deepEqual((await deployment()).setupTask, reserved);
+    await Settings.collection.updateOne({ _id: 'settings' }, { $unset: { 'deployment.setupTask': '' } });
+
+    const node = await new Node({ name: 'Existing', type: 'xray', ip: submission['ssh.ip'], active: true }).save();
+    const existing = await snapshot();
+    const collision = await post();
+    assert.match(decodeURIComponent(collision.location), /A card conflicts with this selection/);
+    assert.deepEqual(await snapshot(), existing);
+    assert.equal((await deployment()).completed, false);
+    await Node.collection.deleteOne({ _id: node._id });
+
+    // Pause the first HTTP request after the real Settings CAS, so the
+    // second reaches Mongo while the first transaction is still open.
+    const updated = Promise.withResolvers(), end = Promise.withResolvers();
+    const updateOne = Settings.updateOne;
+    let attempts = 0;
+    const gate = t.mock.method(Settings, 'updateOne', async function (...args) {
+        if (!args[2]?.session || ++attempts !== 1) return updateOne.apply(this, args);
+        const ack = await updateOne.apply(this, args);
+        updated.resolve();
+        await end.promise;
+        return ack;
+    });
+    const secondHost = 'other.fixture.invalid';
+    const start = mongo.commands.length;
+    const first = post();
+    try {
+        await Promise.race([updated.promise, first.then(() => assert.fail('first save did not reach the CAS'))]);
+        assert.match((await post({ 'ssh.ip': secondHost })).location, /^\/panel\/wizard\/self-host\?error=/);
+        assert.equal(attempts, 2);
+    } finally {
+        end.resolve();
+        await first;
+        gate.mock.restore();
+    }
+    assert.equal((await first).location, '/panel/nodes');
+    const saved = await snapshot();
+    assert.deepEqual(saved.map(card => [card.type, card.active, card.ssh.port, card.ssh.username]), [
+        ['hysteria', false, 2222, 'fixture-admin'], ['xray', false, 2222, 'fixture-admin'],
+    ]);
+    assert.ok(saved.every(card => card.ip === submission['ssh.ip'] && !card.machineId
+        && !card.sshHostKeySha256 && !card.groups.length && !card.xray?.agentToken));
+    const completed = await deployment();
+    assert.equal(completed.completed, true);
+    assert.equal(completed.profile, 'self-host');
+    assert.equal(completed.setupTask, undefined);
+    const commands = mongo.commands.slice(start);
+    const commits = commands.filter(command => command.name === 'commitTransaction');
+    assert.equal(commits.length, 1);
+    const [commit] = commits;
+    assert.equal(commit.writeConcern.w, 'majority');
+    const joined = commands.filter(command => ['insert', 'update'].includes(command.name)
+        && command.lsid === commit.lsid && command.txnNumber === commit.txnNumber && command.autocommit === false);
+    assert.equal(joined.filter(command => command.name === 'insert' && command.collection === Node.collection.name).length, 2);
+    assert.equal(joined.filter(command => command.name === 'update' && command.collection === Settings.collection.name).length, 1);
+
+    const replayAt = mongo.commands.length;
+    assert.equal((await post()).location, '/panel');
+    assert.equal((await request(`/panel/nodes/${saved[1]._id}/setup-identity`)).status, 200);
+    assert.deepEqual(await snapshot(), saved);
+    assert.deepEqual(await deployment(), completed);
+    assert.equal(mongo.commands.slice(replayAt).filter(command => ['insert', 'update', 'delete', 'commitTransaction'].includes(command.name)).length, 0);
+    assert.deepEqual([state.ssh, state.installs.length, state.agent.length, state.activeWrites, state.user, state.group], [0, 0, 0, 0, null, null]);
+});
+
+test('Classic does not retry a majority-committed Save when delivery of COMMIT is lost', {
+    skip: !process.env.C3_MONGOD && 'requires a disposable Mongo replica set', timeout: 60_000,
+}, async t => {
+    const { fixture } = require('../../modules/relay-l2tp/tests/helpers/installedEditMongoFixture');
+    const mongo = fixture();
+    t.after(() => mongo.stop());
+    await mongo.start();
+    const { HyNode: Node } = mongo.models;
+    const Settings = require('../../models/settingsModel');
+    await Settings.init();
+    await Settings.get();
+    const { request, state, csrf, id } = await mount(t, { rebuild: false, mongo });
+    assert.equal((await request(`/panel/nodes/${id}/setup-identity`)).location, '/panel/wizard');
+
+    const client = mongo.connection.getClient(), getDb = client.db;
+    const admin = getDb.call(client, 'admin'), command = admin.command;
+    let commitDelivered = 0;
+    const wire = t.mock.method(client, 'db', function (name, ...args) {
+        return name === 'admin' ? admin : getDb.call(this, name, ...args);
+    });
+    const lost = t.mock.method(admin, 'command', async function (payload, ...args) {
+        const reply = await command.call(this, payload, ...args);
+        if (payload.commitTransaction === 1 && reply.ok === 1 && !reply.writeConcernError) {
+            commitDelivered++;
+            throw new Error('modeled acknowledgement loss');
+        }
+        return reply;
+    });
+    const body = { ...submission, _csrf: csrf, selfHostAction: 'save-cards' };
+    let refused;
+    try { refused = await request(wizard, body); }
+    finally { lost.mock.restore(); wire.mock.restore(); }
+    assert.match(decodeURIComponent(refused.location), /The wizard could not confirm the result/);
+    assert.equal(commitDelivered, 1);
+    assert.deepEqual(mongo.commands.filter(c => c.name === 'commitTransaction').map(c => c.writeConcern.w), ['majority']);
+    assert.equal(mongo.commands.some(c => c.name === 'abortTransaction'), false);
+
+    const majority = { readConcern: { level: 'majority' }, readPreference: 'primary' };
+    const card = await Node.collection.findOne({ ip: submission['ssh.ip'] }, majority);
+    assert.equal(card.active, false);
+    const saved = await Settings.collection.findOne({ _id: 'settings' }, majority);
+    assert.equal(saved.deployment.completed, true);
+    assert.equal(saved.deployment.setupTask, undefined);
+    assert.equal((await request('/panel/wizard')).location, '/panel');
+    assert.equal((await request(`/panel/nodes/${card._id}/setup-identity`)).status, 200);
+    const replayAt = mongo.commands.length;
+    assert.equal((await request(wizard, body)).location, '/panel');
+    assert.equal(mongo.commands.slice(replayAt).some(c => ['commitTransaction', 'insert', 'update', 'delete'].includes(c.name)), false);
+    assert.deepEqual([state.ssh, state.installs.length, state.agent.length, state.activeWrites, state.user, state.group], [0, 0, 0, 0, null, null]);
 });

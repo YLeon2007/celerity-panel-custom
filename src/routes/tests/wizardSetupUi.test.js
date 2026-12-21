@@ -16,7 +16,7 @@ const defaults = { hyPort: 443, hyDomain: 'panel.fixture.invalid', xrayPort: 844
 for (const lang of ['ru', 'en', 'zh-CN']) test(`shipped wizard entry, scoped progress and cache keys (${lang})`, async () => {
     const words = key => t(key, lang);
     const common = { lang, t: words, csrfToken: 'fixture-csrf', defaults, panelDomain: defaults.hyDomain };
-    const form = await renderFile(wizard, { ...common, step: 'self-host' });
+    const form = await renderFile(wizard, { ...common, step: 'self-host', canPrepareCards: true });
     const actions = [...form.matchAll(/<button\b[^>]*name="selfHostAction" value="([^"]+)"[^>]*>([\s\S]*?)<\/button>/g)];
     assert.deepEqual(actions.map(group => group[1]), ['setup', 'save-cards']);
     for (const [group, key] of [[actions[0], 'setupInWizard'], [actions[1], 'saveCards']]) {
@@ -25,8 +25,12 @@ for (const lang of ['ru', 'en', 'zh-CN']) test(`shipped wizard entry, scoped pro
     }
     assert.doesNotMatch(form, /<input[^>]*name="selfHostAction"/);
     const classic = await renderFile(wizard, { ...common, step: 'scenario', canPrepareCards: false });
-    assert.doesNotMatch(classic, /value="self-host"|name="selfHostAction"/);
+    assert.match(classic, /value="self-host"/);
+    assert.doesNotMatch(classic, /name="selfHostAction"/);
     assert.ok(classic.includes(escapeXML(words('wizard.classicManualHint'))));
+    const classicForm = await renderFile(wizard, { ...common, step: 'self-host', canPrepareCards: false });
+    assert.deepEqual([...classicForm.matchAll(/name="selfHostAction" value="([^"]+)"/g)].map(match => match[1]), ['save-cards']);
+    assert.ok(classicForm.includes(escapeXML(words('wizard.classicSaveOnlyHint'))));
 
     const html = await renderFile(wizard, { ...common, step: 'progress', taskId });
     assert.ok(html.includes(`data-task-id="${taskId}"`));
