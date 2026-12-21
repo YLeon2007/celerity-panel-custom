@@ -130,14 +130,18 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
                 if (pathname !== eventsFor(state.id) || who !== 'owner') return send(404, {});
                 assert.equal(req.headers.accept, 'text/event-stream');
                 if (!state.live) return send(503, {});
+                const reconnect = state.eventReads.length === 2;
+                assert.equal(req.headers['last-event-id'], reconnect ? 'first-setup-snapshot' : undefined);
                 state.reply = 'missing'; // The 45% stage and first log cannot come from the JSON journal.
                 res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
-                res.write(`event: setup-progress\ndata: ${JSON.stringify({ operationId: state.id, nodeId, kind: 'node-setup',
-                    status: 'running', percent: 45, completed: 2, total: 5,
+                const code = reconnect ? 'core-xray-prepare' : 'ssh-ready';
+                res.write(`retry: 150\nid: ${reconnect ? 'second' : 'first'}-setup-snapshot\nevent: setup-progress\ndata: ${JSON.stringify({ operationId: state.id, nodeId, kind: 'node-setup',
+                    status: 'running', percent: reconnect ? 46 : 45, completed: 2, total: 5,
                     current: { step: 'core-install', index: 1, count: 1 }, events: [],
-                    setupLog: [{ at, code: 'ssh-ready', stdout: hiddenLine }, { at, code: hiddenLine }],
+                    setupLog: [...(reconnect ? [{ at, code: 'ssh-ready' }] : []), { at, code, stdout: hiddenLine }, { at, code: hiddenLine }],
                 })}\n\n`);
-                return; // Keep the socket open until F5 closes the observer.
+                if (!reconnect) state.dropEvents = () => res.end();
+                return; // Keep this response open until the test cuts it or F5 closes it.
             }
             if (req.method === 'GET' && pathname.startsWith(base)) {
                 const mode = state.reply, id = pathname.slice(base.length, -'/journal'.length);
@@ -239,6 +243,9 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
                 await browser.wait(`${log}.open && ${logItems}.innerText.includes(${JSON.stringify(liveLabel)})`);
                 assert.equal(await browser.evaluate(`${logItems}.childElementCount`), 1);
                 assert.equal(await browser.evaluate(`${log}.textContent.includes(${JSON.stringify(hiddenLine)})`), false);
+                state.dropEvents();
+                await browser.wait(`${meter}.innerText.includes('46%') && ${logItems}.innerText.includes(${JSON.stringify(t('nodes.setupLiveLog.core-xray-prepare', lang))})`, 6500);
+                assert.equal(await browser.evaluate(`${logItems}.childElementCount`), 2);
                 await browser.click('[data-setup-live-log] summary');
                 await browser.wait(`!${log}.open`);
                 state.live = false;
@@ -249,8 +256,8 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
                 assert.notEqual(stage, 'network.rebuildProgress.stage.identity');
                 await browser.wait(`${visible('running')} && ${meter}.innerText.includes('40%') && ${meter}.innerText.includes(${JSON.stringify(stage)})`, 4000);
                 await browser.wait(`${logItems}.textContent.includes(${JSON.stringify(t('nodes.setupLiveLog.node-config-ready', lang))})`);
-                for (let i = 0; i < 90 && state.eventReads.length < 2; i++) await sleep(25);
-                assert.deepEqual(state.eventReads, [['owner', eventsFor(id)], ['owner', eventsFor(id)]]);
+                for (let i = 0; i < 90 && state.eventReads.length < 3; i++) await sleep(25);
+                assert.deepEqual(state.eventReads, Array.from({ length: 3 }, () => ['owner', eventsFor(id)]));
                 assert.ok(!(await browser.evaluate(`${meter}.innerText`)).includes('unsafe name'));
                 assert.equal(await browser.evaluate(`sessionStorage.getItem(${JSON.stringify(ownerKey)})`), id);
                 assert.ok(state.reads.length > oldReads);

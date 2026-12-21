@@ -63,8 +63,8 @@
     }
 
     // Both callers supply fixed panel paths built from validated identifiers.
-    // Close on errors instead of relying on EventSource retries: the canonical
-    // same-ID GET loop stays active even if SSE is unsupported or interrupted.
+    // The browser reconnects transient failures with Last-Event-ID. The same-ID
+    // GET loop stays active independently, including after a fatal HTTP refusal.
     function setupEvents(path, receive) {
         let source;
         try {
@@ -82,7 +82,9 @@
             try { detail = JSON.parse(event.data); } catch { return; }
             receive(detail);
         });
-        source?.addEventListener('error', close);
+        source?.addEventListener('error', () => {
+            if (source?.readyState === EventSource.CLOSED) close();
+        });
         if (source) window.addEventListener?.('pagehide', close, { once: true });
         return close;
     }

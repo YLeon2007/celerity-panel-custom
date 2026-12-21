@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.6.87 · Живой журнал Auto Setup / Live Auto Setup log
+
+### RU
+
+- В карточке узла и мастере видны шкала прогресса и сворачиваемый журнал Auto Setup. События SSH, загрузки и установки, настройки, запуска и проверки поступают в процессе работы. Журнал показывает только фиксированные события, без вывода команд, паролей и токенов.
+- После F5 панель читает тот же запуск в той же сессии и не повторяет Setup. Если поток SSE недоступен, панель читает журнал обычным GET. Другая сессия не видит журнал. Панель не показывает 100%, пока результат не подтверждён.
+
+### EN
+
+- The node card and wizard show a progress bar and a collapsible Auto Setup log. SSH, download, install, configuration, startup, and verification events appear while Setup runs. The log contains only predefined events, never command output, passwords, or tokens.
+- Reloading reads the same run in the same session without restarting Setup. The panel falls back to a normal GET if the event stream is unavailable. Other sessions cannot read the log. Progress stays below 100% until the result is verified.
+
+### zh-CN
+
+- 节点卡片和向导会显示进度条与可折叠的 Auto Setup 日志。SSH、下载、安装、配置、启动与验证事件会在运行期间实时显示。日志只包含预定义事件，不显示命令输出、密码或令牌。
+- 刷新后，同一会话继续读取原任务，不会再次运行 Setup。事件流不可用时，面板改用普通 GET 读取日志。其他会话无法读取。结果未经确认时，进度不会显示为 100%。
+
 ## v1.6.86 · Опрос статистики cc-agent / cc-agent statistics polling
 
 ### RU
