@@ -354,7 +354,7 @@ class _Book:
                            {'intent':'reserve-add-observation','linkId':p.anchor,'reserveNodeId':node}, observation, expect=409)
             need(type(refusal) is dict and refusal.keys() == {'error'} and type(refusal['error']) is dict and
                  refusal['error'].get('code') == RESERVE_BRIDGE_MISSING and not panel._unknown, 'RESERVE_OBSERVATION')
-            self.journal(observation, 'preview', terminal='refused')
+            self.journal(observation, 'preview', terminal='failed', error='refused')
             need(scope() == opening, 'RESERVE_OBSERVATION_WRITE')
             self.note('r2-observation-refused', operationId=observation)
             preview_id = str(uuid4())
@@ -433,7 +433,7 @@ class _Book:
             need(by_id[ids[1]]['mainSha256'] == by_id[ids[2]]['mainSha256'], 'LINK_SOURCE_PIN')
         return by_id
 
-    def journal(self, operation, kind, *, terminal='succeeded'):
+    def journal(self, operation, kind, *, terminal='succeeded', error=None):
         path = scenario.OPERATIONS+operation+'/journal'
         end = time.monotonic()+self.left(scaled(10))
         while True:
@@ -443,6 +443,7 @@ class _Book:
             need(type(row) is dict and row.get('operationId') == operation and row.get('kind') == kind
                  and row.get('status') in ('running', terminal), 'JOURNAL')
             if row['status'] == terminal:
+                need(row.get('error') == error, 'JOURNAL')
                 return
             time.sleep(max(0, min(.15, end-time.monotonic())))
 

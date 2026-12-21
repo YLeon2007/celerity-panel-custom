@@ -12,6 +12,7 @@ const { requirePanelCsrf } = require('../../src/routes/panel/csrf');
 const { routerForRebuild } = require('../../src/routes/cascadeRebuild');
 const { runRebuild } = require('../../src/services/rebuildCoordinator');
 const { readReserveProfilePins } = require('../../src/services/rebuildRelayReserveActivation');
+const { createProgress } = require('../../src/services/rebuildOperationProgress');
 const { generateXrayConfigWithApi } = require('../../src/services/configGenerator');
 const { composeRebuildProfiles } = require('../../src/modules/relay-l2tp/services/rebuildTopologyComposer');
 const { createHash } = require('node:crypto');
@@ -177,7 +178,7 @@ const operations = {
         assert.equal(tracked.has(operationId), false);
         const row = {operationId, kind, status: 'running'};
         tracked.set(operationId, {binding, row});
-        return {plan() {}, start() {}, success() {}, async finish(status) { row.status = status; }};
+        return createProgress(async value => Object.assign(row, value), () => Date.now());
     },
     async get(id, binding) {
         const value = tracked.get(id);
@@ -233,8 +234,9 @@ process.stdin.on('end', () => server.close(() => {
     assert.equal(draft, null);
     assert.equal(applied, null);
     assert.deepEqual([...tracked.values()].map(({row}) => [row.kind, row.status]),
-        [['preview', 'succeeded'], ['apply', 'succeeded'], ['preview','refused'], ['preview', 'succeeded'], ['apply', 'succeeded'],
+        [['preview', 'succeeded'], ['apply', 'succeeded'], ['preview','failed'], ['preview', 'succeeded'], ['apply', 'succeeded'],
             ['preview', 'succeeded'], ['apply', 'succeeded'], ['preview', 'succeeded'], ['apply', 'succeeded']]);
+    assert.deepEqual([...tracked.values()].flatMap(({row}) => row.error ? [row.error] : []), ['refused']);
     console.log('primary Apply, paired refusal, signed R2 preparation, and separate reserve Add/Remove');
 }));
 process.stdin.resume();

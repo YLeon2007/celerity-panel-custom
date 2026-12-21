@@ -175,7 +175,8 @@ class ReservePreparation(unittest.TestCase):
                 if suffix == 'journal':
                     row['kind'] = operations[op]
                     if row['kind'] == 'observation':
-                        row.update(kind='preview', status='refused')
+                        row.update(kind='preview', status='failed',
+                                   error='rolled-back' if fault == 'wrong-observation-journal' else 'refused')
                     if fault == 'wrong-journal' and row['kind'] == 'apply':
                         row['operationId'] = 'unrelated'
             return 200, [], json.dumps(row).encode()
@@ -257,12 +258,12 @@ class ReservePreparation(unittest.TestCase):
             'message':'[redacted] refused the fixture','truncated':False})
 
     def test_card_refusal_or_lost_apply_never_advances_or_replays(self):
-        for fault in ('linked','wrong-observation','observation-mutation','scope','no-create','wrong-main','consent',
+        for fault in ('linked','wrong-observation','wrong-observation-journal','observation-mutation','scope','no-create','wrong-main','consent',
                       'wrong-disclosure','lost-apply','wrong-journal','active-bridge','wrong-bridge-bytes',
                       'stock-delta-mismatch','primary-changed'):
             with self.subTest(fault=fault):
                 calls, _, operations, _, unknown = self.exercise(fault)
-                expected = (0 if fault == 'linked' else 1 if fault in ('wrong-observation','observation-mutation') else
+                expected = (0 if fault == 'linked' else 1 if fault in ('wrong-observation','wrong-observation-journal','observation-mutation') else
                             2 if fault in ('scope','no-create','wrong-main','consent','wrong-disclosure') else 3)
                 self.assertEqual(len(operations), expected)
                 self.assertEqual(sum(method == 'POST' for method,_ in calls), expected)
