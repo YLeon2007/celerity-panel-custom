@@ -4,7 +4,7 @@
 // the card route's existing imports; only the HTTP/progress host differs.
 async function executePanelNodeSetup({ HyNode, setupIdentity, describeSetupIdentityError, withNodeWrite, describeRoleError,
     setupXrayForRole, isXrayBridge, nodeSetup, isSameVpsAsPanel, syncService, invalidateNodesCache, logger },
-{ nodeId, body, ifMatch, isJson, translate, progress, checkCard, onAdmitted, onSuccess }) {
+{ nodeId, body, ifMatch, isJson, translate, progress, checkCard, onAdmitted, onSuccess, confirmServiceStart }) {
     let setupStarted = false, confirmed;
     try {
         const approval = setupIdentity.parseSetupApproval(body, ifMatch, isJson);
@@ -32,17 +32,21 @@ async function executePanelNodeSetup({ HyNode, setupIdentity, describeSetupIdent
                         installHysteria: true,
                         setupPortHopping: !isSameVpsAsPanel(node),
                         restartService: true,
+                        ...(confirmServiceStart && { confirmServiceStart }),
                         ...(progress && { progress }),
                     });
                 if (setupStarted) await setupIdentity.verifySetupIdentity(node);
 
                 if (result.success) {
+                    if (node.type !== 'xray' && confirmServiceStart && !result.serviceStartConfirmed) {
+                        return reply(200, { success: false });
+                    }
                     let completion;
                     if (node.type === 'xray' && !isXrayBridge(node)) {
                         completion = await syncService.finishXraySetup(node, result.logs, {
                             agentToken: result.agentToken, writeOptions: options, verify: () => setupIdentity.verifySetupIdentity(node),
                         });
-                        if (completion.success) progress?.advance('finish', node.name);
+                        if (completion.success && completion.xray_verification !== 'unavailable') progress?.advance('finish', node.name);
                     } else {
                         progress?.advance('finish', node.name);
                         const updateFields = { status: node.cascadeRole === 'bridge' ? 'offline' : 'online',

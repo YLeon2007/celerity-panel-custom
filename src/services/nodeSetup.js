@@ -682,7 +682,7 @@ function setupNode(node, options = {}) {
 }
 
 async function setupNodeLocked(node, options) {
-    const { installHysteria = true, setupPortHopping = true, restartService = true, progress } = options;
+    const { installHysteria = true, setupPortHopping = true, restartService = true, progress, confirmServiceStart } = options;
     const report = setupCommandLog(progress);
     progress?.plan(['snapshot', 'ssh-connect', 'identity', ...(installHysteria ? ['core-install'] : []),
         'node-config', ...(restartService ? ['service-start'] : []), 'finish']);
@@ -887,10 +887,11 @@ echo "Done: Firewall configured"
         logs.push(firewallResult.output);
         log('Firewall ports opened');
         
+        let serviceStartConfirmed = false;
         if (restartService) {
             progress?.advance('service-start', node.name);
             log('Restarting Hysteria service...');
-            const markers = report && setupMarkerReader(['service-start-ready']);
+            const markers = (report || confirmServiceStart) && setupMarkerReader(['service-start-ready']);
             report?.('service-start-begin');
             const restartResult = await execSSH(conn, `
 echo "=== [6/6] Restarting Hysteria service ==="
@@ -911,7 +912,8 @@ journalctl -u hysteria-server -n 20 --no-pager || true
                 log(`Service restart warning: ${restartResult.error}`);
             } else {
                 // The legacy script can exit zero even if restart/status failed.
-                if (markers?.complete()) report('service-start-ready');
+                serviceStartConfirmed = markers?.complete() === true;
+                if (serviceStartConfirmed) report?.('service-start-ready');
                 log('Service restarted');
             }
         }
@@ -922,7 +924,7 @@ journalctl -u hysteria-server -n 20 --no-pager || true
             await Settings.update({ lastInitScript: node.initScript }).catch(() => {});
         }
 
-        return { success: true, logs, useTlsFiles };
+        return { success: true, logs, useTlsFiles, ...(confirmServiceStart && { serviceStartConfirmed }) };
         
     } catch (error) {
         if (error instanceof NodeSetupIdentityError) throw error;

@@ -239,6 +239,14 @@ test('mounted card stream observes live and terminal snapshots on the original i
     try {
         await waitForOpening(journal, operation, f.installs);
         const otherKind = randomUUID();
+        const journalPath = path.replace(/\/events$/, '/journal');
+        const snapshot = await f.read(journalPath);
+        assert.equal(snapshot.status, 200);
+        assert.match(snapshot.headers['cache-control'], /no-store/);
+        assert.equal(JSON.parse(snapshot.text).operationId, operation);
+        assert.equal(JSON.parse(snapshot.text).status, 'running');
+        assert.equal((await f.read(journalPath, { cookie: await f.login() })).status, 404);
+        assert.equal((await f.read(journalPath.replace(id, 'b'.repeat(24)))).status, 404);
         journal.rows.set(otherKind, { ...journal.rows.get(operation), _id: otherKind, kind: 'preview' });
         for (const [uri, headers] of [
             [path, { cookie: await f.login() }], [path, { cookie: '' }], [path, { authorization: 'Bearer fixture-key' }],
@@ -274,6 +282,7 @@ test('mounted card stream observes live and terminal snapshots on the original i
         assert.doesNotMatch(completed.text, /ignored|private|passw|binding|agentToken/);
         assert.deepEqual(JSON.parse(terminal[2]), await journal.operations.get(operation, journal.rows.get(operation).binding));
         assert.equal(JSON.parse(terminal[2]).status, 'succeeded');
+        assert.deepEqual(JSON.parse((await f.read(journalPath)).text), JSON.parse(terminal[2]));
         assert.equal((await f.read(path, { 'last-event-id': terminal[1] })).text, '');
         assert.equal((await f.read(path, { 'last-event-id': started[1] })).text, terminal[0]);
         assert.equal(f.installs.length, 1);

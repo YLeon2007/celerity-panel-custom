@@ -273,10 +273,11 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
         return module.exports;
     }
     load(surface === 'panel' ? 'src/routes/panel/nodes.js' : 'src/routes/nodes.js');
-    async function run({ enabled = true, body = {}, apiKey } = {}) {
+    async function run({ enabled = true, journal = false, body = {}, apiKey } = {}) {
         const confirmed = surface === 'panel' && !missing && await load('src/services/nodeSetupIdentity.js').readSetupIdentity(nodeId);
         const req = { method: 'POST', params: { id: nodeId }, body, headers: { 'x-csrf-token': csrf,
             ...(confirmed && { 'if-match': confirmed.cardTag }),
+            ...(journal && { 'x-rebuild-operation-journal': '1' }),
             ...(enabled && { 'x-rebuild-operation-id': operationId }) },
             get(name) { return this.headers[name.toLowerCase()]; }, is: () => 'application/json', sessionID: 'fixture',
             session: apiKey ? undefined : { authenticated: true, adminUsername: 'fixture', panelCsrfToken: csrf }, apiKey };
@@ -290,7 +291,8 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
         await runHandler();
         if (fixtureError) throw fixtureError;
         assert.equal(published.length, 1);
-        if (['xray-core', 'xray-config', 'agent-binary', 'agent-start', 'agent-transfer', 'agent-health'].includes(fail)) {
+        if (['xray-core', 'xray-config', 'agent-binary', 'agent-start', 'agent-transfer', 'agent-health'].includes(fail)
+            || (journal && weakSuccess === 'hysteria-start-and-status')) {
             assert.ok(generation, 'failed after entering the locked Setup session');
             heldLock();
         } else {
@@ -366,6 +368,18 @@ test('legacy success does not confirm Hysteria status, online agent replacement,
     assert.equal(running.response[0], 200, 'is-active could still report the old process running');
     assert.ok(running.live.includes('agent-start-begin'));
     assert.ok(!running.live.includes('agent-start-ready'));
+});
+
+test('the Hysteria card does not acknowledge Setup before a confirmed restart', async t => {
+    const locks = classicWriterFixture(t);
+    const unverified = await fixture({ locks, type: 'hysteria', weakSuccess: 'hysteria-start-and-status' }).run({ journal: true });
+    assert.equal(unverified.response[0], 200, 'preserve the Setup route status');
+    assert.equal(JSON.parse(unverified.response[1]).success, false);
+    assert.deepEqual(unverified.terminal, ['unknown', 'service-start']);
+    assert.ok(!unverified.effects.includes('node-publication'));
+    const verified = await fixture({ locks, type: 'hysteria', nodeId: 'b'.repeat(24) }).run({ journal: true });
+    assert.equal(JSON.parse(verified.response[1]).success, true);
+    assert.deepEqual(verified.terminal, ['succeeded', 'finish']);
 });
 
 test('throwing and rejected live observers cannot change setup effects or response', async t => {
@@ -499,7 +513,8 @@ function browser({ track = true, data, networkError, storageError } = {}) {
         },
     } }) };
     const context = vm.createContext({
-        i18n: { setupObservationUnavailable: 'Cannot store Setup ID', setupOutcomeUnconfirmed: 'Setup outcome unconfirmed' }, window,
+        i18n: { setupObservationUnavailable: 'Cannot store Setup ID', setupOutcomeUnconfirmed: 'Setup outcome unconfirmed',
+            setupComplete: 'Setup confirmed' }, window,
         document: { getElementById: id => ({ btnSetup: btn, setupResult: result })[id],
             querySelector: selector => selector === '#nodeForm input[name="_csrf"]' ? { value: csrf } : null,
             createElement: () => ({}) },
@@ -531,10 +546,10 @@ test('Setup click attaches one POST and acknowledges body success, not merely HT
             },
         }]]);
         assert.deepEqual(page.observations, [[operationId, id, ...(success ? ['succeeded'] : [])]]);
-        assert.deepEqual(page.logs, [data.logs]);
+        assert.deepEqual(page.logs, [], 'the Setup screen never renders legacy raw log strings');
         assert.equal(page.btn.disabled, !success);
         assert.equal(page.storage.size, success ? 0 : 1);
-        assert.match(page.result.textContent, success ? /ordinary setup message/ : /ordinary setup error/);
+        assert.equal(page.result.textContent, success ? 'Setup confirmed' : 'Setup outcome unconfirmed');
     }
 });
 

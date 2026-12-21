@@ -1190,9 +1190,10 @@ function journalSetupReceipt({ status, body, outcome, typedRefusal }) {
 // POST /panel/nodes/:id/setup - Auto-setup node via SSH
 router.post('/nodes/:id/setup', requireSetupSession, portalIdentityCsrf, async (req, res) => {
     const progress = observePanelOperation(req, 'node-setup', { firstStep: 'snapshot' });
+    const journalRequested = req.get('X-Rebuild-Operation-Journal') === '1';
     const result = await runNodeSetup({ nodeId: req.params.id, body: req.body, ifMatch: req.get('If-Match'),
-        isJson: req.is('application/json'), translate: res.locals.t, progress });
-    const { status, body, outcome } = req.get('X-Rebuild-Operation-Journal') === '1' ? journalSetupReceipt(result) : result;
+        isJson: req.is('application/json'), translate: res.locals.t, progress, confirmServiceStart: journalRequested });
+    const { status, body, outcome } = journalRequested ? journalSetupReceipt(result) : result;
     const response = res.status(status).json(body);
     progress?.finish(outcome);
     return response;

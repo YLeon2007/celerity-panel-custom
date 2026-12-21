@@ -17,7 +17,7 @@ const { issuePanelCsrfToken, requirePanelCsrf } = require('./csrf');
 const { submitRemoval, cancelRemoval } = require('./rebuildRelayRemove');
 const { accountHandler } = require('./rebuildRelayAccounts');
 const { readSetupCardJournal } = require('../../services/panelOperationObserver');
-const { setupOperationEvents } = require('./setupOperationEvents');
+const { setupOperationEvents, setupOperationJournal } = require('./setupOperationEvents');
 const { mountEvents: mountWizardSetupEvents } = require('./onboardingSetupRoutes');
 
 const authRoutes = require('./auth');
@@ -69,7 +69,8 @@ function createPanelRouter({
 
     // Also cover refusals before the node router (IP/session/onboarding).
     const setupEventsPath = '/nodes/:id/setup/:operationId/events';
-    router.all(['/nodes/:id/setup-identity', '/nodes/:id/setup', setupEventsPath], (_req, res, next) => {
+    const setupJournalPath = '/nodes/:id/setup/:operationId/journal';
+    router.all(['/nodes/:id/setup-identity', '/nodes/:id/setup', setupEventsPath, setupJournalPath], (_req, res, next) => {
         res.set('Cache-Control', 'no-store');
         next();
     });
@@ -85,6 +86,7 @@ function createPanelRouter({
     // Exact session-owned reads do not issue CSRF tokens or redirect to login
     // or onboarding. The scoped readers refuse before opening a stream.
     router.get(setupEventsPath, setupOperationEvents(readSetupCardJournal));
+    router.get(setupJournalPath, setupOperationJournal(readSetupCardJournal));
     mountWizardSetupEvents(router);
 
     rebuildL2tp?.mountOverview(router, exposePanelCsrfToken);

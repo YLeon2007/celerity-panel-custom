@@ -6,6 +6,22 @@ const { setupReadSession } = require('../../services/panelOperationObserver');
 const eventId = /^[a-f0-9]{64}(?![\s\S])/;
 const maxSnapshotBytes = 2 * 1024 * 1024;
 
+function setupOperationJournal(read) {
+    return async (req, res) => {
+        res.set('Cache-Control', 'private, no-store');
+        res.set('Referrer-Policy', 'no-referrer');
+        res.removeHeader('Access-Control-Allow-Origin');
+        res.removeHeader('Access-Control-Allow-Credentials');
+        let unavailable = false;
+        let snapshot;
+        try { if (setupReadSession(req)) snapshot = await read(req); }
+        catch { unavailable = true; }
+        finally { delete req.session; }
+        if (unavailable) return res.status(503).end();
+        return snapshot ? res.json(snapshot) : res.status(404).end();
+    };
+}
+
 // Poll only the existing read model; no subscribers, history, or install
 // authority. No poll is scheduled while a read or a socket drain is pending.
 function setupOperationEvents(read, { pollMs = 750, heartbeatMs = 15_000, lifetimeMs = 60_000 } = {}) {
@@ -87,4 +103,4 @@ function setupOperationEvents(read, { pollMs = 750, heartbeatMs = 15_000, lifeti
     };
 }
 
-module.exports = { setupOperationEvents };
+module.exports = { setupOperationEvents, setupOperationJournal };

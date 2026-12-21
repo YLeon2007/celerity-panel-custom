@@ -87,7 +87,7 @@ async function mount(t, { rebuild, modeledInstaller = false, mongo }) {
             return state.group;
         },
     };
-    async function install(node, { progress }) {
+    async function install(node, { progress, confirmServiceStart }) {
         assert.ok(underFence);
         state.installs.push(node._id);
         state.ssh++;
@@ -95,7 +95,8 @@ async function mount(t, { rebuild, modeledInstaller = false, mongo }) {
         progress.log?.(node.type === 'hysteria' ? 'core-hysteria-install' : 'core-xray-fetch-installer');
         progress.log?.('fixture-private installer output');
         await state.installGate;
-        return state.failInstall ? { success: false, error: 'fixture-private' } : { success: true, useTlsFiles: true, logs: ['fixture-private'] };
+        return state.failInstall ? { success: false, error: 'fixture-private' } : { success: true, useTlsFiles: true,
+            ...(confirmServiceStart && { serviceStartConfirmed: !state.unconfirmedHysteria }), logs: ['fixture-private'] };
     }
     const finished = async node => {
         state.rows.get(node._id).status = 'online';
@@ -463,6 +464,23 @@ test('dual-protocol Setup is sequential, verifies starter credentials and retrie
     assert.equal((await request(events, null, { lastEventId: terminalEvent[1] })).text, '');
     assert.equal(state.group.name, 'Celerity Primary Access');
     assert.equal((await request(`${location}/status`, null, { sid: 'foreign' })).status, 404);
+});
+
+test('an unconfirmed Hysteria restart cannot finish Setup or publish wizard access', async t => {
+    const { request, state, hyId, csrf } = await mount(t, { rebuild: true, modeledInstaller: true });
+    const { location } = await request(wizard, { ...submission, installHysteria: 'on', _csrf: csrf });
+    const { route, options } = await approval(request, location, hyId, csrf);
+    state.unconfirmedHysteria = true;
+    const consent = { identity: { trustOnFirstUse: true } };
+    assert.equal((await request(route, consent, options)).status, 202);
+    const view = await settled(request, location, 'unknown');
+    assert.equal(view.nodes[0].state, 'unknown');
+    assert.equal(view.progress.status, 'unknown');
+    assert.equal(view.progress.work.percent, null);
+    assert.equal(view.subscription, undefined);
+    assert.equal(state.deployment.completed, false);
+    assert.equal((await request(route, consent, options)).status, 409);
+    assert.deepEqual(state.installs, [hyId]);
 });
 
 test('contradictory post-install user proof never yields another installer attempt or URL', async t => {

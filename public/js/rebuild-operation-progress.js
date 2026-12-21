@@ -157,10 +157,10 @@
         journal.querySelector('[data-operation-empty]').hidden = entries.length > 0;
     }
 
-    async function read(id, suffix) {
+    async function read(id, suffix, base = '/api/cascade/rebuild/operations') {
         if (!uuid(id)) return null;
         try {
-            const url = new URL(`/api/cascade/rebuild/operations/${id}${suffix}`, location.origin).href;
+            const url = new URL(`${base}/${id}${suffix}`, location.origin).href;
             const response = await fetch(url, { method: 'GET', mode: 'same-origin', credentials: 'same-origin', cache: 'no-store',
                 redirect: 'error', headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(4000) });
             if (response.status !== 200 || response.url !== url || response.redirected ||
@@ -264,7 +264,7 @@
             onTerminal(status);
         };
         async function lookup() {
-            const detail = await read(id, '/journal');
+            const detail = await read(id, '/journal', `/panel/nodes/${nodeId}/setup`);
             if (matchesSetup(detail, id, nodeId)) return detail;
         }
         show('unknown');

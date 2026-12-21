@@ -16,7 +16,7 @@ const { t, getLocale } = require('../src/middleware/i18n');
 
 const root = join(__dirname, '..');
 const nodeId = '1'.repeat(24), peer = '2'.repeat(24), csrf = 'A'.repeat(43);
-const pathFor = id => `/panel/nodes/${id}`, base = '/api/cascade/rebuild/operations/';
+const pathFor = id => `/panel/nodes/${id}`, base = `${pathFor(nodeId)}/setup/`;
 const eventsFor = id => `${pathFor(nodeId)}/setup/${id}/events`;
 const at = '2026-12-01T12:00:00.000Z', hiddenLine = '<b>private Setup fixture output</b>';
 const secret = 'fixture-session-signing-key';

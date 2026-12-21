@@ -64,6 +64,9 @@ test('Firefox wizard: trusted consent, native F5, one POST after dropped body, s
             if (req.method === 'GET' && pathname === '/fixture/owner-session') {
                 return reply(303, {}, 'application/json', { Location: task, 'Set-Cookie': 'fixture=owner; Path=/; HttpOnly' });
             }
+            if (req.method === 'GET' && pathname === '/fixture/observer') {
+                return reply(200, '<!doctype html><title>Observer fixture</title>', 'text/html');
+            }
             if (req.method === 'GET' && staticFiles.has(pathname)) {
                 const bytes = readFileSync(join(root, 'public', pathname));
                 if (!pathname.endsWith('/style.min.css')) {
@@ -279,11 +282,17 @@ test('Firefox wizard: trusted consent, native F5, one POST after dropped body, s
             await reload();
             await waitStage('complete-onboarding', 'succeeded');
             assert.equal(await browser.evaluate(`${sub}.hasAttribute('href') || ${sub}.checkVisibility()`), false);
-            await browser.navigate(origin + '/fixture/other-session');
-            await reload();
-            assert.equal(await browser.evaluate(`Boolean(${sub})`), false);
-            assert.equal(await browser.evaluate(`(await fetch(${JSON.stringify(`${task}/events`)}, {headers: {Accept: 'text/event-stream'}})).status`), 404);
-            await browser.navigate(origin + '/fixture/owner-session');
+            try {
+                await browser.navigate(origin + '/fixture/other-session');
+                await reload();
+                assert.equal(await browser.evaluate(`Boolean(${sub})`), false);
+                // Firefox's privileged JSON viewer is not a same-origin document.
+                // Keep the foreign session cookie and probe from a normal page.
+                await browser.navigate(origin + '/fixture/observer');
+                assert.equal(await browser.evaluate(`(await fetch(${JSON.stringify(`${task}/events`)}, {headers: {Accept: 'text/event-stream'}})).status`), 404);
+            } finally {
+                await browser.navigate(origin + '/fixture/owner-session');
+            }
             assert.deepEqual(errors, []);
             console.log(JSON.stringify({ phase: 'lost-then-terminal', reload: 'native-F5', setupPosts: postCount(), modeledWrites: state.writes,
                 statusReads: state.ledger.filter(([, path]) => path === `${task}/status`).length,
