@@ -133,12 +133,17 @@ async function reserveSelection(d, req, inventory, explicitAnchor, verify, retir
     const ids = componentFor(inventory, seeds);
     const scope = new Set(ids);
     const rows = inventory.filter(row => ends(row).some(nodeId => scope.has(nodeId)));
+    const expectedAdd = req.reserveAddExpected;
+    if (expectedAdd !== undefined && (req.preview !== true || !explicitAnchor?.rebuildRelayReserve ||
+        explicitAnchor.rebuildAppliedRelayReserve != null || id(explicitAnchor.rebuildRelayReserve.nodeId) !== expectedAdd)) {
+        throw fail('REBUILD_PREVIEW_CHANGED');
+    }
     if (!knownPreview && !rows.some(row => row.rebuildRelayReserve != null || row.rebuildAppliedRelayReserve != null ||
         Object.hasOwn(row, 'rebuildRelayReserveFor'))) return;
     const unproved = 'REBUILD_SHORT_LINK_SCOPE_UNPROVED';
     if (!d.relayReserve || retire || req.nodeId !== undefined || req.nodeSelection !== undefined ||
         req.remove !== undefined && req.remove !== false || typeof req.preview !== 'boolean' ||
-        Reflect.ownKeys(req).some(key => !['linkId', 'preview', 'remove', 'expectedPreview', 'acceptPortalRestart', 'progress', 'reserveProposal'].includes(key)) ||
+        Reflect.ownKeys(req).some(key => !['linkId', 'preview', 'remove', 'expectedPreview', 'acceptPortalRestart', 'progress', 'reserveProposal', 'reserveAddExpected'].includes(key)) ||
         req.preview === true && (req.expectedPreview !== undefined || Object.hasOwn(req, 'acceptPortalRestart')) || !explicitAnchor ||
         (explicitAnchor.rebuildRelayReserve == null) === (explicitAnchor.rebuildAppliedRelayReserve == null)) {
         throw fail(knownPreview ? 'REBUILD_PREVIEW_CHANGED' : unproved);
@@ -157,7 +162,8 @@ async function reserveSelection(d, req, inventory, explicitAnchor, verify, retir
             lane.portalRestart && portalRestartToken(previewId, lane.portalRestart);
         if (req.preview) {
             req.progress?.advance?.('finish');
-            return { ...result, ...(lane.reserveRestart ? { reserveRestart: { ...lane.reserveRestart, consentToken } } :
+            return { ...result, ...(expectedAdd && { reserveAddNodeId: expectedAdd }),
+                ...(lane.reserveRestart ? { reserveRestart: { ...lane.reserveRestart, consentToken } } :
                 consentToken && { portalRestart: { ...lane.portalRestart, consentToken } }) };
         }
         if (previewId !== req.expectedPreview) throw previewRefusal('REBUILD_PREVIEW_CHANGED', { ...result, allowed: false });

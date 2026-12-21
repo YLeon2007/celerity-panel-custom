@@ -304,11 +304,11 @@ class _Book:
 
     def preview(self, adding, operation):
         p = self.plan
-        # The stock route resolves linkId and domainLinkId to the same anchor.
-        # Baseline spent {linkId}; Add uses the stock alias after draft readback.
+        # Baseline spent {linkId}; Add selects the exact saved anchor/reserve pair.
         # Remove uses explicit remove:false, not deletion of the primary anchor.
         # Keep all three intent bodies distinct without changing the replay guard.
-        body = {'domainLinkId': p.anchor} if adding else {'linkId': p.anchor, 'remove': False}
+        body = ({'intent': 'reserve-add-preview', 'linkId': p.anchor, 'reserveNodeId': p.reserve}
+                if adding else {'linkId': p.anchor, 'remove': False})
         label = 'add-preview' if adding else 'remove-preview'
         with self.timed_change(label, p.limits.preview_wire, operation) as started:
             reply = self.request('POST', PREVIEW, body=body, operation=operation, cap=p.limits.preview_wire)
@@ -316,6 +316,8 @@ class _Book:
         need(type(reply) is dict and reply.get('allowed') is True and 'error' not in reply and
              hexstr(reply.get('previewId'), 128) and 'portalRestart' not in reply and
              'acceptClientChanges' not in reply and 'acceptPortalRestart' not in reply, 'PREVIEW')
+        if adding:
+            need(reply.get('reserveAddNodeId') == p.reserve, 'PREVIEW_RESERVE_ADD')
         order = p.add_order if adding else p.add_order[::-1]
         nodes = reply.get('nodes')
         need(type(nodes) is list and len(nodes) == len(order), 'PREVIEW_SCOPE')

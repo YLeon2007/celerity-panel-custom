@@ -150,7 +150,16 @@ const service = {
             return result;
         }
         assert.equal(input.linkId, anchor);
-        assert.equal(input.remove, false, 'reserve removal must never preview deleting the anchor');
+        const savedAddPreview = input.preview === true && draft !== null;
+        if (savedAddPreview) {
+            assert.equal(Object.hasOwn(input, 'remove'), false);
+            assert.equal(input.reserveAddExpected, reserve);
+            assert.equal(input.reserveAddExpected, draft);
+            assert.equal(applied, null);
+        } else {
+            assert.equal(input.remove, false, 'reserve removal must never preview deleting the anchor');
+            assert.equal(Object.hasOwn(input, 'reserveAddExpected'), false);
+        }
         if (!primarySettled) {
             if (!input.preview) {
                 assert.equal(input.expectedPreview, 'f'.repeat(128));
@@ -164,7 +173,7 @@ const service = {
         const response = report();
         if (input.preview) {
             calls.push(['preview', adding]);
-            return response;
+            return savedAddPreview ? {...response, reserveAddNodeId: input.reserveAddExpected} : response;
         }
         assert.equal(input.expectedPreview, response.previewId);
         assert.equal(input.acceptPortalRestart, response.reserveRestart.consentToken);
@@ -210,7 +219,7 @@ app.use((req, _res, next) => {
         const expected = calls.length === 0 ? {linkId: anchor}
             : calls.length === 2 ? {intent:'reserve-add-observation',linkId:anchor,reserveNodeId:reserve}
             : calls.length === 3 ? {nodeId: reserve}
-            : draft ? {domainLinkId: anchor} : {linkId: anchor, remove: false};
+            : draft ? {intent: 'reserve-add-preview', linkId: anchor, reserveNodeId: reserve} : {linkId: anchor, remove: false};
         assert.deepEqual(req.body, expected);
     }
     if (req.path === prefix + '/topology/deploy') {

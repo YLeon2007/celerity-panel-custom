@@ -1189,14 +1189,15 @@
     const isOperationId = id => typeof id === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\s\S])/.test(id);
     // The tab retains only the non-secret lookup ID, not the selector, consent,
     // session token or request. A restored ID can never be used to submit Apply.
-    const storageKey = kind => kind === 'delete' ? 'c3.rebuild.pendingDelete' : pendingApplyKey;
+    const storageKey = kind => kind === 'delete' ? 'c3.rebuild.pendingDelete'
+        : kind === 'reserve-preparation' ? 'c3.rebuild.pendingReservePreparation' : pendingApplyKey;
     function storedApplyId(kind) {
         try {
             const id = window.sessionStorage?.getItem(storageKey(kind));
             if (isOperationId(id)) return id;
         } catch (_) { /* Storage unavailable; only the in-page guard is available. */ }
     }
-    const restoredKind = storedApplyId('apply') ? 'apply' : 'delete';
+    const restoredKind = ['reserve-preparation', 'apply', 'delete'].find(kind => storedApplyId(kind));
     const restoredId = storedApplyId(restoredKind);
     let applyAttempt = restoredId ? { id: restoredId, kind: restoredKind, unknown: true } : undefined;
     const applyPending = currentId => !!applyAttempt && (applyAttempt.unknown === true || currentId !== applyAttempt.id);
@@ -1253,6 +1254,12 @@
         catch (_) { /* Only exact matching receipts can resolve the attempt. */ }
         if (!stillCurrent()) return;
         const data = reply?.data;
+        if (attempt.kind === 'reserve-preparation') {
+            // A generic successful status has neither the node nor the
+            // preview-bound preparation receipt. Keep the attempt fenced.
+            return reply?.status === 200 && exactFields(data, ['operationId', 'status']) &&
+                data.operationId === attempt.id && data.status === 'not-dispatched' ? data.status : undefined;
+        }
         if (!removing && reply?.status === 200 && manualObservation(data, attempt.id)) return 'manual';
         const progress = window.C3RebuildProgress;
         const resolved = !removing && reply?.status === 200 && data?.operationId === attempt.id ? progress?.resolutionStatus(data) : undefined;
@@ -1348,8 +1355,9 @@
         if (id && attempt?.id === id) Object.assign(attempt, { detail, readback, afterRemoval, unknown: true });
         if (!attempt?.unknown || !labels) return;
         const removing = attempt.kind === 'delete';
-        const safety = removing ? labels.deleteUnknownWarning : labels.applyUnknownWarning;
-        const resolution = !removing && window.C3RebuildProgress && isOperationId(attempt.id) && labels.resolveApply ? {
+        const preparingReserve = attempt.kind === 'reserve-preparation';
+        const safety = preparingReserve ? labels.relayReserve.prepareUnconfirmed : removing ? labels.deleteUnknownWarning : labels.applyUnknownWarning;
+        const resolution = !removing && !preparingReserve && window.C3RebuildProgress && isOperationId(attempt.id) && labels.resolveApply ? {
             message: attempt.resolutionMessage,
             pending: attempt.resolving,
             manualAvailable: attempt.manualAvailable,
@@ -2313,7 +2321,7 @@
                 setStatus(copy.prepareRequired);
                 if (!await askPreparation(row, nodeId, report)) return setStatus(copy.prepareCancelled);
                 if (!sameChoice()) return setStatus(labels.clientChanges.sessionChanged);
-                const operationId = beginApply();
+                const operationId = beginApply('reserve-preparation');
                 if (!operationId) return setStatus(copy.prepareUnconfirmed);
                 const confirmed = ({ status, data }) => status === 200 && applySucceeded(data, operationId, report.previewId) && idleRelayPreparation(data, nodeId);
                 setStatus(copy.preparing);
@@ -2381,7 +2389,7 @@
                         render(chains, saved && !prerequisite ? linkId : undefined);
                         setStatus(prerequisite || (saved ? copy.saved : refused || copy.saveUnconfirmed));
                         if (preparation === 'prepared' && acknowledged && saved && !prerequisite) {
-                            return await reservePreview(rows.get(linkId));
+                            return await reservePreview(rows.get(linkId), nodeId);
                         }
                         if (intent && !prerequisite && !acknowledged && !saved) readable = false;
                     } catch (_) {
@@ -2398,10 +2406,10 @@
                 if (!canEdit() || choice(row) !== reserveNodeId || appliedReserveNodeId === reserveNodeId) return;
                 await duringAction(() => reservePreview(row));
             }
-            async function reservePreview(row) {
+            async function reservePreview(row, expectedAddNodeId) {
                 const { linkId, geoGatewayId } = row.chain;
                 return runCardApply(row.preview, {
-                    linkId, setStatus, dialog, requireReserveRestart: Boolean(geoGatewayId),
+                    linkId, setStatus, dialog, expectedAddNodeId, requireReserveRestart: Boolean(geoGatewayId),
                     lookupNode: id => ({ label: id === relayId ? opener.dataset.nodeName : id === row.chain.gatewayId ? row.chain.gatewayName
                         : id === geoGatewayId ? row.chain.geoGatewayName : row.chain.options.get(id) }),
                     refresh: async (message = row.form.dataset.applied) => {
@@ -2492,8 +2500,13 @@
             setStatus('');
             try {
                 if (!panelToken(csrf)) return setStatus(copy.sessionChanged);
-                const { status, data: report } = await withModalProgress(reserve?.dialog, () => requestPreview(selector, csrf));
+                const expectedAdd = reserve?.expectedAddNodeId;
+                const previewSelector = expectedAdd ? { intent: 'reserve-add-preview', linkId, reserveNodeId: expectedAdd } : selector;
+                const { status, data: report } = await withModalProgress(reserve?.dialog, () => requestPreview(previewSelector, csrf));
                 if (!sameSession() || csrfRejected(status, report)) return setStatus(copy.sessionChanged);
+                if (expectedAdd && status === 200 && report?.reserveAddNodeId !== expectedAdd) {
+                    return await showRefusal(labels.relayReserve.preparedRefreshRequired, labels.operationErrorTitle);
+                }
                 if (status !== 200 || !matchesTarget(report) || !isPreviewId(report.previewId) || (!linkId && report.previewId.length !== 128)) {
                     const prerequisite = captureRefusalText(status, report?.error, Boolean(reserve));
                     if (prerequisite) return await showRefusal(prerequisite, labels.operationErrorTitle);

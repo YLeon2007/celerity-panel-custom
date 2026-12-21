@@ -436,4 +436,4 @@ function composeRebuildProfilesWithAccountExits({ nodes, links, dialerVersions, 
 }
 
 module.exports = { composeRebuildProfiles, composeRebuildProfilesWithAccountExits, REBUILD_POLICY_RULE_PREFIX,
-    EXTRA_INBOUND_RULE_PREFIX, ingressTag, egressTag };
+    EXTRA_INBOUND_RULE_PREFIX, ingressTag, egressTag, emptyRebuildBridgeProfile: blackholeProfile };

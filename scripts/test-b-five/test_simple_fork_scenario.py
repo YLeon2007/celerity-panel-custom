@@ -96,7 +96,8 @@ class Lab:
             if self.fault in ('slow-preview', 'late-preview'):
                 self.clock.sleep(14 if self.fault == 'slow-preview' else 31)
             self.events.append(('preview', adding))
-            t.assertEqual(body, {'domainLinkId': p.anchor} if adding else {'linkId': p.anchor, 'remove': False})
+            t.assertEqual(body, {'intent': 'reserve-add-preview', 'linkId': p.anchor, 'reserveNodeId': p.reserve}
+                          if adding else {'linkId': p.anchor, 'remove': False})
             order = p.add_order if adding else p.add_order[::-1]
             profiles = [{'nodeId': node, 'profiles': [dict(profile=profile, change='replace', protectedChanged=False)]}
                         for node, profile in order]
@@ -106,6 +107,8 @@ class Lab:
                        for node, profile in order if p.portal_restart or node != p.portal]
             row = dict(allowed=True, previewId=('d' if adding else 'e') * 128, nodes=profiles,
                        reserveRestart=dict(consentToken=consent, nodes=restart))
+            if adding and self.fault != 'missing-add-selector':
+                row['reserveAddNodeId'] = p.primary if self.fault == 'wrong-add-selector' else p.reserve
             self.journals[op] = 'preview'
         elif method == 'POST' and path == sf.DEPLOY:
             adding = self.desired is not None
@@ -251,13 +254,15 @@ class BookTests(unittest.TestCase):
                 lab.panel.request('POST', sf.PREVIEW, expect=200, json_body=body, operation_id=str(uuid4()))
             with self.assertRaisesRegex(vm_panel._ExerciseRefusal, '^PANEL_EXERCISE_REPLAY$'):
                 lab.panel.request('POST', sf.PREVIEW, expect=200,
-                                  json_body={'domainLinkId': lab.plan.anchor}, operation_id=op)
+                                  json_body={'intent': 'reserve-add-preview', 'linkId': lab.plan.anchor,
+                                             'reserveNodeId': lab.plan.reserve}, operation_id=op)
             http.assert_called_once()
         lab.run()
         previews = [(req, operation) for method, path, req, operation in lab.wire
                     if method == 'POST' and path == sf.PREVIEW]
         self.assertEqual([req for req, _ in previews],
-                         [{'domainLinkId': lab.plan.anchor}, {**body, 'remove': False}])
+                         [{'intent': 'reserve-add-preview', 'linkId': lab.plan.anchor,
+                           'reserveNodeId': lab.plan.reserve}, {**body, 'remove': False}])
         self.assertEqual(len({op, *(operation for _, operation in previews)}), 3)
         self.assertFalse(lab.panel._unknown)
 
@@ -327,6 +332,15 @@ class BookTests(unittest.TestCase):
                 with self.assertRaisesRegex(sf.Hold, reason):
                     lab.run()
                 self.assertEqual([e for e in lab.events if e[0] == 'apply'], writes)
+
+    def test_add_preview_requires_exact_reserve_node_before_apply(self):
+        for fault in ('missing-add-selector', 'wrong-add-selector'):
+            with self.subTest(fault=fault):
+                lab = Lab(self, fault)
+                with self.assertRaisesRegex(sf.Hold, '^SIMPLE_FORK_PREVIEW_RESERVE_ADD$'):
+                    lab.run()
+                self.assertEqual(lab.events[-1], ('preview', True))
+                self.assertFalse(any(path == sf.DEPLOY for _, path, _, _ in lab.wire))
 
     def test_wrong_terminal_receipt_blocks_first_fault(self):
         lab = Lab(self, 'wrong-journal')

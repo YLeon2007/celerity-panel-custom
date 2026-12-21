@@ -260,6 +260,11 @@ async function fixture(t, fault = {}) {
             },
             async observeMain(command){
                 assertOwner();
+                if (command.endsWith(' -- xray-bridge.service')) {
+                    assert.equal(key,R);
+                    return {code:0, stderr:'', stdout:'Id=xray-bridge.service\nLoadState=not-found\n'
+                        +`ActiveState=${fault.activeBridge?'active':'inactive'}\nSubState=dead\nMainPID=0\nJob=\nFragmentPath=\nDropInPaths=\n`};
+                }
                 await fault.onPinRead?.(key);
                 const selected = [...command.matchAll(/\/usr\/local\/etc\/xray(-bridge)?\/config\.json/g)].map(value=>value[1]?'bridge':'main');
                 assert.ok(selected.length);
@@ -451,6 +456,28 @@ const reserveDraftRequest = (f, options) => f.send(`/rebuild/relay-reserve/${ANC
     { ...options, method:'PUT' });
 const reserveDraftList = (f, options) => f.send(`/rebuild/relay-reserve/${M}`, undefined, undefined, options);
 const observation = { intent:'reserve-add-observation', linkId:ANCHOR, reserveNodeId:R };
+const boundAdd = { ...observation, intent:'reserve-add-preview' };
+test('fresh reserve Add Preview proves the selected draft and cannot select another action', async t => {
+    const f = await fixture(t);
+    const before = reserveEstate(f);
+    const preview = await f.send('/rebuild/preview', boundAdd);
+    const expectedPreview = allowed(preview);
+    assert.equal(preview.body.reserveAddNodeId, R);
+    const wrong = await f.send('/rebuild/preview', {...boundAdd,reserveNodeId:M});
+    assert.equal(wrong.status,409);
+    assert.equal(wrong.body.error?.code,'REBUILD_PREVIEW_CHANGED');
+    const writer = await f.send('/topology/deploy', {...boundAdd,expectedPreview},randomUUID());
+    assert.equal(writer.status,400);
+    assert.equal(writer.body.error?.code,'REBUILD_INVALID_REQUEST');
+    assert.deepEqual(reserveEstate(f),before);
+    detachDraft(f);
+    const detached = reserveEstate(f);
+    const absent = await f.send('/rebuild/preview', boundAdd);
+    assert.equal(absent.status,409);
+    assert.equal(absent.body.error?.code,'REBUILD_PREVIEW_CHANGED');
+    assert.deepEqual(reserveEstate(f),detached);
+    assert.deepEqual([f.dispatches,f.publications,f.store.commits],[[],[],[]]);
+});
 function detachDraft(f) {
     const rows = f.store.current.links;
     const saved = [rows.get(INGRESS), rows.get(EGRESS)];
@@ -500,6 +527,20 @@ test('reserve observation cannot reuse a saved selection or become an Apply', as
     assert.equal(result.body.error?.code,'REBUILD_INVALID_REQUEST');
     assert.deepEqual(reserveEstate(f),before);
     assert.deepEqual([f.effects,f.dispatches,f.publications,f.store.commits],[[],[],[],[]]);
+});
+
+test('reserve preparation observation refuses a non-stock or active existing BRIDGE', async t => {
+    for (const activeBridge of [false,true]) await t.test(activeBridge?'active':'non-stock', async t => {
+        const f = await fixture(t,{autoStock:true,activeBridge});
+        detachDraft(f);
+        if (!activeBridge) f.runtime.get(slot(R,'bridge')).bytes = Buffer.from('{}');
+        const before = reserveEstate(f);
+        const observed = await f.send('/rebuild/preview',observation);
+        assert.equal(observed.status,409);
+        assert.equal(observed.body.error?.code,'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+        assert.deepEqual(reserveEstate(f),before);
+        assert.deepEqual([f.effects,f.dispatches,f.publications,f.store.commits],[[],[],[],[]]);
+    });
 });
 
 test('reserve preparation observation refuses a grant and a link added during its pin read', async t => {

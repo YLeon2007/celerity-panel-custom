@@ -397,7 +397,7 @@ test('Firefox requires separate R2 preparation and reserve Add approvals', { tim
     const previewPath = '/api/cascade/rebuild/preview', deployPath = '/api/cascade/topology/deploy';
     const listPath = route + relay, savePath = route + anchor;
     const proposal = { intent: 'reserve-add-observation', linkId: anchor, reserveNodeId: reserve };
-    const nodePreview = { nodeId: reserve }, addPreview = { linkId: anchor };
+    const nodePreview = { nodeId: reserve }, addPreview = { intent: 'reserve-add-preview', linkId: anchor, reserveNodeId: reserve };
     const get = ['GET', listPath, undefined];
     const post = (path, body) => ['POST', path, body];
     const beforeConsent = [get, post(previewPath, proposal), post(previewPath, nodePreview)];
@@ -441,9 +441,10 @@ test('Firefox requires separate R2 preparation and reserve Add approvals', { tim
                 assert.ok(match && uuid.test(match[1]) && polls.length < 100);
                 const [, id, journal] = match;
                 const receipt = journals.get(id);
-                const code = journal && receipt ? 200 : 404;
+                const generic = !journal && mode === 'unknown' && receipt?.status === 'succeeded';
+                const code = journal && receipt || generic ? 200 : 404;
                 polls.push({ id, journal: Boolean(journal), code, status: receipt?.status });
-                return send(journal && receipt || {}, code);
+                return send(generic ? { operationId: id, status: 'succeeded' } : journal && receipt || {}, code);
             }
             if (path.startsWith('/api/')) {
                 let body, id;
@@ -498,7 +499,7 @@ test('Firefox requires separate R2 preparation and reserve Add approvals', { tim
                     return respond({ executionMode: 'rebuild', status: 'succeeded', ...nodeReport, operationId: id });
                 }
                 if (path === savePath && phase === 'save') {
-                    assert.equal(mode, 'success', 'unacknowledged preparation cannot save');
+                    assert.ok(mode === 'success' || mode === 'changed reserve', 'unacknowledged preparation cannot save');
                     assert.deepEqual(body, { nodeId: reserve });
                     phase = 'link';
                     desired = reserve;
@@ -507,7 +508,7 @@ test('Firefox requires separate R2 preparation and reserve Add approvals', { tim
                 if (path === previewPath && phase === 'link') {
                     assert.deepEqual(body, addPreview);
                     phase = 'link Apply';
-                    return respond(addReport);
+                    return respond({ ...addReport, reserveAddNodeId: mode === 'changed reserve' ? prior : reserve });
                 }
                 if (path === deployPath && phase === 'link Apply') {
                     assert.deepEqual(body, addApply);
@@ -542,14 +543,14 @@ test('Firefox requires separate R2 preparation and reserve Add approvals', { tim
             await browser.click(selector);
             assert.equal(await browser.evaluate(`window.fixtureTrustedClick === ${quote(selector)}`), true, `trusted click: ${selector}`);
         };
-        const storage = () => browser.evaluate("sessionStorage.getItem('c3.rebuild.pendingApply')");
+        const storage = () => browser.evaluate("sessionStorage.getItem('c3.rebuild.pendingReservePreparation')");
         const trackClicks = () => browser.evaluate(`(() => {
             const selectors = ${quote([primaryButton, save, consent, cancel, close, '#rebuildPreviewApply', '#rebuildPreviewLookup'])};
             document.addEventListener('click', event => {
                 if (event.isTrusted) window.fixtureTrustedClick = selectors.find(selector => event.target.closest(selector));
             }, true);
         })()`);
-        for (const scenario of ['success', 'cancel', 'mismatch', 'refused', 'unknown']) {
+        for (const scenario of ['success', 'cancel', 'mismatch', 'refused', 'changed reserve', 'unknown']) {
             await suite.test(scenario, async () => {
                 mode = scenario;
                 desired = applied = null;
@@ -619,6 +620,11 @@ test('Firefox requires separate R2 preparation and reserve Add approvals', { tim
                     await waitText(status, t('network.map.rebuild.applied', lang));
                     assert.deepEqual(wire().slice(-2), [post(deployPath, addApply), get]);
                     assert.equal(applied, reserve);
+                } else if (mode === 'changed reserve') {
+                    await browser.wait(`${valueOf(previewDialog)}.open && ${valueOf('#rebuildPreviewApply')}.hidden`);
+                    await waitText('#rebuildPreviewWarning', words.preparedRefreshRequired);
+                    assert.deepEqual(wire(), [...throughApply, get, ['PUT', savePath, { nodeId: reserve }], get, post(previewPath, addPreview)]);
+                    assert.equal(applied, null);
                 } else if (mode === 'refused') {
                     await waitText(status, t('network.rebuildPreview.operationErrors.REBUILD_PREVIEW_CHANGED', lang));
                     assert.equal(await storage(), null);
@@ -640,7 +646,7 @@ test('Firefox requires separate R2 preparation and reserve Add approvals', { tim
                     await browser.wait(`${valueOf(previewDialog)}.open && !${valueOf('#rebuildPreviewLookup')}.hidden`);
                     await click('#rebuildPreviewLookup');
                     await browser.wait(`${valueOf(previewDialog)}.open && !${valueOf('#rebuildPreviewLookup')}.disabled`);
-                    assert.deepEqual(polls.filter(poll => !poll.journal).map(({ id, code }) => [id, code]), [[preparationId, 404]]);
+                    assert.deepEqual(polls.filter(poll => !poll.journal).map(({ id, code }) => [id, code]), [[preparationId, 200]]);
                     assert.equal(await storage(), preparationId);
                     assert.deepEqual(wire(), throughApply);
                 }

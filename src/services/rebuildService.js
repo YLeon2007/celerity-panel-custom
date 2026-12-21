@@ -11,7 +11,8 @@ const {createOrdinaryScopedReadBatch}=require('./rebuildOrdinaryScopedReadBatch'
 const {checkNeighborRefusal,componentPreviewSshRefusal}=require('./rebuildNeighborRefusal');
 const {operationSshFailureForError,markIncidentLink}=require('./rebuildOperationErrors');
 const {withNodes,makeLocks,cutoverOwner,membershipOwner,nodeLockVerifier,persistUnreachableIntent,applyWriterVerifier}=require('./rebuildLocks');
-const {composeRebuildProfiles,composeRebuildProfilesWithAccountExits,EXTRA_INBOUND_RULE_PREFIX,REBUILD_POLICY_RULE_PREFIX,egressTag}=require('../modules/relay-l2tp/services/rebuildTopologyComposer');
+const {composeRebuildProfiles,composeRebuildProfilesWithAccountExits,EXTRA_INBOUND_RULE_PREFIX,REBUILD_POLICY_RULE_PREFIX,
+    egressTag,emptyRebuildBridgeProfile}=require('../modules/relay-l2tp/services/rebuildTopologyComposer');
 const {resolveAccountExit}=require('../modules/relay-l2tp/domain/rebuildAccountExit');
 const {readRelayAccountExits,hasStoredAccountExit,RELAY_ACCOUNT_EXIT_STATE_FIELDS}=require('./rebuildRelayAccountInventory');
 const {renderNetworkCandidate}=require('./rebuildRelayNetworkPreview');
@@ -1403,6 +1404,11 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 });
                 if (originalRows) {
                     await checkedRows();
+                    if (!directState) {
+                        const bridge = pins.find(pin=>pin.nodeId===opening.reserveId&&pin.profile==='bridge');
+                        requireProof(bridge?.sha256===profileSha256(profileBytes(emptyRebuildBridgeProfile())) &&
+                            await idleRelayBridgeInactive(transports.get(opening.reserveId)));
+                    }
                     requireProof(isDeepStrictEqual(pins, await readReserveProfilePins(transports,opening.roles)),'REBUILD_PREVIEW_CHANGED');
                     await checkedRows();
                     await verifyOwner();

@@ -496,7 +496,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
  };
  const run=async(req,preview=false,remove=false,allowNode=false,allowConsent=false,outcome)=>{
   const body=req.body, expectedPreview=body?.expectedPreview;
-  if(body?.intent==='reserve-add-observation')throw fail('REBUILD_INVALID_REQUEST');
+  if(['reserve-add-observation','reserve-add-preview'].includes(body?.intent))throw fail('REBUILD_INVALID_REQUEST');
   const startingApply=lateKcpCheck=>{
     if(outcome&&!preview){outcome.applyStarted=true;outcome.lateKcpCheck=lateKcpCheck;}
   };
@@ -808,11 +808,12 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     if(req.get('Content-Type')&&!req.is('application/json'))throw fail('REBUILD_INVALID_REQUEST');
     if(remove!==undefined&&typeof remove!=='boolean')throw fail('REBUILD_INVALID_REQUEST');
     let result;
-    if(body?.intent==='reserve-add-observation'){
+    if(['reserve-add-observation','reserve-add-preview'].includes(body?.intent)){
         if(!isRelayReserveEnabled(env)||!applySession(req)||!req.is('application/json')||
             Object.getPrototypeOf(body)!==Object.prototype||Object.keys(body).length!==3||
             !objectId(body.linkId)||!objectId(body.reserveNodeId))throw fail('REBUILD_INVALID_REQUEST');
-        result=await timed(outcome,()=>service.execute({linkId:body.linkId.toLowerCase(),reserveProposal:body.reserveNodeId.toLowerCase(),
+        const selector=body.intent==='reserve-add-observation'?'reserveProposal':'reserveAddExpected';
+        result=await timed(outcome,()=>service.execute({linkId:body.linkId.toLowerCase(),[selector]:body.reserveNodeId.toLowerCase(),
             preview:true,...(outcome.progress&&{progress:outcome.progress})}));
     }else if(incident){
         // Ordinary and older servers still reject the paired selector;
