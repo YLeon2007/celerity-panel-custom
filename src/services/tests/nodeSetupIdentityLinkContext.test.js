@@ -1,8 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { randomUUID } = require('node:crypto');
-const { mkdtemp, rm } = require('node:fs/promises');
+const { mkdtemp, readlink, rm } = require('node:fs/promises');
 const { networkInterfaces, tmpdir } = require('node:os');
 const { join } = require('node:path');
 const test = require('node:test');
@@ -75,28 +74,26 @@ test('malformed link ID preserves the 409 but exposes no row fields', async t =>
     await refused(undefined);
 });
 
-// Opt in only with an owned, loopback-only replica set named c3SetupLinkFixture.
-const port = process.env.C3_SETUP_LINK_FIXTURE_PORT;
+// Start a fresh replica set in the same isolated network as the test file.
 test('Rebuild Setup projects the actual majority-read witness without changing admission', {
-    skip: !port && 'Requires a private loopback MongoDB replica set',
+    skip: !process.env.C3_MONGOD && 'Requires a private loopback MongoDB replica set', timeout: 60_000,
 }, async t => {
     assert.deepEqual(Object.keys(networkInterfaces()), ['lo']);
-    assert.match(port, /^\d{4,5}$/);
-    assert.ok(Number(port) >= 1024 && Number(port) <= 65535);
+    const parent = process.env.C3_SETUP_IDENTITY_PARENT_NETNS;
+    assert.match(parent ?? '', /^net:\[\d+\]$/);
+    assert.notEqual(await readlink('/proc/self/ns/net'), parent);
     rebuildMode(t, true);
-    const replica = 'c3SetupLinkFixture';
-    const host = `127.0.0.1:${port}`;
-    let db;
-    t.after(async () => { try { await db?.dropDatabase(); } finally { await mongoose.disconnect(); } });
-    await mongoose.connect(`mongodb://${host}/?replicaSet=${replica}`, {
-        dbName: `c3_setup_links_${randomUUID().replaceAll('-', '')}`, serverSelectionTimeoutMS: 2000,
-        monitorCommands: true, autoCreate: false, autoIndex: false, readPreference: 'secondaryPreferred',
-    });
-    const hello = await mongoose.connection.db.admin().command({ hello: 1 });
-    assert.equal(hello.setName, replica);
+    const { fixture } = require('../../modules/relay-l2tp/tests/helpers/installedEditMongoFixture');
+    const mongo = fixture({ readPreference: 'secondaryPreferred' });
+    t.after(() => mongo.stop());
+    await mongo.start();
+    mongo.guarded();
+    const db = mongo.connection.db;
+    const { port, replicaSet } = mongo.lifecycle;
+    const hello = await db.admin().command({ hello: 1, $readPreference: { mode: 'primary' } });
+    assert.equal(hello.setName, replicaSet);
     assert.equal(hello.isWritablePrimary, true);
-    assert.deepEqual(hello.hosts, [host]);
-    db = mongoose.connection.db;
+    assert.deepEqual(hello.hosts, [`127.0.0.1:${port}`]);
     const journal = await mkdtemp(join(tmpdir(), 'c3-setup-link-journal-'));
     t.after(() => rm(journal, { recursive: true, force: true }));
     const { makeLocks, withNode } = require('../rebuildLocks');
@@ -161,7 +158,7 @@ test('Rebuild Setup projects the actual majority-read witness without changing a
                 await assert.rejects(run(notDispatched), error => {
                     assert.deepEqual(describeSetupIdentityError(error), {
                         status: 409, code: 'SETUP_IDENTITY_LINKED',
-                        error: 'Auto Setup cannot preserve the applied cascade profile of this node or an alias. Use the cascade maintenance workflow.',
+                        error: 'This node or a node with the same SSH identity belongs to a chain. Use the link’s Preview/Apply to change its configuration. Remove the node from the chain before reinstalling it.',
                         links: [{ id: String(linkId), name: label }],
                     });
                     return true;

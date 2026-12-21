@@ -17,7 +17,7 @@ const portClosed = port => new Promise(resolve => {
     socket.once('connect', () => { socket.destroy(); resolve(false); });
     socket.once('error', error => resolve(error.code === 'ECONNREFUSED'));
 });
-function fixture({ shutdownTimeoutMs = 15000 } = {}) {
+function fixture({ shutdownTimeoutMs = 15000, readPreference = 'primary' } = {}) {
     let child, directory, connection, database, port, models, evidence;
     const commands = [], lifecycle = {}, sessions = [];
     const guarded = () => {
@@ -75,7 +75,7 @@ function fixture({ shutdownTimeoutMs = 15000 } = {}) {
             } catch (error) { error.message += `; owned mongod stderr: ${stderr}`; throw error; }
             finally { await direct.close(); }
             await mongoose.connect(`mongodb://127.0.0.1:${port}/${database}?replicaSet=${replicaSet}&appName=c3-installed-edit`, {
-                monitorCommands: true, serverSelectionTimeoutMS: 5000, maxPoolSize: 4 });
+                monitorCommands: true, serverSelectionTimeoutMS: 5000, maxPoolSize: 4, readPreference });
             connection = mongoose.connection; guarded();
             connection.getClient().on('commandStarted', event => {
                 const c = event.command, name = event.commandName;
