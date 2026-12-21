@@ -1,4 +1,5 @@
 """One-node clean onboarding through stock authenticated HTTP and the original VM join."""
+from contextlib import contextmanager
 import hashlib
 import http.client
 import json
@@ -265,15 +266,15 @@ def client_argv(binary):
 def https_probe(account, run_dir, verify):
     """One native REALITY client and one cert-verified fixture HTTPS payload, no DNS.
 
-    The P fixture listener is both the stock REALITY cover target and the
-    inner test origin. Cover-only handshakes cannot return the challenge.
+    The P fixture serves the REALITY cover and HTTPS origin on separate
+    addresses. The origin is only reachable through the isolated TEST fabric.
     """
-    from vm_guest import ENV, cmd, digest, net, network_ok
+    from vm_guest import ENV, WIZARD_ORIGIN, cmd, digest, net, network_ok
     deadline = time.monotonic() + min(verify(), scaled(28))
     pid_binary = '/usr/local/bin/xray'
     manifest = json.loads((run_dir/'manifest.json').read_bytes())
     need(manifest['role'] == 'P' and digest(Path(pid_binary)) == manifest['files']['bin'][1], 'CLIENT_PIN')
-    network_ok('P', manifest['mac'], *net())
+    network_ok('P', manifest['mac'], *net(), wizard_origin=True)
 
     def remaining():
         left = min(verify(), deadline-time.monotonic())
@@ -314,6 +315,15 @@ def https_probe(account, run_dir, verify):
                 self.admitted += 1
                 return self.admitted <= 4 and address[0] == ROLE_IP
 
+        class Cover(socketserver.BaseRequestHandler):
+            def handle(self):
+                try:
+                    self.request.settimeout(min(scaled(5), max(.01, deadline-time.monotonic())))
+                    with server_tls.wrap_socket(self.request, server_side=True):
+                        pass  # The cover has no application endpoint.
+                except (OSError, ValueError):
+                    pass
+
         class Origin(socketserver.BaseRequestHandler):
             def handle(self):
                 try:
@@ -330,11 +340,22 @@ def https_probe(account, run_dir, verify):
                 except (OSError, ValueError):
                     pass  # local bounded cover connection; never export handshake bytes/errors
 
-        with Server((PANEL_IP, 443), Origin) as origin:
-            origin.admitted = 0
-            th = threading.Thread(target=origin.serve_forever, kwargs={'poll_interval': .05})
-            th.start()
-            try:
+        @contextmanager
+        def serve(address, handler):
+            with Server((address, 443), handler) as service:
+                service.admitted = 0
+                th = threading.Thread(target=service.serve_forever, kwargs={'poll_interval': .05})
+                th.start()
+                try:
+                    yield
+                finally:
+                    service.shutdown()
+                    th.join(timeout=scaled(2))
+                    need(not th.is_alive(), 'ORIGIN_WAIT')
+
+        phase = 'ORIGIN_LISTEN'
+        try:
+            with serve(PANEL_IP, Cover), serve(WIZARD_ORIGIN, Origin):
                 with socket.socket() as hold:
                     hold.bind(('127.0.0.1', 0))
                     socks_port = hold.getsockname()[1]
@@ -343,6 +364,7 @@ def https_probe(account, run_dir, verify):
                 child = subprocess.Popen(client_argv(pid_binary), env=ENV, stdin=subprocess.PIPE,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 try:
+                    phase = 'CLIENT_CONFIG'
                     with child.stdin as pipe:
                         need(pipe.write(data) == len(data), 'CLIENT_CONFIG')
                     # Inspect the owned loopback listener before dialing once.
@@ -356,18 +378,23 @@ def https_probe(account, run_dir, verify):
                             time.sleep(min(.05, remaining()))
                         else:
                             break
+                    phase = 'CLIENT_SOCKS'
                     with socket.create_connection(('127.0.0.1', socks_port), timeout=remaining()) as sock:
                         sock.sendall(b'\x05\x01\x00')
                         need(recv(sock, 2) == b'\x05\x00', 'CLIENT_SOCKS')
-                        sock.sendall(b'\x05\x01\x00\x01'+socket.inet_aton(PANEL_IP)+(443).to_bytes(2, 'big'))
+                        phase = 'CLIENT_CONNECT'
+                        sock.sendall(b'\x05\x01\x00\x01'+socket.inet_aton(WIZARD_ORIGIN)+(443).to_bytes(2, 'big'))
                         head = recv(sock, 4)
                         need(head[:3] == b'\x05\x00\x00' and head[3] in (1, 4), 'CLIENT_CONNECT')
                         recv(sock, (4 if head[3] == 1 else 16)+2)
+                        phase = 'CLIENT_TLS'
                         sock.settimeout(remaining())
                         with client_tls.wrap_socket(sock, server_hostname=COVER_SNI) as conn:
                             tls = conn.version()
                             need(tls == 'TLSv1.3' and conn.getpeercert(binary_form=True) == ssl.PEM_cert_to_DER_cert(pem) and
                                  conn.selected_alpn_protocol() == 'http/1.1', 'CLIENT_TLS')
+                            phase = 'CLIENT_HTTPS'
+                            conn.settimeout(remaining())
                             conn.sendall(req)
                             need(recv(conn, len(reply)) == reply and accepted.wait(min(.2, remaining())), 'CLIENT_HTTPS')
                 finally:
@@ -380,11 +407,13 @@ def https_probe(account, run_dir, verify):
                         child.wait(timeout=scaled(2))
                         raise RuntimeError('WIZARD_CLIENT_CLEANUP') from None
                 need(rc in (0, -15), 'CLIENT_EXIT')
-            finally:
-                origin.shutdown()
-                th.join(timeout=scaled(2))
-                need(not th.is_alive(), 'ORIGIN_WAIT')
-    network_ok('P', manifest['mac'], *net())
+        except TimeoutError:
+            raise RuntimeError('WIZARD_'+phase+'_TIMEOUT') from None
+        except ssl.SSLCertVerificationError:
+            raise RuntimeError('WIZARD_CLIENT_TLS_VERIFY') from None
+        except OSError:
+            raise RuntimeError('WIZARD_'+phase+'_IO') from None
+    network_ok('P', manifest['mac'], *net(), wizard_origin=True)
     return {'peer': ROLE, 'tls': tls, 'http': 200, 'clientWait': rc}
 
 

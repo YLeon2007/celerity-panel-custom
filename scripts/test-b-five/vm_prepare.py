@@ -205,10 +205,22 @@ def exercise_inputs(archive, sources):
     return {**sources, **result}
 
 
+def worker_payload():
+    source = timing.embed(Path(__file__).with_name('vm_guest.py').read_bytes())
+    l.need(0 < len(source) <= guest.EXERCISE_MEMBER_MAX, 'VM_WORKER_SOURCE_SIZE')
+    # The boot loader authenticates this blob before execution. Keep its
+    # 65535-byte admission limit and compile the exact original worker bytes.
+    packed = base64.b85encode(zlib.compress(source, 9))
+    worker = ('import base64 as _b85, zlib as _zl\n'
+              f'exec(compile(_zl.decompress(_b85.b85decode({packed!r})), "vm_guest.py", "exec"))\n').encode()
+    l.need(len(worker) <= 65535, 'VM_WORKER_PAYLOAD_SIZE')
+    return worker
+
+
 def prepare(work, archive, zip_path, tracked, gate, panel=None, relay=None, *, exercise=None):
     gate()
     l.verify(Path(XKEYGEN), KEYGEN_SHA)
-    worker = timing.embed(Path(__file__).with_name('vm_guest.py').read_bytes())
+    worker = worker_payload()
     identity = exercise is not None and guest.SETUP_SOURCE in exercise
     l.need(exercise is None or (panel is not None and bool(exercise) and
            (relay is None if identity else relay is not None)), 'VM_EXERCISE_SEED')

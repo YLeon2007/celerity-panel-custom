@@ -87,7 +87,7 @@ class SetupIdentityWire(unittest.TestCase):
                 guest.seed_destinations(role, {key: None})
         for factor in (1, 8):
             with patch.dict('os.environ', {vm_timing.KEY: str(factor)}):
-                source = vm_timing.embed(Path(guest.__file__).read_bytes())
+                source = vm_prepare.worker_payload()
                 self.assertLessEqual(len(source), 65535)
                 compile(source, 'guest-worker', 'exec')
 

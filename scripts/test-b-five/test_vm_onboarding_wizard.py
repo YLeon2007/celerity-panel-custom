@@ -2,6 +2,7 @@
 import copy
 import json
 from pathlib import Path
+import subprocess
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qsl, urlencode
@@ -13,7 +14,6 @@ import vm_onboarding_wizard as wizard
 import vm_panel
 import vm_prepare
 import vm_setup_identity as identity
-import vm_timing
 
 
 TASK = '00000000-0000-4000-a000-000000000001'
@@ -114,6 +114,30 @@ class WizardWire(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'WIZARD_SUBSCRIPTION_'):
                 wizard.parse_subscription(value)
 
+    def test_wizard_origin_route_is_required_and_exact_without_opening_other_routes(self):
+        ip = '192.0.0.52'
+        for role in ('P', 'R1'):
+            private = vm_guest.ROLES[role]
+            links = [{'ifname': 'lo'}, {'ifname': 'test0', 'address': '52:54:00:00:00:01',
+                      'flags': ['UP'], 'addr_info': [{'family': 'inet', 'local': private, 'prefixlen': 24}]}]
+            base = [{'dst': '10.77.57.0/24', 'dev': 'test0', 'protocol': 'kernel'},
+                    {'table': 'local', 'type': 'local', 'dst': private, 'dev': 'test0', 'protocol': 'kernel'}]
+            pin = ({'table': 'local', 'type': 'local', 'dst': ip, 'dev': 'lo', 'protocol': 'kernel',
+                    'scope': 'host', 'prefsrc': ip, 'flags': []} if role == 'P' else
+                   {'dst': ip, 'dev': 'test0', 'protocol': 'static', 'scope': 'link', 'flags': []})
+            check = lambda routes, **kw: vm_guest.network_ok(role, links[1]['address'], links, routes, [], **kw)
+            check(base)
+            check([*base, pin], wizard_origin=True)
+            with self.assertRaisesRegex(RuntimeError, 'GUEST_ROUTES'):
+                check([*base, pin])
+            with self.assertRaisesRegex(RuntimeError, 'GUEST_ROUTES'):
+                check(base, wizard_origin=True)
+            for extra in ({'dst': 'default', 'dev': 'test0', 'protocol': 'static'},
+                          {**pin, 'dst': '192.0.0.53'}, {**pin, 'gateway': vm_guest.ROLES['P']},
+                          {**pin, 'table': '234'}, pin):
+                with self.assertRaisesRegex(RuntimeError, 'GUEST_ROUTES'):
+                    check([*base, pin, extra], wizard_origin=True)
+
     def test_pinned_seed_sources_and_guest_worker_bound(self):
         here = Path(__file__).resolve().parent
         names = (*launcher.VM_HARNESS, launcher.VM_SETUP_MODULE, launcher.VM_WIZARD_MODULE)
@@ -129,7 +153,17 @@ class WizardWire(unittest.TestCase):
             else:
                 with self.assertRaisesRegex(RuntimeError, 'SEED_SETUP_ROSTER'):
                     vm_guest.seed_destinations(role, files)
-        self.assertLessEqual(len(vm_timing.embed((here/'vm_guest.py').read_bytes())), 65535)
+        worker = vm_prepare.worker_payload()
+        self.assertLessEqual(len(worker), 65535)
+        self.assertEqual(worker, vm_prepare.worker_payload())
+        # The actual wrapper executes in the same namespace as the guest
+        # worker in the seed loader; do not invoke main or change the host.
+        result = subprocess.run(['/usr/bin/python3', '-IB', '-c',
+            'import sys\nns = {"__name__": "vm_seed_worker"}\n'
+            'exec(compile(sys.stdin.buffer.read(), "vm_seed_worker", "exec"), ns)\n'
+            'assert callable(ns["main"]) and ns["WIZARD_ORIGIN"] == "192.0.0.52"'],
+            input=worker, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
         pins[launcher.VM_WIZARD_MODULE] = 'f'*64
         with self.assertRaisesRegex(launcher.Hold, 'VM_EXERCISE_SOURCE_PIN'):
             vm_prepare.exercise_sources(pins, here, launcher.VM_ONBOARDING)

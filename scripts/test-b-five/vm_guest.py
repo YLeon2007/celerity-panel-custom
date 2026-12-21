@@ -33,6 +33,7 @@ EXERCISE_ROOT = RUN/'exercise'
 SOURCE_PREFIX = 'exercise-'
 SETUP_SOURCE = 'exercise-vm_setup_identity.py'
 WIZARD_SOURCE = 'exercise-vm_onboarding_wizard.py'
+WIZARD_ORIGIN = '192.0.0.52'  # same isolated address used for a native fork origin
 EXERCISE_MEMBER_MAX = 128*1024
 EXERCISE_SOURCE_UID = 0
 MAX_ACTIVATION_SECONDS = 1610
@@ -438,7 +439,7 @@ def net():
     return ip('addr', 'show'), ip('-4', 'route', 'show', 'table', 'all'), ip('-6', 'route', 'show', 'table', 'all')
 
 
-def network_ok(role, mac, links, v4, v6):
+def network_ok(role, mac, links, v4, v6, *, wizard_origin=False):
     need(len(links) == 2 and {r['ifname'] for r in links} == {'test0', 'lo'}, 'GUEST_LINKS')
     eth = next(r for r in links if r['ifname'] == 'test0')
     need(eth['address'] == mac and 'UP' in eth['flags'] and
@@ -448,13 +449,22 @@ def network_ok(role, mac, links, v4, v6):
                ('local', 'broadcast', '10.77.57.255', 'test0'), ('local', 'broadcast', '10.77.57.0', 'test0'),
                ('local', 'local', '127.0.0.0/8', 'lo'), ('local', 'local', '127.0.0.1', 'lo'),
                ('local', 'broadcast', '127.255.255.255', 'lo')}
+    if wizard_origin:
+        expected = {'dst': WIZARD_ORIGIN, 'flags': []}
+        if role == 'P':
+            expected.update(table='local', type='local', dev='lo', scope='host', protocol='kernel', prefsrc=WIZARD_ORIGIN)
+        else:
+            need(role == 'R1', 'GUEST_ROUTES')
+            expected.update(dev='test0', scope='link', protocol='static')
+        need(v4.count(expected) == 1, 'GUEST_ROUTES')
+        v4 = [row for row in v4 if row != expected]
     rows = {(r.get('table', 'main'), r.get('type', 'unicast'), r.get('dst'), r.get('dev')) for r in v4}
     need(not v6 and rows <= allowed and ('main', 'unicast', '10.77.57.0/24', 'test0') in rows and
          ('local', 'local', ROLES[role], 'test0') in rows and all(r.get('protocol') == 'kernel' and
           not r.keys() & {'gateway', 'via', 'nhid', 'nexthops', 'encap', 'newdst'} for r in v4), 'GUEST_ROUTES')
 
 
-def configure(role, mac, *, setup_witness=False):
+def configure(role, mac, *, setup_witness=False, wizard_origin=False):
     ip = '/usr/sbin/ip'
     sysctl = '/usr/sbin/sysctl'
     cmd(sysctl, '-qw', 'net.ipv6.conf.all.disable_ipv6=1', 'net.ipv6.conf.default.disable_ipv6=1',
@@ -472,7 +482,13 @@ def configure(role, mac, *, setup_witness=False):
     cmd(ip, 'link', 'set', 'dev', 'lo', 'up')
     cmd(ip, 'link', 'set', 'dev', 'test0', 'up')
     cmd(ip, 'addr', 'replace', ROLES[role]+'/24', 'dev', 'test0')
-    network_ok(role, mac, *net())
+    if wizard_origin:
+        if role == 'P':
+            cmd(ip, 'addr', 'add', WIZARD_ORIGIN+'/32', 'dev', 'lo')
+        else:
+            need(role == 'R1', 'GUEST_ROUTES')
+            cmd(ip, 'route', 'add', WIZARD_ORIGIN+'/32', 'dev', 'test0', 'scope', 'link', 'proto', 'static')
+    network_ok(role, mac, *net(), wizard_origin=wizard_origin)
     sshd = Path('/etc/ssh/sshd_config')
     need(not sshd.is_symlink() and sshd.is_file(), 'STOCK_SSHD_CONFIG')
     config = f'''AddressFamily inet
@@ -506,7 +522,7 @@ def observe(nonce):
     need(os.geteuid() == 0 and re.fullmatch(r'[a-f0-9]{32}', nonce), 'INVENTORY_CHALLENGE')
     manifest = json.loads((RUN/'manifest.json').read_bytes())
     role, mac = manifest['role'], manifest['mac']
-    network_ok(role, mac, *net())
+    network_ok(role, mac, *net(), wizard_origin=WIZARD_SOURCE in manifest['files'])
     files = {}
     for name, (path, mode) in seed_destinations(role, manifest['files']).items():
         path = Path(path)
@@ -840,7 +856,7 @@ def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None,
             put(RUN/'exercise.claim', (nonce.encode(),), 0o400)
         progress('NETWORK')
         check()
-        network_ok('P', manifest['mac'], *net())
+        network_ok('P', manifest['mac'], *net(), wizard_origin=WIZARD_SOURCE in manifest['files'])
         progress('WORKER')
         check()
         raw = PANEL_WORKER.read_bytes()
@@ -908,7 +924,7 @@ def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None,
         except panel.Refusal as exc:
             return {**receipt, 'status': 'HOLD', 'reason': str(exc), 'waits': exc.waits, 'disposed': exc.disposed}
         progress('NETWORK_AFTER')
-        network_ok('P', manifest['mac'], *net())
+        network_ok('P', manifest['mac'], *net(), wizard_origin=WIZARD_SOURCE in manifest['files'])
         return {**result, **receipt}
     except Exception as exc:
         code = (str(exc) if type(exc) is RuntimeError and re.fullmatch(r'PANEL_[A-Z0-9_]+', str(exc))
@@ -1060,7 +1076,7 @@ def main(tar, manifest, worker):
     os.umask(0o077)
     install(tar, manifest, worker)
     witness = role != 'P' and SETUP_SOURCE in manifest['files']
-    configure(role, mac, setup_witness=witness)
+    configure(role, mac, setup_witness=witness, wizard_origin=WIZARD_SOURCE in manifest['files'])
     with open('/dev/ttyS1', 'r+b', buffering=0) as wire:
         tty.setraw(wire.fileno())
         def send(data):
