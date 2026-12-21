@@ -2,9 +2,12 @@
 import copy
 import json
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
+import threading
 import unittest
+from contextlib import contextmanager
 from unittest.mock import patch
 from urllib.parse import parse_qsl, urlencode
 
@@ -57,10 +60,166 @@ def view(state, code=None):
         row['code'] = code
     body = {'taskId': TASK, 'state': state, 'nodes': [row], 'progress': {'operationId': TASK,
             'kind': 'onboarding-wizard', 'status': 'succeeded' if state == 'succeeded' else 'running',
-            'current': current, 'events': [current]}}
+            'current': current, 'events': [current], 'setupLog': []}}
     if state == 'succeeded':
         body['subscription'] = SUB
     return body
+
+
+AT = '2026-12-21T00:00:00.000Z'
+CURSOR = 'opaque:seq=1/+%'
+EVENTS = BASE+'/events'
+
+
+def source(codes):
+    return [{'at': AT, 'code': code} for code in codes]
+
+
+def event_view(codes=(), state='running'):
+    progress = view(state)['progress']
+    progress['events'] = [{'at': AT, **progress['current'], 'result': 'started' if state == 'running' else state}]
+    progress['work'] = {'stepNumber': 1, 'stepCount': 1, 'startedAt': AT,
+                        'percent': None if state == 'running' else 100}
+    return {**progress, 'setupLog': source(codes)}
+
+
+def sse_frame(dto, cursor=CURSOR, *, name='setup-progress', sep='\n'):
+    data = json.dumps(dto).encode()
+    return sep.encode().join((f'id: {cursor}'.encode(), f'event: {name}'.encode(), b'data: '+data, b'', b''))
+
+
+class WizardStreamParser(unittest.TestCase):
+    def test_fragmented_sse_and_opaque_cursor(self):
+        dto = event_view(('ssh-opening',))
+        wire = b': heartbeat\r\n\r\n' + sse_frame(dto, sep='\r\n')
+        self.assertEqual(list(wizard.setup_events((wire[i:i+3] for i in range(0, len(wire), 3)), TASK)),
+                         [(CURSOR, dto)])
+        self.assertEqual(list(wizard.setup_events([sse_frame(dto)[:-1]], TASK)), [])
+
+    def test_closed_schema_and_bounds_reject_private_fields_at_each_level(self):
+        for path in ((), ('current',), ('events', 0), ('work',), ('setupLog', 0)):
+            dto = event_view(('ssh-opening',))
+            row = dto
+            for key in path:
+                row = row[key]
+            row['output'] = 'private stderr'
+            with self.subTest(path=path), self.assertRaisesRegex(RuntimeError, '^WIZARD_SSE_'):
+                list(wizard.setup_events([sse_frame(dto)], TASK))
+        for dto in ({**event_view(), 'operationId': BOOT},
+                    event_view(('unexpected-command',)), event_view(('ssh-opening',)*65),
+                    {**event_view(), 'subscription': SUB}):
+            with self.assertRaisesRegex(RuntimeError, '^WIZARD_SSE_'):
+                list(wizard.setup_events([sse_frame(dto)], TASK))
+        valid = sse_frame(event_view())
+        for raw in (b'data: '+b'x'*16384, b'id: duplicate\n'+valid, b': untrusted stderr\n\n'+valid,
+                    valid.replace(b'setup-progress', b'raw-output'), valid.replace(b'"kind":', b'"kind":0,"kind":')):
+            with self.assertRaisesRegex(RuntimeError, '^WIZARD_SSE_'):
+                list(wizard.setup_events([raw], TASK))
+
+
+class WizardStreamConnector(unittest.TestCase):
+    def test_chunked_http_disconnect_resume_and_anonymous_no_stream(self):
+        session = vm_panel.PanelSession(lambda: 10, 'fixture-cookie', 'fixture-csrf', onboarding_wizard=True)
+        wire = wizard.WizardWire(session)
+        wire.task = TASK
+        requests, threads, issues = [], [], []
+
+        def response(body, complete=False):
+            # HTTP chunk boundaries deliberately differ from SSE field/frame boundaries.
+            chunks = (body[i:i+37] for i in range(0, len(body), 37))
+            return (b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n'
+                    b'Cache-Control: no-store\r\nTransfer-Encoding: chunked\r\n\r\n' +
+                    b''.join(f'{len(part):x}\r\n'.encode()+part+b'\r\n' for part in chunks) +
+                    (b'0\r\n\r\n' if complete else b''))
+
+        before = event_view(wizard.LIVE_CODES[:2])
+        after = event_view(wizard.LIVE_CODES)
+        terminal = event_view(wizard.LIVE_CODES, 'succeeded')
+        responses = iter((response(sse_frame(before)+b'id: ignored-partial'),
+                          b'HTTP/1.1 302 Found\r\nLocation: /panel/login\r\nContent-Length: 0\r\n\r\n',
+                          response(sse_frame(after, 'z:2')),
+                          response(sse_frame(terminal, 'q:3'), complete=True),
+                          response(sse_frame(terminal), complete=True)))
+
+        def connect(conn):
+            self.assertEqual((conn.host, conn.port), (vm_panel.LO, vm_panel.PORTS['panel']))
+            keep_open = not threads
+            payload = next(responses)
+            client, peer = socket.socketpair()
+            client.settimeout(conn.timeout)
+            peer.settimeout(2)
+            conn.sock = client
+
+            def serve():
+                try:
+                    with peer:
+                        request = b''
+                        while b'\r\n\r\n' not in request:
+                            part = peer.recv(4096)
+                            if not part:
+                                raise RuntimeError('fixture EOF')
+                            request += part
+                        requests.append(request)
+                        peer.sendall(payload)
+                        if keep_open and peer.recv(1):
+                            issues.append('unexpected client bytes')
+                except OSError as exc:
+                    issues.append(type(exc).__name__)
+
+            threads.append(threading.Thread(target=serve))
+            threads[-1].start()
+
+        with patch.object(wizard.http.client.HTTPConnection, 'connect', connect):
+            try:
+                live = wizard.LiveSetup(wire)
+                live.observe(2, first=True)
+                self.assertEqual(live.rows, before['setupLog'])
+                with wire.events(timeout=2, anonymous=True, cursor=live.cursor) as denied:
+                    self.assertEqual(denied, 302)
+                self.assertEqual(live.observe(2), terminal)
+                self.assertEqual(live.rows, after['setupLog'])
+                self.assertEqual(live.resumes, 2)
+                with self.assertRaisesRegex(RuntimeError, '^WIZARD_SSE_OWNER_ONLY$'):
+                    with wire.events(timeout=2, anonymous=True):
+                        self.fail('anonymous stream accepted')
+                for invalid in ('bad\r\nheader: injected', 'x'*161):
+                    with self.assertRaisesRegex(RuntimeError, '^WIZARD_SSE_CURSOR$'):
+                        with wire.events(timeout=2, cursor=invalid):
+                            self.fail('invalid cursor accepted')
+                session._close()
+                with self.assertRaisesRegex(RuntimeError, '^PANEL_EXERCISE_CLOSED$'):
+                    with wire.events(timeout=2):
+                        self.fail('closed session accepted')
+            finally:
+                for th in threads:
+                    th.join(timeout=3)
+                    self.assertFalse(th.is_alive())
+        self.assertEqual(issues, [])
+        self.assertEqual(len(requests), 5)
+        self.assertTrue(all(req.startswith(f'GET {EVENTS} HTTP/1.1\r\n'.encode()) and
+                            b'Accept: text/event-stream\r\n' in req for req in requests))
+        self.assertEqual([b'Cookie: fixture-cookie\r\n' in req for req in requests], [True, False, True, True, False])
+        self.assertNotIn(b'Last-Event-ID:', requests[0])
+        self.assertIn(f'Last-Event-ID: {CURSOR}\r\n'.encode(), requests[2])
+        self.assertIn(b'Last-Event-ID: z:2\r\n', requests[3])
+        self.assertEqual(wire.writes, 0)
+
+    def test_terminal_snapshot_cannot_backfill_missing_live_source(self):
+        before = sse_frame(event_view(wizard.LIVE_CODES[:2]))
+        terminal = sse_frame(event_view(wizard.LIVE_CODES, 'succeeded'), 'terminal')
+        for middle, failure in ((b'', 'NO_RUNNING_RESUME'),
+                                (sse_frame(event_view(wizard.LIVE_CODES[:-1]), 'after'), 'OFFLINE_SOURCE')):
+            with self.subTest(failure=failure):
+                batches = iter((before, middle+terminal))
+
+                @contextmanager
+                def events(*, cursor, timeout):
+                    yield wizard.setup_events([next(batches)], TASK)
+
+                live = wizard.LiveSetup(type('Wire', (), {'events': staticmethod(events)})())
+                live.observe(2, first=True)
+                with self.assertRaisesRegex(RuntimeError, '^WIZARD_SSE_'+failure+'$'):
+                    live.observe(2)
 
 
 class WizardWire(unittest.TestCase):
@@ -240,16 +399,19 @@ class WizardScenario(unittest.TestCase):
         reads = iter((roster, staged, staged, final, final))
         session._observer = lambda *_: lambda _timeout: copy.deepcopy(next(reads))
 
-        class Context:
-            def record(self, row):
-                journal.append({**row, 'atNs': (len(journal)+1)*10, 'nonce': NONCE,
-                                'seq': len(journal)+1, 'sha256': wizard.sha(row)})
+        def emit(frame):
+            tag, _, raw = frame.partition(b' ')
+            self.assertEqual(tag, b'PANEL_EVENT')
+            journal.append({**json.loads(raw), 'atNs': (len(journal)+1)*10})
 
-            def _rpc(self, op, query, timeout):
-                assert op == 'setup-witness' and timeout > 0
-                result = snapshot(query['phase'] in ('terminal', 'unchanged'))
-                serial.append({**query, 'atNs': len(journal)*10+5, 'snapshot': result})
-                return result
+        def observe(op, query, timeout):
+            assert op == 'setup-witness' and timeout > 0
+            result = snapshot(query['phase'] in ('terminal', 'unchanged'))
+            serial.append({**query, 'atNs': len(journal)*10+5, 'snapshot': result})
+            return result
+
+        context = vm_guest.ActivationContext(dict(nonce=NONCE, roles={}, seeds={}, relay=None, hostBoot=BOOT,
+                                                  sshChallenge=NONCE), {}, session, observe, emit)
 
         def dto(obj, rc=200):
             return rc, META, json.dumps(obj).encode()
@@ -266,7 +428,12 @@ class WizardScenario(unittest.TestCase):
 
         controls = ''.join(f'<input name="{k}">' for k in (wizard.FORM_FIELDS - {'_csrf', 'selfHostAction'}) | {'installHysteria'})
         controls += ''.join(f'<button name="selfHostAction" value="{v}"></button>' for v in ('setup', 'save-cards'))
-        refused = dto({'code': wizard.REFUSAL}, 409) if no_consent == 409 else dto({'taskId': TASK}, 202)
+        if no_consent == 202:
+            refused = dto({'taskId': TASK}, 202)
+        else:
+            refused = dto({'code': wizard.REFUSAL}, 409)
+        terminal_progress = event_view(wizard.LIVE_CODES, 'succeeded')
+        terminal = {**view('succeeded'), 'progress': terminal_progress}
         rounds = iter((
             ('GET', wizard.WIZARD, stock(wizard.WIZARD+'/scenario', '<input name="scenario" value="self-host">')),
             ('POST', wizard.WIZARD+'/scenario', redirect(wizard.SELF_HOST)),
@@ -277,12 +444,12 @@ class WizardScenario(unittest.TestCase):
             ('POST', NODE+'/setup', refused), ('GET', BASE+'/status', dto(view('awaiting', wizard.REFUSAL))),
             ('GET', NODE+'/identity', dto({'endpoint': address, 'status': 'unbound', 'cardTag': TAG})),
             ('POST', NODE+'/setup', dto({'taskId': TASK}, 202)), ('GET', BASE, html(progress_html)),
-            ('GET', BASE+'/status', dto(view('running'))), ('GET', BASE+'/status', dto(view('succeeded'))),
+            ('GET', BASE+'/status', dto(view('running'))), ('GET', BASE+'/status', dto(terminal)),
             ('GET', BASE+'/status', redirect('/panel/login', 302)),
             ('GET', '/api/files/'+'9'*16+'?format=uri', (200, {'content-type': 'text/plain'}, uri())),
             ('POST', NODE+'/setup', dto({'code': 'WIZARD_SETUP_BUSY'}, 409)),
             ('POST', wizard.SELF_HOST, redirect('/panel', 302)), ('GET', BASE, html(progress_html)),
-            ('GET', BASE+'/status', dto(view('succeeded'))),
+            ('GET', BASE+'/status', dto(terminal)),
         ))
 
         def transport(method, path, timeout, headers, data, *, wizard):
@@ -295,12 +462,33 @@ class WizardScenario(unittest.TestCase):
                 self.assertNotIn('Cookie', headers)
             return expected[2]
 
+        stream_reads = []
+        @contextmanager
+        def events(wire, *, timeout, cursor=None, anonymous=False):
+            self.assertEqual(wire.task, TASK)
+            self.assertEqual(wire.writes, 4)
+            point = len(stream_reads)
+            stream_reads.append((cursor, anonymous, journal[-1]['phase']))
+            if point == 1:
+                yield 404
+            else:
+                frames = (sse_frame(event_view(wizard.LIVE_CODES[:2])) if point == 0 else
+                          sse_frame(event_view(wizard.LIVE_CODES), 'after') + sse_frame(terminal_progress, 'terminal'))
+                yield wizard.setup_events([frames], wire.task)
+
         plane = {'peer': 'R1', 'tls': 'TLSv1.3', 'http': 200, 'clientWait': -15}
         with patch.object(vm_panel, '_http_request', side_effect=transport), \
+             patch.object(wizard.WizardWire, 'events', events), \
              patch.object(Path, 'read_text', return_value='fixture-key'), \
              patch.object(wizard, 'https_probe', return_value=plane) as probe, \
              patch('socket.socket', side_effect=AssertionError('socket not allowed')):
-            result = wizard.run(session, Context())
+            if no_consent == 202:
+                with self.assertRaisesRegex(RuntimeError, '^WIZARD_NO_CONSENT_HTTP$'):
+                    wizard.run(session, context)
+                self.assertEqual(stream_reads, [])
+                self.assertEqual(calls[-1], (NODE+'/setup', b'{}'))
+                return
+            result = wizard.run(session, context)
             self.assertEqual(probe.call_args.args[0], (ACCOUNT, PUBLIC, SHORT))
         self.assertEqual(list(rounds), [])
         self.assertEqual([raw for path, raw in calls if path == NODE+'/setup'],
@@ -308,10 +496,16 @@ class WizardScenario(unittest.TestCase):
         self.assertEqual(calls[1], calls[-1])
         self.assertEqual(result['http']['noConsent'], no_consent)
         self.assertEqual(result['majority']['actorId'], ACTOR)
-        self.assertNotIn(ACCOUNT, json.dumps([result, journal, serial]))
+        self.assertEqual(stream_reads, [(None, False, 'approve'), (CURSOR, True, 'f5-running'),
+                                        (CURSOR, False, 'f5-running')])
+        self.assertEqual(result['sse']['live'], source(wizard.LIVE_CODES))
+        self.assertEqual(result['sse']['beforeRefresh'], 2)
+        self.assertLessEqual(len(vm_guest.serial_frame('PANEL_CASE', {'nonce': NONCE, 'case': result})), vm_guest.SERIAL_LIMIT)
+        for private in (ACCOUNT, CURSOR, 'fixture-cookie', 'fixture-key', SUB['url']):
+            self.assertNotIn(private, json.dumps([result, journal, serial]))
         runtime = {'R1': {'boot': BOOT}}
         def joined(rows, events):
-            wizard.check_case(result, rows, runtime, events, nonce=NONCE, after=1, before=140)
+            wizard.check_case(result, rows, runtime, events, nonce=NONCE, after=1, before=160)
         joined(serial, journal)
         bad = copy.deepcopy(serial)
         bad[2]['snapshot']['native']['ssh'][0] += 1
@@ -332,6 +526,9 @@ class WizardScenario(unittest.TestCase):
         bad[5]['sha256'] = '0'*64
         with self.assertRaisesRegex(RuntimeError, 'EVENT_JOIN'):
             joined(serial, bad)
+        result['sse']['anonymous'] = 403  # still a legal denial code, but not the nonce-bound observation
+        with self.assertRaisesRegex(RuntimeError, 'EVENT_JOIN'):
+            joined(serial, journal)
 
     def test_modelled_scenario_and_original_receipt_join(self):
         for code in (409, 202):

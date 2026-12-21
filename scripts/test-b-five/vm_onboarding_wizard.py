@@ -1,5 +1,6 @@
 """One-node clean onboarding through stock authenticated HTTP and the original VM join."""
 from contextlib import contextmanager
+from datetime import datetime
 import hashlib
 import http.client
 import json
@@ -23,7 +24,7 @@ from vm_timing import environment, scaled
 
 WIZARD = '/panel/wizard'
 SELF_HOST = WIZARD + '/self-host'
-SCHEMA = 'c3-test-b-onboarding-wizard/v1'
+SCHEMA = 'c3-test-b-onboarding-wizard/v2'
 ROLE, ROLE_IP = 'R1', native.ROLES['R1']
 PANEL_IP = native.PORTAL
 VLESS_PORT, API_PORT = 8443, 61000
@@ -35,12 +36,21 @@ USER_ID = r'[A-Za-z0-9_.@-]{1,96}'
 FORM_FIELDS = {'_csrf', 'installXray', 'hy.port', 'hy.domain', 'xray.port', 'xray.transport', 'xray.fingerprint',
                'xray.flow', 'xray.realityDest', 'xray.realitySni', 'xray.realityShortIds',
                'ssh.ip', 'ssh.port', 'ssh.username', 'ssh.password', 'ssh.privateKey', 'selfHostAction'}
-PHASES = ('opening', 'scenario', 'stage', 'awaiting', 'no-consent', 'refused', 'approve', 'f5-running',
-          'terminal', 'subscription', 'repeat-setup', 'repeat-form', 'unchanged')
+PHASES = ('opening', 'scenario', 'stage', 'awaiting', 'no-consent', 'refused', 'approve', 'sse-running', 'f5-running',
+          'sse-succeeded', 'terminal', 'subscription', 'repeat-setup', 'repeat-form', 'unchanged')
 WITNESSES = tuple((ROLE, phase) for phase in ('opening', 'awaiting', 'refused', 'terminal', 'unchanged'))
 REFUSAL = 'SETUP_IDENTITY_APPROVAL_REQUIRED'
 STEPS = frozenset(('snapshot', 'ssh-connect', 'identity', 'core-install', 'node-config', 'service-start',
                    'agent-install', 'verify', 'finish', 'stage-cards', 'starter-access', 'verify-access', 'complete-onboarding'))
+LIVE_CODES = ('ssh-opening', 'ssh-ready', 'core-xray-prepare', 'core-xray-ready',
+              'agent-ssh-opening', 'agent-ssh-ready', 'agent-transfer', 'agent-binary-ready', 'agent-config-begin',
+              'agent-config-ready', 'agent-unit-ready', 'agent-start-begin', 'agent-start-ready', 'verify-begin', 'verify-ready')
+SETUP_CODES = (*LIVE_CODES, 'core-xray-fetch-installer', 'core-xray-run-installer', 'core-hysteria-install',
+               'core-hysteria-ready', 'node-config-begin', 'node-config-ready', 'service-start-begin',
+               'service-start-ready', 'agent-fetch')
+SSE_FRAME_LIMIT = 16384
+SSE_CONNECTIONS = 16
+SSE_STATES = ('running', 'succeeded', 'failed', 'unknown')
 
 
 def need(ok, stage):
@@ -52,6 +62,93 @@ def sha(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()).hexdigest()
 
 
+def iso_time(value):
+    if not native.matches(value, r'[0-9]{4}(?:-[0-9]{2}){2}T[0-9]{2}(?::[0-9]{2}){2}\.[0-9]{3}Z'):
+        return False
+    try:
+        datetime.fromisoformat(value[:-1]+'+00:00')
+    except ValueError:
+        return False
+    return True
+
+
+def setup_log(rows):
+    need(type(rows) is list and len(rows) <= 64 and all(type(row) is dict and row.keys() == {'at', 'code'} and
+         iso_time(row['at']) and row['code'] in SETUP_CODES for row in rows) and
+         all(a['at'] <= b['at'] for a, b in zip(rows, rows[1:])), 'SSE_SETUP_LOG')
+
+
+def sse_progress(raw, task):
+    def object_pairs(pairs):
+        row = dict(pairs)
+        need(len(row) == len(pairs), 'SSE_DUPLICATE_FIELD')
+        return row
+
+    try:
+        dto = json.loads(raw.decode('utf-8'), object_pairs_hook=object_pairs)
+    except (ValueError, RecursionError):
+        raise RuntimeError('WIZARD_SSE_JSON') from None
+    need(type(dto) is dict and dto.keys() == {'operationId', 'kind', 'status', 'current', 'work', 'events', 'setupLog'}
+         and dto['operationId'] == task and dto['kind'] == 'onboarding-wizard' and dto['status'] in SSE_STATES, 'SSE_DTO')
+    current, events, work = (dto[k] for k in ('current', 'events', 'work'))
+    need(type(events) is list and 1 <= len(events) <= 16, 'SSE_EVENTS')
+    for index, row in enumerate([current, *events]):
+        extra = {'at', 'result'} if index else set()
+        fields = {'step', 'index', 'count'} | extra
+        need(type(row) is dict and fields <= row.keys() <= fields | {'nodeName'} and
+             type(row['step']) is str and row['step'] in STEPS and type(row['index']) is type(row['count']) is int and
+             1 <= row['index'] <= row['count'] <= 16 and row.get('nodeName', NODE_NAME) == NODE_NAME and
+             (not index or (iso_time(row['at']) and row['result'] in ('started', *SSE_STATES[1:]))), 'SSE_STEP')
+    need({k: v for k, v in events[-1].items() if k not in ('at', 'result')} == current, 'SSE_CURRENT')
+    need(type(work) is dict and work.keys() == {'stepNumber', 'stepCount', 'startedAt', 'percent'} and
+         type(work['stepNumber']) is type(work['stepCount']) is int and
+         (work['stepNumber'], work['stepCount']) == (current['index'], current['count']) and
+         iso_time(work['startedAt']) and (type(work['percent']) is int and work['percent'] == 100
+         if dto['status'] == 'succeeded' else work['percent'] is None), 'SSE_WORK')
+    setup_log(dto['setupLog'])
+    return dto
+
+
+def sse_cursor(value):
+    return native.matches(value, r'[!-~][ -~]{0,159}')
+
+
+def setup_events(chunks, task):
+    """Decode only complete stock SSE frames, including split chunked reads."""
+    buf, size, total = b'', 0, 0
+    fields, data = {}, []
+    for chunk in chunks:
+        total += len(chunk)
+        need(total <= 1024*1024, 'SSE_STREAM_SIZE')
+        buf += chunk
+        while b'\n' in buf:
+            line, buf = buf.split(b'\n', 1)
+            size += len(line) + 1
+            need(size <= SSE_FRAME_LIMIT, 'SSE_FRAME_SIZE')
+            line = line.removesuffix(b'\r')
+            if not line:
+                if fields or data:
+                    need(fields.keys() == {b'id', b'event'} and fields[b'event'] == b'setup-progress' and data, 'SSE_EVENT')
+                    cursor = fields[b'id'].decode('ascii', errors='replace')
+                    need(sse_cursor(cursor), 'SSE_CURSOR')
+                    yield cursor, sse_progress(b'\n'.join(data), task)
+                size, fields, data = 0, {}, []
+                continue
+            if line in (b':', b': heartbeat', b': keepalive', b': keep-alive'):
+                need(not fields and not data, 'SSE_COMMENT')
+                continue
+            field, colon, value = line.partition(b':')
+            need(colon and field in (b'data', b'event', b'id') and field not in fields, 'SSE_FIELD')
+            value = value.removeprefix(b' ')
+            if field == b'data':
+                data.append(value)
+            else:
+                fields[field] = value
+        need(size + len(buf) <= SSE_FRAME_LIMIT, 'SSE_FRAME_SIZE')
+    # A timed-out/closed HTTP response can end mid-frame. Only the last
+    # complete event supplies a cursor for the next connection.
+
+
 class WizardWire:
     """Same loopback connector, owner and unknown-write latch; no redirects or retry."""
     actions = ('scenario', 'form', 'setup', 'setup', 'setup', 'form')
@@ -61,8 +158,86 @@ class WizardWire:
         self.task = self.member = self.sub_path = self.form_pin = self.setup_pin = None
         self.writes = 0
 
+    def headers(self):
+        from vm_panel import LO, PORTS
+        return {'Connection': 'close', 'Sec-Fetch-Site': 'same-origin', 'Origin': f'http://{LO}:{PORTS["panel"]}'}
+
+    @contextmanager
+    def events(self, *, timeout, cursor=None, anonymous=False):
+        """Bounded GET-only branch of the owner wire, with the same fixed connector."""
+        from vm_panel import LO, PORTS
+        remaining = self.session.check()
+        need(self.session._onboarding_wizard and native.matches(self.task, native.BOOT), 'SSE_ROUTE')
+        need(type(timeout) in (int, float) and 0 < timeout <= scaled(45), 'WIRE_BUDGET')
+        need(cursor is None or sse_cursor(cursor), 'SSE_CURSOR')
+        limit = min(remaining, timeout)
+        need(limit > 0, 'SSE_BUDGET')
+        deadline = time.monotonic() + limit
+        headers = {**self.headers(), 'Accept': 'text/event-stream'}
+        if not anonymous:
+            headers['Cookie'] = self.session._cookie
+        if cursor is not None:
+            headers['Last-Event-ID'] = cursor
+        conn = http.client.HTTPConnection(LO, PORTS['panel'], timeout=limit)
+        reply = watchdog = None
+
+        def io(call, *args):
+            try:
+                return call(*args)
+            except (OSError, http.client.IncompleteRead, http.client.RemoteDisconnected):
+                raise _SSEInterrupted() from None
+            except http.client.HTTPException:
+                raise RuntimeError('WIZARD_SSE_HTTP') from None
+
+        try:
+            io(conn.connect)
+            peer = conn.sock
+
+            def interrupt():
+                try:
+                    peer.shutdown(socket.SHUT_RDWR)  # Own socket only, even when HTTPResponse has taken its file.
+                except OSError:
+                    pass
+
+            watchdog = threading.Timer(max(0, deadline-time.monotonic()), interrupt)
+            watchdog.start()
+            io(conn.request, 'GET', f'{WIZARD}/progress/{self.task}/events', None, headers)
+            reply = io(conn.getresponse)
+            self.session.check()
+            mime = {'content-type': reply.getheader('Content-Type'), 'cache-control': reply.getheader('Cache-Control')}
+
+            def chunks():
+                while True:
+                    self.session.check()
+                    chunk = io(reply.read1, 4096)
+                    self.session.check()
+                    if not chunk:
+                        return
+                    yield chunk
+
+            if anonymous:
+                need(reply.status in (302, 401, 403, 404) and not content_type(mime, 'text/event-stream') and
+                     (reply.status != 302 or reply.getheader('Location') == '/panel/login'), 'SSE_OWNER_ONLY')
+                denied = b''
+                for chunk in chunks():
+                    denied += chunk
+                    need(len(denied) <= 4096, 'SSE_OWNER_ONLY')
+                need(not any(marker in denied for marker in (b'setup-progress', b'"setupLog"', b'"subscription"',
+                         b'/api/files/', b'vless://')), 'SSE_OWNER_ONLY')
+                yield reply.status
+            else:
+                need(reply.status == 200 and no_store(mime) and content_type(mime, 'text/event-stream'), 'SSE_HTTP')
+                yield setup_events(chunks(), self.task)
+        finally:
+            if watchdog is not None:
+                watchdog.cancel()
+                watchdog.join()
+            if reply is not None:
+                reply.close()
+            conn.close()
+
     def request(self, method, path, *, form=None, approval=None, if_match=None, timeout=None, anonymous=False):
-        from vm_panel import _http_request, LO, PORTS
+        from vm_panel import _http_request
         remaining = self.session.check()
         need(type(path) is str and len(path) <= 180, 'ROUTE')
         base = f'{WIZARD}/progress/{self.task}' if self.task else None
@@ -73,7 +248,7 @@ class WizardWire:
         action, body = None, None
         timeout = scaled(8) if timeout is None else timeout
         need(type(timeout) in (float, int) and 0 < timeout <= scaled(45), 'WIRE_BUDGET')
-        headers = {'Connection': 'close', 'Sec-Fetch-Site': 'same-origin', 'Origin': f'http://{LO}:{PORTS["panel"]}'}
+        headers = self.headers()
         if not (anonymous or subscription):
             headers['Cookie'] = self.session._cookie
         headers['Accept'] = 'application/json' if state_get or identity_get else 'text/html'
@@ -139,6 +314,56 @@ class WizardWire:
         except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError, AttributeError, RecursionError, RuntimeError):
             self.session._unknown |= action is not None
             raise RuntimeError('WIZARD_HTTP_REPLY') from None
+
+
+class _SSEInterrupted(RuntimeError):
+    def __init__(self):
+        super().__init__('WIZARD_SSE_INTERRUPTED')
+
+
+class LiveSetup:
+    """Accumulate real running snapshots; terminal-only log rows do not count."""
+    def __init__(self, wire):
+        self.wire = wire
+        self.cursor = None
+        self.rows = []
+        self.seen = set()
+        self.connections = self.resumes = 0
+
+    def observe(self, seconds, *, first=False):
+        until = time.monotonic() + seconds
+        cut = len(self.rows)
+        while (left := until-time.monotonic()) > 0:
+            need(self.connections < SSE_CONNECTIONS, 'SSE_CONNECTIONS')
+            self.connections += 1
+            self.resumes += self.cursor is not None
+            try:
+                with self.wire.events(timeout=min(left, scaled(35)), cursor=self.cursor) as frames:
+                    for cursor, dto in frames:
+                        self.cursor = cursor
+                        status = dto['status']
+                        if status != 'running':
+                            need(status == 'succeeded', 'SSE_TERMINAL_'+status.upper())
+                            need(not first and 0 < cut < len(self.rows), 'SSE_NO_RUNNING_RESUME')
+                            check_live_codes(self.rows)
+                            return dto
+                        for row in dto['setupLog']:
+                            key = row['at'], row['code']
+                            if row['code'] in LIVE_CODES and key not in self.seen:
+                                need(len(self.rows) < len(LIVE_CODES), 'SSE_OFFLINE_SOURCE')
+                                self.rows.append(row)
+                                self.seen.add(key)
+                        if first and self.rows:
+                            return dto
+            except _SSEInterrupted:
+                pass  # Reopen only this GET with the last complete, validated cursor.
+            time.sleep(min(scaled(.15), max(0, until-time.monotonic())))
+        raise RuntimeError('WIZARD_SSE_TIMEOUT')
+
+
+def check_live_codes(rows):
+    setup_log(rows)
+    need(tuple(row['code'] for row in rows) == LIVE_CODES, 'SSE_OFFLINE_SOURCE')
 
 
 def scenario_fields(csrf):
@@ -621,14 +846,14 @@ def check_event(row, seq, nonce):
 
 
 def check_projection(case):
-    need(type(case) is dict and case.keys() == {'schema', 'taskId', 'majority', 'http', 'midRun', 'dataPlane'} and
+    need(type(case) is dict and case.keys() == {'schema', 'taskId', 'majority', 'http', 'midRun', 'dataPlane', 'sse'} and
          case['schema'] == SCHEMA and native.matches(case['taskId'], native.BOOT), 'CASE_DTO')
     db, http, mid = (case[k] for k in ('majority', 'http', 'midRun'))
     need(type(db) is dict and db.keys() == {'actorId', 'groupId', 'userObjectId', 'cardId', 'accountSha256'} and
          all(native.hexd(db[k], 24) for k in ('actorId', 'groupId', 'userObjectId', 'cardId')) and
          native.hexd(db['accountSha256'], 64), 'CASE_DB')
     need(type(http) is dict and http.keys() == {'noConsent', 'anonymous', 'start', 'setupReplay', 'formReplay', 'subscription'} and
-         http['noConsent'] in (409, 202) and http['anonymous'] in (302, 401, 403, 404) and http['start'] == 202 and
+         http['noConsent'] == 409 and http['anonymous'] in (302, 401, 403, 404) and http['start'] == 202 and
          http['setupReplay'] == 409 and http['formReplay'] in (302, 303) and http['subscription'] == 200,
          'CASE_HTTP')
     need(type(mid) is dict and mid.keys() == {'shell', 'status', 'step', 'state', 'nodeState'} and
@@ -639,17 +864,28 @@ def check_projection(case):
     need(type(data) is dict and data.keys() == {'peer', 'tls', 'http', 'clientWait'} and data['peer'] == ROLE and
          data['tls'] == 'TLSv1.3' and data['http'] == 200 and type(data['clientWait']) is int and
          data['clientWait'] in (0, -15), 'CASE_DATA_PLANE')
+    sse = case['sse']
+    need(type(sse) is dict and sse.keys() == {'beforeRefresh', 'live', 'resumes', 'anonymous', 'terminal'} and
+         type(sse['beforeRefresh']) is int and 0 < sse['beforeRefresh'] < len(LIVE_CODES) and
+         type(sse['resumes']) is int and 1 <= sse['resumes'] < SSE_CONNECTIONS and
+         sse['anonymous'] in (302, 401, 403, 404) and sse['terminal'] == 'succeeded', 'CASE_SSE')
+    check_live_codes(sse['live'])
 
 
 def check_case(case, witnesses, runtime, events, *, nonce, after, before):
     check_projection(case)
     need(len(witnesses) == len(WITNESSES) and len(events) == len(PHASES), 'RECEIPT_ROSTER')
     times, opened = {}, after
+    sse = case['sse']
+    proofs = {'sse-running': sse['live'][:sse['beforeRefresh']], 'sse-succeeded': sse}
     for seq, row in enumerate(events, 1):
         visible = {k: v for k, v in row.items() if k != 'atNs'}
         check_event(visible, seq, nonce)
+        body = {k: v for k, v in visible.items() if k in ('kind', 'phase', 'operationId')}
+        if row['phase'] in proofs:
+            body['proof'] = proofs[row['phase']]
         need((seq <= 2 or visible['operationId'] == case['taskId']) and
-             visible['sha256'] == sha({k: v for k, v in visible.items() if k in ('kind', 'phase', 'operationId')}) and
+             visible['sha256'] == sha(body) and
              type(row['atNs']) is int and after < row['atNs'] < before, 'EVENT_JOIN')
         times[row['phase']] = after = row['atNs']
     snapshots = {}
@@ -680,8 +916,9 @@ def run(session, context):
         need(remaining >= scaled(cap) if full else remaining > 0, 'BUDGET')
         return min(remaining, scaled(cap))
 
-    def record(phase):
-        context.record({'kind': 'onboarding-wizard', 'phase': phase, **({'operationId': task} if task else {})})
+    def record(phase, *, proof=None):
+        context.record({'kind': 'onboarding-wizard', 'phase': phase, **({'operationId': task} if task else {}),
+                        **({'proof': proof} if proof is not None else {})})
 
     def witness(phase):
         return context._rpc('setup-witness', {'role': ROLE, 'phase': phase}, left(8))
@@ -713,18 +950,6 @@ def run(session, context):
              result == {'endpoint': {'host': ROLE_IP, 'port': 22, 'username': 'root'}, 'status': 'unbound',
                         'cardTag': result['cardTag']}, 'IDENTITY')
         return result['cardTag']
-
-    def poll(accept, cap):
-        until = time.monotonic() + left(cap)
-        while (remaining := until-time.monotonic()) > 0:
-            row = status(min(remaining, left(8)))
-            reason = outcome_hold(row)
-            if reason:
-                need(False, reason)
-            if accept(row):
-                return row
-            time.sleep(min(scaled(.4), max(0, until-time.monotonic())))
-        raise RuntimeError('WIZARD_STATUS_TIMEOUT')
 
     opening = read(left(15))
     actor, deployment = principal_and_deployment(opening)
@@ -774,16 +999,12 @@ def run(session, context):
     record('no-consent')
     code, meta, raw = request('POST', node+'/setup', if_match=tag, timeout=left(30))
     http['noConsent'] = code
-    need(code in (409, 202) and no_store(meta) and content_type(meta, 'application/json'), 'NO_CONSENT_HTTP')
+    need(code == 409 and no_store(meta) and content_type(meta, 'application/json'), 'NO_CONSENT_HTTP')
     reply = json.loads(raw)
-    if code == 409:
-        need(reply.get('code') == REFUSAL and 'subscription' not in reply, 'NO_CONSENT_CODE')
-        refused = status()
-    else:
-        need(reply == {'taskId': task}, 'NO_CONSENT_ACK')
-        refused = poll(lambda row: row['state'] == 'awaiting' and row['nodes'][0].get('code') == REFUSAL, 30)
+    need(reply.get('code') == REFUSAL and 'subscription' not in reply, 'NO_CONSENT_CODE')
+    refused = status()
     need(refused['state'] == 'awaiting' and refused['nodes'][0]['state'] in ('awaiting', 'failed') and
-         refused['nodes'][0].get('code') in (None, REFUSAL), 'NO_CONSENT_STATE')
+         refused['nodes'][0].get('code') in (None, REFUSAL) and refused['progress'].get('setupLog') == [], 'NO_CONSENT_STATE')
     need(identity() == tag and staged_card(read(left(15)), member) == card and witness('refused') == initial,
          'NO_CONSENT_EFFECT')
     record('refused')
@@ -795,15 +1016,30 @@ def run(session, context):
     http['start'] = code
     need(code == 202 and no_store(meta) and content_type(meta, 'application/json') and json.loads(raw) == {'taskId': task},
          'START_ACK')
-    # Reload semantics on the real panel: shell GET followed by status GET on
-    # the exact accepted task while the real executor is active. No browser claim.
+    live_deadline = time.monotonic() + left(190)
+    wire = session._wizard_wire
+    live = LiveSetup(wire)
+    live.observe(left(25), first=True)
+    cut = len(live.rows)
+    record('sse-running', proof=live.rows[:cut])
+    # Actual reload semantics on the same active task, then a new SSE GET with
+    # the opaque cursor from the closed stream. No browser or second Setup.
     shell = progress_shell()
     running = status()
     need(running['state'] == running['nodes'][0]['state'] == 'running', 'F5_NOT_RUNNING')
     mid = {'shell': shell, 'status': 200, 'step': running['progress']['current']['step'],
            'state': running['state'], 'nodeState': running['nodes'][0]['state']}
     record('f5-running')
-    final = poll(lambda row: row['state'] == 'succeeded', 190)
+    with wire.events(timeout=left(8), cursor=live.cursor, anonymous=True) as denied:
+        anonymous = denied
+    terminal_event = live.observe(min(left(190), live_deadline-time.monotonic()))
+    sse = {'beforeRefresh': cut, 'live': live.rows, 'resumes': live.resumes, 'anonymous': anonymous,
+           'terminal': terminal_event['status']}
+    record('sse-succeeded', proof=sse)
+    final = status()
+    reason = outcome_hold(final)
+    need(reason is None, reason or 'SSE_TERMINAL_JOIN')
+    need(final['state'] == 'succeeded' and final['progress'] == terminal_event, 'SSE_TERMINAL_JOIN')
     sub = final['subscription']
     installed = witness('terminal')
     native.check_transition(ROLE, 'expected', installed['native'], initial['native'])
@@ -838,7 +1074,7 @@ def run(session, context):
     need(read(left(15)) == before, 'REPLAY_MAJORITY')
     need(witness('unchanged') == installed, 'REPLAY_NATIVE')
     record('unchanged')
-    result = {'schema': SCHEMA, 'taskId': task, 'majority': db, 'http': http, 'midRun': mid, 'dataPlane': data_plane}
+    result = {'schema': SCHEMA, 'taskId': task, 'majority': db, 'http': http, 'midRun': mid, 'dataPlane': data_plane, 'sse': sse}
     check_projection(result)
     return result
 
