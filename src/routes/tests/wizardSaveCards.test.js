@@ -155,9 +155,9 @@ async function mount(t, { rebuild, modeledInstaller = false }) {
     t.after(() => { for (const [key, prior] of previous) { delete require.cache[key]; if (prior) require.cache[key] = prior; } });
     const original = Module._load;
     const fixtures = {
-        config: { BASE_URL: 'http://panel.local', SESSION_SECRET: 'fixture-only' },
+        config: { BASE_URL: 'http://panel.local', SESSION_SECRET: 'fixture-only', ENCRYPTION_KEY: 'local-test-only' },
         mode: { isRebuildEnabled: () => rebuild, isRelayReserveEnabled: () => false },
-        crypto: { encrypt: () => 'fixture-encrypted', generateNodeSecret: () => 'fixture', generatePassword: () => 'fixture-user-password', generateX25519KeysLocal: () => ({}) },
+        crypto: { encrypt: () => 'fixture-encrypted', generateNodeSecret: () => 'fixture', generateX25519KeysLocal: () => ({}) },
         setup: { generateAgentToken: () => 'fixture', setupNode: modeledInstaller ? install : remote,
             async execSSH(_conn, command) {
                 assert.ok(underFence);
@@ -188,7 +188,9 @@ async function mount(t, { rebuild, modeledInstaller = false }) {
             '../../models/hyNodeModel': Node, '../../models/hyUserModel': User, '../../models/serverGroupModel': Group,
             '../../models/cascadeLinkModel': { find: () => query(() => []), countDocuments: async () => 0 },
             '../../models/settingsModel': Settings, '../../services/rebuildMode': fixtures.mode,
-            '../../services/cryptoService': fixtures.crypto, '../../services/syncService': { finishXraySetup: modeledInstaller ? finished : remote, _agentRequest: agent },
+            '../../services/cryptoService': parent?.filename === accessPath
+                ? original.call(this, name, parent, ...args) : fixtures.crypto,
+            '../../services/syncService': { finishXraySetup: modeledInstaller ? finished : remote, _agentRequest: agent },
             '../../services/sshKeyService': {}, '../../services/nodeSetup': fixtures.setup,
             '../../services/xrayNodeAutoSetup': { setupXrayForRole: modeledInstaller ? install : remote, isXrayBridge: () => false },
             '../../services/nodeSSH': remote,
@@ -212,7 +214,7 @@ async function mount(t, { rebuild, modeledInstaller = false }) {
             '../../services/cryptoService': {}, '../../services/totpService': {}, '../../classicSettings': { stateDirectory: __dirname },
             '../../utils/helpers': {}, '../../services/rebuildMode': fixtures.mode,
         } : parent?.filename === identityPath ? { '../models/hyNodeModel': Node } : parent?.filename === authPath ? {
-            '../models/hyUserModel': User, '../services/cryptoService': fixtures.crypto,
+            '../models/hyUserModel': User,
             '../services/cacheService': { getUser: async () => null, setUser: async () => {} }, '../utils/helpers': { getSettings: async () => ({}) },
         } : {};
         return Object.hasOwn(deps, name) ? deps[name] : original.call(this, name, parent, ...args);

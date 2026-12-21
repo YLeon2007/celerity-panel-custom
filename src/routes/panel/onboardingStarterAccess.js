@@ -9,7 +9,7 @@ const ServerGroup = require('../../models/serverGroupModel');
 const sync = require('../../services/syncService');
 const nodeSetup = require('../../services/nodeSetup');
 const identity = require('../../services/nodeSetupIdentity');
-const { generatePassword } = require('../../services/cryptoService');
+const cryptoService = require('../../services/cryptoService');
 const { buildAgentConfig } = require('../../services/buildAgentConfig');
 const { withNodeWriterFence, assertRelaySetupAllowed } = require('../../services/rebuildRelayRoleGuard');
 const { withNodes } = require('../../services/rebuildLocks');
@@ -69,7 +69,7 @@ async function prepareAccess(task, verify) {
     await verify();
     const existing = await readUser();
     if (!existing) {
-        await new HyUser({ userId, username: 'Administrator', password: generatePassword(userId), xrayUuid: randomUUID(),
+        await new HyUser({ userId, username: 'Administrator', password: cryptoService.generatePassword(userId), xrayUuid: randomUUID(),
             subscriptionToken: randomBytes(8).toString('hex'), groups: [group._id], nodes: [], enabled: true, trafficLimit: 0, maxDevices: 0 }).save(tasks.writing);
     } else {
         const update = { $set: { enabled: true, username: existing.username || 'Administrator' }, $addToSet: { groups: group._id } };
