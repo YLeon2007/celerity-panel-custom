@@ -11,6 +11,15 @@ const panelSession = req => !req.apiKey && req.session?.authenticated === true &
     typeof req.session.adminUsername === 'string' && !!req.session.adminUsername;
 const panelOperationSession = req => panelSession(req) && originMatchesHost(req) &&
     [undefined, 'same-origin'].includes(req.get('Sec-Fetch-Site'));
+const setupReadSession = req => panelOperationSession(req) &&
+    req.get('Authorization') === undefined && req.get('X-API-Key') === undefined;
+const defaultBinding = req => sessionBinding(req.sessionID, req.session.adminUsername, require('../../config').SESSION_SECRET);
+
+function readSetupCardJournal(req) {
+    const { id, operationId: lookup } = req.params;
+    if (!setupReadSession(req) || !isSetupNodeId(id) || !operationId(lookup)) return null;
+    return store.get(lookup, defaultBinding(req), { setupNodeId: id });
+}
 
 // Public only as a tab-storage discriminator; never an authorization input.
 function nodeSetupTabScope(req, secret) {
@@ -24,10 +33,10 @@ function observePanelOperation(req, kind, { firstStep, operations = store, bindi
         if (!kinds.includes(kind) || req.get?.('X-Rebuild-Operation-Journal') !== '1') return;
         const id = req.get('X-Rebuild-Operation-Id');
         if (!operationId(id) || !panelOperationSession(req)) return;
-        const owner = binding ? binding(req) : sessionBinding(req.sessionID, req.session.adminUsername, require('../../config').SESSION_SECRET);
+        const owner = binding ? binding(req) : defaultBinding(req);
         const nodeId = kind === 'node-setup' && isSetupNodeId(req.params?.id) ? req.params.id : undefined;
         if (owner) return firstStep || nodeId ? operations.track(id, owner, kind, { firstStep, ...(nodeId && { nodeId }) }) : operations.track(id, owner, kind);
     } catch { /* Journal availability is advisory. */ }
 }
 
-module.exports = { operationId, panelOperationSession, nodeSetupTabScope, observePanelOperation };
+module.exports = { operationId, panelOperationSession, setupReadSession, readSetupCardJournal, nodeSetupTabScope, observePanelOperation };

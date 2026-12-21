@@ -92,6 +92,8 @@ async function mount(t, { rebuild, modeledInstaller = false, mongo }) {
         state.installs.push(node._id);
         state.ssh++;
         progress.advance('core-install', node.name);
+        progress.log?.(node.type === 'hysteria' ? 'core-hysteria-install' : 'core-xray-fetch-installer');
+        progress.log?.('fixture-private installer output');
         await state.installGate;
         return state.failInstall ? { success: false, error: 'fixture-private' } : { success: true, useTlsFiles: true, logs: ['fixture-private'] };
     }
@@ -234,12 +236,16 @@ async function mount(t, { rebuild, modeledInstaller = false, mongo }) {
         if (req.get('X-Fixture-Session')) {
             req.session = { ...session, adminUsername: req.get('X-Fixture-Actor') || session.adminUsername };
             req.sessionID = req.get('X-Fixture-Session');
+            req.sessionStore = { get: (id, callback) => callback(null, id === 'fixture' ? session : null) };
             res.locals.csrfToken = csrf;
         }
         res.locals.c3Rebuild = rebuild;
         next();
     });
     app.use(i18nMiddleware);
+    const setupEvents = express.Router();
+    require(setupRoutesPath).mountEvents(setupEvents);
+    app.use('/panel', setupEvents);
     app.use('/panel', requireAuth, router);
     app.use('/api/auth', require(authPath));
     app.use('/panel', requireAuth, requireOnboarding, nodes);
@@ -248,22 +254,31 @@ async function mount(t, { rebuild, modeledInstaller = false, mongo }) {
     const server = app.listen(socketPath);
     await once(server, 'listening');
     t.after(async () => { await new Promise(resolve => server.close(resolve)); fs.rmSync(dir, { recursive: true }); });
-    const request = (uri, body, { authenticated = true, origin = 'http://panel.local', lang = 'en', sid = 'fixture', actor, json = false, token, tag } = {}) => new Promise((resolve, reject) => {
+    const request = (uri, body, { authenticated = true, origin = 'http://panel.local', lang = 'en', sid = 'fixture', actor, json = false,
+        token, tag, method, lastEventId, firstEvent } = {}) => new Promise((resolve, reject) => {
         const headers = { host: 'panel.local', origin, 'accept-language': lang };
         if (authenticated) headers['X-Fixture-Session'] = sid;
         if (actor) headers['X-Fixture-Actor'] = actor;
         if (token) headers['X-CSRF-Token'] = token;
         if (tag) headers['If-Match'] = tag;
+        if (lastEventId) headers['Last-Event-ID'] = lastEventId;
         const data = body && (json ? JSON.stringify(body) : new URLSearchParams(body).toString());
         if (body) {
             headers['content-type'] = json ? 'application/json' : 'application/x-www-form-urlencoded';
             headers['content-length'] = Buffer.byteLength(data);
         }
-        const req = http.request({ socketPath, path: uri, method: body ? 'POST' : 'GET', headers, agent: false }, res => {
+        const req = http.request({ socketPath, path: uri, method: method ?? (body ? 'POST' : 'GET'), headers, agent: false }, res => {
             let text = '';
             res.setEncoding('utf8');
-            res.on('data', chunk => { text += chunk; });
-            res.on('end', () => resolve({ text, location: res.headers.location, status: res.statusCode, headers: res.headers }));
+            const done = () => resolve({ text, location: res.headers.location, status: res.statusCode, headers: res.headers });
+            res.on('data', chunk => {
+                text += chunk;
+                if (firstEvent && text.includes('\n\n') && res.headers['content-type']?.startsWith('text/event-stream')) {
+                    done();
+                    res.destroy();
+                }
+            });
+            res.on('end', done);
         });
         req.setTimeout(mongo ? 12_000 : 3000, () => req.destroy(new Error('wizard fixture timed out')));
         req.on('error', reject);
@@ -399,6 +414,23 @@ test('dual-protocol Setup is sequential, verifies starter credentials and retrie
     assert.equal((await request('/panel/wizard/skip', { _csrf: csrf })).location, location);
     assert.equal((await settled(request, location, 'running')).nodes[0].state, 'running');
     assert.equal(state.deployment.completed, false);
+    const events = `${location}/events`;
+    for (const options of [{ sid: 'foreign' }, { actor: 'other' }, { origin: 'http://other.invalid' }]) {
+        const denied = await request(events, null, options);
+        assert.equal(denied.status, 404);
+        assert.doesNotMatch(denied.headers['content-type'] ?? '', /event-stream/);
+    }
+    const head = await request(events, null, { method: 'HEAD' });
+    assert.equal(head.status, 200);
+    assert.equal(head.text, '');
+    assert.doesNotMatch(head.headers['content-type'] ?? '', /event-stream/);
+    const initial = await request(events, null, { firstEvent: true });
+    assert.match(initial.headers['content-type'], /^text\/event-stream\b/);
+    assert.doesNotMatch(initial.text, /fixture-private/);
+    const event = /^id: [a-f0-9]+\nevent: setup-progress\ndata: (.+)\n\n$/.exec(initial.text);
+    assert.ok(event);
+    assert.deepEqual(JSON.parse(event[1]), (await settled(request, location, 'running')).progress);
+    assert.deepEqual(JSON.parse(event[1]).setupLog.map(entry => entry.code), ['core-hysteria-install']);
     releaseInstall();
     const first = await settled(request, location, 'awaiting');
     assert.deepEqual(first.nodes.map(row => row.state), ['succeeded', 'awaiting']);
@@ -422,6 +454,13 @@ test('dual-protocol Setup is sequential, verifies starter credentials and retrie
     assert.ok([...state.rows.values()].every(node => node.active && node.groups.includes(state.group._id)));
     assert.equal(final.subscription.userId, 'admin');
     assert.equal(final.subscription.url, `http://panel.local/api/files/${state.user.subscriptionToken}`);
+    assert.deepEqual(final.progress.setupLog.map(entry => entry.code), ['core-hysteria-install', 'core-xray-fetch-installer']);
+    const terminal = await request(events);
+    const terminalEvent = /^id: ([a-f0-9]+)\nevent: setup-progress\ndata: (.+)\n\n$/.exec(terminal.text);
+    assert.ok(terminalEvent);
+    assert.deepEqual(JSON.parse(terminalEvent[2]), final.progress);
+    assert.doesNotMatch(terminalEvent[2], /subscription|fixture-private|\"nodes\"/);
+    assert.equal((await request(events, null, { lastEventId: terminalEvent[1] })).text, '');
     assert.equal(state.group.name, 'Celerity Primary Access');
     assert.equal((await request(`${location}/status`, null, { sid: 'foreign' })).status, 404);
 });

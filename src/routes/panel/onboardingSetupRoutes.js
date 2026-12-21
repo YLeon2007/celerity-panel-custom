@@ -6,6 +6,7 @@ const { requirePanelCsrf } = require('./csrf');
 const { isRebuildEnabled } = require('../../services/rebuildMode');
 const { describeSetupIdentityError, identityError } = require('../../services/nodeSetupIdentityErrors');
 const { parseSetupApproval, readSetupIdentity } = require('../../services/nodeSetupIdentity');
+const { setupOperationEvents } = require('./setupOperationEvents');
 const logger = require('../../utils/logger');
 const config = require('../../../config');
 
@@ -127,4 +128,12 @@ function mount(router) {
     }));
 }
 
-module.exports = { mount };
+function mountEvents(router) {
+    router.get(`${path}/events`, setupOperationEvents(async req => {
+        if (!isRebuildEnabled()) return null;
+        const task = await tasks.lookup(req);
+        return task ? tasks.view(task).progress : null;
+    }));
+}
+
+module.exports = { mount, mountEvents };

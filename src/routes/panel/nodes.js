@@ -1169,11 +1169,30 @@ const executePanelNodeSetup = require('./executeNodeSetup');
 const runNodeSetup = input => executePanelNodeSetup({ HyNode, setupIdentity, describeSetupIdentityError, withNodeWrite,
     describeRoleError, setupXrayForRole, isXrayBridge, nodeSetup, isSameVpsAsPanel, syncService, invalidateNodesCache, logger }, input);
 
+function journalSetupReceipt({ status, body, outcome, typedRefusal }) {
+    if (typedRefusal) {
+        const { logs: _logs, ...refusal } = body;
+        return { status, body: refusal, outcome };
+    }
+    // Do not project installer or agent strings, even at HTTP 200. In
+    // particular, an unavailable verification is not a success receipt.
+    const unverified = body.xray_verification === 'unavailable';
+    const success = body.success === true && !unverified;
+    const result = { success, ...(body.identity && { identity: body.identity }),
+        ...(['online', 'offline', 'unknown'].includes(body.xray_status) && { xray_status: body.xray_status }),
+        ...(['available', 'unavailable'].includes(body.xray_verification) && { xray_verification: body.xray_verification }) };
+    if (success) result.message = 'Нода успешно настроена';
+    else result.error = status === 404 ? 'Node not found.' : outcome === 'refused' ? 'Auto Setup was refused.'
+        : 'The Auto Setup outcome could not be confirmed.';
+    return { status, body: result, outcome: unverified ? 'unknown' : outcome };
+}
+
 // POST /panel/nodes/:id/setup - Auto-setup node via SSH
 router.post('/nodes/:id/setup', requireSetupSession, portalIdentityCsrf, async (req, res) => {
     const progress = observePanelOperation(req, 'node-setup', { firstStep: 'snapshot' });
-    const { status, body, outcome } = await runNodeSetup({ nodeId: req.params.id, body: req.body, ifMatch: req.get('If-Match'),
+    const result = await runNodeSetup({ nodeId: req.params.id, body: req.body, ifMatch: req.get('If-Match'),
         isJson: req.is('application/json'), translate: res.locals.t, progress });
+    const { status, body, outcome } = req.get('X-Rebuild-Operation-Journal') === '1' ? journalSetupReceipt(result) : result;
     const response = res.status(status).json(body);
     progress?.finish(outcome);
     return response;

@@ -96,7 +96,7 @@ function persistence(monotonicNow) {
         return { ok: 1, n };
     } };
     const newStore = () => createRebuildOperationStore({ connect: () => ({ db, collection }), now: () => new Date(clock), monotonicNow });
-    return { rows, commands, writes, maintenance, faults, newStore, operations: newStore(),
+    return { db, collection, rows, commands, writes, maintenance, faults, newStore, operations: newStore(),
         now: () => new Date(clock), advance: ms => { clock += ms; } };
 }
 

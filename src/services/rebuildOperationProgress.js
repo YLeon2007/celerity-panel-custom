@@ -4,6 +4,7 @@ const { createHmac } = require('node:crypto');
 const { projectOperationTransitRefusal } = require('./rebuildOrdinaryScopedRefusals');
 const { createOperationTiming } = require('./rebuildOperationTiming');
 const { projectReserveActivationDiagnostic } = require('./rebuildReserveActivationDiagnostic');
+const { createSetupLog } = require('./setupOperationLog');
 const mainSteps = Object.freeze(['agent-stop', 'main-publication', 'xray-restart', 'agent-start', 'agent-reconcile']);
 const resolveSteps = Object.freeze(['resolve-prepare', 'resolve-observe', 'resolve-rollback', 'resolve-final']);
 const weights = Object.freeze({ snapshot: 1, servers: 3, prepare: 2, keys: 1, publish: 5, verify: 2, finish: 1,
@@ -60,13 +61,14 @@ function projectWork(row) {
 
 // This observer is request-owned, not a writer or admission gate. It never
 // awaits persistence in a host phase. Only the route can record the outcome.
-function createProgress(save, now, { timed = false, monotonicNow, firstStep } = {}) {
+function createProgress(save, now, { timed = false, monotonicNow, firstStep, setup = false } = {}) {
     let current = initial(firstStep), startedAt = now(), started = true, status = 'running', error, transitRefusal, reserveActivationFailure, mismatch = false;
     let completed = 0, completedWeight = 0, total = 0, revision = 0, scheduled = 0, draining;
     let roster, cursor = 0, stepCount, totalWeight, invalidPlan = false;
     const work = () => ({ stepNumber: stepCount && !invalidPlan ? Math.min(completed + 1, stepCount) : completed + 1,
         ...(stepCount && !invalidPlan && { stepCount, completedWeight, totalWeight }) });
     const events = [{ at: startedAt, ...current, result: 'started' }];
+    const setupLog = setup ? createSetupLog(now) : undefined;
     const timing = timed ? createOperationTiming(monotonicNow) : undefined;
     function changed(result) {
         if (result) {
@@ -80,6 +82,7 @@ function createProgress(save, now, { timed = false, monotonicNow, firstStep } = 
                 try {
                     await save({ status, current: { ...current, startedAt }, work: work(), completed: total ? Math.min(completed, total) : 0, total,
                         events: [...events], ...(error && { error }), ...(transitRefusal && { transitRefusal }),
+                        ...(setupLog && { setupLog: setupLog.snapshot() }),
                         ...(reserveActivationFailure && { reserveActivationFailure }), revision, updatedAt: now() });
                 } catch { /* Advisory I/O does not change the write receipt. */ }
             }
@@ -131,6 +134,7 @@ function createProgress(save, now, { timed = false, monotonicNow, firstStep } = 
     }
     return {
         start, success, plan, advance,
+        ...(setupLog && { log(code) { if (status === 'running' && setupLog.append(code)) changed(); } }),
         ...(timing && { timing }),
         heartbeat() { if (status === 'running') changed(); },
         readbackMismatch() { mismatch = true; },

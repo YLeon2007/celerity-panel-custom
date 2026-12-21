@@ -1,12 +1,14 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
 const { once } = require('node:events');
 const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const { setTimeout: delay } = require('node:timers/promises');
 const express = require('express');
 const session = require('express-session');
 const requireAuth = require('../../middleware/auth');
@@ -16,6 +18,7 @@ const cache = require('../../services/cacheService');
 const setup = require('../../services/nodeSetup');
 const sync = require('../../services/syncService');
 const identity = require('../../services/tests/helpers/setupIdentityFixture');
+const { persistence } = require('../../services/tests/helpers/rebuildOperationFixture');
 const csrf = 'a'.repeat(43);
 
 const id = 'a'.repeat(24);
@@ -24,7 +27,7 @@ const ssh = { password: 'synthetic-ssh-password' };
 
 test.after(() => require('../../services/sshPoolService').closeAll());
 
-async function fixture(t) {
+async function fixture(t, { attest = false } = {}) {
     const locks = identity.classicWriterFixture(t);
     const row = { _id: id, name: 'fixture', ip: '192.0.2.10', active: true,
         type: 'xray', cascadeRole: 'standalone', ...identity.pair, xray: {}, ssh };
@@ -59,12 +62,29 @@ async function fixture(t) {
         scopes: key === 'fixture-mcp-only' ? ['mcp:enabled'] : key === 'fixture-node-writer' ? ['nodes:write'] : [] }));
     t.mock.method(ApiKey, 'findByIdAndUpdate', async () => {});
     t.mock.method(cache, 'checkApiKeyRateLimit', async () => ({ allowed: true, limit: 10, count: 1 }));
+    if (attest) {
+        const { Client } = require('ssh2');
+        const noDispatch = () => assert.fail('installer fixture cannot send SSH commands');
+        t.mock.method(Client.prototype, 'connect', function (options) {
+            this._protocol = { _kexinit: undefined, _queue: undefined, session: noDispatch, exec: noDispatch, channelData: noDispatch };
+            this._chanMgr = { add: noDispatch, remove: noDispatch };
+            queueMicrotask(() => identity.authenticate(this, options));
+        });
+        t.mock.method(Client.prototype, 'exec', function (command, callback) { assert.ok(identity.readMachine(command, callback)); });
+        t.mock.method(Client.prototype, 'end', function () { this.emit('close'); });
+        t.mock.method(Client.prototype, 'destroy', function () { this.end(); });
+    }
     for (const method of ['setupXrayNode', 'setupXrayNodeWithAgent', 'setupNode']) {
         t.mock.method(setup, method, async (node, options) => {
             assert.equal(node, row);
             assert.equal(locks.get(id)?.owner, 'classic-portal-bridge');
             f.installs.push([method, options]);
+            options.progress?.log?.('ssh-opening');
+            if (attest) await require('../../services/nodeSetupIdentity').connectSetupSSH(node);
+            options.progress?.log?.(`${token}\nignored`);
+            await f.installGate;
             if (f.failure) return { success: false, error: f.failure, logs: ['install failed'] };
+            options.progress?.log?.('ssh-ready');
             return { success: true, logs: ['installed'], useTlsFiles: true,
                 ...(method === 'setupXrayNodeWithAgent' && { agentToken: token }) };
         });
@@ -81,6 +101,7 @@ async function fixture(t) {
         Object.assign(req.session, { authenticated: true, adminUsername: 'fixture', panelCsrfToken: csrf });
         res.sendStatus(204);
     });
+    app.post('/fixture/logout', (req, res) => req.session.destroy(() => res.sendStatus(204)));
     app.use('/panel', require('../panel'));
     const observer = require('../../services/panelOperationObserver');
     const observe = observer.observePanelOperation;
@@ -108,25 +129,31 @@ async function fixture(t) {
         fs.rmSync(dir, { recursive: true });
     });
     await once(server, 'listening');
-    const post = (uri, body, headers = {}) => new Promise((resolve, reject) => {
-        const request = http.request({ socketPath, path: uri, method: 'POST', agent: false, headers: {
+    const send = (uri, body, headers = {}, { method = 'POST', onChunk } = {}) => new Promise((resolve, reject) => {
+        const request = http.request({ socketPath, path: uri, method, agent: false, headers: {
             host: 'panel.local', 'content-type': 'application/json', ...headers,
         } }, response => {
             let text = '';
             response.setEncoding('utf8');
-            response.on('data', chunk => { text += chunk; });
+            response.on('data', chunk => { text += chunk; onChunk?.(text); });
             response.on('end', () => resolve({ status: response.statusCode, headers: response.headers, text }));
         });
         request.setTimeout(3000, () => request.destroy(new Error('Setup fixture timed out')));
         request.on('error', reject);
-        request.end(JSON.stringify(body));
+        request.end(body === undefined ? undefined : JSON.stringify(body));
     });
-    const login = await post('/fixture/session', {});
-    assert.equal(login.status, 204);
-    const [cookie] = login.headers['set-cookie'][0].split(';');
+    f.login = async () => {
+        const login = await send('/fixture/session', {});
+        assert.equal(login.status, 204);
+        return login.headers['set-cookie'][0].split(';')[0];
+    };
+    const cookie = await f.login();
+    f.read = (uri, headers, options) => send(uri, undefined, { cookie, ...headers }, { method: 'GET', ...options });
+    f.logout = () => send('/fixture/logout', {}, { cookie });
     f.send = async (surface, { selected = id, body = {}, auth = 'session', csrfToken = csrf,
-        withCookie = auth === 'session', origin = 'http://panel.local', keyHeader = 'authorization' } = {}) => {
+        withCookie = auth === 'session', origin = 'http://panel.local', keyHeader = 'authorization', journal } = {}) => {
         const headers = { origin };
+        if (journal) Object.assign(headers, { 'x-rebuild-operation-journal': '1', 'x-rebuild-operation-id': journal });
         if (csrfToken) headers['x-csrf-token'] = csrfToken;
         if (withCookie) headers.cookie = cookie;
         if (auth && auth !== 'session') headers[keyHeader] = keyHeader === 'authorization' ? `Bearer ${auth}` : auth;
@@ -136,7 +163,7 @@ async function fixture(t) {
             body = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'manage_node',
                 arguments: { action: 'setup', id: selected, ...body } } };
         }
-        const { status, headers: responseHeaders, text } = await post(path, body, headers);
+        const { status, headers: responseHeaders, text } = await send(path, body, headers);
         // This fixture never opens the installer transport. Its read-only
         // admission must release the exact generation on every return.
         assert.equal(locks.size, 0);
@@ -154,6 +181,126 @@ async function fixture(t) {
     };
     return f;
 }
+
+test('journal opt-in strips raw Setup responses but preserves typed refusals and legacy behavior', async t => {
+    const f = await fixture(t);
+    const setupFailed = 'fixture-private raw installer error';
+    f.failure = setupFailed;
+    const legacy = await f.send('panel');
+    assert.equal(legacy.status, 500);
+    assert.equal(legacy.body.error, setupFailed);
+    assert.deepEqual(legacy.body.logs, ['install failed']);
+    // Privacy opt-in is independent of whether journal admission succeeds.
+    const optedIn = await f.send('panel', { journal: 'unavailable' });
+    assert.equal(optedIn.status, 500);
+    assert.equal(optedIn.body.success, false);
+    assert.equal(optedIn.body.logs, undefined);
+    assert.notEqual(optedIn.body.error, setupFailed);
+    const refused = await f.send('panel', { journal: 'unavailable', body: { unknown: true } });
+    assert.equal(refused.body.code, 'SETUP_IDENTITY_INVALID');
+    assert.equal(refused.body.logs, undefined);
+    f.failure = null;
+    f.health = 'unknown';
+    const unverified = await f.send('panel', { journal: 'unavailable' });
+    assert.equal(unverified.body.success, false);
+    assert.equal(unverified.body.xray_verification, 'unavailable');
+    assert.equal(unverified.body.logs, undefined);
+});
+
+function journalFixture(t) {
+    const journal = persistence();
+    const model = require('../../models/rebuildOperationModel');
+    const native = model.db.db;
+    const collection = native.collection.bind(native);
+    t.mock.method(native, 'collection', name => name === 'rebuild_operations' ? journal.collection : collection(name));
+    native.command = journal.db.command;
+    t.after(() => { delete native.command; });
+    return journal;
+}
+
+const frame = /^id: ([a-f0-9]{64})\nevent: setup-progress\ndata: (.+)\n\n$/;
+const cardEvents = (operation, node = id) => `/panel/nodes/${node}/setup/${operation}/events`;
+
+async function waitForOpening(journal, operation, installs) {
+    const deadline = performance.now() + 2000;
+    do {
+        if (journal.rows.get(operation)?.setupLog[0]?.code === 'ssh-opening') return;
+        await delay(10);
+    } while (performance.now() < deadline);
+    assert.fail(`Setup never published its opening log entry (installer=${installs.length}, observer=${Object.keys(installs[0]?.[1]?.progress ?? {}).join(',')}, recorded=${Object.keys(journal.rows.get(operation) ?? {}).join(',')}, inserts=${journal.commands.length}, updates=${journal.writes.length})`);
+}
+
+test('mounted card stream observes live and terminal snapshots on the original id without repeating Setup', async t => {
+    const f = await fixture(t, { attest: true }), journal = journalFixture(t), operation = randomUUID();
+    const path = cardEvents(operation);
+    const gate = Promise.withResolvers();
+    f.installGate = gate.promise;
+    const setup = f.send('panel', { journal: operation });
+    try {
+        await waitForOpening(journal, operation, f.installs);
+        const otherKind = randomUUID();
+        journal.rows.set(otherKind, { ...journal.rows.get(operation), _id: otherKind, kind: 'preview' });
+        for (const [uri, headers] of [
+            [path, { cookie: await f.login() }], [path, { cookie: '' }], [path, { authorization: 'Bearer fixture-key' }],
+            [path, { origin: 'http://other.invalid' }], [cardEvents(operation, 'b'.repeat(24))],
+            [cardEvents(operation.toUpperCase())], [cardEvents(randomUUID())], [cardEvents(otherKind)],
+        ]) {
+            const denied = await f.read(uri, headers);
+            assert.equal(denied.status, 404);
+            assert.doesNotMatch(denied.headers['content-type'] ?? '', /event-stream/);
+        }
+        const head = await f.read(path, {}, { method: 'HEAD' });
+        assert.equal(head.status, 200);
+        assert.equal(head.text, '');
+        assert.equal(head.headers['content-type'], undefined);
+
+        const initial = Promise.withResolvers();
+        const stream = f.read(path, {}, { onChunk(text) { if (text.includes('\n\n')) initial.resolve(text); } });
+        void stream.catch(initial.reject);
+        const started = frame.exec(await initial.promise);
+        assert.ok(started);
+        assert.deepEqual(JSON.parse(started[2]).setupLog, journal.rows.get(operation).setupLog);
+        assert.equal(JSON.parse(started[2]).status, 'running');
+        gate.resolve();
+        const accepted = await setup;
+        assert.equal(accepted.body.success, true);
+        assert.equal(accepted.body.logs, undefined);
+        const completed = await stream;
+        assert.match(completed.headers['content-type'], /^text\/event-stream\b/);
+        assert.match(completed.headers['cache-control'], /no-store/);
+        const terminal = frame.exec(completed.text.slice(started[0].length));
+        assert.ok(terminal);
+        assert.notEqual(terminal[1], started[1]);
+        assert.doesNotMatch(completed.text, /ignored|private|passw|binding|agentToken/);
+        assert.deepEqual(JSON.parse(terminal[2]), await journal.operations.get(operation, journal.rows.get(operation).binding));
+        assert.equal(JSON.parse(terminal[2]).status, 'succeeded');
+        assert.equal((await f.read(path, { 'last-event-id': terminal[1] })).text, '');
+        assert.equal((await f.read(path, { 'last-event-id': started[1] })).text, terminal[0]);
+        assert.equal(f.installs.length, 1);
+        assert.equal(journal.commands.length, 1);
+    } finally { gate.resolve(); await setup; }
+});
+
+test('an open card stream rechecks the actual session store before delivering later progress', async t => {
+    const f = await fixture(t, { attest: true }), journal = journalFixture(t), operation = randomUUID();
+    const gate = Promise.withResolvers();
+    f.installGate = gate.promise;
+    const setup = f.send('panel', { journal: operation });
+    try {
+        await waitForOpening(journal, operation, f.installs);
+        const initial = Promise.withResolvers();
+        const stream = f.read(cardEvents(operation), {}, { onChunk(text) { if (text.includes('\n\n')) initial.resolve(text); } });
+        void stream.catch(initial.reject);
+        const started = await initial.promise;
+        assert.ok(frame.test(started));
+        assert.equal((await f.logout()).status, 204);
+        gate.resolve();
+        assert.equal((await setup).body.success, true);
+        assert.equal((await stream).text, started);
+        assert.equal((await f.read(cardEvents(operation))).status, 404);
+        assert.equal(f.installs.length, 1);
+    } finally { gate.resolve(); await setup; }
+});
 
 for (const surface of ['panel', 'api', 'mcp']) {
     test(`${surface} setup follows the persisted Xray role and verifies only non-bridges`, async t => {

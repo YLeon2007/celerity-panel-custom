@@ -37,7 +37,15 @@ test('Setup journal projects only the exact request card and remains session-own
         // The writer body is not involved: mount the same observer the stock Setup calls.
         expressApp.post('/fixture/setup/:id', async (req, res) => {
             const kind = req.params.id === relay ? 'preview' : 'node-setup';
-            await observePanelOperation(req, kind, { operations: store.operations, binding, firstStep: 'snapshot' }).finish('succeeded');
+            const progress = observePanelOperation(req, kind, { operations: store.operations, binding, firstStep: 'snapshot' });
+            if (req.params.id === portal) {
+                for (let i = 0; i < 69; i++) {
+                    store.advance(1);
+                    progress.log?.(i === 68 ? 'verify-ready' : 'ssh-opening', 'fixture-private ignored argument');
+                }
+                for (const code of ['fixture-private', 'verify-ready\n', ['ssh-ready'], { code: 'ssh-ready' }]) progress.log?.(code);
+            }
+            await progress.finish('succeeded');
             res.sendStatus(204);
         });
     });
@@ -63,6 +71,18 @@ test('Setup journal projects only the exact request card and remains session-own
     assert.equal(success.body.status, 'succeeded');
     assert.equal(success.body.nodeId, portal, 'the journal must bind success to the exact Setup card');
     assert.equal(success.body.binding, undefined);
+    assert.equal(success.body.setupLog.length, 64);
+    assert.deepEqual(success.body.setupLog.at(-1), { at: store.now().toISOString(), code: 'verify-ready' });
+    assert.equal(success.body.setupLog[0].at, new Date(+store.now() - 63).toISOString());
+    assert.ok(success.body.setupLog.every(({ at }, i, rows) => i === 0 || at >= rows[i - 1].at));
+    const persisted = store.rows.get(id).setupLog;
+    assert.equal(persisted.length, 64);
+    assert.ok(persisted.every(row => Object.keys(row).sort().join(',') === 'at,code'));
+    persisted.at(-1).stderr = 'fixture-private';
+    persisted[0].code = 'fixture-private';
+    [persisted[1], persisted[2]] = [persisted[2], persisted[1]];
+    assert.deepEqual((await app.poll(id)).body.setupLog, success.body.setupLog.slice(1));
+    assert.equal((await app.poll(otherKind)).body.setupLog, undefined);
     assert.equal((await app.poll(malformed)).body.nodeId, undefined);
     assert.equal((await app.poll(otherKind)).body.nodeId, undefined);
 });
@@ -876,6 +896,20 @@ test('native Mongo journal survives a fresh reader and enforces inactive retenti
     assert.deepEqual(await collection.findOne({ _id: legacy._id }), { ...legacy, expiresAt: new Date(+legacy.updatedAt + ttlMs) });
     assert.equal((await collection.indexes()).find(index => index.key.expiresAt === 1)?.expireAfterSeconds, 0);
     assert(mongo.commands.some(c => c.name === 'insert' && c.collection === model.collection.name && c.writeConcern?.w === 'majority'));
+
+    const setupId = randomUUID(), setupBinding = 'c'.repeat(64);
+    const setup = writer.track(setupId, setupBinding, 'node-setup', { nodeId: portal });
+    setup.log('ssh-opening');
+    setup.log('private stdout');
+    await setup.finish('unknown');
+    const savedSetup = await collection.findOne({ _id: setupId }, { readConcern: { level: 'majority' } });
+    assert.equal(model.hydrate(savedSetup).validateSync(), undefined);
+    assert.deepEqual(savedSetup.setupLog, [{ at: new Date(ms).toISOString(), code: 'ssh-opening' }]);
+    const freshSetup = await reader.get(setupId, setupBinding, { setupNodeId: portal });
+    assert.equal(freshSetup.status, 'unknown');
+    assert.deepEqual(freshSetup.setupLog, savedSetup.setupLog);
+    assert.equal(await reader.get(setupId, setupBinding, { setupNodeId: relay }), null);
+    assert.equal(await reader.get(setupId, binding, { setupNodeId: portal }), null);
 
     const openId = randomUUID(), openBinding = 'f'.repeat(64);
     const transitRefusal = { code: 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN',

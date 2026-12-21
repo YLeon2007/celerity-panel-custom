@@ -16,6 +16,9 @@ const { checkIpWhitelist, requireAuth, requireOnboarding, render } = require('./
 const { issuePanelCsrfToken, requirePanelCsrf } = require('./csrf');
 const { submitRemoval, cancelRemoval } = require('./rebuildRelayRemove');
 const { accountHandler } = require('./rebuildRelayAccounts');
+const { readSetupCardJournal } = require('../../services/panelOperationObserver');
+const { setupOperationEvents } = require('./setupOperationEvents');
+const { mountEvents: mountWizardSetupEvents } = require('./onboardingSetupRoutes');
 
 const authRoutes = require('./auth');
 const wizardRoutes = require('./wizard');
@@ -65,7 +68,8 @@ function createPanelRouter({
     });
 
     // Also cover refusals before the node router (IP/session/onboarding).
-    router.all(['/nodes/:id/setup-identity', '/nodes/:id/setup'], (_req, res, next) => {
+    const setupEventsPath = '/nodes/:id/setup/:operationId/events';
+    router.all(['/nodes/:id/setup-identity', '/nodes/:id/setup', setupEventsPath], (_req, res, next) => {
         res.set('Cache-Control', 'no-store');
         next();
     });
@@ -77,6 +81,11 @@ function createPanelRouter({
 
     // IP whitelist applies to all panel routes
     router.use(checkIpWhitelist);
+
+    // Exact session-owned reads do not issue CSRF tokens or redirect to login
+    // or onboarding. The scoped readers refuse before opening a stream.
+    router.get(setupEventsPath, setupOperationEvents(readSetupCardJournal));
+    mountWizardSetupEvents(router);
 
     rebuildL2tp?.mountOverview(router, exposePanelCsrfToken);
     rebuildL2tp?.mountReconcile(router, injectedL2tpRateLimiter);

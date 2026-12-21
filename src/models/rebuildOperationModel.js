@@ -3,6 +3,7 @@
 const { Schema, model } = require('mongoose');
 const { steps, statuses, results, errors, kinds } = require('../services/rebuildOperationProgress');
 const { types, metrics, nodePattern } = require('../services/rebuildOperationTiming');
+const { codes: setupLogCodes, isoTime, maxSetupLog } = require('../services/setupOperationLog');
 const { nativeDetailCodes } = require('../services/rebuildOrdinaryScopedNativeDiagnostics');
 const { ordinaryScopedReasons, pythonStdlibMissing, activationRefusalCode, scopedUnknownCode, activationDetailCodes, pinDiffs, acquisitionReasons } = require('../services/rebuildOrdinaryScopedRefusals');
 const phase = {
@@ -13,12 +14,16 @@ const event = new Schema({ ...phase, at: Date, result: { type: String, enum: res
     error: { type: String, enum: errors }, type: { type: String, enum: types }, metric: { type: String, enum: metrics },
     nodeId: { type: String, match: nodePattern }, durationMs: Number, count: Number, errors: Number,
     incomplete: Boolean, failed: Boolean }, { _id: false, strict: 'throw' });
+const setupEvent = new Schema({ at: { type: String, required: true, validate: at => !!isoTime(at) },
+    code: { type: String, required: true, enum: setupLogCodes } }, { _id: false, strict: 'throw' });
 
 // All detail expires. This is not an admission registry.
 const schema = new Schema({ _id: String, binding: String, kind: { type: String, enum: kinds }, status: { type: String, enum: statuses },
     completed: Number, total: Number, current: stage,
     work: new Schema({ stepNumber: Number, stepCount: Number, completedWeight: Number, totalWeight: Number }, { _id: false, strict: 'throw' }),
     error: { type: String, enum: errors }, events: { type: [event], default: undefined },
+    nodeId: { type: String, match: /^[a-f0-9]{24}(?![\s\S])/ },
+    setupLog: { type: [setupEvent], default: undefined, validate: rows => rows.length <= maxSetupLog },
     reserveActivationFailure: new Schema({ stage: String, code: String, role: String, profile: String, detail: String,
         controllerDiff: { type: [String], default: undefined } }, { _id: false, strict: 'throw' }),
     transitRefusal: new Schema({ code: { type: String, enum: [ordinaryScopedReasons.NATIVE_READINESS, ordinaryScopedReasons.WINDOW_READINESS,

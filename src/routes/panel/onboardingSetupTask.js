@@ -3,8 +3,9 @@
 const { createHmac, randomUUID } = require('node:crypto');
 const Settings = require('../../models/settingsModel');
 const { SESSION_SECRET } = require('../../../config');
-const { operationId, panelOperationSession } = require('../../services/panelOperationObserver');
-const { sessionBinding, isSetupNodeId } = require('../../services/rebuildOperationProgress');
+const { operationId, setupReadSession } = require('../../services/panelOperationObserver');
+const { sessionBinding, isSetupNodeId, unit, results } = require('../../services/rebuildOperationProgress');
+const { createSetupLog, projectSetupLog, isoTime } = require('../../services/setupOperationLog');
 
 const key = 'deployment.setupTask';
 const writing = { writeConcern: { w: 'majority' }, timeoutMS: 5000 };
@@ -14,8 +15,8 @@ const unavailable = () => Object.assign(new Error('Wizard outcome unconfirmed'),
 const busy = () => Object.assign(new Error('Wizard already pending'), { code: 'WIZARD_SETUP_BUSY' });
 const active = new Map();
 const path = id => `/panel/wizard/progress/${id}`;
-const ownerFor = req => panelOperationSession(req) && req.get('Authorization') === undefined
-    && req.get('X-API-Key') === undefined ? sessionBinding(req.sessionID, req.session.adminUsername, SESSION_SECRET, 'onboarding-setup-v1') : null;
+const ownerFor = req => setupReadSession(req)
+    ? sessionBinding(req.sessionID, req.session.adminUsername, SESSION_SECRET, 'onboarding-setup-v1') : null;
 
 async function readDeployment() {
     const row = await primary(Settings.findById('settings').select('deployment.completed +deployment.setupTask')).lean();
@@ -67,11 +68,32 @@ const linksFor = links => Array.isArray(links) ? links.slice(0, 5).filter(link =
     .map(({ id, name }) => ({ id, name: typeof name === 'string' && name.length <= 96 && name.trim() &&
         !/[<>\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(name) ? name : id })) : undefined;
 const workFor = (status, step, startedAt) => ({ stepNumber: step.index, stepCount: step.count,
-    startedAt, percent: status === 'succeeded' ? 100 : null });
+    ...(startedAt && { startedAt }), percent: status === 'succeeded' ? 100 : null });
+
+function projectStage(value) {
+    const { step, index, count, nodeName } = value ?? {};
+    if (stepNames.has(step) && unit(index) && unit(count) && index >= 1 && index <= count) {
+        const name = displayName(nodeName);
+        return { step, index, count, ...(name && { nodeName: name }) };
+    }
+}
+
+function projectProgress(task, status, journal, fallback, startedAt) {
+    const current = projectStage(journal?.current) ?? projectStage(fallback) ?? { step: 'stage-cards', index: 1, count: 1 };
+    const events = (Array.isArray(journal?.events) ? journal.events.slice(-16) : []).flatMap(event => {
+        const stage = projectStage(event), at = isoTime(event?.at), result = event?.result;
+        return stage && at && results.includes(result) ? [{ at, ...stage, result }] : [];
+    });
+    const started = isoTime(task.started);
+    if (!events.length && started) events.push({ at: started, ...current, result: status === 'running' ? 'started' : status });
+    return { operationId: task.id, kind: 'onboarding-wizard', status, current,
+        work: workFor(status, current, isoTime(startedAt) ?? started), events,
+        setupLog: projectSetupLog(journal?.setupLog ?? task.journal?.setupLog) };
+}
 
 function monitor(task, start = 'snapshot', node) {
-    let current, startedAt, events = [], plan;
-    const started = new Date().toISOString();
+    let current, startedAt, events = [], plan, finished = false;
+    const setupLog = createSetupLog(() => new Date(), task.journal?.setupLog);
     const move = (step, result) => {
         if (!stepNames.has(step)) return;
         const index = plan?.indexOf(step) ?? -1;
@@ -79,26 +101,30 @@ function monitor(task, start = 'snapshot', node) {
         startedAt = new Date().toISOString();
         events = [...events.slice(-15), { at: startedAt, ...current, result }];
     };
-    const runtime = { journal: status => ({ operationId: task.id, kind: 'onboarding-wizard', status, current,
-        work: workFor(status, current, startedAt ?? started), events }) };
+    const snapshot = () => ({ current, events, setupLog: setupLog.snapshot() });
+    const runtime = { owner: task.owner, journal: status => projectProgress(task, status, snapshot(), current, startedAt) };
     const attempts = active.get(task.id) ?? new Map();
     attempts.set(task.rev, runtime);
     active.set(task.id, attempts);
     move(start, 'started');
     const close = () => {
+        finished = true;
         attempts.delete(task.rev);
         if (!attempts.size) active.delete(task.id);
     };
     return { setPlan(steps) {
         if (Array.isArray(steps) && steps.length && steps.every(step => stepNames.has(step))) plan = steps.slice();
     }, plan(steps) { this.setPlan(steps); }, advance(step) { move(step, 'started'); },
-    finish(result) { move(current.step, result === 'refused' ? 'failed' : result); },
-    snapshot() { return { current, events }; }, close };
+    log(code) { if (!finished) setupLog.append(code); },
+    finish(result) { finished = true; move(current.step, result === 'refused' ? 'failed' : result); },
+    snapshot, close };
 }
 
 function view(task) {
     const attempts = active.get(task.id);
-    const exact = attempts?.get(task.rev);
+    const owned = [...(attempts?.values() ?? [])].filter(attempt => attempt.owner === task.owner);
+    const runtime = attempts?.get(task.rev);
+    const exact = runtime?.owner === task.owner ? runtime : undefined;
     const live = !!exact;
     const nodes = task.nodes.map(({ id, type, name, state, code, links }) => ({ id, type, name, state: !live && state === 'running' ? 'unknown' : state,
         ...(safeCode(code) && { code }), ...(links?.length && { links }) }));
@@ -106,7 +132,7 @@ function view(task) {
     // Keep the terminal installer receipt and the start of final publication
     // in one visible running interval. The old progress scope is still active
     // while the new CAS receipt is being handed back to this process.
-    const completing = !!attempts?.size && (ready || ['finalizing', 'publishing'].includes(task.phase));
+    const completing = !!owned.length && (ready || ['finalizing', 'publishing'].includes(task.phase));
     const interrupted = task.phase === 'unknown' || (task.phase === 'finalizing' && !completing)
         || nodes.some(node => node.state === 'unknown');
     const state = task.phase === 'succeeded' ? 'succeeded' : interrupted ? 'unknown' : live || completing ? 'running'
@@ -115,11 +141,9 @@ function view(task) {
     const step = state === 'succeeded' || task.phase === 'publishing' ? 'complete-onboarding'
         : task.phase === 'finalizing' || ready ? 'starter-access' : 'stage-cards';
     const current = { step, index: 1, count: 1 };
-    const latest = exact ?? (completing ? [...attempts.values()].at(-1) : undefined);
+    const latest = exact ?? (completing ? owned.at(-1) : undefined);
     const saved = task.phase === 'ready' || task.phase === 'unknown' ? task.journal : undefined;
-    const progress = latest ? latest.journal(status) : { operationId: task.id, kind: 'onboarding-wizard', status, current: saved?.current ?? current,
-        work: workFor(status, saved?.current ?? current, task.started),
-        events: saved?.events ?? [{ at: task.started, ...current, result: status === 'running' ? 'started' : status }] };
+    const progress = latest ? latest.journal(status) : projectProgress(task, status, saved, current);
     return { taskId: task.id, state, nodes, progress,
         ...((ready || task.phase === 'publishing') && !completing && { finishRetryAllowed: true }),
         ...(state === 'succeeded' && { subscription: task.subscription }) };

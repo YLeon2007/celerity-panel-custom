@@ -5,6 +5,7 @@ const { createProgress, initial, kinds, errors, maxEvents, projectStage, project
 const { projectOperationTransitRefusal } = require('./rebuildOrdinaryScopedRefusals');
 const { projectObservation } = require('./rebuildOrdinaryApplyObservation');
 const { projectTiming } = require('./rebuildOperationTiming');
+const { projectSetupLog } = require('./setupOperationLog');
 
 const history = 50;
 const ttlMs = 30 * 24 * 60 * 60 * 1000;
@@ -50,7 +51,8 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
                 const at = now(), current = initial(firstStep);
                 const ack = await db.command({ insert: collection.collectionName, ordered: true,
                     documents: [{ _id: id, binding, kind, ...setupTarget, status: 'running', current: { ...current, startedAt: at }, completed: 0, total: 0, work: { stepNumber: 1 },
-                        events: [{ at, ...current, result: 'started' }], revision: 0, updatedAt: at, expiresAt: expiry(at) }],
+                        events: [{ at, ...current, result: 'started' }], ...(setupTarget.nodeId && { setupLog: [] }),
+                        revision: 0, updatedAt: at, expiresAt: expiry(at) }],
                     writeConcern: write.writeConcern }, opts);
                 if (ack?.ok === 1 && ack.n === 1 && !ack.writeConcernError && !ack.writeConcernErrors?.length && !ack.writeErrors?.length) {
                     if (!finished) heartbeat = setInterval(progress.heartbeat, staleMs / 4).unref();
@@ -69,7 +71,7 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
                     await backfillLegacyExpiry(collection);
                     await prune(collection, binding);
                 }
-            }, now, { timed: kind === 'apply' || kind === 'preview', monotonicNow, firstStep });
+            }, now, { timed: kind === 'apply' || kind === 'preview', monotonicNow, firstStep, setup: !!setupTarget.nodeId });
             const { heartbeat: _heartbeat, finish, ...observer } = progress;
             return { ...observer, finish(disposition, transitRefusal, observation) {
                 if (!finished && kind === 'apply' && disposition === 'unknown') ordinaryObservation = projectObservation(observation);
@@ -87,12 +89,15 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
             if (row?.kind === 'apply' && row.status === 'unknown' && date(row.finishedAt) &&
                 date(row.expiresAt) && +row.expiresAt > +now()) return projectObservation(row.ordinaryObservation);
         },
-        async get(id, binding) {
+        async get(id, binding, { setupNodeId } = {}) {
+            if (setupNodeId !== undefined && !isSetupNodeId(setupNodeId)) return null;
+            const scope = setupNodeId === undefined ? {} : { kind: 'node-setup', nodeId: setupNodeId };
             const { collection } = connect();
-            const row = await collection.findOne({ _id: id, binding }, { ...read, projection: { _id: 0, kind: 1, status: 1, current: 1,
-                error: 1, transitRefusal: 1, updatedAt: 1, expiresAt: 1, completed: 1, total: 1, work: 1, events: 1, nodeId: 1 } });
+            const row = await collection.findOne({ _id: id, binding, ...scope }, { ...read, projection: { _id: 0, kind: 1, status: 1, current: 1,
+                error: 1, transitRefusal: 1, updatedAt: 1, expiresAt: 1, completed: 1, total: 1, work: 1, events: 1, nodeId: 1, setupLog: 1 } });
             const at = now();
             if (!row || !kinds.includes(row.kind)) return null;
+            if (setupNodeId !== undefined && (row.kind !== scope.kind || row.nodeId !== scope.nodeId)) return null;
             const expiresAt = date(row.expiresAt) ? row.expiresAt : date(row.updatedAt) ? expiry(row.updatedAt) : null;
             if (!expiresAt || +expiresAt <= +at) return null;
             const stale = row.status === 'running' && (!date(row.updatedAt) || +at - +row.updatedAt >= staleMs);
@@ -102,6 +107,7 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
             const transitRefusal = projectOperationTransitRefusal(row.transitRefusal, disposition);
             const total = unit(row.total) ? row.total : 0;
             const completed = unit(row.completed) ? Math.min(row.completed, total) : 0;
+            const percent = total ? Math.floor(100 * completed / total) : 0;
             const events = (Array.isArray(row.events) ? row.events.slice(-maxEvents) : []).flatMap(event => {
                 if (!date(event?.at)) return [];
                 if (event.type !== undefined) {
@@ -113,8 +119,9 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
                 return [{ at: event.at.toISOString(), ...phase, result: event.result,
                     ...(['failed', 'unknown'].includes(event.result) && { error: projectError(event.error) }) }];
             });
-            return { operationId: id, kind: row.kind, status, completed, total, percent: total ? Math.floor(100 * completed / total) : 0,
-                ...(row.kind === 'node-setup' && isSetupNodeId(row.nodeId) && { nodeId: row.nodeId }),
+            return { operationId: id, kind: row.kind, status, completed, total,
+                percent: row.kind === 'node-setup' && status !== 'succeeded' ? Math.min(99, percent) : percent,
+                ...(row.kind === 'node-setup' && isSetupNodeId(row.nodeId) && { nodeId: row.nodeId, setupLog: projectSetupLog(row.setupLog) }),
                 current: projectStage(row.current) || initial(), events,
                 ...(row.work && { work: { ...projectWork({ ...row, status }),
                     ...(date(row.current?.startedAt) && { startedAt: row.current.startedAt.toISOString() }) } }),

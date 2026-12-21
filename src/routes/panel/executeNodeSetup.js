@@ -77,13 +77,13 @@ async function executePanelNodeSetup({ HyNode, setupIdentity, describeSetupIdent
         const identityFailure = describeSetupIdentityError(error);
         if (identityFailure) {
             const { status, ...body } = identityFailure;
-            return { status, body: { success: false, ...body, logs: [], ...(confirmed && { identity: confirmed }) },
+            return { status, typedRefusal: true, body: { success: false, ...body, logs: [], ...(confirmed && { identity: confirmed }) },
                 outcome: setupStarted || body.code === 'SETUP_IDENTITY_OUTCOME_UNKNOWN' ? 'unknown' : 'refused' };
         }
         const conflict = describeRoleError(error, translate);
         if (conflict) {
             const { status, message, ...details } = conflict;
-            return { status, body: { success: false, error: message, logs: [], ...details }, outcome: setupStarted ? 'unknown' : 'refused' };
+            return { status, typedRefusal: true, body: { success: false, error: message, logs: [], ...details }, outcome: setupStarted ? 'unknown' : 'refused' };
         }
         logger.error('[Panel] Setup error');
         return { status: 500, body: { success: false, error: 'Auto Setup failed', logs: [], ...(confirmed && { identity: confirmed }) }, outcome: 'unknown' };
