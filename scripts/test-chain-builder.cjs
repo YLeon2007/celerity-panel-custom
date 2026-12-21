@@ -84,6 +84,21 @@ test('TCP and mKCP UDP may share a numeric port at the same listener', async () 
     assert.throws(() => draft([forward, { ...fields, tunnelPort: 10086 }]), { key: 'samePort' });
 });
 
+test('REALITY serializes only explicit stock fields and refuses an incomplete key pair', async () => {
+    const { buildChainDraft } = await core();
+    const row = { ...fields, tunnelPort: 10086 };
+    const manual = { realitySni: ' first.example, second.example ', realityFingerprint: ' firefox ', realityDest: ' cover.example:443 ',
+        realityPrivateKey: ' fixture-private ', realityPublicKey: ' fixture-public ' };
+    const link = overrides => buildChainDraft({ batchId, portalId: P, relayIds: [], gatewayIds: [G],
+        rows: [{ ...row, ...overrides }] }).links[0];
+    const stock = { ...row, portalNodeId: P, bridgeNodeId: G };
+    assert.deepEqual(link(Object.fromEntries(Object.keys(manual).map(key => [key, '  ']))), stock);
+    assert.deepEqual(link(manual), { ...stock, realitySni: ['first.example', 'second.example'], realityFingerprint: 'firefox',
+        realityDest: 'cover.example:443', realityPrivateKey: 'fixture-private', realityPublicKey: 'fixture-public' });
+    assert.deepEqual(link({ ...manual, tunnelSecurity: 'none' }), { ...stock, tunnelSecurity: 'none' });
+    for (const key of ['realityPrivateKey', 'realityPublicKey']) assert.throws(() => link({ [key]: manual[key] }), { key: 'realityKeyPair' });
+});
+
 async function run({ saved = ack, read = ack, preview = 'applied', deleted = { batchId, deleted: true } } = {}) {
     const { runChainDraft } = await core();
     const calls = [];

@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { randomUUID } = require('node:crypto');
+const { randomUUID, generateKeyPairSync } = require('node:crypto');
 const { once } = require('node:events');
 const { readFileSync } = require('node:fs');
 const { resolve } = require('node:path');
@@ -62,7 +62,8 @@ test('mounted chain drafts: snapshot save, owner lookup, exact cancellation and 
     const sanitizer = entry.split('// Sanitize error details from 500 responses in production\n')[1]?.split('\n\n')[0];
     assert.ok(sanitizer?.startsWith('app.use('));
     runInNewContext(sanitizer, { app, process: { env: { NODE_ENV: 'production' } } });
-    app.use('/api/cascade', routerForRebuild({ env, Link, Node, State, service: { ...service, execute },
+    const routedService = { ...service, execute };
+    app.use('/api/cascade', routerForRebuild({ env, Link, Node, State, service: routedService,
         operationSessionSecret: 'fixture-session-secret' }));
     const listener = app.listen(0, '127.0.0.1');
     await once(listener, 'listening');
@@ -137,6 +138,51 @@ test('mounted chain drafts: snapshot save, owner lookup, exact cancellation and 
         assert.ok(commands.some(c => c.startTransaction && c.readConcern?.level === 'snapshot'));
         assert.ok(commands.some(c => c.name === 'commitTransaction' && c.writeConcern?.w === 'majority'));
         assert.ok(commands.some(c => c.name === 'find' && c.collection === Link.collection.name && c.readConcern?.level === 'majority'));
+    });
+
+    await t.test('accepts the wizard wire format and fills only missing REALITY settings on Save', async t => {
+        const verify = t.mock.method(routedService, 'verifyDraftRealityFingerprint', async row => row.realityFingerprint);
+        const { buildChainDraft } = await import('../../../public/js/network/src/core/chain-draft.js');
+        const { privateKey, publicKey } = generateKeyPairSync('x25519');
+        const keyPair = { realityPrivateKey: privateKey.export({ format: 'jwk' }).d, realityPublicKey: publicKey.export({ format: 'jwk' }).x };
+        const listener = await Node.collection.findOne({ _id: oid(P) }, read);
+        await Node.collection.updateOne({ _id: listener._id }, { $set: { 'xray.realitySni': ['listener.fixture.invalid'],
+            'xray.realityDest': 'listener.fixture.invalid:443' } }, write);
+        const before = await Node.collection.find({}, read).sort({ _id: 1 }).toArray();
+        const stock = { mode: 'reverse', tunnelProtocol: 'vless', tunnelTransport: 'tcp', tunnelSecurity: 'reality' };
+        const body = buildChainDraft({ batchId: randomUUID(), portalId: P, relayIds: [R], gatewayIds: [G], rows: [
+            { ...stock, tunnelPort: 10086 },
+            { ...stock, tunnelPort: 10088, realitySni: 'manual.fixture.invalid', realityFingerprint: 'firefox', ...keyPair },
+        ] });
+        assert.deepEqual(Object.keys(body.links[0]).sort(), [
+            'bridgeNodeId', 'mode', 'portalNodeId', 'tunnelPort', 'tunnelProtocol', 'tunnelSecurity', 'tunnelTransport',
+        ]);
+        try {
+            const reply = await post(body);
+            assert.equal(reply.status, 200);
+            assert.deepEqual(Object.keys(reply.body).sort(), ['batchId', 'desiredSaved', 'linkId', 'linkIds', 'reserveRelayId']);
+            const saved = await rows();
+            const [first, second] = reply.body.linkIds.map(id => saved.find(row => String(row._id) === id));
+            assert.deepEqual(first.realitySni, ['listener.fixture.invalid']);
+            assert.equal(first.realityDest, 'listener.fixture.invalid:443');
+            assert.equal(first.realityFingerprint, 'chrome');
+            assert.equal(typeof first.realityPrivateKey === 'string' && first.realityPrivateKey.length === 43, true);
+            assert.equal(typeof first.realityPublicKey === 'string' && first.realityPublicKey.length === 43, true);
+            assert.deepEqual(second.realitySni, ['manual.fixture.invalid']);
+            assert.equal(second.realityFingerprint, 'firefox');
+            assert.ok(second.realityPrivateKey === keyPair.realityPrivateKey && second.realityPublicKey === keyPair.realityPublicKey);
+            assert.equal(verify.mock.callCount(), 2, 'only the stock fingerprint gate per new link');
+            code(await post(body), 409, 'REBUILD_CHAIN_DRAFT_ID_IN_USE');
+            const afterReplay = await rows();
+            assert.equal(JSON.stringify(afterReplay) === JSON.stringify(saved), true, 'replay does not rotate any saved material');
+            assert.equal(verify.mock.callCount(), 2, 'replay does not reach the fingerprint gate');
+            assert.equal(JSON.stringify(await Node.collection.find({}, read).sort({ _id: 1 }).toArray()) === JSON.stringify(before),
+                true, 'Save does not change the cards');
+            assert.equal((await send('DELETE', body.batchId)).status, 200);
+            assert.equal((await rows()).length, 0);
+        } finally {
+            await Node.collection.updateOne({ _id: listener._id }, { $set: { xray: listener.xray } }, write);
+        }
     });
 
     await t.test('rejects guessed fields, bad roles/topology, selector-less alternatives, and listener conflicts without writes', async () => {

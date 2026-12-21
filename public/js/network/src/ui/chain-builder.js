@@ -1,6 +1,6 @@
 import { isObjectId } from '../core/api.js';
-import { buildChainDraft, canReserve, chainListener, chainPairs, chainSocket, knownChainSockets, newBatchId } from '../core/chain-draft.js';
-import { DEFAULT_PORT, DEFAULT_PRIORITY, TRANSPORTS, KCP_HEADERS, KCP_NUMBERS, allowsReality, allowsVmess, inRange } from '../core/edit-fields.js';
+import { buildChainDraft, canReserve, chainListener, chainPairs, suggestChainPorts, newBatchId } from '../core/chain-draft.js';
+import { DEFAULT_PRIORITY, TRANSPORTS, KCP_HEADERS, KCP_NUMBERS, allowsReality, allowsVmess, inRange } from '../core/edit-fields.js';
 import { t } from '../core/i18n.js';
 import { h } from './dom.js';
 import { nodeTitle } from './format.js';
@@ -14,13 +14,23 @@ const number = (name, value, min, max) => input(name, 'number', { value, min, ma
 const button = (label, attrs = {}) => h('button.nm-btn', { type: 'button', ...attrs }, label);
 const field = (label, control) => h('label.nm-field', null, h('span', null, label), control);
 
-function connectionControls() {
+function connectionControls(port, keepPort) {
     const mode = select('mode', ['reverse', 'forward'].map(value => [value, stock(value)]));
     const protocol = select('tunnelProtocol', [['vless', 'VLESS'], ['vmess', 'VMess']]);
     const transport = select('tunnelTransport', TRANSPORTS);
     const security = select('tunnelSecurity', [['reality', 'REALITY'], ['tls', 'TLS'], ['none', stock('securityNone')]]);
     const tls = input('tlsServerName', 'text', { maxlength: 253, autocomplete: 'off', spellcheck: 'false' });
     const tlsField = field(stock('tlsServerName'), tls);
+    const realityHint = h('p.hint', { 'data-chain-reality-hint': '' }, text('realityDefaults'));
+    const manualInput = (name, type = 'text') => input(name, type, { autocomplete: 'off', spellcheck: 'false' });
+    const fingerprints = ['chrome', 'firefox', 'safari', 'ios', 'android', 'edge', '360', 'qq', 'random', 'randomized'];
+    const reality = {
+        realitySni: manualInput('realitySni'), realityDest: manualInput('realityDest'),
+        realityFingerprint: select('realityFingerprint', [['', text('realityDefault')], ...fingerprints.map(value => [value, value])]),
+        realityPrivateKey: manualInput('realityPrivateKey', 'password'), realityPublicKey: manualInput('realityPublicKey'),
+    };
+    const realityFields = h('fieldset', null, h('legend', null, text('realityManual')),
+        Object.entries(reality).map(([key, control]) => field(text(key), control)));
     const family = select('ipVersion', [['4', 'IPv4'], ['6', 'IPv6']]);
     const priority = number('priority', DEFAULT_PRIORITY);
     const dual = h('input', { type: 'checkbox', name: 'dualStack' });
@@ -32,9 +42,9 @@ function connectionControls() {
     const kcpFields = h('fieldset', null, h('legend', null, 'mKCP (UDP)'), field(stock('kcpHeader'), header),
         Object.entries(kcp).map(([name, control]) => field(stock(name), control)));
     const settings = h('details.nm-adv', null, h('summary', null, text('settings')),
-        field(stock('how'), mode), field(stock('protocol'), protocol), field(stock('transport'), transport),
+        field(stock('port'), port), keepPort, field(stock('how'), mode), field(stock('protocol'), protocol), field(stock('transport'), transport),
         field(stock('security'), security), tlsField, field(t('ipVersion'), family),
-        h('label', null, dual, ' ', t('pathGroup.mode')), delayField, field(text('priority'), priority), kcpFields);
+        h('label', null, dual, ' ', t('pathGroup.mode')), delayField, field(text('priority'), priority), kcpFields, realityFields);
     function sync() {
         // Match Add Link's fallbacks without changing settings in other hops.
         security.options[0].disabled = !allowsReality(transport.value);
@@ -42,12 +52,17 @@ function connectionControls() {
         protocol.options[1].disabled = !allowsVmess(mode.value, security.value);
         if (protocol.options[1].disabled && protocol.value === 'vmess') protocol.value = 'vless';
         tlsField.hidden = tls.disabled = security.value !== 'tls';
+        realityHint.hidden = realityFields.hidden = realityFields.disabled = security.value !== 'reality';
         family.disabled = dual.checked;
         delayField.hidden = delay.disabled = !dual.checked;
         kcpFields.hidden = kcpFields.disabled = transport.value !== 'kcp';
     }
     sync();
-    return { settings, sync, mode, transport, collect: () => ({ mode: mode.value, tunnelProtocol: protocol.value,
+    return { settings, sync, mode, transport, realityHint,
+        family: () => ({ ipVersion: Number(family.value), dualStack: dual.checked }),
+        readReality: () => security.value === 'reality'
+            ? Object.fromEntries(Object.entries(reality).map(([key, control]) => [key, control.value])) : {},
+        collect: () => ({ mode: mode.value, tunnelProtocol: protocol.value,
         tunnelTransport: transport.value, tunnelSecurity: security.value, tlsServerName: tls.value, ipVersion: Number(family.value),
         priority: priority.valueAsNumber, dualStack: dual.checked, returnDelaySec: delay.valueAsNumber, kcpHeader: header.value,
         ...Object.fromEntries(Object.entries(kcp).map(([name, control]) => [name, control.valueAsNumber])) }) };
@@ -147,20 +162,41 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
             : !choices.length ? 'reserveUnavailable' : gateways.length === 2 ? 'forkReserveHint' : 'reserveHint');
     }
     function createHop(a, b) {
-        const connection = connectionControls();
-        const port = number('tunnelPort', DEFAULT_PORT, 1, 65535);
+        const port = number('tunnelPort', '', 1, 65535);
+        const keepPort = button(text('keepPort'));
+        const connection = connectionControls(port, keepPort);
         const legend = h('legend');
-        const listenerHint = h('p.hint');
+        const portSummary = h('p', { 'data-chain-port-summary': '' });
+        const listenerHint = h('p.hint', { 'data-chain-listener': '' });
+        const portHint = h('p.hint', { 'data-chain-port-hint': '' });
+        const familyHint = h('p.hint', { 'data-chain-family-hint': '' });
         const geoFields = h('div');
         const warning = h('p.nm-alert.warn', { hidden: true });
-        const node = h('fieldset.nm-chain-hop', null, legend, field(stock('port'), port), listenerHint, connection.settings, geoFields, warning);
+        const node = h('fieldset.nm-chain-hop', null, legend, portSummary, listenerHint, portHint, familyHint,
+            connection.realityHint, connection.settings, geoFields, warning);
         const listener = () => chainListener(a, b, connection.mode.value);
-        const socket = value => chainSocket(listener(), connection.transport.value, value);
-        let manualPort = false;
-        port.addEventListener('input', () => { manualPort = true; syncPorts(); clearIssues(); });
-        connection.settings.addEventListener('change', event => {
+        function updateFamilyHint() {
+            const cards = store.index.nodes, card = cards.get(listener());
+            const kcp = connection.transport.value === 'kcp';
+            const families = [];
+            if (card?.hasIpv4 === true) families.push('IPv4');
+            if (!kcp && card?.hasIpv6 === true) families.push('IPv6');
+            if (!kcp && !reserveRelayId && [a, b].every(id => cards.get(id)?.hasIpv4 === true && cards.get(id)?.hasIpv6 === true)) {
+                families.push(text('familyDual'));
+            }
+            const { dualStack, ipVersion } = connection.family();
+            const selected = dualStack ? text('familyDual') : `IPv${ipVersion}`;
+            familyHint.textContent = [text('familySelected', { family: selected }),
+                families.length ? text('familyHint', { families: families.join(', ') }) : text('familyHintNone')].join(' ');
+        }
+        let pinned = false;
+        const pin = () => { pinned = true; };
+        const editPort = () => { pin(); syncPorts(); clearIssues(); };
+        port.addEventListener('input', editPort);
+        keepPort.addEventListener('click', editPort);
+        connection.settings.addEventListener('change', () => {
             connection.sync();
-            if (event.target === connection.mode || event.target === connection.transport) syncPorts();
+            syncPorts();
             syncReserve(); clearIssues();
         });
         connection.settings.addEventListener('input', clearIssues);
@@ -186,30 +222,30 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
                 geoFields.append(...controls);
             }
         }
-        return { node, port, socket, arrange, get manualPort() { return manualPort; },
-            updateHint: () => { listenerHint.textContent = t('map.listensOn', { name: names.get(listener()) }); },
+        return { node, arrange, pin, readReality: connection.readReality,
+            portState: () => ({ listener: listener(), transport: connection.transport.value, pinned, port: port.valueAsNumber }),
+            showPort(proposal) {
+                if (!pinned) port.value = proposal.port == null ? '' : String(proposal.port);
+                const valid = inRange(port.valueAsNumber, 1, 65535);
+                keepPort.disabled = pinned || !valid;
+                portSummary.textContent = valid ? text(pinned ? 'chosenPort' : 'proposedPort', { port: port.value }) : '';
+                listenerHint.textContent = `${t('map.listensOn', { name: names.get(listener()) })} · ${TRANSPORTS.find(([key]) => key === connection.transport.value)?.[1]}`;
+                portHint.textContent = text(proposal.conflict ? 'portHintConflict'
+                    : !valid ? pinned ? 'portHintEnter' : 'portHintExhausted' : 'portHintLocal');
+                updateFamilyHint();
+            },
             collect: () => ({ ...connection.collect(), ...geo.get(b), tunnelPort: port.valueAsNumber }),
             showIssues(keys) {
                 warning.textContent = keys.map(key => text(key)).join(' ');
                 warning.hidden = !keys.length;
-                if (keys.some(key => ['badSettings', 'badTlsName', 'badKcp', 'kcpOnlyV4', 'ipv6Required'].includes(key))) {
+                if (keys.some(key => ['badSettings', 'badTlsName', 'badKcp', 'kcpOnlyV4', 'ipv6Required', 'realityKeyPair'].includes(key))) {
                     connection.settings.open = true;
                 }
             } };
     }
     function syncPorts() {
-        const used = knownChainSockets(store.index);
-        for (const hop of hops) {
-            if (hop.manualPort && inRange(hop.port.valueAsNumber, 1, 65535)) used.add(hop.socket(hop.port.valueAsNumber));
-        }
-        for (const hop of hops) {
-            hop.updateHint();
-            if (hop.manualPort) continue;
-            let suggested = DEFAULT_PORT;
-            while (used.has(hop.socket(suggested)) && suggested < 65535) suggested++;
-            hop.port.value = String(suggested);
-            used.add(hop.socket(suggested));
-        }
+        const proposals = suggestChainPorts(store.index, hops.map(hop => hop.portState()));
+        hops.forEach((hop, i) => hop.showPort(proposals[i]));
     }
     function syncRows() {
         const pairs = ready() ? chainPairs(portal.value, relays, gateways) : [];
@@ -250,12 +286,16 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
             const batchId = newBatchId();
             if (!batchId) { setStatus(text('notSaved')); return; }
             body = buildChainDraft({ batchId, portalId: portal.value, relayIds: [...relays], gatewayIds: [...gateways], reserveRelayId,
-                rows: linkRows(), index: store.index });
+                rows: hops.map(hop => ({ ...hop.collect(), ...hop.readReality() })), index: store.index });
         } catch (err) {
             const issues = err.issues ?? [];
             hops.forEach((hop, i) => hop.showIssues(issues.filter(issue => issue.index === i).map(issue => issue.key)));
             setStatus(text(issues.length > 1 ? 'checkLinks' : err.key || 'badSettings')); return;
         }
+        // Save used the displayed values. Even a known refusal must not
+        // silently replace them on a later change to this ordered pair.
+        hops.forEach(hop => hop.pin());
+        syncPorts();
         pending = fields.disabled = submit.disabled = close.disabled = true;
         setStatus(text('working'));
         let result;

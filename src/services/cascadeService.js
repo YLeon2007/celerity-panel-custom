@@ -23,7 +23,7 @@ const logger = require('../utils/logger');
 const webhook = require('./webhookService');
 const { isRebuildEnabled, isRelayReserveEnabled } = require('./rebuildMode');
 const { CLASSIC_KCP_REBUILD_ONLY, CLASSIC_KCP_MESSAGE, assertClassicTunnelTransport, isIpv6Link,
-    cascadeDialAddress } = require('../utils/cascadeTransport');
+    CASCADE_TRANSPORTS, cascadeDialAddress, tunnelSocketProtocol } = require('../utils/cascadeTransport');
 const { isGlobalIpv6 } = require('../utils/netAddress');
 const { clearOldReverseHealth, hasKcpStatus, hasPathGroupStatus, projectLinkHealth, createReverseObserver, reverseDrawerEvidence, reverseSample } = require('./rebuildReverseLinkHealth');
 const { serializeLinkHealth, publishLinkHealth, publicationFailed, checkedHealthWrite, pausedLinkHealth } = require('./rebuildLinkHealthPublication');
@@ -33,9 +33,11 @@ const { trackLegacyCascadeUndeploy } = require('../modules/relay-l2tp/services/l
 const TOPOLOGY_CACHE_KEY = 'c3:cascade:topology:public-v2';
 const { exitDto } = require('./rebuildExit');
 const reserveMap = require('./rebuildRelayReserveMap');
+const { ownerField: reserveOwnerField } = require('./rebuildRelayReserveAdmission');
 const TOPOLOGY_CACHE_TTL = 15;
 const TOPOLOGY_NODE_SELECT = 'name ip domain flag type status onlineUsers cascadeRole mapPosition.x mapPosition.y '
     + 'country port ssh.password ssh.privateKey lastError lastSync';
+const TOPOLOGY_CHAIN_PORT_SELECT = 'xray.apiPort xray.agentPort xray.extraInbounds.port';
 const TOPOLOGY_LINK_SELECT = 'name portalNode bridgeNode status mode tunnelPort latencyMs tunnelProtocol '
     + 'tunnelTransport muxEnabled tunnelSecurity lastError lastHealthCheck rebuildKcpApplied';
 // Private inputs for Rebuild write eligibility, Apply history and health.
@@ -80,6 +82,58 @@ function topologyApplied(receipt) {
         return undefined;
     }
     return true;
+}
+
+function topologyChainPortHints(nodes, links, relayReserve) {
+    // Advisory inventory only: do not fill missing ports or infer live sockets.
+    const ports = new Map(nodes.filter(node => node.type === 'xray')
+        .map(node => [String(node._id), { tcp: new Set(), udp: new Set() }]));
+    const add = (endpoint, transport, port) => {
+        if (!Number.isInteger(port) || port < 1 || port > 65535) return;
+        const value = endpoint?._id ?? endpoint;
+        const id = value instanceof ObjectId ? value.toHexString() : typeof value === 'string' ? value : undefined;
+        ports.get(id)?.[transport].add(port);
+    };
+    for (const node of nodes) {
+        if (node.type !== 'xray') continue;
+        const { xray } = node;
+        for (const port of [node.port, xray?.apiPort, xray?.agentPort]) add(node._id, 'tcp', port);
+        if (Array.isArray(xray?.extraInbounds)) {
+            for (const inbound of xray.extraInbounds) add(node._id, 'tcp', inbound?.port);
+        }
+    }
+    for (const row of links) {
+        const { mode = 'reverse', tunnelTransport = 'tcp', rebuildApplied } = row;
+        if ((relayReserve ? row.active !== false : row.active === true) && row.rebuildDelete !== true && row.lifecycle == null
+            && (mode === 'forward' || mode === 'reverse') && CASCADE_TRANSPORTS.includes(tunnelTransport)) {
+            add(mode === 'forward' ? row.bridgeNode : row.portalNode, tunnelSocketProtocol({ tunnelTransport }), row.tunnelPort);
+        }
+        if (topologyApplied(rebuildApplied) === true) {
+            // The historical tuple does not encode transport. Mirror the chain
+            // draft's conservative TCP reservation and include possible KCP UDP.
+            const { listener, port } = rebuildApplied;
+            add(listener, 'tcp', port);
+            if (row.rebuildKcpApplied != null || tunnelTransport === 'kcp') add(listener, 'udp', port);
+        }
+    }
+    const sorted = set => [...set].sort((a, b) => a - b);
+    return new Map([...ports].map(([id, { tcp, udp }]) => [id, { tcp: sorted(tcp), udp: sorted(udp) }]));
+}
+
+function topologyReserveNode(node) {
+    if (!node.xray || typeof node.xray !== 'object' || Array.isArray(node.xray)) return node;
+    // Preserve the marker compiler's previous view: its fork checks can use
+    // node ports, so the wizard's added fields must not become marker inputs.
+    const xray = { ...node.xray };
+    delete xray.apiPort;
+    delete xray.agentPort;
+    if (Array.isArray(xray.extraInbounds)) xray.extraInbounds = xray.extraInbounds.map(inbound => {
+        if (!inbound || typeof inbound !== 'object' || Array.isArray(inbound)) return inbound;
+        const copy = { ...inbound };
+        delete copy.port;
+        return copy;
+    });
+    return { ...node, xray };
 }
 
 const reverseObserver = createReverseObserver({ Link: CascadeLink, Node: HyNode,
@@ -1586,17 +1640,26 @@ class CascadeService {
             try { return JSON.parse(cached); } catch (_) {}
         }
 
+        // Reuse the existing graph read for retained Apply allocations, without
+        // treating an inactive retained row as a visible edge or reserve claim.
+        const linkFilter = rebuild ? { $or: [
+            { active: relayReserve ? { $ne: false } : true },
+            ...(relayReserve ? [{ [reserveOwnerField]: { $exists: true } }] : []),
+            { rebuildApplied: { $ne: null } },
+        ] } : { active: true };
         const [allNodes, allLinks] = await Promise.all([
             // Virtual nodes have no IP/country and don't participate in the cascade.
             HyNode.find({ active: true, type: { $ne: 'virtual' } })
-                .select(relayReserve ? `${TOPOLOGY_NODE_SELECT} ${reserveMap.nodeSelect}` : TOPOLOGY_NODE_SELECT)
+                .select(`${TOPOLOGY_NODE_SELECT}${rebuild ? ` ${TOPOLOGY_CHAIN_PORT_SELECT}` : ''}${relayReserve ? ` ${reserveMap.nodeSelect}` : ''}`)
                 .lean(),
-            CascadeLink.find(relayReserve ? reserveMap.linkFilter : { active: true })
+            CascadeLink.find(linkFilter)
                 .select(rebuild ? `${TOPOLOGY_LINK_SELECT} ${TOPOLOGY_REBUILD_LINK_SELECT}${relayReserve ? ` ${reserveMap.linkSelect}` : ''}` : TOPOLOGY_LINK_SELECT)
                 .populate('portalNode bridgeNode', '_id')
                 .lean(),
         ]);
-        const reserveMarkers = relayReserve ? reserveMap.projectRelayReserveMap(allNodes, allLinks) : new Map();
+        const reserveMarkers = relayReserve ? reserveMap.projectRelayReserveMap(allNodes.map(topologyReserveNode),
+            allLinks.filter(row => row.active === true || Object.hasOwn(row, reserveOwnerField))) : new Map();
+        const chainPortHints = rebuild && topologyChainPortHints(allNodes, allLinks, relayReserve);
 
         const nodes = allNodes.map(n => ({
             data: {
@@ -1614,11 +1677,15 @@ class CascadeService {
                 sshConfigured: !!(n.ssh?.password || n.ssh?.privateKey),
                 lastError: topologyError(n.lastError),
                 lastSync: topologyTime(n.lastSync),
+                ...(rebuild && n.type === 'xray' && {
+                    hasIpv4: typeof n.ip === 'string' && net.isIPv4(n.ip),
+                    chainPortHints: chainPortHints.get(String(n._id)),
+                }),
             },
             position: topologyPosition(n.mapPosition),
         }));
 
-        const edges = (relayReserve ? allLinks.filter(row => row.active === true) : allLinks).map(row => {
+        const edges = (rebuild ? allLinks.filter(row => row.active === true) : allLinks).map(row => {
             const canEdit = rebuild && row.active === true && !row.rebuildDelete && !row.lifecycle;
             const applied = rebuild ? topologyApplied(row.rebuildApplied) : undefined;
             // The saved edit is independent of health and receipt presence.

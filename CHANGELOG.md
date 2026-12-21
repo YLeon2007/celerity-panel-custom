@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.6.84 · Подсказки мастера цепочки / Chain wizard suggestions
+
+### RU
+
+- Мастер предлагает порт на стороне слушателя с учётом транспорта, сохранённых назначений и резервов. Семейства адресов подсказывает по данным карточек без проверки доступности. Выбранный порт и семейство не меняются автоматически. Порядок узлов, роли, основной и Geo-выходы выбирает оператор.
+- Ручные поля перенесены в «Дополнительно». Без ручных параметров REALITY мастер использует штатное заполнение при сохранении новой связи и не меняет ключи существующих связей. Сохранение, предпросмотр и подтверждение применения работают как прежде.
+
+### EN
+
+- The wizard suggests a port on the listening node based on the transport, saved assignments, and reserve links. It lists address families based on saved node cards without checking reachability. Chosen ports and address families are not changed automatically. Operators still choose node order, roles, the default exit, and Geo exits.
+- Manual fields are under Advanced. With no REALITY overrides, the existing Save flow fills in the settings for a new link without changing keys on existing links. Save, Preview, and Apply confirmation are unchanged.
+
+### zh-CN
+
+- 向导根据传输协议、已保存的端口分配和备用链路，为实际监听节点建议端口。地址族提示仅基于节点卡片中的记录，不检测连通性。已选的端口和地址族不会被自动更改。节点顺序、角色、默认出口和 Geo 出口仍由操作员选择。
+- 手动字段移至「高级」。未填写 REALITY 参数时，新链路在保存时沿用原有的参数填充流程，不更改现有链路的密钥。保存、预览和应用确认流程保持不变。
+
 ## v1.6.83 · Подсказки Rebuild и статус Auto Setup / Rebuild guidance and Auto Setup status
 
 ### RU

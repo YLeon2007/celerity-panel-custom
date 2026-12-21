@@ -9,7 +9,7 @@ const canApplySettings = node => canRebuildLinks && node._id && node.type === 'x
 const canEditReserve = node => locals.c3RelayReserve === true && canApplySettings(node) && node.cascadeRole === 'relay';
 const canRemoveUnreachable = canRebuildLinks && locals.c3RemoveUnreachable === true;
 const canManageLinks = modernMap && canRebuildLinks;
-const mapAssetRevision = 'dc30947a3acf8e72';
+const mapAssetRevision = 'bb8d8d0a4e01dc6d';
 const nodeMetaLabels = {
     transportTitle: t('nodes.nodeMetaTransport'),
     securityTitle: t('nodes.nodeMetaSecurity'),

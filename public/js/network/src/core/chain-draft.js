@@ -53,6 +53,37 @@ export function knownChainSockets(index) {
     return sockets;
 }
 
+// Card hints include saved reservations not present on the map. They influence
+// proposals only; buildChainDraft deliberately keeps its stock collision rules.
+export function suggestChainPorts(index, hops) {
+    const occupied = knownChainSockets(index), fixed = new Map();
+    for (const listener of new Set(hops.map(hop => hop.listener))) {
+        const hints = index.nodes.get(listener)?.chainPortHints;
+        for (const [protocol, transport] of [['tcp', 'tcp'], ['udp', 'kcp']]) {
+            if (!Array.isArray(hints?.[protocol])) continue;
+            for (const port of hints[protocol]) {
+                if (inRange(port, 1, 65535)) occupied.add(chainSocket(listener, transport, port));
+            }
+        }
+    }
+    for (const { listener, transport, pinned, port } of hops) {
+        if (!pinned || !inRange(port, 1, 65535)) continue;
+        const socket = chainSocket(listener, transport, port);
+        fixed.set(socket, (fixed.get(socket) ?? 0) + 1);
+    }
+    const used = new Set([...occupied, ...fixed.keys()]);
+    return hops.map(({ listener, transport, pinned, port }) => {
+        const socket = port => chainSocket(listener, transport, port);
+        if (pinned) return { port, conflict: occupied.has(socket(port)) || fixed.get(socket(port)) > 1 };
+        for (let next = DEFAULT_PORT; next <= 65535; next++) {
+            if (used.has(socket(next))) continue;
+            used.add(socket(next));
+            return { port: next, conflict: false };
+        }
+        return { port: null, conflict: false };
+    });
+}
+
 function stockFields(fields) {
     const { mode, tunnelProtocol, tunnelTransport, tunnelSecurity, ipVersion, priority, dualStack, returnDelaySec } = fields;
     if (!['reverse', 'forward'].includes(mode) || !TRANSPORTS.some(([value]) => value === tunnelTransport)
@@ -71,6 +102,18 @@ function stockFields(fields) {
         const name = fields.tlsServerName?.trim();
         if (!tlsNameOK(name)) fail('badTlsName');
         result.tlsServerName = name;
+    }
+    if (tunnelSecurity === 'reality') {
+        const realitySni = selectors(fields.realitySni);
+        const realityPrivateKey = fields.realityPrivateKey?.trim();
+        const realityPublicKey = fields.realityPublicKey?.trim();
+        if (Boolean(realityPrivateKey) !== Boolean(realityPublicKey)) fail('realityKeyPair');
+        if (realityPrivateKey) Object.assign(result, { realityPrivateKey, realityPublicKey });
+        if (realitySni.length) result.realitySni = realitySni;
+        for (const key of ['realityDest', 'realityFingerprint']) {
+            const value = fields[key]?.trim();
+            if (value) result[key] = value;
+        }
     }
     if (tunnelTransport === 'kcp') {
         if (!KCP_HEADERS.includes(fields.kcpHeader)) fail('badKcp');

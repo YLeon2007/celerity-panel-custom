@@ -2,6 +2,10 @@
 
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
+const { mkdtemp, rm } = require('node:fs/promises');
+const http = require('node:http');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
 const test = require('node:test');
 const express = require('express');
 const { Types: { ObjectId }, mongo: { BSON } } = require('mongoose');
@@ -12,6 +16,7 @@ const Node = require('../../models/hyNodeModel');
 const Settings = require('../../models/settingsModel');
 const cache = require('../../services/cacheService');
 const { appliedLink } = require('../../services/rebuildAppliedLink');
+const reserveMap = require('../../services/rebuildRelayReserveMap');
 const { kcpApplyFingerprint } = require('../../services/rebuildReverseLinkHealth');
 const { request } = require('../../services/tests/helpers/rebuildPanelRequest');
 const mapModel = require('../../../public/js/network/src/core/model');
@@ -30,6 +35,36 @@ const id = n => new ObjectId(n.toString(16).padStart(24, '0'));
 const [portal, bridge] = [id(1), id(2)];
 const auth = { method: 'GET', session: { authenticated: true } };
 const edge = (json, name) => json.edges.find(row => row.data.label === name).data;
+const node = (json, id) => json.nodes.find(row => row.data.id === String(id)).data;
+
+async function unixRequest(app, url, { method, session }) {
+    const dir = await mkdtemp(join(tmpdir(), 'c3-map-'));
+    const socketPath = join(dir, 'http.sock');
+    const server = http.createServer((req, res) => {
+        req.session = session;
+        app(req, res);
+    });
+    try {
+        await new Promise((resolve, reject) => {
+            server.once('error', reject);
+            server.listen(socketPath, resolve);
+        });
+        return await new Promise((resolve, reject) => {
+            const req = http.request({ socketPath, agent: false, method, path: url, headers: { host: 'panel.fixture.invalid' } }, res => {
+                res.setEncoding('utf8');
+                let body = '';
+                res.on('data', chunk => { body += chunk; });
+                res.on('error', reject);
+                res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
+            });
+            req.on('error', reject);
+            req.end();
+        });
+    } finally {
+        if (server.listening) await new Promise(resolve => server.close(resolve));
+        await rm(dir, { recursive: true, force: true });
+    }
+}
 
 function fixture(t, rebuild, reserve = false) {
     const mode = process.env.C3_REBUILD_ENABLED;
@@ -109,7 +144,7 @@ function fixture(t, rebuild, reserve = false) {
         const matches = (row, query) => Object.entries(query).every(([key, value]) => {
             if (key === '$or') return value.some(clause => matches(row, clause));
             if (value?.$in) return value.$in.some(v => v.equals(row[key]));
-            if (value?.$ne !== undefined) return row[key] !== value.$ne;
+            if (value?.$ne !== undefined) return value.$ne === null ? row[key] != null : row[key] !== value.$ne;
             if (value?.$exists !== undefined) return Object.hasOwn(row, key) === value.$exists;
             return row[key] === value;
         });
@@ -132,8 +167,8 @@ function fixture(t, rebuild, reserve = false) {
     if (rebuild) app.use('/api/cascade', requireAuth, routerForRebuild());
     app.use('/api/cascade/topology', createCascadeTopologyDeployRouter());
     app.use('/api/cascade', requireAuth, cascadeRoutes);
-    const get = async () => {
-        const response = await request(app, path, auth);
+    const get = async (send = request) => {
+        const response = await send(app, path, auth);
         assert.equal(response.status, 200);
         assert.equal(response.headers['cache-control'], rebuild ? 'no-store' : undefined);
         const json = JSON.parse(response.body);
@@ -141,7 +176,7 @@ function fixture(t, rebuild, reserve = false) {
         assert.ok(json.edges.every(({ data }) => !Object.hasOwn(data, 'rebuildApplied')
             || typeof data.rebuildApplied === 'boolean'));
         for (const field of ['ipv6', 'tunnelUuid', 'ssh', 'profile', 'rebuildAppliedMainSha256', 'rebuildReverseObservation',
-            'rebuildKcpApplied', 'rebuildAppliedPathGroup', 'rebuildApplyEpoch', 'lifecycle', 'mapPosition']) {
+            'rebuildKcpApplied', 'rebuildAppliedPathGroup', 'rebuildApplyEpoch', 'rebuildPathObservation', 'lifecycle', 'mapPosition']) {
             assert.equal(response.body.includes(`"${field}":`), false, field);
         }
         return json;
@@ -187,6 +222,112 @@ test('mounted topology projects only the validated anchor markers, including pen
     assert.equal(edge(await get(), 'reserve anchor').rebuildAppliedRelayReserve, undefined);
 });
 
+test('mounted Rebuild topology reports saved ports by listener and transport, including retained Apply', async t => {
+    const { get, add, nodes, calls, cacheCalls } = fixture(t, true);
+    const source = id(20), target = id(21), spare = id(22), nonXray = id(23);
+    nodes.push(
+        { _id: source, active: true, type: 'xray', ip: '192.0.2.20', port: 443, xray: {
+            apiPort: 61001, agentPort: 62081, agentToken: sentinel, extraInbounds: [
+                { port: 65535, inboundTag: sentinel, realitySni: [sentinel] }, { port: 443 },
+                { port: 0 }, { port: 65536 }, { port: '5555' }, { port: 4.5 }, { port: [33] }, {},
+            ],
+        } },
+        { _id: target, active: true, type: 'xray', ip: '192.0.2.21:443', ipv6: '2001:db8::21', xray: { apiPort: '61001' } },
+        { _id: spare, active: true, type: 'xray', ip: ['192.0.2.22'], xray: { extraInbounds: { port: 7777 } } },
+        { _id: nonXray, active: true, type: 'hysteria', ip: '192.0.2.23', port: 443 },
+    );
+    const link = (name, fields) => add(name, { portalNode: source, bridgeNode: target, ...fields });
+    link('reverse TCP', { tunnelPort: 1 });
+    link('legacy reverse TCP', { mode: undefined, tunnelTransport: undefined, tunnelPort: 12100 });
+    link('forward TCP', { mode: 'forward', tunnelPort: 10086 });
+    link('forward gRPC', { mode: 'forward', tunnelTransport: 'grpc', tunnelPort: 10087 });
+    link('forward UDP', { mode: 'forward', tunnelTransport: 'kcp', tunnelPort: 10086 });
+    link('reverse UDP', { tunnelTransport: 'kcp', tunnelPort: 34000 });
+    const changed = link('changed direction and port', { tunnelPort: 15000, mode: 'reverse' });
+    changed.rebuildApplied = appliedLink({ ...changed, mode: 'forward', tunnelPort: 15500 });
+    const retained = link('inactive old KCP listener', { active: false, tunnelPort: 16000, mode: 'forward' });
+    retained.rebuildApplied = appliedLink({ ...retained, mode: 'reverse', tunnelPort: 16500 });
+    retained.rebuildKcpApplied = '6'.repeat(64);
+    link('inactive unsaved port', { active: false, tunnelPort: 16001, rebuildApplied: null });
+    link('pending deletion', { rebuildDelete: true, tunnelPort: 16002, rebuildApplied: appliedLink({
+        portalNode: source, tunnelPort: 16600, tunnelUuid: 'applied-delete-fixture',
+    }) });
+    link('malformed desired', { tunnelPort: 65536 });
+    link('malformed retained', { tunnelPort: '16002', rebuildApplied: { ...retained.rebuildApplied, port: 16700, unknown: sentinel } });
+    const writes = [];
+    for (const model of [Link, Node, Settings]) {
+        for (const name of ['bulkWrite', 'deleteOne', 'deleteMany', 'insertOne', 'insertMany', 'updateOne', 'updateMany', 'replaceOne', 'findOneAndUpdate']) {
+            t.mock.method(model.collection, name, () => { writes.push(name); throw new Error('unexpected topology write'); });
+        }
+    }
+
+    const graph = await get(unixRequest);
+    assert.deepEqual(node(graph, source).chainPortHints, { tcp: [1, 443, 12100, 15000, 16500, 16600, 61001, 62081, 65535], udp: [16500, 34000] });
+    assert.deepEqual(node(graph, target).chainPortHints, { tcp: [10086, 10087, 15500], udp: [10086] });
+    assert.deepEqual(node(graph, spare).chainPortHints, { tcp: [], udp: [] });
+    assert.deepEqual([node(graph, source).hasIpv4, node(graph, target).hasIpv4, node(graph, target).hasIpv6, node(graph, spare).hasIpv4],
+        [true, false, true, false]);
+    for (const excluded of [node(graph, nonXray), node(graph, 'internet')]) {
+        assert.equal(Object.hasOwn(excluded, 'chainPortHints'), false);
+        assert.equal(Object.hasOwn(excluded, 'hasIpv4'), false);
+    }
+    assert.ok(!graph.edges.some(({ data }) => ['inactive old KCP listener', 'inactive unsaved port'].includes(data.label)));
+    assert.ok(graph.edges.every(({ data }) => !Object.hasOwn(data, 'chainPortHints')));
+    assert.equal(calls.filter(call => call.name === 'CascadeLink').length, 1);
+    assert.equal(calls.filter(call => call.name === 'HyNode').length, 4, 'base, two endpoint populates and IPv6 reads only');
+    assert.deepEqual(writes, []);
+    assert.deepEqual(cacheCalls, []);
+});
+
+test('mounted Rebuild topology keeps actual reserve allocations through withdrawal without exposing inactive edges', async t => {
+    const { get, add, nodes, calls } = fixture(t, true, true);
+    const start = id(24), primary = id(25), standby = id(26), goal = id(27);
+    for (const [_id, cascadeRole] of [[start, 'portal'], [primary, 'relay'], [standby, 'relay'], [goal, 'bridge']]) {
+        nodes.push({ _id, type: 'xray', cascadeRole, active: true });
+    }
+    Object.assign(nodes.find(row => row._id === start), { xray: { apiPort: 12002, extraInbounds: [{ port: 12007 }] } });
+    const markerProjection = t.mock.method(reserveMap, 'projectRelayReserveMap', reserveMap.projectRelayReserveMap);
+    const anchor = add('primary ingress', { portalNode: start, bridgeNode: primary, tunnelPort: 12000 });
+    add('primary exit', { portalNode: primary, bridgeNode: goal, tunnelPort: 12001 });
+    const ingress = add('reserve ingress', { portalNode: start, bridgeNode: standby, tunnelPort: 12002, rebuildRelayReserveFor: anchor._id });
+    const exit = add('reserve exit', { portalNode: standby, bridgeNode: goal, tunnelPort: 12003, rebuildRelayReserveFor: anchor._id });
+    const legacy = add('unrendered legacy listener', { portalNode: start, bridgeNode: goal, tunnelPort: 12008 });
+    delete legacy.active;
+    const marker = { nodeId: standby, inboundLinkId: ingress._id, outboundLinkId: exit._id };
+    anchor.rebuildRelayReserve = marker;
+    let graph = await get(unixRequest);
+    assert.equal(edge(graph, 'primary ingress').rebuildRelayReserve?.nodeId, String(standby));
+    assert.deepEqual(node(graph, start).chainPortHints, { tcp: [12000, 12002, 12007, 12008], udp: [] });
+    assert.ok(!graph.edges.some(({ data }) => data.label === legacy.name));
+    assert.deepEqual(node(graph, standby).chainPortHints, { tcp: [12003], udp: [] });
+    assert.deepEqual(node(graph, goal).chainPortHints, { tcp: [], udp: [] }, 'reserve target is not the listener');
+    const [markerNodes] = markerProjection.mock.calls[0].arguments;
+    const markerXray = markerNodes.find(row => row._id.equals(start)).xray;
+    assert.equal(markerXray?.apiPort, undefined, 'do not feed newly projected ports into the existing marker validator');
+    assert.ok((markerXray?.extraInbounds ?? []).every(inbound => !Object.hasOwn(inbound, 'port')));
+    assert.deepEqual(calls.find(call => call.name === 'CascadeLink').filter, { $or: [
+        { active: { $ne: false } }, { rebuildRelayReserveFor: { $exists: true } }, { rebuildApplied: { $ne: null } },
+    ] });
+
+    anchor.rebuildRelayReserve = null;
+    anchor.rebuildAppliedRelayReserve = marker;
+    // A retired ordinary row is in the hint census but must not enter the
+    // existing reserve marker validator's ownership cohort or the edge roster.
+    const old = add('retired ordinary', { portalNode: start, bridgeNode: goal, active: false, tunnelPort: 12004 });
+    old.rebuildApplied = appliedLink({ ...old, tunnelPort: 12005 });
+    graph = await get(unixRequest);
+    assert.equal(edge(graph, 'primary ingress').rebuildAppliedRelayReserve?.nodeId, String(standby));
+    assert.deepEqual(node(graph, start).chainPortHints, { tcp: [12000, 12002, 12005, 12007, 12008], udp: [] });
+    assert.ok(!markerProjection.mock.calls[1].arguments[1].some(row => row._id.equals(old._id)));
+
+    exit.rebuildApplied = appliedLink(exit);
+    Object.assign(exit, { active: false, tunnelPort: 12006 });
+    graph = await get(unixRequest);
+    assert.deepEqual(node(graph, standby).chainPortHints, { tcp: [12003], udp: [] });
+    assert.equal(edge(graph, 'primary ingress').rebuildAppliedRelayReserve, undefined, 'stock marker still requires active children');
+    assert.ok(!graph.edges.some(({ data }) => ['reserve exit', 'retired ordinary'].includes(data.label)));
+});
+
 function assertProjection(calls, rebuild) {
     const expected = (name, query, fields) => {
         const { projection } = calls.find(call => call.name === name && query(call.filter));
@@ -194,12 +335,14 @@ function assertProjection(calls, rebuild) {
     };
     expected('HyNode', query => query.active === true && query.type?.$ne === 'virtual',
         `name ip domain flag type status onlineUsers cascadeRole mapPosition.x mapPosition.y country port
-        ssh.password ssh.privateKey lastError lastSync`);
-    expected('CascadeLink', query => query.active === true,
+        ssh.password ssh.privateKey lastError lastSync ${rebuild ? 'xray.apiPort xray.agentPort xray.extraInbounds.port' : ''}`);
+    expected('CascadeLink', query => rebuild ? query.$or?.some(clause => clause.active === true || clause.active?.$ne === false) : query.active === true,
         `name portalNode bridgeNode status mode tunnelPort latencyMs tunnelProtocol tunnelTransport muxEnabled
         tunnelSecurity lastError lastHealthCheck rebuildKcpApplied ${rebuild ? `ipVersion dualStack returnDelaySec active rebuildDelete rebuildDesiredEdited lifecycle updatedAt
         tunnelUuid tunnelEncryption rebuildTlsServerName kcpHeader kcpMtu kcpTti kcpUplinkCapacity kcpDownlinkCapacity
-        rebuildApplied rebuildAppliedPathGroup rebuildApplyEpoch rebuildReverseObservation rebuildExit rebuildAppliedExit priority geoRouting.enabled` : ''}`);
+        rebuildApplied rebuildAppliedPathGroup rebuildApplyEpoch rebuildReverseObservation rebuildPathObservation rebuildExit rebuildAppliedExit priority geoRouting.enabled` : ''}`);
+    const linkQueries = calls.filter(call => call.name === 'CascadeLink').map(call => call.filter);
+    assert.deepEqual(linkQueries, [rebuild ? { $or: [{ active: true }, { rebuildApplied: { $ne: null } }] } : { active: true }]);
     for (const { projection, filter } of calls.filter(call => call.filter._id?.$in)) {
         assert.deepEqual(projection, rebuild && filter.active === true ? { _id: 1, ipv6: 1 } : { _id: 1 });
     }
@@ -361,6 +504,7 @@ test('mounted Classic topology caches only its public projection, not Rebuild ob
     assert.ok(first.edges.every(({ data }) => ['rebuildApplied', 'observationExpiresAt', 'canEdit', 'hasUnappliedChanges',
         'priority', 'geoRouting', 'rebuildExit', 'appliedRebuildExit']
         .every(field => !Object.hasOwn(data, field))));
+    assert.ok(first.nodes.every(({ data }) => !Object.hasOwn(data, 'chainPortHints') && !Object.hasOwn(data, 'hasIpv4')));
     const readCount = calls.length;
     assert.deepEqual(await get(), first);
     assert.equal(calls.length, readCount, 'no DB read on the cache hit');

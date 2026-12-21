@@ -30,7 +30,7 @@ class Element {
         this.value = '';
         this.isConnected = true;
     }
-    setAttribute(key, value) { this.attributes.set(key, value); this[key] = value === '' ? true : value; }
+    setAttribute(key, value) { this.attributes.set(key, value); this[key] = key !== 'value' && value === '' ? true : value; }
     getAttribute(key) { return this.attributes.get(key); }
     removeAttribute(key) { this.attributes.delete(key); }
     addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, new Set()); this.listeners.get(type).add(fn); }
@@ -294,6 +294,165 @@ test('per-hop controls keep their pair on reorder and serialize a mixed draft on
             { portalNodeId: R, bridgeNodeId: G, tunnelPort: 10088, mode: 'reverse', tunnelProtocol: 'vless', tunnelTransport: 'tcp',
                 tunnelSecurity: 'reality', geoRouting: { enabled: true, domains: [], geoip: ['de'] } },
         ] } });
+});
+
+async function suggestionFixture(t, { reserveEnabled = false } = {}) {
+    const { openChainBuilder } = await import('../public/js/network/src/ui/chain-builder.js');
+    restoreGlobals(t);
+    global.Node = Element;
+    global.window = { crypto: webcrypto };
+    const root = new Element();
+    global.document = { createElement: tag => new Element(tag), createTextNode(text) { const node = new Element('#text'); node.textContent = text; return node; },
+        getElementById: key => key === 'networkI18n' ? i18nEl : null };
+    const nodes = inventory(), index = { nodes, links: new Map() }, sent = [];
+    openChainBuilder({ root, store: { index }, reserveEnabled, opener: new Element('button'),
+        actions: { async createChainAndDeploy(body) { sent.push(body); return { status: 'inputRefused', reason: 'portConflict' }; } } });
+    const control = (name, scope = root) => scope.find(el => el.name === name);
+    const click = label => root.find(el => el.getAttribute('aria-label') === label).fire('click');
+    const set = async (name, value, scope, type = 'change') => {
+        const el = control(name, scope);
+        assert.ok(el, `Missing control ${name}`);
+        if (typeof value === 'boolean') el.checked = value; else el.value = String(value);
+        await el.fire(type, { target: el, bubbles: true, preventDefault() {} });
+    };
+    const add = async (key, value) => { await set(key, value); await click(words.addRole.replace('{role}', words[key])); };
+    const rows = () => root.find(el => el.getAttribute('data-chain-rows') === '').children;
+    const port = row => control('tunnelPort', row).value;
+    const read = (row, key) => row.find(el => el.getAttribute(`data-chain-${key}`) === '')?.textContent;
+    const submit = () => root.find(el => el.tagName === 'form').fire('submit');
+    return { nodes, control, set, click, add, rows, port, read, submit, sent };
+}
+
+test('visible local port proposals use the ordered listener and protocol, but Save locks the displayed number', async t => {
+    const ui = await suggestionFixture(t);
+    ui.nodes.get(P).chainPortHints = { tcp: [10086, 10087], udp: [10086] };
+    ui.nodes.get(G).chainPortHints = { tcp: [10086], udp: [] };
+    await ui.set('portalId', P);
+    await ui.add('gateways', G);
+    const [row] = ui.rows();
+    const details = row.find(el => el.tagName === 'details');
+    assert.equal(ui.port(row), '10088', 'skip saved TCP reservations on the reverse listener');
+    assert.equal(details.find(el => el.name === 'tunnelPort'), ui.control('tunnelPort', row));
+    assert.ok(!details.open);
+    assert.match(ui.read(row, 'port-summary'), /10088/);
+    assert.match(ui.read(row, 'listener'), /portal-1.*TCP/);
+    await ui.set('mode', 'forward', row);
+    assert.equal(ui.port(row), '10087');
+    assert.match(ui.read(row, 'listener'), /bridge-4.*TCP/);
+    await ui.set('tunnelTransport', 'kcp', row);
+    assert.equal(ui.port(row), '10086');
+    assert.match(ui.read(row, 'listener'), /bridge-4.*mKCP \(UDP\)/);
+    assert.equal(ui.sent.length, 0);
+    await ui.submit();
+    assert.equal(ui.sent[0].links[0].tunnelPort, 10086);
+    await ui.set('tunnelTransport', 'tcp', row);
+    assert.equal(ui.port(row), '10086', 'known refusal and transport change must not pick a new port');
+    assert.equal(ui.read(row, 'port-hint'), words.portHintConflict);
+    await ui.submit();
+    assert.equal(ui.sent[1].links[0].tunnelPort, 10086, 'DTO hints do not change serialization admission');
+    await ui.add('relays', R);
+    await ui.click(words.removeNode.replace('{name}', 'relay-2'));
+    assert.equal(ui.rows()[0], row);
+    assert.equal(ui.port(row), '10086');
+    await ui.set('tunnelPort', 12001, row, 'input');
+    await ui.set('mode', 'reverse', row);
+    assert.equal(ui.port(row), '12001');
+});
+
+test('exhausted proposals remain empty, and a manually entered port is still submittable', async t => {
+    const ui = await suggestionFixture(t);
+    ui.nodes.get(P).chainPortHints = { tcp: Array.from({ length: 65535 - 10086 + 1 }, (_, n) => 10086 + n), udp: [] };
+    await ui.set('portalId', P);
+    await ui.add('gateways', G);
+    const [row] = ui.rows();
+    assert.equal(ui.port(row), '', 'no occupied last-resort number');
+    assert.equal(ui.read(row, 'port-hint'), words.portHintExhausted);
+    await ui.submit();
+    assert.equal(ui.sent.length, 0);
+    await ui.set('tunnelPort', 9999, row, 'input');
+    await ui.submit();
+    assert.equal(ui.sent[0].links[0].tunnelPort, 9999);
+});
+
+test('Keep this port fixes the displayed proposal for the ordered pair without sending a request', async t => {
+    const ui = await suggestionFixture(t);
+    ui.nodes.get(G).chainPortHints = { tcp: [10086], udp: [] };
+    await ui.set('portalId', P);
+    await ui.add('gateways', G);
+    const [row] = ui.rows();
+    const keep = row.find(el => el.tagName === 'button' && el.textContent === words.keepPort);
+    assert.ok(keep && !keep.disabled);
+    await keep.fire('click');
+    await ui.set('mode', 'forward', row);
+    assert.equal(ui.read(row, 'port-summary'), words.chosenPort.replace('{port}', 10086));
+    assert.equal(ui.read(row, 'port-hint'), words.portHintConflict);
+    assert.equal(ui.sent.length, 0);
+});
+
+test('family hints describe saved cards without changing the selected family or reserve rules', async t => {
+    const ui = await suggestionFixture(t, { reserveEnabled: true });
+    Object.assign(ui.nodes.get(P), { hasIpv4: true, hasIpv6: true });
+    Object.assign(ui.nodes.get(R), { hasIpv4: true, hasIpv6: false });
+    Object.assign(ui.nodes.get(G), { hasIpv4: true, hasIpv6: true });
+    await ui.set('portalId', P);
+    await ui.add('relays', R);
+    await ui.add('gateways', G);
+    const [row] = ui.rows();
+    const hint = () => ui.read(row, 'family-hint')?.replace(/^Selected: [^.]+\. /, '');
+    assert.match(hint() ?? '', /IPv4, IPv6/, 'the reverse listener card has IPv6; the dialer card does not');
+    assert.equal(ui.control('ipVersion', row).value, '4');
+    await ui.set('ipVersion', 6, row);
+    await ui.set('mode', 'forward', row);
+    assert.equal(hint(), words.familyHint.replace('{families}', 'IPv4'));
+    assert.equal(ui.control('ipVersion', row).value, '6');
+    await ui.set('mode', 'reverse', row);
+    ui.nodes.get(R).hasIpv6 = true;
+    await ui.set('tunnelTransport', 'kcp', row);
+    assert.equal(hint(), words.familyHint.replace('{families}', 'IPv4'));
+    assert.equal(ui.control('ipVersion', row).value, '6');
+    await ui.set('tunnelTransport', 'tcp', row);
+    await ui.set('tunnelSecurity', 'reality', row);
+    assert.equal(hint(), words.familyHint.replace('{families}', `IPv4, IPv6, ${words.familyDual}`));
+    await ui.set('reserveRelayId', RES);
+    assert.equal(hint(), words.familyHint.replace('{families}', 'IPv4, IPv6'));
+    await ui.set('dualStack', true, row);
+    assert.equal(hint(), words.familyHint.replace('{families}', 'IPv4, IPv6'));
+    assert.equal(ui.control('dualStack', row).checked, true);
+    await ui.submit();
+    assert.equal(ui.sent.length, 0, 'stock reserve incompatibility still applies');
+    await ui.set('dualStack', false, row);
+    await ui.submit();
+    assert.equal(ui.sent[0].links[0].ipVersion, 6);
+    assert.equal(ui.sent[0].reserveRelayId, RES);
+});
+
+test('manual REALITY controls live only in Advanced and a partial pair cannot submit', async t => {
+    const ui = await suggestionFixture(t);
+    await ui.set('portalId', P);
+    await ui.add('gateways', G);
+    const [row] = ui.rows(), advanced = row.find(el => el.tagName === 'details');
+    assert.ok(advanced.find(el => el.name === 'realitySni'), 'manual REALITY SNI is in the advanced disclosure');
+    assert.match(ui.read(row, 'reality-hint'), /Save/);
+    const privateKey = advanced.find(el => el.name === 'realityPrivateKey');
+    assert.equal(privateKey.type, 'password');
+    assert.ok(!advanced.open);
+    await ui.set('realityPrivateKey', 'test-only-private', row, 'input');
+    await ui.submit();
+    assert.equal(ui.sent.length, 0);
+    assert.equal(advanced.open, true);
+    assert.ok(row.textContent.includes(words.realityKeyPair));
+    await ui.set('realityPublicKey', 'test-only-public', row, 'input');
+    await ui.set('realitySni', 'manual.example', row, 'input');
+    await ui.set('realityFingerprint', 'firefox', row);
+    await ui.submit();
+    const [link] = ui.sent[0].links;
+    assert.deepEqual(link.realitySni, ['manual.example']);
+    assert.equal(link.realityFingerprint, 'firefox');
+    assert.ok(link.realityPrivateKey === 'test-only-private' && link.realityPublicKey === 'test-only-public');
+    await ui.set('tunnelSecurity', 'none', row);
+    assert.equal(privateKey.parent.parent.hidden, true);
+    await ui.submit();
+    assert.ok(Object.keys(ui.sent[1].links[0]).every(key => !key.startsWith('reality')));
 });
 
 for (const intent of ['cancel', 'escape', 'refused', 'busy dialog', 'apply', 'fork handoff', 'lost apply', 'lost save']) {
