@@ -386,7 +386,7 @@ test('status distinguishes primary and reserve in either family', async () => {
 });
 
 test('the packaged receiver resolves the exact artifacts installed by supported stable releases', async t => {
-    // SHA-256 of the runtime and unit blobs from each published Git tag.
+    // SHA-256 of the runtime and unit blobs from each predecessor release tree.
     // Keep this roster independent of releases.json so missing aliases fail.
     const oldUnit = '33cbfd9d2abd9962bca9c9a9c0df84738439594dcac416a74cfd65003c6ba048';
     const newUnit = '25db10d1d213c2b599d17c7d80da75a8a2689bd337943d880543279a59440678';
@@ -394,7 +394,7 @@ test('the packaged receiver resolves the exact artifacts installed by supported 
         [60, 63, '37647cc744a45bf8f9242609462c44e28480eaa4cc1812bc32c03c25df937f8f', oldUnit],
         [64, 65, '603f8c3be52489860231ee2935fbedd0477e489dd8bfcd1e6b73fc686acb1248', newUnit],
         [66, 76, '074fc10c15053562fcda338bb43bf88a030d96bc6b17a2fef5e94b4416ef07c7', newUnit],
-        [77, 85, 'c27fa23866aa4add1a666389c66088c04ffe3d742723bd7157f3efa6ded42222', newUnit],
+        [77, 86, 'c27fa23866aa4add1a666389c66088c04ffe3d742723bd7157f3efa6ded42222', newUnit],
     ];
     const expected = Object.fromEntries(pairs.flatMap(([first, last, runtime, unit]) =>
         Array.from({ length: last - first + 1 }, (_, i) => [`1.6.${first + i}`, [runtime, unit]])));
