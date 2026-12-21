@@ -2,7 +2,6 @@
 import hashlib
 import http.client
 import json
-import os
 from html.parser import HTMLParser
 from pathlib import Path
 import re
@@ -257,6 +256,12 @@ def client_config(account, socks_port):
               'fingerprint': 'chrome', 'publicKey': public_key, 'shortId': short_id, 'spiderX': '/'}}}]}
 
 
+def client_argv(binary):
+    # Xray 26.11.9 checks the config suffix even with -format json; stdin:
+    # is its supported in-memory input and leaves subscription data off disk.
+    return [binary, 'run', '-format', 'json', '-config', 'stdin:']
+
+
 def https_probe(account, run_dir, verify):
     """One native REALITY client and one cert-verified fixture HTTPS payload, no DNS.
 
@@ -333,21 +338,18 @@ def https_probe(account, run_dir, verify):
                 with socket.socket() as hold:
                     hold.bind(('127.0.0.1', 0))
                     socks_port = hold.getsockname()[1]
-                fd = os.memfd_create('testb-wizard-client', os.MFD_CLOEXEC)
+                data = json.dumps(client_config(account, socks_port)).encode()
+                need(0 < len(data) <= 4096, 'CLIENT_CONFIG')
+                child = subprocess.Popen(client_argv(pid_binary), env=ENV, stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 try:
-                    data = json.dumps(client_config(account, socks_port)).encode()
-                    need(os.write(fd, data) == len(data), 'CLIENT_CONFIG')
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    child = subprocess.Popen([pid_binary, 'run', '-format', 'json', '-config', f'/proc/self/fd/{fd}'],
-                        env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        pass_fds=(fd,))
-                finally:
-                    os.close(fd)
-                try:
+                    with child.stdin as pipe:
+                        need(pipe.write(data) == len(data), 'CLIENT_CONFIG')
                     # Inspect the owned loopback listener before dialing once.
                     wait = time.monotonic() + min(remaining(), scaled(5))
                     while True:
-                        need(child.poll() is None and time.monotonic() < wait, 'CLIENT_BOOT')
+                        need(child.poll() is None, 'CLIENT_BOOT_EXIT')
+                        need(time.monotonic() < wait, 'CLIENT_LISTEN_TIMEOUT')
                         try:
                             listener(child.pid, socks_port)
                         except (FileNotFoundError, RuntimeError):
