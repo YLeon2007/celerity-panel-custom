@@ -309,7 +309,8 @@ app.use((req, res, next) => {
     const chainDraft = (req.method === 'POST' && req.originalUrl === '/api/cascade/rebuild/chain-drafts') ||
         (['GET', 'DELETE'].includes(req.method) &&
         /^\/api\/cascade\/rebuild\/chain-drafts\/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\s\S])$/.test(req.originalUrl));
-    const setupIdentityPath = (req.method === 'GET' && /^\/panel\/nodes\/[a-f0-9]{24}\/setup-identity$/.test(req.path)) ||
+    const setupIdentityPath = (req.method === 'GET' && (/^\/panel\/nodes\/[a-f0-9]{24}\/setup-identity$/.test(req.path) ||
+        /^\/panel\/wizard\/progress\/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\/nodes\/[a-f0-9]{24}\/identity$/.test(req.path))) ||
         (req.method === 'POST' && /^\/panel\/nodes\/[a-f0-9]{24}\/setup$/.test(req.path)) ||
         (req.method === 'POST' && /^\/api\/nodes\/[a-f0-9]{24}\/setup$/.test(req.path));
     res.json = function(body) {
@@ -803,12 +804,15 @@ async function startServer() {
         try {
             const Settings = require('./src/models/settingsModel');
             const existingSettings = await Settings.get();
-            if (!existingSettings.deployment?.completed) {
-                const existingNodeCount = await HyNode.countDocuments();
-                if (existingNodeCount > 0) {
-                    await Settings.update({ 'deployment.completed': true, 'deployment.completedAt': new Date() });
-                    logger.info('[Migration] Marked onboarding as completed (existing installation detected)');
-                }
+            if (!existingSettings.deployment?.completed && await HyNode.exists({ active: { $ne: false } })
+                .read('primary').readConcern('majority').maxTimeMS(5000)) {
+                // A saved inactive card is not an installed legacy node. A
+                // wizard receipt (including interrupted publication) wins
+                // over the legacy shortcut even when a card is already active.
+                const ack = await Settings.updateOne({ _id: 'settings', 'deployment.completed': { $ne: true },
+                    'deployment.setupTask': { $exists: false } }, { $set: { 'deployment.completed': true,
+                    'deployment.completedAt': new Date() } }, { writeConcern: { w: 'majority' }, timeoutMS: 5000 });
+                if (ack.acknowledged && ack.matchedCount === 1) logger.info('[Migration] Marked onboarding as completed (existing installation detected)');
             }
         } catch (migErr) {
             logger.warn(`[Migration] Deployment migration warning: ${migErr.message}`);

@@ -164,6 +164,9 @@ const settingsSchema = new mongoose.Schema({
         completed:   { type: Boolean, default: false },
         profile:     { type: String, enum: ['', 'self-host', 'remote'], default: '' },
         completedAt: { type: Date, default: null },
+        // Single private onboarding receipt. The browser receives a narrow,
+        // session-bound projection, never this persistence object.
+        setupTask:   { type: mongoose.Schema.Types.Mixed, select: false },
     },
 
     // Opt-in Xray access-logs collection & analytics. Disabled by default so

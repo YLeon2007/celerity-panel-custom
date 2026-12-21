@@ -12,9 +12,10 @@ const express = require('express');
 const { escapeXML } = require('ejs');
 const { issuePanelCsrfToken } = require('../panel/csrf');
 const { i18nMiddleware } = require('../../middleware/i18n');
-const { cards } = require('../../services/tests/helpers/setupIdentityFixture');
+const { cards, pair } = require('../../services/tests/helpers/setupIdentityFixture');
+const { identityError } = require('../../services/nodeSetupIdentityErrors');
 
-async function mount(t, { rebuild }) {
+async function mount(t, { rebuild, modeledInstaller = false }) {
     const id = 'a'.repeat(24);
     const hyId = 'b'.repeat(24);
     const setTimeout = global.setTimeout;
@@ -22,8 +23,8 @@ async function mount(t, { rebuild }) {
         const timer = setTimeout(fn, ms, ...args);
         return ms === 600000 ? timer.unref() : timer;
     });
-    const state = { rows: new Map(), deployment: { completed: false }, reads: [], missingReadback: false, ssh: 0 };
-    const silent = { info() {}, warn() {}, error() {} };
+    const state = { rows: new Map(), deployment: { completed: false }, reads: [], missingReadback: false, ssh: 0, installs: [], agent: [], activeWrites: 0, cardReads: 0, user: null, group: null };
+    const silent = { info() {}, warn() {}, error() {}, debug() {} };
     let underFence = false;
     const query = read => ({
         read(pref) { assert.equal(pref, 'primary'); return this; },
@@ -47,10 +48,79 @@ async function mount(t, { rebuild }) {
         static findById(id) {
             return query(() => { state.reads.push(id); return !state.missingReadback && state.rows.get(id); });
         }
+        static async findByIdAndUpdate(id, { $set }) { Object.assign(state.rows.get(id), $set); }
+        static async updateMany(filter, update, options) {
+            assert.ok(underFence);
+            assert.equal(options.writeConcern.w, 'majority');
+            if (update.$set?.active) {
+                state.activeWrites++;
+                if (state.failPublish-- > 0) throw new Error('fixture publication failure');
+            }
+            for (const node of state.rows.values()) {
+                if (!filter._id.$in.includes(node._id) || node.active !== filter.active) continue;
+                if (update.$addToSet) node.groups = [...new Set([...(node.groups ?? []), update.$addToSet.groups])];
+                if (update.$set) Object.assign(node, update.$set);
+            }
+            return { acknowledged: true };
+        }
         static find() { return query(() => [...state.rows.values()]); }
         static create() { assert.fail('unfenced card creation'); }
     };
-    Object.assign(Node, cards(id => state.rows.get(id)));
+    Object.assign(Node, cards(id => { state.cardReads++; return state.rows.get(id); }));
+    const User = class {
+        constructor(doc) { Object.assign(this, doc, { _id: 'd'.repeat(24) }); }
+        async save() { assert.ok(underFence); state.user = { ...this }; return this; }
+        static findOne() { return query(() => state.user); }
+        static find() { return query(() => state.user ? [state.user] : []); }
+        static async updateOne(_filter, update) {
+            Object.assign(state.user, update.$set);
+            state.user.groups = [...new Set([...state.user.groups, update.$addToSet.groups])];
+            return { acknowledged: true };
+        }
+    };
+    const Group = {
+        findOne: () => query(() => state.group),
+        async findOneAndUpdate(_filter, { $setOnInsert, $set }) {
+            assert.ok(underFence);
+            state.group ??= { ...$setOnInsert, _id: 'e'.repeat(24) };
+            Object.assign(state.group, $set);
+            return state.group;
+        },
+    };
+    async function install(node, { progress }) {
+        assert.ok(underFence);
+        state.installs.push(node._id);
+        state.ssh++;
+        progress.advance('core-install', node.name);
+        await state.installGate;
+        return state.failInstall ? { success: false, error: 'fixture-private' } : { success: true, useTlsFiles: true, logs: ['fixture-private'] };
+    }
+    const finished = async node => {
+        state.rows.get(node._id).status = 'online';
+        return { success: true, xray_status: 'online', xray_verification: 'available' };
+    };
+    const agent = async (node, method, endpoint, body, nodeLock) => {
+        assert.ok(underFence);
+        assert.equal(nodeLock, node._id);
+        assert.equal(method, 'POST');
+        state.agent.push({ id: node._id, endpoint, body });
+        if (endpoint === '/users') {
+            assert.equal(body.email, 'admin');
+            assert.equal(body.id, state.user.xrayUuid);
+            if (state.agentAcceptsDelta) return { status: 200, data: { status: 'ok' } };
+            throw Object.assign(new Error('first boot'), { code: 'AGENT_HTTP_ERROR', httpStatus: 503 });
+        }
+        assert.equal(endpoint, '/sync');
+        assert.deepEqual(body.users.map(u => [u.email, u.id]), [['admin', state.user.xrayUuid]]);
+        return { status: 200, data: { errors: 0 } };
+    };
+    let authRequest;
+    const lease = async (fn, majority = rebuild) => {
+        if (underFence) throw Object.assign(new Error('fixture busy'), { code: 'REBUILD_BUSY' });
+        underFence = true;
+        try { return await fn(majority ? { writeConcern: { w: 'majority' } } : {}, async () => {}); }
+        finally { underFence = false; }
+    };
     const Settings = {
         get: async () => ({ deployment: state.deployment }),
         findById: () => query(() => ({ deployment: state.deployment })),
@@ -58,53 +128,93 @@ async function mount(t, { rebuild }) {
             for (const [key, value] of Object.entries(update)) state.deployment[key.slice('deployment.'.length)] = value;
         },
         async updateOne(filter, { $set }, options) {
-            assert.ok(underFence);
             assert.equal(filter._id, 'settings');
             assert.deepEqual(filter['deployment.completed'], { $ne: true });
             assert.deepEqual(options.writeConcern, { w: 'majority' });
-            state.deployment = { completed: $set['deployment.completed'], profile: $set['deployment.profile'],
-                completedAt: $set['deployment.completedAt'] };
+            const root = { deployment: state.deployment };
+            for (const [key, expected] of Object.entries(filter)) {
+                if (key === '_id') continue;
+                const actual = key.split('.').reduce((doc, field) => doc?.[field], root);
+                const equal = expected?.$exists === false ? actual === undefined : expected?.$ne === true ? actual !== true : actual === expected;
+                if (!equal) return { acknowledged: true, matchedCount: 0 };
+            }
+            for (const [key, value] of Object.entries($set)) state.deployment[key.slice('deployment.'.length)] = value;
             return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
         },
     };
     const route = require.resolve('../panel/wizard');
     const helpersPath = require.resolve('../panel/helpers');
     const nodesPath = require.resolve('../panel/nodes');
+    const taskPath = require.resolve('../panel/onboardingSetupTask');
+    const setupRoutesPath = require.resolve('../panel/onboardingSetupRoutes');
+    const accessPath = require.resolve('../panel/onboardingStarterAccess');
+    const authPath = require.resolve('../auth');
     const identityPath = require.resolve('../../services/nodeSetupIdentity');
-    const previous = new Map([route, helpersPath, nodesPath, identityPath].map(key => [key, require.cache[key]]));
+    const previous = new Map([route, helpersPath, nodesPath, taskPath, setupRoutesPath, accessPath, authPath, identityPath].map(key => [key, require.cache[key]]));
     for (const key of previous.keys()) delete require.cache[key];
     t.after(() => { for (const [key, prior] of previous) { delete require.cache[key]; if (prior) require.cache[key] = prior; } });
     const original = Module._load;
     const fixtures = {
         config: { BASE_URL: 'http://panel.local', SESSION_SECRET: 'fixture-only' },
         mode: { isRebuildEnabled: () => rebuild, isRelayReserveEnabled: () => false },
-        crypto: { encrypt: () => 'fixture-encrypted', generateNodeSecret: () => 'fixture', generateX25519KeysLocal: () => ({}) },
-        setup: { generateAgentToken: () => 'fixture', setupNode: remote },
+        crypto: { encrypt: () => 'fixture-encrypted', generateNodeSecret: () => 'fixture', generatePassword: () => 'fixture-user-password', generateX25519KeysLocal: () => ({}) },
+        setup: { generateAgentToken: () => 'fixture', setupNode: modeledInstaller ? install : remote,
+            async execSSH(_conn, command) {
+                assert.ok(underFence);
+                assert.match(command, /inbounduser .* -tag=vless-in -email=admin/);
+                return { success: true, output: JSON.stringify({ users: [{ email: 'admin', account: {
+                    id: state.badRuntime ? 'wrong-xray-id' : state.user.xrayUuid, flow: 'xtls-rprx-vision', _TypedMessage_: 'xray.proxy.vless.Account',
+                } }] }) };
+            }, isSameVpsAsPanel: () => false },
     };
     t.mock.method(Module, '_load', function (name, parent, ...args) {
         if (name === 'ssh2') return { Client: remote };
         if (name.endsWith('/config')) return fixtures.config;
         if (name.endsWith('/logger')) return silent;
-        const deps = [route, nodesPath].includes(parent?.filename) ? {
-            '../../models/hyNodeModel': Node, '../../models/hyUserModel': {}, '../../models/serverGroupModel': {},
+        if (modeledInstaller && name.endsWith('/nodeSetupIdentity') && [nodesPath, accessPath].includes(parent?.filename)) {
+            const identity = original.call(this, name, parent, ...args);
+            return { ...identity, async withSetupIdentity(node, work, approval) {
+                if (!approval && !node.sshHostKeySha256) throw identityError('APPROVAL_REQUIRED');
+                if (approval) {
+                    if (!approval.approval) throw identityError('APPROVAL_REQUIRED');
+                    if (state.guardError) throw state.guardError;
+                    Object.assign(state.rows.get(node._id), pair);
+                    approval.onVerified({ status: 'pinned' });
+                }
+                return work();
+            }, connectSetupSSH: async () => ({}), verifySetupIdentity: async () => {} };
+        }
+        const deps = [route, nodesPath, taskPath, setupRoutesPath, accessPath].includes(parent?.filename) ? {
+            '../../models/hyNodeModel': Node, '../../models/hyUserModel': User, '../../models/serverGroupModel': Group,
             '../../models/cascadeLinkModel': { find: () => query(() => []), countDocuments: async () => 0 },
             '../../models/settingsModel': Settings, '../../services/rebuildMode': fixtures.mode,
-            '../../services/cryptoService': fixtures.crypto, '../../services/syncService': { finishXraySetup: remote },
+            '../../services/cryptoService': fixtures.crypto, '../../services/syncService': { finishXraySetup: modeledInstaller ? finished : remote, _agentRequest: agent },
             '../../services/sshKeyService': {}, '../../services/nodeSetup': fixtures.setup,
-            '../../services/xrayNodeAutoSetup': { setupXrayForRole: remote },
+            '../../services/xrayNodeAutoSetup': { setupXrayForRole: modeledInstaller ? install : remote, isXrayBridge: () => false },
             '../../services/nodeSSH': remote,
-            '../../services/rebuildRelayRoleGuard': { withNodeWriterFence: async fn => {
-                underFence = rebuild;
-                try { return await fn(rebuild ? { writeConcern: { w: 'majority' } } : {}, async () => {}); }
-                finally { underFence = false; }
-            }, assertRelaySetupAllowed: async () => {}, describeRoleError: () => null },
-            '../../services/rebuildLocks': { withNodes: (_ids, fn) => fn() },
-            '../../utils/helpers': { getActiveGroups: async () => [], invalidateNodesCache: async () => {} },
+            '../../services/rebuildRelayRoleGuard': { withNodeWriterFence: lease, assertRelaySetupAllowed: async () => {}, describeRoleError: () => null,
+                withNodeWrite: (id, fn, mode) => {
+                    assert.deepEqual(mode, { fullSetup: true });
+                    return lease((opts, verify) => fn(opts, state.rows.get(id), verify, id));
+                } },
+            '../../services/rebuildLocks': { withNodes: (_ids, fn) => fn(String) },
+            '../../utils/helpers': { getActiveGroups: async () => [], invalidateNodesCache: async () => {},
+                invalidateGroupsCache: async () => {}, invalidateUserCache: async () => {} },
+            axios: { async post(url, body, options) {
+                assert.equal(url, 'http://panel.local/api/auth');
+                assert.equal(options.maxRedirects, 0);
+                const result = await authRequest('/api/auth', body, { json: true });
+                state.auth = JSON.parse(result.text);
+                return { status: result.status, data: state.auth };
+            } },
         } : parent?.filename === helpersPath ? {
             multer: () => ({}), '../../models/settingsModel': Settings,
             '../../services/cryptoService': {}, '../../services/totpService': {}, '../../classicSettings': { stateDirectory: __dirname },
             '../../utils/helpers': {}, '../../services/rebuildMode': fixtures.mode,
-        } : parent?.filename === identityPath ? { '../models/hyNodeModel': Node } : {};
+        } : parent?.filename === identityPath ? { '../models/hyNodeModel': Node } : parent?.filename === authPath ? {
+            '../models/hyUserModel': User, '../services/cryptoService': fixtures.crypto,
+            '../services/cacheService': { getUser: async () => null, setUser: async () => {} }, '../utils/helpers': { getSettings: async () => ({}) },
+        } : {};
         return Object.hasOwn(deps, name) ? deps[name] : original.call(this, name, parent, ...args);
     });
     const router = require(route);
@@ -116,11 +226,11 @@ async function mount(t, { rebuild }) {
     app.set('views', path.resolve(__dirname, '../../../views'));
     app.set('view engine', 'ejs');
 
-    app.use(express.urlencoded({ extended: false }), (req, res, next) => {
+    app.use(express.json(), express.urlencoded({ extended: false }), (req, res, next) => {
         Object.defineProperty(req, 'ip', { value: '192.0.2.10' });
         if (req.get('X-Fixture-Session')) {
-            req.session = session;
-            req.sessionID = 'fixture';
+            req.session = { ...session, adminUsername: req.get('X-Fixture-Actor') || session.adminUsername };
+            req.sessionID = req.get('X-Fixture-Session');
             res.locals.csrfToken = csrf;
         }
         res.locals.c3Rebuild = rebuild;
@@ -128,31 +238,235 @@ async function mount(t, { rebuild }) {
     });
     app.use(i18nMiddleware);
     app.use('/panel', requireAuth, router);
+    app.use('/api/auth', require(authPath));
     app.use('/panel', requireAuth, requireOnboarding, nodes);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-'));
     const socketPath = path.join(dir, 's');
     const server = app.listen(socketPath);
     await once(server, 'listening');
     t.after(async () => { await new Promise(resolve => server.close(resolve)); fs.rmSync(dir, { recursive: true }); });
-    const request = (uri, body, { authenticated = true, origin = 'http://panel.local', lang = 'en' } = {}) => new Promise((resolve, reject) => {
+    const request = (uri, body, { authenticated = true, origin = 'http://panel.local', lang = 'en', sid = 'fixture', actor, json = false, token, tag } = {}) => new Promise((resolve, reject) => {
         const headers = { host: 'panel.local', origin, 'accept-language': lang };
-        if (authenticated) headers['X-Fixture-Session'] = 'yes';
-        if (body) headers['content-type'] = 'application/x-www-form-urlencoded';
+        if (authenticated) headers['X-Fixture-Session'] = sid;
+        if (actor) headers['X-Fixture-Actor'] = actor;
+        if (token) headers['X-CSRF-Token'] = token;
+        if (tag) headers['If-Match'] = tag;
+        const data = body && (json ? JSON.stringify(body) : new URLSearchParams(body).toString());
+        if (body) {
+            headers['content-type'] = json ? 'application/json' : 'application/x-www-form-urlencoded';
+            headers['content-length'] = Buffer.byteLength(data);
+        }
         const req = http.request({ socketPath, path: uri, method: body ? 'POST' : 'GET', headers, agent: false }, res => {
             let text = '';
             res.setEncoding('utf8');
             res.on('data', chunk => { text += chunk; });
-            res.on('end', () => resolve({ text, location: res.headers.location, status: res.statusCode }));
+            res.on('end', () => resolve({ text, location: res.headers.location, status: res.statusCode, headers: res.headers }));
         });
         req.setTimeout(3000, () => req.destroy(new Error('wizard fixture timed out')));
         req.on('error', reject);
-        req.end(body && new URLSearchParams(body).toString());
+        req.end(data);
     });
+    authRequest = request;
     return { id, hyId, state, csrf, request };
 }
 
 const wizard = '/panel/wizard/self-host';
 const submission = { installXray: 'on', 'ssh.ip': 'node.fixture.invalid', 'ssh.password': 'synthetic' };
+
+test('default self-host submission stages an inactive card and re-entry only reads the owned task', async t => {
+    const { request, state, id, csrf } = await mount(t, { rebuild: true });
+    const staged = await request(wizard, { ...submission, _csrf: csrf });
+    assert.equal(staged.status, 303);
+    assert.match(staged.location, /^\/panel\/wizard\/progress\/[a-f0-9-]{36}$/);
+    assert.equal(state.rows.get(id).active, false);
+    assert.equal(state.deployment.completed, false);
+    assert.equal((await request(wizard)).location, staged.location);
+    assert.equal((await request('/panel/wizard')).location, staged.location);
+    const status = await request(`${staged.location}/status`);
+    assert.equal(status.status, 200);
+    assert.equal(status.headers['cache-control'], 'no-store');
+    assert.doesNotMatch(status.text, /fixture-encrypted|node\.fixture\.invalid|password|owner/);
+    assert.deepEqual(JSON.parse(status.text).nodes, [{ id, name: 'Local Xray', type: 'xray', state: 'awaiting' }]);
+    assert.equal(state.ssh, 0);
+});
+
+async function settled(request, progress, state) {
+    for (let i = 0; i < 70; i++) {
+        const response = await request(`${progress}/status`);
+        assert.equal(response.status, 200);
+        const view = JSON.parse(response.text);
+        if (view.state === state) return view;
+        await new Promise(resolve => setTimeout(resolve, 4));
+    }
+    assert.fail(`wizard outcome ${state} was not observed`);
+}
+
+async function approval(request, progress, id, csrf) {
+    const response = await request(`${progress}/nodes/${id}/identity`);
+    assert.equal(response.status, 200);
+    const readback = JSON.parse(response.text);
+    return { route: `${progress}/nodes/${id}/setup`, options: { json: true, token: csrf, tag: readback.cardTag } };
+}
+
+test('only exact session, actor and task member reach the canonical read or guarded Setup; no consent means zero SSH', async t => {
+    const { request, state, id, csrf } = await mount(t, { rebuild: true });
+    const { location } = await request(wizard, { ...submission, selfHostAction: 'setup', _csrf: csrf });
+    assert.equal((await request(location)).status, 200);
+    const count = state.cardReads;
+    for (const options of [{ sid: 'foreign' }, { actor: 'foreign' }]) {
+        assert.equal((await request(`${location}/status`, null, options)).status, 404);
+        assert.equal((await request(`${location}/nodes/${id}/identity`, null, options)).status, 404);
+        assert.equal((await request(`${location}/nodes/${id}/setup`, {}, { ...options, json: true, token: csrf })).status, 404);
+    }
+    const unknownMember = `${location}/nodes/${'f'.repeat(24)}`;
+    assert.equal((await request(`${unknownMember}/identity`)).status, 404);
+    assert.equal((await request(`${unknownMember}/setup`, {}, { json: true, token: csrf })).status, 404);
+    assert.equal(state.cardReads, count);
+    const { route, options } = await approval(request, location, id, csrf);
+    assert.equal((await request(route, {}, { ...options, token: undefined })).status, 403);
+    const blocked = await request(route, {}, options);
+    assert.equal(blocked.status, 409);
+    assert.equal(JSON.parse(blocked.text).code, 'SETUP_IDENTITY_APPROVAL_REQUIRED');
+    const view = await settled(request, location, 'awaiting');
+    assert.equal(view.nodes[0].code, 'SETUP_IDENTITY_APPROVAL_REQUIRED');
+    assert.equal(view.nodes[0].state, 'failed');
+    assert.equal(state.ssh, 0);
+});
+
+test('a typed dependency refusal after explicit consent does not open SSH or call Setup', async t => {
+    const { request, state, id, csrf } = await mount(t, { rebuild: true, modeledInstaller: true });
+    const { location } = await request(wizard, { ...submission, _csrf: csrf });
+    const { route, options } = await approval(request, location, id, csrf);
+    state.guardError = identityError('LINKED');
+    const response = await request(route, { identity: { trustOnFirstUse: true } }, options);
+    assert.equal(response.status, 202);
+    const outcome = await settled(request, location, 'awaiting');
+    assert.equal(outcome.nodes[0].code, 'SETUP_IDENTITY_LINKED');
+    assert.equal(outcome.nodes[0].state, 'failed');
+    assert.equal(state.ssh, 0);
+    assert.deepEqual(state.installs, []);
+});
+
+test('an ordinary Xray agent accepts only the scoped starter delta and then supplies matching runtime proof', async t => {
+    const { request, state, id, csrf } = await mount(t, { rebuild: true, modeledInstaller: true });
+    state.agentAcceptsDelta = true;
+    const { location } = await request(wizard, { ...submission, _csrf: csrf });
+    const { route, options } = await approval(request, location, id, csrf);
+    assert.equal((await request(route, { identity: { trustOnFirstUse: true } }, options)).status, 202);
+    const outcome = await settled(request, location, 'succeeded');
+    assert.equal(outcome.subscription.userId, 'admin');
+    assert.deepEqual(state.agent.map(row => [row.id, row.endpoint]), [[id, '/users']]);
+});
+
+test('existing active cards are not staged by Setup (explicit save-only remains non-destructive)', async t => {
+    const { request, state, id, csrf } = await mount(t, { rebuild: true });
+    const row = { _id: id, type: 'xray', active: true, ip: submission['ssh.ip'], ssh: { password: 'existing' }, updatedAt: new Date() };
+    state.rows.set(id, row);
+    const before = structuredClone(row);
+    const refused = await request(wizard, { ...submission, _csrf: csrf });
+    assert.match(decodeURIComponent(refused.location), /active card already uses this address/);
+    assert.deepEqual(state.rows.get(id), before);
+    assert.equal(state.deployment.setupTask, undefined);
+    const manual = await request(wizard, { ...submission, _csrf: csrf, selfHostAction: 'save-cards' });
+    assert.equal(manual.location, `/panel/nodes/${id}`);
+    assert.deepEqual(state.rows.get(id), before);
+    assert.equal(state.ssh, 0);
+});
+
+test('dual-protocol Setup is sequential, verifies starter credentials and retries publication without reinstalling', async t => {
+    const { request, state, id, hyId, csrf } = await mount(t, { rebuild: true, modeledInstaller: true });
+    const { location } = await request(wizard, { ...submission, installHysteria: 'on', _csrf: csrf });
+    assert.equal((await request(wizard, { ...submission, _csrf: csrf }, { sid: 'foreign' })).location.includes('/progress/'), false);
+    const hy = await approval(request, location, hyId, csrf);
+    const xr = await approval(request, location, id, csrf);
+    const consent = { identity: { trustOnFirstUse: true } };
+    assert.equal((await request(xr.route, consent, xr.options)).status, 409);
+    let releaseInstall;
+    state.installGate = new Promise(resolve => { releaseInstall = resolve; });
+    t.after(releaseInstall);
+    assert.equal((await request(hy.route, consent, hy.options)).status, 202);
+    assert.equal((await request(hy.route, consent, hy.options)).status, 409);
+    assert.equal((await request('/panel/wizard/skip', { _csrf: csrf })).location, location);
+    assert.equal((await settled(request, location, 'running')).nodes[0].state, 'running');
+    assert.equal(state.deployment.completed, false);
+    releaseInstall();
+    const first = await settled(request, location, 'awaiting');
+    assert.deepEqual(first.nodes.map(row => row.state), ['succeeded', 'awaiting']);
+    assert.equal(first.subscription, undefined);
+
+    state.failPublish = 3;
+    assert.equal((await request(xr.route, consent, xr.options)).status, 202);
+    const failed = await settled(request, location, 'failed');
+    assert.equal(failed.finishRetryAllowed, true);
+    assert.deepEqual(failed.nodes.map(row => row.state), ['succeeded', 'succeeded']);
+    assert.equal(failed.subscription, undefined);
+    assert.deepEqual(state.auth, { ok: true, id: 'admin' });
+    assert.deepEqual(state.agent.map(row => [row.id, row.endpoint]), [[id, '/users'], [id, '/sync']]);
+    assert.equal(state.activeWrites, 3);
+    assert.equal((await request(xr.route, consent, xr.options)).status, 409);
+    assert.equal((await request(`${location}/finish`, {}, { json: true, token: csrf })).status, 202);
+    const final = await settled(request, location, 'succeeded');
+    assert.deepEqual(state.installs, [hyId, id]);
+    assert.equal(state.agent.length, 2);
+    assert.equal(state.deployment.completed, true);
+    assert.ok([...state.rows.values()].every(node => node.active && node.groups.includes(state.group._id)));
+    assert.equal(final.subscription.userId, 'admin');
+    assert.equal(final.subscription.url, `http://panel.local/api/files/${state.user.subscriptionToken}`);
+    assert.equal(state.group.name, 'Celerity Primary Access');
+    assert.equal((await request(`${location}/status`, null, { sid: 'foreign' })).status, 404);
+});
+
+test('contradictory post-install user proof never yields another installer attempt or URL', async t => {
+    const { request, state, id, csrf } = await mount(t, { rebuild: true, modeledInstaller: true });
+    const { location } = await request(wizard, { ...submission, _csrf: csrf });
+    const { route, options } = await approval(request, location, id, csrf);
+    state.badRuntime = true;
+    const consent = { identity: { trustOnFirstUse: true } };
+    assert.equal((await request(route, consent, options)).status, 202);
+    const view = await settled(request, location, 'unknown');
+    assert.equal(view.subscription, undefined);
+    assert.equal(state.rows.get(id).active, false);
+    assert.equal(state.deployment.completed, false);
+    assert.equal((await request(route, consent, options)).status, 409);
+    assert.equal((await request(`${location}/finish`, {}, { json: true, token: csrf })).status, 409);
+    assert.deepEqual(state.installs, [id]);
+    assert.equal(state.agent.length, 2);
+});
+
+test('lost staged-card readback can only retry the same selected endpoint and never dispatches an installer', async t => {
+    const { request, state, id, csrf } = await mount(t, { rebuild: true });
+    state.missingReadback = true;
+    const body = { ...submission, _csrf: csrf };
+    assert.match((await request(wizard, body)).location, /\?error=/);
+    const taskId = state.deployment.setupTask.id;
+    const staged = structuredClone(state.rows.get(id));
+    assert.equal(staged.active, false);
+    state.missingReadback = false;
+    const wrong = await request(wizard, { ...body, 'ssh.ip': 'different.fixture.invalid' });
+    assert.doesNotMatch(wrong.location, /\/progress\//);
+    assert.deepEqual(state.rows.get(id), staged);
+    assert.equal((await request(wizard, body)).location, `/panel/wizard/progress/${taskId}`);
+    assert.equal(state.deployment.completed, false);
+    assert.equal(state.ssh, 0);
+});
+
+test('an installer error after verified dispatch remains unknown across read-only reentry', async t => {
+    const { request, state, id, csrf } = await mount(t, { rebuild: true, modeledInstaller: true });
+    const { location } = await request(wizard, { ...submission, _csrf: csrf });
+    const { route, options } = await approval(request, location, id, csrf);
+    state.failInstall = true;
+    const consent = { identity: { trustOnFirstUse: true } };
+    assert.equal((await request(route, consent, options)).status, 202);
+    const view = await settled(request, location, 'unknown');
+    assert.equal(view.nodes[0].state, 'unknown');
+    assert.equal(view.subscription, undefined);
+    assert.equal((await request('/panel/wizard')).location, location);
+    assert.equal((await request(route, consent, options)).status, 409);
+    assert.equal((await request('/panel/wizard/skip', { _csrf: csrf })).location, location);
+    assert.equal(state.deployment.completed, false);
+    assert.deepEqual(state.installs, [id]);
+    assert.equal(state.agent.length, 0);
+});
 
 test('Rebuild saves inactive unpinned cards and finishes onboarding without Setup', async t => {
     const { request, state, id, csrf } = await mount(t, { rebuild: true });

@@ -1,8 +1,3 @@
-/**
- * Onboarding is save-only. Remote setup and first SSH trust are explicit
- * actions on a saved node card, after onboarding has completed.
- */
-
 const { randomBytes } = require('node:crypto');
 const express = require('express');
 const rateLimit = require('express-rate-limit');
@@ -19,6 +14,7 @@ const logger = require('../../utils/logger');
 const { invalidateOnboardingCache } = require('./helpers');
 const { requirePanelCsrf } = require('./csrf');
 const { invalidateNodesCache } = require('../../utils/helpers');
+const tasks = require('./onboardingSetupTask');
 
 // Rate limiter for wizard POST actions (SSH credentials + node creation)
 const wizardLimiter = rateLimit({
@@ -39,13 +35,18 @@ const matchesEndpoint = (node, { host, port, username, type }) => node?.ip === h
     && (node.ssh?.port ?? 22) === port && (node.ssh?.username ?? 'root') === username;
 const hasSshCredentials = node => !!(node?.ssh?.password || node?.ssh?.privateKey);
 
-// New cards are not eligible for scheduled writers or subscriptions before
-// the operator runs ordinary card Auto Setup and enables them.
-async function saveCardsAndFinish(nodes) {
-    const ids = await withNodeWriterFence(async (options, verify) => {
+// Stage under the same singleton writer as ordinary card mutations. Existing
+// cards are only read, and no installer or SSH capability is used here.
+async function saveCards(nodes, owner) {
+    const outcome = await withNodeWriterFence(async (options, verify) => {
         if (!options.writeConcern) throw saveOutcomeUnconfirmed();
-        if ((await primary(Settings.findById('settings')))?.deployment?.completed === true) return null;
-        const saved = [];
+        const { completed, setupTask } = await tasks.readDeployment();
+        if (completed === true) return {};
+        if (setupTask && (!owner || owner !== setupTask.owner)) throw tasks.busy();
+        if (setupTask && setupTask.phase !== 'staging') return { task: setupTask };
+        const staged = owner ? tasks.stagingPin(nodes) : null;
+        if (setupTask && setupTask.staged !== staged) throw tasks.busy();
+        const saved = [], candidates = [];
         for (const data of nodes) {
             const existing = await primary(HyNode.findOne({ ip: data.ip, type: data.type }));
             const endpoint = { host: data.ip, type: data.type, port: data.ssh.port, username: data.ssh.username };
@@ -55,42 +56,79 @@ async function saveCardsAndFinish(nodes) {
             if (existing && !hasSshCredentials(existing)) {
                 throw Object.assign(new Error('Existing card has no saved SSH credentials'), { code: 'WIZARD_CARD_SSH_MISSING' });
             }
+            if (owner && existing && existing.active !== false) {
+                throw Object.assign(new Error('Existing card is active'), { code: 'WIZARD_CARD_ACTIVE' });
+            }
+            candidates.push({ data, existing, endpoint });
+        }
+        // Install admission is impossible until every staged card is confirmed.
+        await verify();
+        const task = owner ? setupTask ?? await tasks.replace(null, tasks.newTask(owner, staged)) : null;
+        for (const { data, existing, endpoint } of candidates) {
             await verify();
             const card = existing ?? await new HyNode({ ...data, active: false }).save(options);
             const id = String(card._id);
             if (!/^[a-f0-9]{24}(?![\s\S])/.test(id)) throw saveOutcomeUnconfirmed();
             const current = await primary(HyNode.findById(id));
             if (String(current?._id) !== id || !matchesEndpoint(current, endpoint) || !hasSshCredentials(current)
-                || (!existing && current.active !== false)) throw saveOutcomeUnconfirmed();
-            saved.push(id);
+                || ((!existing || owner) && current.active !== false)) throw saveOutcomeUnconfirmed();
+            if (task && !Number.isFinite(current.updatedAt?.getTime?.())) throw saveOutcomeUnconfirmed();
+            saved.push({ id, type: data.type, name: tasks.displayName(current.name, data.name), state: 'awaiting',
+                ...(task && { stagedAt: current.updatedAt.getTime() }) });
         }
         await verify();
+        if (task) return { task: await tasks.replace(task, { ...task, phase: 'ready', nodes: saved }) };
         const at = new Date();
-        const ack = await Settings.updateOne({ _id: 'settings', 'deployment.completed': { $ne: true } }, { $set: {
+        const ack = await Settings.updateOne({ ...tasks.unfinished, [tasks.key]: { $exists: false } }, { $set: {
             'deployment.completed': true, 'deployment.profile': 'self-host', 'deployment.completedAt': at,
         } }, options);
         const { deployment } = await primary(Settings.findById('settings')) ?? {};
         if (ack?.acknowledged !== true || ack.matchedCount !== 1 || deployment?.completed !== true
             || deployment.profile !== 'self-host' || deployment.completedAt?.getTime() !== at.getTime()) throw saveOutcomeUnconfirmed();
         await verify();
-        return saved;
-    });
+        return { ids: saved.map(node => node.id) };
+    }, owner ? { allowStaleUnlock: false } : undefined);
     invalidateOnboardingCache();
-    return ids;
+    return outcome;
 }
 
-/**
- * Mark the onboarding wizard as completed and persist to DB.
- * Invalidates the in-memory cache in helpers.js so the middleware reflects it.
- */
-async function completeOnboarding(profile) {
-    await Settings.update({
-        'deployment.completed': true,
-        'deployment.profile': profile,
-        'deployment.completedAt': new Date(),
+async function completeOnboarding(req, profile) {
+    await withNodeWriterFence(async (options, verify) => {
+        const { completed, setupTask } = await tasks.readDeployment();
+        if (completed) return;
+        const extra = { 'deployment.completed': true, 'deployment.profile': profile, 'deployment.completedAt': new Date() };
+        await verify();
+        if (setupTask) {
+            if (profile || !options.writeConcern || tasks.ownerFor(req) !== setupTask.owner
+                || !['staging', 'ready'].includes(setupTask.phase)
+                || setupTask.nodes.some(node => !['awaiting', 'failed'].includes(node.state))) throw tasks.busy();
+            await tasks.replace(setupTask, { ...setupTask, phase: 'abandoned' }, extra);
+        } else {
+            const ack = await Settings.updateOne({ ...tasks.unfinished, [tasks.key]: { $exists: false } }, { $set: extra }, tasks.writing);
+            if (ack?.acknowledged !== true || ack.matchedCount !== 1) throw tasks.busy();
+        }
     });
     invalidateOnboardingCache();
     logger.info(`[Wizard] Onboarding completed with profile: ${profile}`);
+}
+
+async function resumeTask(req, res) {
+    const owner = tasks.ownerFor(req);
+    if (!owner) return false;
+    const task = (await tasks.readDeployment()).setupTask;
+    if (task?.owner !== owner || ['staging', 'abandoned'].includes(task.phase)) return false;
+    res.redirect(303, tasks.path(task.id));
+    return true;
+}
+
+async function formError(req, res, err) {
+    if (isRebuildEnabled() && await resumeTask(req, res)) return;
+    const t = res.locals.t;
+    const conflict = describeRoleError(err, t);
+    const message = conflict?.message || (err.code === 'WIZARD_SETUP_BUSY'
+        ? t?.('wizard.setupBusy') || 'Onboarding Setup is already pending.'
+        : t?.('wizard.selfHostUnconfirmed') || 'The wizard could not confirm the result.');
+    return res.redirect(303, '/panel/wizard?error=' + encodeURIComponent(message));
 }
 
 /**
@@ -112,6 +150,7 @@ async function redirectIfCompleted(req, res) {
 // GET /panel/wizard
 router.get('/wizard', async (req, res) => {
     res.set('Cache-Control', 'no-store');
+    if (isRebuildEnabled() && await resumeTask(req, res)) return;
     if (await redirectIfCompleted(req, res)) return;
 
     res.render('wizard', {
@@ -135,15 +174,14 @@ router.post('/wizard/scenario', wizardLimiter, requirePanelCsrf, async (req, res
 
     try {
         if (scenario === 'remote') {
-            await completeOnboarding('remote');
+            await completeOnboarding(req, 'remote');
             return res.redirect(303, '/panel/nodes/add');
         }
 
         // Choosing a scenario does not save any node or deployment state.
         return res.redirect(303, isRebuildEnabled() ? '/panel/wizard/self-host' : '/panel/wizard');
     } catch (err) {
-        logger.error(`[Wizard] Scenario POST error: ${err.message}`);
-        return res.redirect('/panel/wizard?error=' + encodeURIComponent(err.message));
+        return formError(req, res, err);
     }
 });
 
@@ -152,6 +190,7 @@ router.post('/wizard/scenario', wizardLimiter, requirePanelCsrf, async (req, res
 // GET /panel/wizard/self-host
 router.get('/wizard/self-host', async (req, res) => {
     res.set('Cache-Control', 'no-store');
+    if (isRebuildEnabled() && await resumeTask(req, res)) return;
     if (await redirectIfCompleted(req, res)) return;
 
     if (!isRebuildEnabled()) return res.redirect(303, '/panel/wizard');
@@ -171,12 +210,18 @@ router.get('/wizard/self-host', async (req, res) => {
 router.post('/wizard/self-host', wizardLimiter, requirePanelCsrf, async (req, res) => {
     if (await redirectIfCompleted(req, res)) return;
     if (!isRebuildEnabled()) return res.redirect(303, '/panel/wizard');
-    const t = (key, fallback) => res.locals.t?.(`wizard.${key}`) || fallback;
+    const t = (key, fallback) => {
+        const fullKey = `wizard.${key}`, translated = res.locals.t?.(fullKey);
+        return translated && translated !== fullKey ? translated : fallback;
+    };
     const refuse = message => res.redirect('/panel/wizard/self-host?error=' + encodeURIComponent(message));
     try {
-        if (req.body?.selfHostAction !== 'save-cards') {
+        const action = req.body?.selfHostAction === undefined ? 'setup' : req.body.selfHostAction;
+        if (!['setup', 'save-cards'].includes(action)) {
             return refuse(t('selfHostActionUnavailable', 'This wizard action is unavailable. Reload the form.'));
         }
+        const owner = action === 'setup' ? tasks.ownerFor(req) : null;
+        if (action === 'setup' && !owner) return res.status(403).json({ code: 'SETUP_IDENTITY_SESSION_REQUIRED' });
         const installHysteria = req.body.installHysteria === 'on';
         const installXray     = req.body.installXray     === 'on';
 
@@ -273,8 +318,9 @@ router.post('/wizard/self-host', wizardLimiter, requirePanelCsrf, async (req, re
             });
         }
 
-        const ids = await saveCardsAndFinish(nodesToCreate);
+        const { ids, task } = await saveCards(nodesToCreate, owner);
         await invalidateNodesCache();
+        if (task) return res.redirect(303, tasks.path(task.id));
         return res.redirect(303, ids?.length === 1 ? `/panel/nodes/${ids[0]}` : '/panel/nodes');
     } catch (err) {
         const conflict = describeRoleError(err, res.locals.t);
@@ -285,23 +331,25 @@ router.post('/wizard/self-host', wizardLimiter, requirePanelCsrf, async (req, re
         if (err.code === 'WIZARD_CARD_SSH_MISSING') {
             return refuse(t('existingCardSshMissing', 'An existing card has no saved SSH credentials. Continue manually to edit that card.'));
         }
+        if (err.code === 'WIZARD_CARD_ACTIVE') {
+            return refuse(t('existingCardActive', 'An active card already uses this address. Manage it on its node card or save cards without installing.'));
+        }
+        if (err.code === 'WIZARD_SETUP_BUSY') return formError(req, res, err);
         logger.error('[Wizard] Self-host request failed');
         return refuse(t('selfHostUnconfirmed', 'The wizard could not confirm the result. No automatic retry was started.'));
     }
 });
 
-// Old bookmarks cannot start or resume an installer in the wizard.
-router.get('/wizard/progress/:taskId', (_req, res) => res.redirect(303, '/panel/wizard'));
+require('./onboardingSetupRoutes').mount(router);
 
 // POST /panel/wizard/skip — skip the wizard entirely (no nodes created)
 router.post('/wizard/skip', wizardLimiter, requirePanelCsrf, async (req, res) => {
     if (await redirectIfCompleted(req, res)) return;
     try {
-        await completeOnboarding('');
+        await completeOnboarding(req, '');
         return res.redirect(303, '/panel');
     } catch (err) {
-        logger.error(`[Wizard] Skip error: ${err.message}`);
-        return res.redirect('/panel/wizard?error=' + encodeURIComponent(err.message));
+        return formError(req, res, err);
     }
 });
 

@@ -1165,93 +1165,20 @@ router.get('/nodes/:id/setup-identity', requireSetupSession, async (req, res) =>
     }
 });
 
+const executePanelNodeSetup = require('./executeNodeSetup');
+const runNodeSetup = input => executePanelNodeSetup({ HyNode, setupIdentity, describeSetupIdentityError, withNodeWrite,
+    describeRoleError, setupXrayForRole, isXrayBridge, nodeSetup, isSameVpsAsPanel, syncService, invalidateNodesCache, logger }, input);
+
 // POST /panel/nodes/:id/setup - Auto-setup node via SSH
 router.post('/nodes/:id/setup', requireSetupSession, portalIdentityCsrf, async (req, res) => {
     const progress = observePanelOperation(req, 'node-setup', { firstStep: 'snapshot' });
-    let setupStarted = false, confirmed;
-    try {
-        const approval = setupIdentity.parseSetupApproval(req.body, req.get('If-Match'), req.is('application/json'));
-        const reply = (status, body) => ({ status, body: { ...body, ...(confirmed && { identity: confirmed }) } });
-        const result = await withNodeWrite(req.params.id, async (options, current, verify, nodeLock) => {
-            const node = current ?? await HyNode.findById(req.params.id);
-
-            if (!node) {
-                return reply(404, { success: false, error: 'Нода не найдена', logs: [] });
-            }
-
-            if (node.type === 'virtual') {
-                return reply(400, { success: false, error: 'Virtual nodes have no remote service to set up', logs: [] });
-            }
-
-            logger.info(`[Panel] Starting setup for node ${node.name} (type: ${node.type || 'hysteria'}, role: ${node.cascadeRole || 'standalone'})`);
-
-            return setupIdentity.withSetupIdentity(node, async () => {
-                const result = node.type === 'xray'
-                    ? await setupXrayForRole(node, { nodeLock, ...(progress && { progress }) })
-                    : await nodeSetup.setupNode(node, {
-                        installHysteria: true,
-                        setupPortHopping: !isSameVpsAsPanel(node),
-                        restartService: true,
-                        ...(progress && { progress }),
-                    });
-                if (setupStarted) await setupIdentity.verifySetupIdentity(node);
-
-                if (result.success) {
-                    let completion;
-                    if (node.type === 'xray' && !isXrayBridge(node)) {
-                        completion = await syncService.finishXraySetup(node, result.logs, {
-                            agentToken: result.agentToken, writeOptions: options, verify: () => setupIdentity.verifySetupIdentity(node),
-                        });
-                        if (completion.success) progress?.advance('finish', node.name);
-                    } else {
-                        progress?.advance('finish', node.name);
-                        const updateFields = { status: node.cascadeRole === 'bridge' ? 'offline' : 'online',
-                            lastSync: new Date(), lastError: '', healthFailures: 0 };
-                        if (node.type !== 'xray') updateFields.useTlsFiles = result.useTlsFiles;
-                        await verify();
-                        await HyNode.findByIdAndUpdate(req.params.id, { $set: updateFields }, options);
-                    }
-                    await invalidateNodesCache();
-                    if (completion && !completion.success) return reply(502, completion);
-
-                    // Do not launch a detached classic redeploy here: it opens
-                    // additional SSH sessions outside this Setup identity scope.
-                    return reply(200, completion?.warning ? completion : {
-                        success: true, message: 'Нода успешно настроена', logs: result.logs || [], ...completion,
-                    });
-                } else {
-                    await verify();
-                    await HyNode.findByIdAndUpdate(req.params.id, {
-                        $set: { status: 'error', lastError: result.error, healthFailures: 0 }
-                    }, options);
-                    await invalidateNodesCache();
-                    return reply(500, { success: false, error: result.error, logs: result.logs || [] });
-                }
-            }, { ...approval, onVerified(identity) { confirmed = identity; setupStarted = true; } });
-        }, { fullSetup: true });
-        const response = result ? res.status(result.status).json(result.body) : res.status(404).json({ success: false, error: 'Нода не найдена', logs: [] });
-        progress?.finish(!setupStarted ? 'refused' : result?.body.success === true ? 'succeeded' : 'unknown');
-        return response;
-    } catch (error) {
-        const identityFailure = describeSetupIdentityError(error);
-        if (identityFailure) {
-            const { status, ...body } = identityFailure;
-            const response = res.status(status).json({ success: false, ...body, logs: [], ...(confirmed && { identity: confirmed }) });
-            progress?.finish(setupStarted || body.code === 'SETUP_IDENTITY_OUTCOME_UNKNOWN' ? 'unknown' : 'refused');
-            return response;
-        }
-        const conflict = describeRoleError(error, res.locals.t);
-        if (conflict) {
-            const { status, message, ...details } = conflict;
-            const response = res.status(status).json({ success: false, error: message, logs: [], ...details });
-            progress?.finish(setupStarted ? 'unknown' : 'refused');
-            return response;
-        }
-        logger.error('[Panel] Setup error');
-        res.status(500).json({ success: false, error: 'Auto Setup failed', logs: [], ...(confirmed && { identity: confirmed }) });
-        progress?.finish('unknown');
-    }
+    const { status, body, outcome } = await runNodeSetup({ nodeId: req.params.id, body: req.body, ifMatch: req.get('If-Match'),
+        isJson: req.is('application/json'), translate: res.locals.t, progress });
+    const response = res.status(status).json(body);
+    progress?.finish(outcome);
+    return response;
 });
+Object.defineProperty(router, 'runNodeSetup', { value: runNodeSetup });
 
 // POST /panel/nodes/:id/generate-ssh-key - Generate and install ed25519 SSH key
 router.post('/nodes/:id/generate-ssh-key', generateSshKeyLimiter, async (req, res) => {

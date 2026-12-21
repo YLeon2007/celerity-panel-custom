@@ -69,6 +69,11 @@ function createPanelRouter({
         res.set('Cache-Control', 'no-store');
         next();
     });
+    router.use('/wizard/progress', (_req, res, next) => {
+        res.set('Cache-Control', 'no-store');
+        res.set('Referrer-Policy', 'no-referrer');
+        next();
+    });
 
     // IP whitelist applies to all panel routes
     router.use(checkIpWhitelist);
