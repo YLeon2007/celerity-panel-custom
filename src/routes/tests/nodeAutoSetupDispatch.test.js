@@ -280,7 +280,9 @@ test('mounted card stream observes live and terminal snapshots on the original i
         assert.ok(terminal);
         assert.notEqual(terminal[1], started[1]);
         assert.doesNotMatch(completed.text, /ignored|private|passw|binding|agentToken/);
-        assert.deepEqual(JSON.parse(terminal[2]), await journal.operations.get(operation, journal.rows.get(operation).binding));
+        const owner = journal.rows.get(operation).binding;
+        assert.deepEqual(JSON.parse(terminal[2]), await journal.operations.get(operation, owner, { setupNodeId: id }));
+        assert.equal(Object.hasOwn(await journal.operations.get(operation, owner), 'setupLog'), false);
         assert.equal(JSON.parse(terminal[2]).status, 'succeeded');
         assert.deepEqual(JSON.parse((await f.read(journalPath)).text), JSON.parse(terminal[2]));
         assert.equal((await f.read(path, { 'last-event-id': terminal[1] })).text, '');

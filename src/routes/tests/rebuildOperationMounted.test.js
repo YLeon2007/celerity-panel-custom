@@ -71,17 +71,23 @@ test('Setup journal projects only the exact request card and remains session-own
     assert.equal(success.body.status, 'succeeded');
     assert.equal(success.body.nodeId, portal, 'the journal must bind success to the exact Setup card');
     assert.equal(success.body.binding, undefined);
-    assert.equal(success.body.setupLog.length, 64);
-    assert.deepEqual(success.body.setupLog.at(-1), { at: store.now().toISOString(), code: 'verify-ready' });
-    assert.equal(success.body.setupLog[0].at, new Date(+store.now() - 63).toISOString());
-    assert.ok(success.body.setupLog.every(({ at }, i, rows) => i === 0 || at >= rows[i - 1].at));
+    assert.equal(Object.hasOwn(success.body, 'setupLog'), false, 'general Rebuild journal is not node-scoped');
+    const reader = store.newStore();
+    const lookup = () => reader.get(id, binding(req), { setupNodeId: portal });
+    const card = await lookup();
+    assert.equal(card.setupLog.length, 64);
+    assert.deepEqual(card.setupLog.at(-1), { at: store.now().toISOString(), code: 'verify-ready' });
+    assert.equal(card.setupLog[0].at, new Date(+store.now() - 63).toISOString());
+    assert.ok(card.setupLog.every(({ at }, i, rows) => i === 0 || at >= rows[i - 1].at));
     const persisted = store.rows.get(id).setupLog;
     assert.equal(persisted.length, 64);
     assert.ok(persisted.every(row => Object.keys(row).sort().join(',') === 'at,code'));
     persisted.at(-1).stderr = 'fixture-private';
     persisted[0].code = 'fixture-private';
     [persisted[1], persisted[2]] = [persisted[2], persisted[1]];
-    assert.deepEqual((await app.poll(id)).body.setupLog, success.body.setupLog.slice(1));
+    assert.deepEqual((await lookup()).setupLog, card.setupLog.slice(1));
+    assert.equal(await reader.get(id, binding(req), { setupNodeId: relay }), null);
+    assert.equal(await reader.get(otherKind, binding(req), { setupNodeId: relay }), null);
     assert.equal((await app.poll(otherKind)).body.setupLog, undefined);
     assert.equal((await app.poll(malformed)).body.nodeId, undefined);
     assert.equal((await app.poll(otherKind)).body.nodeId, undefined);
@@ -908,6 +914,7 @@ test('native Mongo journal survives a fresh reader and enforces inactive retenti
     const freshSetup = await reader.get(setupId, setupBinding, { setupNodeId: portal });
     assert.equal(freshSetup.status, 'unknown');
     assert.deepEqual(freshSetup.setupLog, savedSetup.setupLog);
+    assert.equal(Object.hasOwn(await reader.get(setupId, setupBinding), 'setupLog'), false);
     assert.equal(await reader.get(setupId, setupBinding, { setupNodeId: relay }), null);
     assert.equal(await reader.get(setupId, binding, { setupNodeId: portal }), null);
 

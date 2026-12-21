@@ -91,13 +91,15 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
         },
         async get(id, binding, { setupNodeId } = {}) {
             if (setupNodeId !== undefined && !isSetupNodeId(setupNodeId)) return null;
-            const scope = setupNodeId === undefined ? {} : { kind: 'node-setup', nodeId: setupNodeId };
+            const scopedSetup = setupNodeId !== undefined;
+            const scope = scopedSetup ? { kind: 'node-setup', nodeId: setupNodeId } : {};
             const { collection } = connect();
             const row = await collection.findOne({ _id: id, binding, ...scope }, { ...read, projection: { _id: 0, kind: 1, status: 1, current: 1,
-                error: 1, transitRefusal: 1, updatedAt: 1, expiresAt: 1, completed: 1, total: 1, work: 1, events: 1, nodeId: 1, setupLog: 1 } });
+                error: 1, transitRefusal: 1, updatedAt: 1, expiresAt: 1, completed: 1, total: 1, work: 1, events: 1, nodeId: 1,
+                ...(scopedSetup && { setupLog: 1 }) } });
             const at = now();
             if (!row || !kinds.includes(row.kind)) return null;
-            if (setupNodeId !== undefined && (row.kind !== scope.kind || row.nodeId !== scope.nodeId)) return null;
+            if (scopedSetup && (row.kind !== scope.kind || row.nodeId !== scope.nodeId)) return null;
             const expiresAt = date(row.expiresAt) ? row.expiresAt : date(row.updatedAt) ? expiry(row.updatedAt) : null;
             if (!expiresAt || +expiresAt <= +at) return null;
             const stale = row.status === 'running' && (!date(row.updatedAt) || +at - +row.updatedAt >= staleMs);
@@ -121,7 +123,8 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
             });
             return { operationId: id, kind: row.kind, status, completed, total,
                 percent: row.kind === 'node-setup' && status !== 'succeeded' ? Math.min(99, percent) : percent,
-                ...(row.kind === 'node-setup' && isSetupNodeId(row.nodeId) && { nodeId: row.nodeId, setupLog: projectSetupLog(row.setupLog) }),
+                ...(row.kind === 'node-setup' && isSetupNodeId(row.nodeId) && { nodeId: row.nodeId }),
+                ...(scopedSetup && { setupLog: projectSetupLog(row.setupLog) }),
                 current: projectStage(row.current) || initial(), events,
                 ...(row.work && { work: { ...projectWork({ ...row, status }),
                     ...(date(row.current?.startedAt) && { startedAt: row.current.startedAt.toISOString() }) } }),
