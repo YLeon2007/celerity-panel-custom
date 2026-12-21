@@ -398,7 +398,7 @@ def capture_http_error(method, path, headers, status, raw, *, incomplete=False):
     report(encoded)
 
 
-def _http_request(method, path, timeout, headers, body=None):
+def _http_request(method, path, timeout, headers, body=None, *, wizard=False):
     conn = http.client.HTTPConnection(LO, PORTS['panel'], timeout=timeout)
     try:
         conn.request(method, path, body, headers)
@@ -407,10 +407,15 @@ def _http_request(method, path, timeout, headers, body=None):
                 body = reply.read(HTTP_LIMIT + 1)
             except (OSError, http.client.HTTPException) as exc:
                 partial = exc.partial if isinstance(exc, http.client.IncompleteRead) else b''
-                capture_http_error(method, path, headers, reply.status, partial, incomplete=True)
+                if not wizard:
+                    capture_http_error(method, path, headers, reply.status, partial, incomplete=True)
                 raise
-            capture_http_error(method, path, headers, reply.status, body)
+            if not wizard:
+                capture_http_error(method, path, headers, reply.status, body)
             need(len(body) <= HTTP_LIMIT, 'PANEL_HTTP_SIZE')
+            if wizard:
+                return reply.status, {key: reply.getheader(key) for key in
+                                      ('location', 'cache-control', 'content-type')}, body
             return reply.status, reply.headers.get_all('Set-Cookie', []), body
     finally:
         conn.close()
@@ -437,16 +442,19 @@ def exercise_need(ok, code):
 
 class PanelSession:
     """Scoped JSON wire for the original operator. No credentials or raw headers in receipts."""
-    def __init__(self, verify, cookie, csrf, *, setup_identity=False):
+    def __init__(self, verify, cookie, csrf, *, setup_identity=False, onboarding_wizard=False):
         self._verify, self._cookie, self._csrf = verify, cookie, csrf
         self._setup_identity = setup_identity
         self._thread = get_ident()
         self._spent, self._operations = set(), set()
         self._unknown = False
         self._observer = None
+        self._onboarding_wizard = onboarding_wizard
+        self._wizard_wire = None
 
     def _close(self):
         self._verify = self._cookie = self._csrf = self._observer = None
+        self._wizard_wire = None
 
     def bind_observer(self, factory, **scope):
         self.check()
@@ -464,6 +472,7 @@ class PanelSession:
     def request(self, method, path, *, expect, json_body=None, operation_id=None, timeout=None, if_match=None):
         """No redirects or retries. Caller must check exact product reply and independent readback."""
         self.check()
+        exercise_need(not self._onboarding_wizard, 'WIZARD_ROUTE')
         timeout = scaled(8) if timeout is None else timeout
         exercise_need(type(method) is str and type(path) is str and len(path) <= 180, 'ROUTE')
         setup = self._setup_identity and method == 'POST' and re.fullmatch(r'/panel/nodes/[a-f0-9]{24}/setup', path)
@@ -526,6 +535,14 @@ class PanelSession:
                               isinstance(payload, dict) and payload.get('applyOutcome') == 'unknown')
         return payload
 
+    def wizard_request(self, method, path, **options):
+        self.check()
+        exercise_need(self._onboarding_wizard, 'WIZARD_ROUTE')
+        if self._wizard_wire is None:
+            from vm_onboarding_wizard import WizardWire
+            self._wizard_wire = WizardWire(self)
+        return self._wizard_wire.request(method, path, **options)
+
 
 class Refusal(RuntimeError):
     def __init__(self, code, waits, disposed):
@@ -569,7 +586,8 @@ def health_ps(children):
 
 
 def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: None, cancelled=lambda: False,
-          exercise=None, exercise_environment=None, report_log=None, report_http_error=None, setup_identity=False):
+          exercise=None, exercise_environment=None, report_log=None, report_http_error=None, setup_identity=False,
+          onboarding_wizard=False):
     """After exact opening checks, optionally run a trusted synchronous ``exercise(PanelSession)``.
 
     Only the fenced P worker (or the isolated offline TEST) may opt in. No
@@ -581,6 +599,7 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
     timeout = scaled(45) if timeout is None else timeout
     need(re.fullmatch(r'[0-9a-f]{32}', nonce) and 1 <= timeout <= limit, 'PANEL_CHALLENGE')
     need(exercise is None or callable(exercise), 'PANEL_EXERCISE_CALLBACK')
+    need(not onboarding_wizard or setup_identity, 'PANEL_WIZARD_SCOPE')
     agent_env = {'CC_AGENT_OFFLINE_KIT_DIR': '/var/lib/c3-testb-agent'}
     need((setup_identity and exercise is not None and exercise_environment == agent_env) or
          (not setup_identity and (exercise_environment is None or (exercise is not None and exercise_environment == {
@@ -692,7 +711,8 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
             try:
                 bootstrap = sp.run([runtime/'bin/node', runtime/'bootstrap.cjs', 'bootstrap'], cwd=app, env={**env, **timing_env()},
                                    user=run_uid, group=run_uid, extra_groups=() if run_uid is not None else None,
-                                   input=json.dumps({'member': member, 'set': rs, 'uri': uri, 'login': login}).encode(),
+                                   input=json.dumps({'member': member, 'set': rs, 'uri': uri, 'login': login,
+                                       **({'cleanWizard': True} if onboarding_wizard else {})}).encode(),
                                    capture_output=True, timeout=budget(scaled(BOOTSTRAP_SECONDS)), umask=0o077)
             except sp.TimeoutExpired as exc:
                 log.write(b'bootstrap deadline exceeded\n'+(exc.stdout or b'')+b'\n'+(exc.stderr or b''))
@@ -784,7 +804,8 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
                 owned(children['panel'], 'panel')
                 return budget(limit)
 
-            session = PanelSession(verify_session, cookies[0], token, setup_identity=True) if setup_identity else \
+            session = PanelSession(verify_session, cookies[0], token, setup_identity=True,
+                                   onboarding_wizard=onboarding_wizard) if setup_identity else \
                 PanelSession(verify_session, cookies[0], token)
             def observer_options(factory, scope):
                 def owner():

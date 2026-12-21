@@ -95,8 +95,9 @@ def dependencies(root, lock, out=None, gate=lambda: None):
     return inventory.hexdigest()
 
 
-def build(output, archive, sources, harness, gate, *, setup_identity=False):
+def build(output, archive, sources, harness, gate, *, setup_identity=False, onboarding_wizard=False):
     l.need(set(sources) == set(INPUTS) and all(p.resolve() == p for p in sources.values()), 'PANEL_INPUTS')
+    l.need(not onboarding_wizard or setup_identity, 'PANEL_WIZARD_SCOPE')
     with output.open('xb') as dest, zipfile.ZipFile(dest, 'w', allowZip64=False) as out, \
             tarfile.open(archive, 'r:') as tar:
         seen, tops, lock, entry_sha, version = set(), set(), None, None, None
@@ -127,6 +128,11 @@ def build(output, archive, sources, harness, gate, *, setup_identity=False):
         if setup_identity:
             l.need({'src/routes/panel/nodes.js', 'src/services/nodeSetupIdentity.js',
                     'public/js/node-setup-identity.js'} <= seen, 'PANEL_SETUP_IDENTITY_ARCHIVE')
+        if onboarding_wizard:
+            l.need({'src/routes/panel/wizard.js', 'src/routes/panel/executeNodeSetup.js', 'src/routes/panel/onboardingSetupTask.js',
+                    'src/routes/panel/onboardingSetupRoutes.js', 'src/routes/panel/onboardingStarterAccess.js',
+                    'views/wizard.ejs', 'views/partials/wizard-setup.ejs', 'public/js/wizard-setup.js'} <= seen,
+                   'PANEL_WIZARD_ARCHIVE')
         dep_sha = dependencies(sources['node_modules'], lock, out, gate)
         l.need(dep_sha == DEPENDENCY_PIN, 'PANEL_DEPS_PIN')
         for name, pin in INPUT_PINS.items():

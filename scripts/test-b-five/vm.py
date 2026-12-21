@@ -114,7 +114,7 @@ def fence(work, owner):
 def sandbox_args(work, output, owner, source, deadline=0, *, accel):
     l.need(accel in ('kvm', 'tcg'), 'VM_ACCEL')
     agent_files = {str(prep.AGENT_ROOT/name): prep.AGENT_DONOR/name for name in prep.guest.AGENT_KIT_FILES.values()}
-    relay_files = {} if owner.get('exercise') == l.VM_SETUP_IDENTITY else RELAY_INPUTS
+    relay_files = {} if owner.get('exercise') in l.VM_IDENTITY_EXERCISES else RELAY_INPUTS
     inputs = FILES | PANEL_INPUTS | relay_files | (agent_files if owner.get('exercise') else {})
     for path in (*inputs.values(), TOOLS):
         l.need(path.resolve() == path, 'VM_INPUT_PATH:' + path.name)
@@ -341,8 +341,9 @@ def scope_run(work, owner, cg):
                    waits, l.load(output/'seed-plan.json'), owner['boot'], panel, plan, activation=bool(exercise))
     if exercise:
         joined = l.load(output/'activation-receipt.json')
-        identity = exercise == l.VM_SETUP_IDENTITY
-        ledger = l.load(output/('setup-identity-witness.json' if identity else 'fabric-control.json'))
+        identity = exercise in l.VM_IDENTITY_EXERCISES
+        witness_path = output/(f'{exercise}-witness.json' if identity else 'fabric-control.json')
+        ledger = l.load(witness_path)
         opening = l.load(output/'activation-live.json')
         l.need(opening['nonce'] == intent['nonce'] == joined['nonce'] == ledger['nonce'] == owner['nonce'] and
                opening['guests'] == admission['guests'] and
@@ -351,7 +352,20 @@ def scope_run(work, owner, cg):
                joined['reason'] or (panel.get('reason') if panel['status'] != panel_runtime.READY else None) or 'VM_NATIVE_CASE_MISSING')
         result = {'status': 'NATIVE_CASE_JOINED', 'accel': accel, 'nonce': owner['nonce'],
                   'archiveSha256': source['archiveSha256'], 'originalWaitsSha256': l.digest(output/'waits.json')}
-        if identity:
+        if exercise == l.VM_ONBOARDING:
+            from vm_onboarding_wizard import check_case as check_wizard_case
+            progress_path = output/'activation-progress.jsonl'
+            try:
+                check_wizard_case(joined['case'], ledger['witnesses'], runtime['ssh'],
+                                  [json.loads(line) for line in progress_path.read_text().splitlines()],
+                                  nonce=owner['nonce'], after=intent['atNs'], before=joined['atNs'])
+            except (RuntimeError, ValueError, KeyError, TypeError):
+                raise l.Hold('VM_WIZARD_CASE') from None
+            case_path = output/'onboarding-wizard-case.json'
+            l.save(case_path, joined['case'])
+            result.update(exercise=exercise, caseSha256=l.digest(case_path),
+                          witnessSha256=l.digest(witness_path), progressSha256=l.digest(progress_path))
+        elif identity:
             from vm_setup_identity import check_case as check_identity_case
             try:
                 check_identity_case(joined['case'], ledger['witnesses'], runtime['ssh'],
@@ -840,12 +854,16 @@ def activation_command(nonce, budget, rows, seeds, runtime, relay, host_boot):
 
 class SetupIdentityBridge:
     """Host-owned, read-only witness on the original joined serial channels."""
-    def __init__(self, vms, rows, nonce, deadline):
+    def __init__(self, vms, rows, nonce, deadline, exercise=l.VM_SETUP_IDENTITY):
         self.vms, self.rows, self.nonce, self.deadline = {vm['role']: vm for vm in vms}, rows, nonce, deadline
         self.witnesses = []
+        self.exercise = exercise
 
     def handle(self, row):
-        from vm_setup_identity import WITNESSES, validate_snapshot
+        if self.exercise == l.VM_ONBOARDING:
+            from vm_onboarding_wizard import WITNESSES, validate_snapshot
+        else:
+            from vm_setup_identity import WITNESSES, validate_snapshot
         gate()
         seq = len(self.witnesses)+1
         l.need(row.keys() == {'nonce', 'seq', 'op', 'role', 'phase'} and row['nonce'] == self.nonce and
@@ -1008,7 +1026,10 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
                            (('sha256', r'[a-f0-9]{64}'), ('kind', r'[a-z][a-z0-9-]{0,62}'),
                             ('phase', r'[a-z][a-z0-9-]{0,62}'), ('operationId', panel_runtime.OPERATION_ID)) if k in row),
                        'VM_ACTIVATION_EVENT')
-                if identity:
+                if identity and bridge.exercise == l.VM_ONBOARDING:
+                    from vm_onboarding_wizard import check_event
+                    check_event(row, events, nonce)
+                elif identity:
                     from vm_setup_identity import OPERATIONS
                     l.need(row.keys() == {'nonce', 'seq', 'sha256', 'kind', 'phase', 'operationId'} and
                            row['kind'] == 'setup-identity-intent' and events <= len(OPERATIONS) and
@@ -1018,6 +1039,9 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
                 os.fsync(event_log.fileno())
             elif tag == 'PANEL_CASE':
                 l.need(row.keys() == {'nonce','case'} and row['nonce'] == nonce and type(row['case']) is dict, 'VM_NATIVE_CASE_FRAME')
+                if identity and bridge.exercise == l.VM_ONBOARDING:
+                    from vm_onboarding_wizard import check_projection
+                    check_projection(row['case'])
                 joined['case'] = row['case']
             else:
                 l.need(tag == 'PANEL_CASE_HOLD' and row.keys() == {'nonce','reason'} and row['nonce'] == nonce and
@@ -1235,7 +1259,8 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel):
                'VM_AGENT_KIT_MOUNT_ACCESS')
     l.need(not activation or re.fullmatch(r'[a-f0-9]{32}', nonce), 'VM_ACTIVATION_NONCE')
     l.need(not identity or activation, 'VM_SETUP_IDENTITY_ACTIVATION')
-    exercise = l.VM_SETUP_IDENTITY if identity else l.VM_EXERCISE
+    exercise = (l.VM_ONBOARDING if l.VM_WIZARD_MODULE in harness else
+                l.VM_SETUP_IDENTITY if identity else l.VM_EXERCISE)
     check_harness(harness, activation, exercise)
     for name, digest in harness.items():
         l.verify(l.HERE/name, digest)
@@ -1268,7 +1293,7 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel):
                 payload = Path(staging)/'P.zip'
                 plan = panel_seed.build(payload, Path(prep.ARCHIVE),
                                         {key: Path('/panel-input')/key for key in panel_seed.INPUTS}, l.HERE, gate,
-                                        setup_identity=identity)
+                                        setup_identity=identity, onboarding_wizard=exercise == l.VM_ONBOARDING)
                 l.need(plan['candidateSha256'] == archive_sha, 'VM_PANEL_ARCHIVE')
                 l.save(WORK/'panel-seed.json', plan)
                 relay = relay_plan = None
@@ -1299,12 +1324,12 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel):
                 if identity:
                     initial = live_admission(vms, rows, host_boot, runtime, deadline=panel_deadline)
                     l.save(WORK/'activation-live.json', {'nonce': nonce, 'guests': rows, 'atNs': initial['atNs']})
-                    bridge = SetupIdentityBridge(vms, rows, nonce, panel_deadline)
+                    bridge = SetupIdentityBridge(vms, rows, nonce, panel_deadline, exercise)
                     try:
                         panel = qualify_panel(vms, rows, plan, panel_deadline,
                                              activation=(seed_pins, runtime, None, host_boot), bridge=bridge)
                     finally:
-                        l.save(WORK/'setup-identity-witness.json', {'nonce': nonce, 'witnesses': bridge.witnesses})
+                        l.save(WORK/f'{exercise}-witness.json', {'nonce': nonce, 'witnesses': bridge.witnesses})
                 elif activation:
                     initial = live_admission(vms, rows, host_boot, runtime, deadline=panel_deadline)
                     l.save(WORK/'activation-live.json', {'nonce': nonce, 'guests': rows, 'atNs': initial['atNs']})

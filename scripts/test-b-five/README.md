@@ -67,6 +67,29 @@ The mounted UI API is exercised only after the original authenticated panel and 
 
 `vm/activation-progress.jsonl`, `vm/setup-identity-witness.json`, and `vm/setup-identity-case.json` hold the joined exercise projections, without raw auth material or SSH logs. Native PASS additionally requires `vm/waits.json`, `vm-joined.json`, `creator-wait.json`, `host-after.json`, and outer `result.json`. Offline tests do not produce that PASS.
 
+## Clean onboarding wizard (VM-only exercise)
+
+Run only after separate live authorization, from the final checkout that includes the wizard server, shared guarded Setup executor, shipped progress EJS/JS, and this harness:
+
+```sh
+export TMPDIR=/home/leon/.hermes/cache/scratch
+commit=$(git rev-parse --verify HEAD)
+tree=$(git rev-parse --verify "$commit^{tree}")
+/usr/bin/python3 -BsE scripts/test-b-five/launcher.py test-b "$commit" "$tree" --backend vm --exercise onboarding-wizard
+```
+
+This starts one finite five-VM set using the **same** source archive, donor pins, private Ethernet, dispatch lock, watcher/stop gate and original shutdown join as `setup-identity`. Do not run concurrently with any other TEST B. P bootstraps just the fixture admin, not a completed deployment or business records. It logs in through the stock panel, obtains its session CSRF and independently reads the empty primary-majority business census. R1 is the only Setup target; the other guests remain substrate. No cascade, PPP, external cover server, DNS or Internet is needed.
+
+P checks the actual rendered form controls, posts the URL-encoded stock Setup form and reads the staged inactive Xray card. The boot-bound R1 witness checks unchanged SSH connection/auth counts, config and services through staging and the explicit no-consent request. P then approves the independently observed R1 fingerprint. The real progress shell and status are read on the same admitted task while its node is running, with no replay; this is **HTTP F5 semantics**, not a browser interaction result. P verifies the terminal publication and anonymous status refusal, fetches the exact issued subscription via the fixture panel's loopback connector without the admin cookie, and uses that one VLESS entry in a pinned Xray client. The native HTTPS proof checks a fresh challenge and the fixture TLS leaf through R1. Independent majority reads join the actor, one group, one business user and one card with the R1 HandlerService account digest and Setup host identity. Byte-identical Setup and form replays are distinct, terminal-only controls: both must leave the settled roster, task, and R1 witnesses unchanged. A lost acknowledgement does not authorize replay.
+
+The case and witness files are `vm/onboarding-wizard-case.json` and `vm/onboarding-wizard-witness.json`, joined to `vm/activation-progress.jsonl`. The case contains only bounded status/ID/digest fields, not credentials, subscription bytes, SSH/journal text or headers. The same panel and five guest waits, seed/overlay disposal, original creator exit and empty scope are required before outer `result.json` can report PASS. Offline coverage of the wire and modeled scenario/receipt join does not qualify the native VM path:
+
+```sh
+env -i PATH=/usr/bin:/bin LANG=C.UTF-8 TMPDIR="$TMPDIR" \
+  unshare --user --map-current-user --net -- /usr/bin/python3 -B -m unittest \
+  discover -s scripts/test-b-five -p test_vm_onboarding_wizard.py -v
+```
+
 ## Offline regression
 
 The reverse observer uses the baseline Mongo links, then reads the same TEST primary after settled Add and Remove. It joins `tunnelPort` to the applied port, physical listener/dialer and exact link-derived tags. The simple fork has one VLESS reverse client per link; Add introduces one listener on P MAIN and two on R2 MAIN, with dialers on R2 MAIN and the A/B BRIDGE profiles. `SIMPLE_FORK_TRAFFIC_REVERSE_INBOUND` retains role, profile, port, client count, bounded tags and the failed check; non-stock tag strings and client UUIDs are not retained.

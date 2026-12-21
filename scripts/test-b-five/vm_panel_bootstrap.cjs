@@ -57,14 +57,17 @@ async function bootstrap() {
         await Promise.all([Admin.init(), Settings.init()]);
         if (await Admin.exists({}) || await Settings.exists({})) throw new Error();
         await Admin.createAdmin(input.login.username, input.login.password);
-        await Settings.update({ 'deployment.completed': true, 'deployment.profile': 'remote',
-            'deployment.completedAt': new Date() });
+        if (input.cleanWizard !== true) {
+            await Settings.update({ 'deployment.completed': true, 'deployment.profile': 'remote',
+                'deployment.completedAt': new Date() });
+        }
         stage = 'MAJORITY';
         const [admin, settings] = await Promise.all([
             Admin.findOne({ username: input.login.username }).readConcern('majority').lean(),
             Settings.findById('settings').readConcern('majority').lean(),
         ]);
-        if (!admin || admin.twoFactor?.enabled || settings?.deployment?.completed !== true ||
+        if (!admin || admin.twoFactor?.enabled || (input.cleanWizard === true ? settings !== null :
+            settings?.deployment?.completed !== true) ||
             !(await load('bcryptjs').compare(input.login.password, admin.passwordHash))) throw new Error();
     } finally { await mongoose.disconnect(); }
     process.stdout.write(JSON.stringify({ replicaId }));

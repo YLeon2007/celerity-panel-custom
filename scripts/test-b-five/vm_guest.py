@@ -32,6 +32,7 @@ PANEL_RUNTIME = Path('/var/lib/c3-testb-panel')
 EXERCISE_ROOT = RUN/'exercise'
 SOURCE_PREFIX = 'exercise-'
 SETUP_SOURCE = 'exercise-vm_setup_identity.py'
+WIZARD_SOURCE = 'exercise-vm_onboarding_wizard.py'
 EXERCISE_MEMBER_MAX = 128*1024
 EXERCISE_SOURCE_UID = 0
 MAX_ACTIVATION_SECONDS = 1610
@@ -124,12 +125,13 @@ def seed_destinations(role, files):
     targets = destinations(role, panel='panel_payload' in files, relay='relay_debs' in files)
     sources = sorted(name for name in files if name.startswith(SOURCE_PREFIX))
     if SETUP_SOURCE in sources:
-        need(sources == [SETUP_SOURCE] and ('panel_worker' in files if role == 'P' else
+        need((sources == [SETUP_SOURCE] or role in ('P', 'R1') and set(sources) == {SETUP_SOURCE, WIZARD_SOURCE}) and
+             ('panel_worker' in files if role == 'P' else
              role in ('R1', 'R2', 'B') and not set(files) & {'relay_debs', 'lac_debs', 'bridge_main'}), 'SEED_SETUP_ROSTER')
         if role == 'B':
             del targets['bridge_main']
     elif sources:
-        need(role == 'P' and 'panel_worker' in files and SOURCE_PREFIX+'vm_fork_entry.py' in sources and
+        need(role == 'P' and 'panel_worker' in files and WIZARD_SOURCE not in sources and SOURCE_PREFIX+'vm_fork_entry.py' in sources and
              len(sources) <= 15 and all(re.fullmatch(r'exercise-[a-z0-9_]{1,48}\.py', k) for k in sources),
              'SEED_EXERCISE_ROSTER')
     targets.update({k: (str(EXERCISE_ROOT/k.removeprefix(SOURCE_PREFIX)), 0o400) for k in sources})
@@ -803,13 +805,12 @@ def run_activation(panel, data, manifest, session, rpc, emit):
     for name in manifest['files']:
         if name.startswith(SOURCE_PREFIX):
             context.source(name.removeprefix(SOURCE_PREFIX))
-    # Share the original PanelSession class with the staged exercise.
     sys.modules['vm_panel'] = panel
     sys.modules['vm_guest'] = sys.modules[__name__]
     sys.path.insert(0, str(EXERCISE_ROOT))
     if SETUP_SOURCE in manifest['files']:
         entry = importlib.import_module('vm_setup_identity')
-        emit(serial_frame('PANEL_CASE', {'nonce': data['nonce'], 'case': entry.run(session, context)}))
+        emit(serial_frame('PANEL_CASE', {'nonce': data['nonce'], 'case': entry.activate(session, context, manifest)}))
         return
     entry = importlib.import_module('vm_fork_entry')
     need(callable(getattr(entry, 'run', None)), 'PANEL_ACTIVATION_ENTRY')
@@ -817,7 +818,6 @@ def run_activation(panel, data, manifest, session, rpc, emit):
 
 
 def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None, rpc=None, emit=None):
-    # Only the original P worker runs this once, after the stock SSH challenge.
     deadline = time.monotonic() + timeout
     receipt = panel_identity(nonce, manifest)
     identity = SETUP_SOURCE in manifest['files']
@@ -869,7 +869,7 @@ def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None,
                 run_activation(panel, activation, manifest, session, rpc, emit)
             except Exception as exc:
                 code = str(exc)
-                if not literal(r'(?:SIMPLE_FORK|PANEL_ACTIVATION|PPP|R1|SUBSCRIBER|FORK_PPP|FORK_TRAFFIC|SETUP_IDENTITY)_[A-Z0-9_]{1,58}', code):
+                if not literal(r'(?:SIMPLE_FORK|PANEL_ACTIVATION|PANEL_EXERCISE|PPP|R1|SUBSCRIBER|FORK_PPP|FORK_TRAFFIC|SETUP_IDENTITY|WIZARD)_[A-Z0-9_]{1,58}', code):
                     code = 'PANEL_ACTIVATION_FAILED'
                 emit(serial_frame('PANEL_CASE_HOLD', {'nonce': nonce, 'reason': code}))
                 raise
@@ -889,7 +889,6 @@ def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None,
                         emit(frame)
                 options['report_http_error'] = report_http_error
             if activation is not None:
-                # Verify the offline kit before starting the real panel.
                 for name, file in AGENT_KIT_FILES.items():
                     path = AGENT_KIT_ROOT/file
                     st = path.lstat()
@@ -899,6 +898,7 @@ def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None,
                 options['exercise_environment'] = {'CC_AGENT_OFFLINE_KIT_DIR': str(AGENT_KIT_ROOT)}
                 if identity:
                     options['setup_identity'] = True
+                    options['onboarding_wizard'] = WIZARD_SOURCE in manifest['files']
                 else:
                     panel.install_exercise_traces(Path('/app'))
                     options['exercise_environment'].update(C3_REBUILD_L2TP_INSTALL_ENABLED='true',

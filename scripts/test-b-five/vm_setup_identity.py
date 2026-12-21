@@ -119,9 +119,21 @@ def guest_snapshot(manifest):
             'agentConfigSha256': file('/etc/cc-agent/config.json')}
 
 
+def activate(session, context, manifest):
+    from vm_guest import WIZARD_SOURCE
+    if WIZARD_SOURCE in manifest['files']:
+        import vm_onboarding_wizard
+        return vm_onboarding_wizard.run(session, context)
+    return run(session, context)
+
+
 def serve(wire, send, line, manifest):
-    from vm_guest import serial_frame
-    expected = [phase for role, phase in WITNESSES if role == manifest['role']]
+    from vm_guest import serial_frame, WIZARD_SOURCE
+    roster, observe = WITNESSES, lambda m, _: guest_snapshot(m)
+    if WIZARD_SOURCE in manifest.get('files', {}):
+        import vm_onboarding_wizard as wizard
+        roster, observe = wizard.WITNESSES, wizard.guest_snapshot
+    expected = [phase for role, phase in roster if role == manifest['role']]
     owner = None
     while line != b'POWEROFF':
         request = re.fullmatch(rb'SETUP_WITNESS ([a-f0-9]{32}) ([a-z-]{1,32})', line)
@@ -131,7 +143,7 @@ def serve(wire, send, line, manifest):
         need(owner == token and phase == expected.pop(0), 'WITNESS_ORDER')
         frame = {'nonce': token, 'phase': phase, 'role': manifest['role']}
         try:
-            frame['snapshot'] = guest_snapshot(manifest)
+            frame['snapshot'] = observe(manifest, phase)
         except Exception:
             frame['snapshot'] = None  # no arbitrary guest error or journal output
         send(serial_frame('SETUP_WITNESS', frame))

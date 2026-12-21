@@ -191,7 +191,7 @@ def exercise_inputs(archive, sources):
         l.need(stat.S_ISREG(file.lstat().st_mode) and 0 < file.stat().st_size < 32*1024**2 and
                l.digest(file) == rows[file.name], 'VM_AGENT_KIT_PIN')
         result[name] = file
-    if set(sources) == {guest.SETUP_SOURCE}:
+    if set(sources) in ({guest.SETUP_SOURCE}, {guest.SETUP_SOURCE, guest.WIZARD_SOURCE}):
         return {**sources, **result}
     with tarfile.open(archive,'r:') as tar:
         unit = tar.getmember('src/services/rebuildPathControllerRuntime.py')
@@ -232,6 +232,8 @@ def prepare(work, archive, zip_path, tracked, gate, panel=None, relay=None, *, e
                     extra['lac_debs'] = relay
             if identity and role in ('R1', 'R2', 'B'):
                 extra[guest.SETUP_SOURCE] = exercise[guest.SETUP_SOURCE]
+                if role == 'R1' and guest.WIZARD_SOURCE in exercise:
+                    extra[guest.WIZARD_SOURCE] = exercise[guest.WIZARD_SOURCE]
             if role == 'R1' and relay is not None:
                 extra['relay_debs'] = relay
             if guest.slot(role) == 'xray-bridge' and not (identity and role == 'B'):

@@ -55,8 +55,11 @@ VM_HARNESS = ('launcher.py', 'vm_timing.py', 'native.py', 'vm.py', 'vm_fabric.py
               'vm_panel.py', 'vm_panel_seed.py', 'vm_panel_bootstrap.cjs', 'vm_panel_opening.cjs')
 VM_EXERCISE = 'simple-fork'
 VM_SETUP_IDENTITY = 'setup-identity'
-VM_EXERCISES = (VM_EXERCISE, VM_SETUP_IDENTITY)
+VM_ONBOARDING = 'onboarding-wizard'
+VM_IDENTITY_EXERCISES = (VM_SETUP_IDENTITY, VM_ONBOARDING)
+VM_EXERCISES = (VM_EXERCISE, *VM_IDENTITY_EXERCISES)
 VM_SETUP_MODULE = 'vm_setup_identity.py'
+VM_WIZARD_MODULE = 'vm_onboarding_wizard.py'
 VM_EXERCISE_MODULES = ('vm_fork_entry.py', 'simple_fork_baseline.py', 'simple_fork_scenario.py',
                        'subscriber_flow.py', 'r1_ppp.py', 'r1_ppp_runner.py', 'r1_ppp_provision.py',
                        'vm_fork_ppp.py', 'vm_fork_traffic.py')
@@ -223,9 +226,10 @@ def room(path):
 
 
 def exercise_modules(harness, exercise=VM_EXERCISE):
-    if exercise == VM_SETUP_IDENTITY:
-        need(set(harness) <= {*VM_HARNESS, VM_SETUP_MODULE}, 'VM_EXERCISE_ROSTER')
-        return (VM_SETUP_MODULE,)
+    if exercise in VM_IDENTITY_EXERCISES:
+        names = (VM_SETUP_MODULE, VM_WIZARD_MODULE) if exercise == VM_ONBOARDING else (VM_SETUP_MODULE,)
+        need(set(harness) <= {*VM_HARNESS, *names}, 'VM_EXERCISE_ROSTER')
+        return names
     need(exercise == VM_EXERCISE, 'VM_EXERCISE_MODE')
     extra = set(harness) - set(VM_HARNESS) - set(VM_EXERCISE_MODULES)
     need(len(extra) <= 6 and all(re.fullmatch(r'(?:simple_fork|vm_fork)_[a-z_]{1,30}\.py', n) for n in extra),
@@ -405,10 +409,16 @@ def launch(commit, tree, mode, backend='oci', *, exercise=None, pins=None):
                      result['accel'] == accel == load(run/'vm'/'inputs.json')['accel'] and
                      result['archiveSha256'] == load(run/'source.json')['archiveSha256'] and
                      result['originalWaitsSha256'] == digest(run/'vm'/'waits.json'), 'VM_SCOPE_UNEXPECTED_SUCCESS')
+                if exercise in VM_IDENTITY_EXERCISES:
+                    need(result['exercise'] == exercise, 'VM_IDENTITY_EXERCISE')
                 if exercise == VM_SETUP_IDENTITY:
                     need(result['exercise'] == exercise and
                          result['witnessSha256'] == digest(run/'vm'/'setup-identity-witness.json') and
                          result['caseSha256'] == digest(run/'vm'/'setup-identity-case.json'), 'VM_SETUP_IDENTITY_RECEIPTS')
+                elif exercise == VM_ONBOARDING:
+                    need(result['witnessSha256'] == digest(run/'vm'/'onboarding-wizard-witness.json') and
+                         result['caseSha256'] == digest(run/'vm'/'onboarding-wizard-case.json') and
+                         result['progressSha256'] == digest(run/'vm'/'activation-progress.jsonl'), 'VM_WIZARD_RECEIPTS')
                 save(run/'result.json', {**result, 'status': 'PASS', 'scope': closed})
                 print(f'PASS: joined five-VM {exercise} TEST B', flush=True)
             else:
