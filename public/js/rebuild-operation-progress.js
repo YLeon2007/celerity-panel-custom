@@ -23,7 +23,69 @@
     const step = phase => label(words.stage, phase.step, words.unknownStage);
     const errorText = code => label(words.error, code, words.error.unconfirmed);
     const stageText = (current, showPosition) => current ? [step(current), node(current, showPosition)].filter(Boolean).join(' · ') : '';
-    let generation = 0, lastDetail, waitingTimer;
+    let generation = 0, lastDetail, waitingTimer, stopSetupStream;
+    const nextGeneration = () => {
+        stopSetupStream?.();
+        stopSetupStream = undefined;
+        return ++generation;
+    };
+    const setupLog = root.querySelector('[data-setup-live-log]');
+    const setupRows = setupLog?.querySelector('ol');
+    const setupEmpty = setupLog?.querySelector('[data-setup-live-empty]');
+    const isoTime = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z(?![\s\S])/;
+    let logScope, logKey;
+
+    function renderSetupLog(scope, entries) {
+        if (!setupRows) return;
+        if (scope !== logScope) {
+            logScope = scope;
+            setupLog.open = false;
+        }
+        setupLog.hidden = !scope;
+        const texts = [];
+        if (scope && Array.isArray(entries)) {
+            for (const entry of entries.slice(-64)) {
+                const text = label(words.setupLog ?? {}, entry?.code);
+                if (!text || typeof entry.at !== 'string' || !isoTime.test(entry.at) || !Number.isFinite(Date.parse(entry.at))) continue;
+                texts.push(`${dateFormat.format(new Date(entry.at))} · ${text}`);
+            }
+        }
+        const key = JSON.stringify(texts);
+        if (logKey === key) return;
+        logKey = key;
+        setupRows.replaceChildren(...texts.map(text => {
+            const item = document.createElement('li');
+            item.textContent = text;
+            return item;
+        }));
+        setupRows.hidden = !texts.length;
+        setupEmpty.hidden = !!texts.length;
+    }
+
+    // Both callers supply fixed panel paths built from validated identifiers.
+    // Close on errors instead of relying on EventSource retries: the canonical
+    // same-ID GET loop stays active even if SSE is unsupported or interrupted.
+    function setupEvents(path, receive) {
+        let source;
+        try {
+            const url = new URL(path, location.origin);
+            if (url.origin === location.origin) source = new EventSource(url.href);
+        } catch { /* Read-only polling remains active. */ }
+        const close = () => {
+            source?.close();
+            source = undefined;
+            window.removeEventListener?.('pagehide', close);
+        };
+        source?.addEventListener('setup-progress', event => {
+            if (!source || event.origin !== location.origin || typeof event.data !== 'string' || event.data.length > 512 * 1024) return;
+            let detail;
+            try { detail = JSON.parse(event.data); } catch { return; }
+            receive(detail);
+        });
+        source?.addEventListener('error', close);
+        if (source) window.addEventListener?.('pagehide', close, { once: true });
+        return close;
+    }
     const waitSteps = new Set(['servers', 'probe-endpoints', 'profiles', 'publish', 'controller', 'wait-paths', 'traffic',
         'xray-restart', 'agent-reconcile', 'verify', 'ssh-connect', 'identity', 'core-install', 'service-start', 'agent-install',
         'l2tp-packages', 'l2tp-install', 'l2tp-restart', 'l2tp-verify', 'l2tp-remove', 'l2tp-recover']);
@@ -43,8 +105,9 @@
     const headers = id => uuid(id) ? { 'X-Rebuild-Operation-Id': id, 'X-Rebuild-Operation-Journal': '1' } : {};
     root.querySelector('button').addEventListener('click', () => journal.showModal());
 
-    function render(status, detail) {
+    function render(status, detail, setupScope = detail?.kind === 'onboarding-wizard' ? detail.operationId : undefined) {
         root.hidden = false;
+        renderSetupLog(setupScope, detail?.setupLog);
         lastDetail = detail;
         clearTimeout(waitingTimer);
         root.dataset.status = status;
@@ -105,12 +168,13 @@
         } catch (_) { return null; }
     }
 
+    const validJournal = (p, kind) => p && (kind ? p.kind === kind : ['delete', 'apply'].includes(p.kind)) &&
+        ['running', 'succeeded', 'failed', 'unknown'].includes(p.status) && integer(p.percent) && p.percent <= 100 &&
+        integer(p.total) && integer(p.completed) && p.completed <= p.total && p.current && Array.isArray(p.events) && p.events.length <= 2048;
+
     async function readJournal(id, kind) {
         const p = await read(id, '/journal');
-        if (!p || (kind ? p.kind !== kind : !['delete', 'apply'].includes(p.kind)) || !['running', 'succeeded', 'failed', 'unknown'].includes(p.status)
-            || !integer(p.percent) || p.percent > 100 || !integer(p.total) || !integer(p.completed) || p.completed > p.total
-            || !p.current || !Array.isArray(p.events) || p.events.length > 2048) return null;
-        return p;
+        return validJournal(p, kind) ? p : null;
     }
 
     const pause = () => new Promise(resolve => setTimeout(resolve, 750));
@@ -118,7 +182,7 @@
     // acknowledges a failed transport or alters the caller's retry policy.
     async function observe(id, kind, send, acknowledge = () => true) {
         if (!uuid(id)) return send();
-        const epoch = ++generation;
+        const epoch = nextGeneration();
         let polling = true, last;
         const show = (status, detail) => { if (epoch === generation) render(status, detail); };
         show('running');
@@ -148,7 +212,7 @@
     // Reload only observes the original operation and cannot submit it.
     async function resume(id, kind) {
         if (!uuid(id)) return;
-        const epoch = ++generation;
+        const epoch = nextGeneration();
         const deadline = performance.now() + 15 * 60 * 1000;
         const missingDeadline = performance.now() + 15_000;
         let last;
@@ -174,55 +238,71 @@
         (value.stepCount === null || integer(value.stepCount)) &&
         (value.percent === null || integer(value.percent) && value.percent <= 100);
 
-    // A matching Setup journal can settle the tab fence, but it cannot replay
-    // Setup or stand in for the original POST's logs/warnings. Missing reads do
-    // not supersede a confirmed stage, and unknown is never a terminal result.
+    const matchesSetup = (detail, id, nodeId) => detail?.operationId === id && detail.nodeId === nodeId &&
+        validJournal(detail, 'node-setup') && setupStage(detail.current) && (detail.work === undefined || setupWork(detail.work)) &&
+        detail.events.every(event => setupStage(event) && typeof event.at === 'string' &&
+            Number.isFinite(Date.parse(event.at)) && ['started', 'succeeded', 'failed', 'unknown'].includes(event.result)) &&
+        (detail.status !== 'succeeded' || detail.current.step === 'finish') &&
+        (detail.status !== 'failed' || detail.error === 'refused');
+
+    // Only the original POST or the matching GET can settle the tab fence.
+    // The stream is display-only; a missing read does not erase a known stage.
     function watchSetup(id, nodeId, onTerminal, sending = () => false) {
         if (!uuid(id) || !setupNodeId(nodeId)) return;
-        const epoch = ++generation;
-        const show = (status, detail) => { if (epoch === generation) render(status, detail); };
+        const epoch = nextGeneration();
+        const show = (status, detail) => { if (epoch === generation) render(status, detail, id); };
         const deadline = performance.now() + 15 * 60 * 1000;
         const missingDeadline = performance.now() + 15_000;
-        let done = false, seen = false;
+        let done = false, seen = false, stopStream, last, revision = 0;
         const settle = (status, detail) => {
             if (done) return;
             done = true;
+            stopStream?.();
             show(status, detail);
             onTerminal(status);
         };
         async function lookup() {
-            const detail = await readJournal(id, 'node-setup');
-            if (detail?.nodeId !== nodeId || !setupStage(detail.current) ||
-                detail.work !== undefined && !setupWork(detail.work) ||
-                !detail.events.every(event => setupStage(event) && typeof event.at === 'string' &&
-                    Number.isFinite(Date.parse(event.at)) && ['started', 'succeeded', 'failed', 'unknown'].includes(event.result)) ||
-                detail.status === 'succeeded' && detail.current.step !== 'finish' ||
-                detail.status === 'failed' && detail.error !== 'refused') return;
-            return detail;
+            const detail = await read(id, '/journal');
+            if (matchesSetup(detail, id, nodeId)) return detail;
         }
         show('unknown');
         void (async () => {
             while (!done && performance.now() < deadline) {
+                const before = revision;
                 const detail = await lookup();
                 if (done) return;
                 if (detail) {
                     seen = true;
-                    if (detail.status === 'succeeded' && sending()) show('running', detail);
-                    else if (detail.status === 'succeeded' || detail.status === 'failed') return settle(detail.status, detail);
-                    else show(detail.status, detail);
-                } else if (!seen && performance.now() >= missingDeadline) return;
+                    if (detail.status === 'failed' || (detail.status === 'succeeded' && !sending())) return settle(detail.status, detail);
+                    if (detail.status !== 'running') stopStream?.();
+                    if (before === revision || detail.status !== 'running') {
+                        last = detail;
+                        show(detail.status === 'succeeded' ? 'running' : detail.status, detail);
+                    }
+                    // Wait for the row to exist before connecting: the stream
+                    // must not hit a premature 404 while the POST is admitted.
+                    if (!stopStream && detail.status === 'running' && epoch === generation) {
+                        stopStream = stopSetupStream = setupEvents(`/panel/nodes/${nodeId}/setup/${id}/events`, update => {
+                            if (done || epoch !== generation || update?.status !== 'running' || !matchesSetup(update, id, nodeId)) return;
+                            revision++;
+                            last = update;
+                            show('running', update);
+                        });
+                    }
+                } else if (!seen && performance.now() >= missingDeadline) break;
                 await pause();
             }
+            stopStream?.();
         })();
         return () => {
             if (done) return;
-            settle('succeeded');
+            settle('succeeded', { setupLog: last?.setupLog });
             void lookup().then(detail => { if (detail?.status === 'succeeded') show('succeeded', detail); });
         };
     }
 
     function waiting(dialog) {
-        const epoch = ++generation;
+        const epoch = nextGeneration();
         const previous = root.dataset.status, detail = lastDetail;
         const parent = root.parentNode, next = root.nextSibling;
         if (dialog?.open && typeof dialog.append === 'function') {
@@ -241,7 +321,7 @@
 
     const isReceipt = (data, status) => data?.status === status && Object.keys(data).length === 2;
     async function track(id, kind, send, acknowledge) {
-        const epoch = ++generation;
+        const epoch = nextGeneration();
         const display = (status, detail) => { if (epoch === generation) render(status, detail); };
         let last;
         display('running');
@@ -307,7 +387,7 @@
     }
 
     async function watchResolution(id, isCurrent, onStage, accepted = false) {
-        const epoch = ++generation;
+        const epoch = nextGeneration();
         const active = () => epoch === generation && isCurrent();
         const deadline = performance.now() + 15 * 60 * 1000;
         // Once admitted, allow a transient status request timeout and keep the last stage visible.
@@ -356,8 +436,8 @@
 
     function paintMaintenance(status, detail) {
         if (root.dataset.maintenance !== '1') return;
-        generation++;
+        nextGeneration();
         render(status, detail);
     }
-    window.C3RebuildProgress = Object.freeze({ track, restore, resolvedApplyStatus, resolutionStatus, watchResolution, newId, headers, observe, resume, watchSetup, waiting, paintMaintenance });
+    window.C3RebuildProgress = Object.freeze({ track, restore, resolvedApplyStatus, resolutionStatus, watchResolution, newId, headers, observe, resume, watchSetup, setupEvents, waiting, paintMaintenance });
 })();

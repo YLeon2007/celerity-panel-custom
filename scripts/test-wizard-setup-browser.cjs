@@ -25,11 +25,13 @@ const firstTag = `"${'a'.repeat(64)}"`, freshTag = `"${'b'.repeat(64)}"`;
 const fingerprint = `SHA256:${'B'.repeat(42)}E`;
 const csrf = 'fixture-csrf';
 const url = 'https://subscription.fixture.invalid/sub/fixture-token';
+const at = '2026-12-20T12:00:00.000Z', hiddenLine = '<raw fixture setup output>';
 const $ = value => `document.querySelector(${JSON.stringify(value)})`;
 const row = key => `[data-node-id="${key}"]`;
 const start = key => `${row(key)} [data-wizard-start]`;
 const dialog = $('#setupIdentityDialog'), approve = '#setupIdentityStart', tofu = '#setupIdentityTofu';
 const meter = $('#rebuildOperationProgress'), sub = $('[data-subscription]');
+const log = $('[data-setup-live-log]'), logItems = $('[data-setup-live-log] ol');
 const fresh = lang => ({ lang, ledger: [], intents: [], writes: 0, form: [], tag: firstTag, port: 22,
     state: 'awaiting', progressState: 'running', stage: 'prepare-access', mode: 'lost',
     nodes: [{ id: hy, name: hyName, type: 'hysteria', state: 'awaiting' },
@@ -93,14 +95,30 @@ test('Firefox wizard: trusted consent, native F5, one POST after dropped body, s
                 return reply(303, {}, 'application/json', { Location: form.get('selfHostAction') === 'setup' ? task : '/panel/nodes' });
             }
             if (pathname === '/panel/nodes' && req.method === 'GET') return reply(200, 'saved', 'text/plain');
+            if (req.method === 'GET' && pathname === `${task}/events`) {
+                if (!exactOwner) return reply(404, {});
+                assert.equal(req.headers.accept, 'text/event-stream');
+                if (!state.live) return reply(503, {});
+                res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
+                const frame = { operationId: id, kind: 'onboarding-wizard', status: 'running',
+                    current: { step: 'setup-hysteria', index: 1, count: 2 }, work: { percent: 66 }, events: [],
+                    setupLog: [{ at, code: 'core-hysteria-install', stdout: hiddenLine }, { at, code: hiddenLine }],
+                };
+                const push = detail => res.write(`event: setup-progress\ndata: ${JSON.stringify(detail)}\n\n`);
+                state.pushTerminal = () => push({ ...frame, status: 'succeeded', work: { percent: 100 }, subscription: { url } });
+                push(frame);
+                return;
+            }
             if (req.method === 'GET' && pathname === `${task}/status`) {
                 if (!exactOwner) return reply(404, {});
+                if (state.statusOffline) return reply(503, {});
                 const current = { step: state.stale ? 'prepare-access' : state.stage, index: 1, count: 2, nodeName: hyName };
                 const nodes = state.stale ? fresh(state.lang).nodes : state.nodes;
                 return reply(200, { taskId: id, state: state.stale ? 'awaiting' : state.state, nodes, progress: {
                     operationId: id, kind: 'onboarding-wizard', status: state.progressState, current,
                     work: { percent: state.state === 'succeeded' ? 100 : 40 },
                     events: [{ ...current, at: '2026-12-20T12:00:00Z', result: 'started' }],
+                    setupLog: [{ at, code: 'node-config-ready' }],
                 }, subscription: { userId: 'fixture-user', url: state.subscription ?? url } });
             }
             const action = /^\/nodes\/([a-f\d]{24})\/(identity|setup)$/.exec(pathname.slice(task.length));
@@ -201,15 +219,30 @@ test('Firefox wizard: trusted consent, native F5, one POST after dropped body, s
             assert.equal(await browser.evaluate(`${dialog}.querySelector('[data-port]').textContent`), '2022');
             await browser.click(tofu);
             await countClick(approve);
+            state.live = true;
+            state.statusOffline = true;
             await browser.click(approve);
             await waitStage('setup-hysteria');
-            assert.equal(await browser.evaluate(`${meter}.innerText.includes('40%')`), true);
+            assert.equal(await browser.evaluate(`${meter}.innerText.includes('66%')`), true);
+            assert.equal(await browser.evaluate(`${log}.open`), false);
+            await browser.click('[data-setup-live-log] summary');
+            await browser.wait(`${log}.open && ${logItems}.innerText.includes(${JSON.stringify(t('nodes.setupLiveLog.core-hysteria-install', 'en'))})`);
+            assert.equal(await browser.evaluate(`${logItems}.childElementCount`), 1);
+            assert.equal(await browser.evaluate(`${log}.textContent.includes(${JSON.stringify(hiddenLine)})`), false);
+            state.pushTerminal();
+            await sleep(200);
+            assert.equal(await browser.evaluate(`${meter}.innerText.includes('66%') && !${sub}.hasAttribute('href')`), true);
+            assert.equal(postCount(), 1);
             assert.deepEqual(await browser.evaluate('window.fixtureClick'), [true]);
             assert.deepEqual(state.intents, [[hy, freshTag, { identity: { trustOnFirstUse: true } }]]);
+            state.live = false;
             state.cut();
             state.stale = true; // A read that cannot yet see admission must not reopen the original action.
+            state.statusOffline = false;
             await reload();
             await waitStage('prepare-access');
+            await browser.wait(`${logItems}.textContent.includes(${JSON.stringify(t('nodes.setupLiveLog.node-config-ready', 'en'))})`);
+            assert.equal(await browser.evaluate(`${log}.open`), false);
             assert.equal(postCount(), 1);
             assert.equal(await browser.evaluate(`Boolean(${$('[data-wizard-start]')})`), false);
             state.stale = false;
@@ -249,10 +282,13 @@ test('Firefox wizard: trusted consent, native F5, one POST after dropped body, s
             await browser.navigate(origin + '/fixture/other-session');
             await reload();
             assert.equal(await browser.evaluate(`Boolean(${sub})`), false);
+            assert.equal(await browser.evaluate(`(await fetch(${JSON.stringify(`${task}/events`)}, {headers: {Accept: 'text/event-stream'}})).status`), 404);
             await browser.navigate(origin + '/fixture/owner-session');
             assert.deepEqual(errors, []);
             console.log(JSON.stringify({ phase: 'lost-then-terminal', reload: 'native-F5', setupPosts: postCount(), modeledWrites: state.writes,
-                statusReads: state.ledger.filter(([, path]) => path === `${task}/status`).length, scopedIdentityReads: setupReads().length }));
+                statusReads: state.ledger.filter(([, path]) => path === `${task}/status`).length,
+                streamReads: state.ledger.filter(([method, path]) => method === 'GET' && path === `${task}/events`).length,
+                scopedIdentityReads: setupReads().length }));
         });
         await suite.test('secondary native form saves without sending Setup', async () => {
             state = fresh('ru');

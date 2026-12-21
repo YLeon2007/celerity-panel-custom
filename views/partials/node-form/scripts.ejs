@@ -444,6 +444,7 @@
 const lastInitScript = <%- JSON.stringify(lastInitScript || '').replace(/</g, '\\u003c') %>;
 const i18n = {
     setupOutcomeUnconfirmed: <%- JSON.stringify(t("network.rebuildProgress.error.unconfirmed")) %>,
+    setupComplete: <%- JSON.stringify(t("nodes.setupComplete")) %>,
     setupRunning: <%- JSON.stringify(t("nodes.setupRunning")) %>,
     setupObservationUnavailable: <%- JSON.stringify(t("nodes.setupObservationUnavailable")) %>,
     loadingLogs: <%- JSON.stringify(t("nodes.loadingLogs")) %>,
@@ -1536,15 +1537,15 @@ async function setupNode() {
         const res = await fetch(`/panel/nodes/${setupNodeId}/setup`, options);
         const data = await res.json();
         const code = data?.code ?? data?.error?.code;
-        if (res.ok && data?.success === true) {
+        if (res.ok && data?.success === true && !data.warning && data.xray_verification !== 'unavailable') {
             acknowledge();
-            if (Array.isArray(data.logs) && data.logs.every(line => typeof line === 'string')) showLogs(data.logs);
-            renderSetupResult(data.warning || data.message || i18n.autoSetup, data.warning ? 'warning' : 'success');
+            renderSetupResult(i18n.setupComplete, 'success');
+        } else if (res.ok && data?.success === true) {
+            renderSetupResult(i18n.setupOutcomeUnconfirmed, 'warning');
         } else if (typeof code === 'string' && code.startsWith('SETUP_IDENTITY_')) {
             renderSetupResult(setupIdentity.reason(code, data) ?? i18n.setupOutcomeUnconfirmed, 'error');
         } else {
-            if (Array.isArray(data?.logs) && data.logs.every(line => typeof line === 'string')) showLogs(data.logs);
-            renderSetupResult(typeof data?.error === 'string' ? data.error : i18n.setupOutcomeUnconfirmed, 'error');
+            renderSetupResult(i18n.setupOutcomeUnconfirmed, 'error');
         }
     } catch {
         renderSetupResult(i18n.setupOutcomeUnconfirmed, 'error');

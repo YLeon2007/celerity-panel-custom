@@ -24,16 +24,24 @@ async function setup(lang = 'ru') {
     const raw = html.match(/data-words="([^"]+)"/)[1];
     const element = () => ({ dataset: {}, addEventListener() {}, removeAttribute(k) { delete this[k]; } });
     const bar = element(), status = element(), stage = element(), percent = element(), wait = element();
+    const logRows = { replaceChildren(...items) { this.items = items; } };
+    const log = { ...element(), querySelector: k => k === 'ol' ? logRows : element() };
     const meter = { ...element(), lang, dataset: { words: raw.replace(/&#34;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&') },
         querySelector: k => ({ progress: bar, '[data-operation-status]': status, '[data-progress-text]': stage,
-            '[data-progress-percent]': percent, '[data-progress-wait]': wait })[k] ?? element() };
+            '[data-progress-percent]': percent, '[data-progress-wait]': wait, '[data-setup-live-log]': log })[k] ?? element() };
     const journal = { querySelector: k => k === 'tbody' ? { replaceChildren() {}, closest: () => element() } : element() };
-    const window = { crypto: { randomUUID } }, urls = [], timers = new Map();
+    const window = { crypto: { randomUUID } }, urls = [], timers = new Map(), streams = [];
+    class FixtureEventSource {
+        constructor(url) { this.url = url; this.listeners = new Map(); streams.push(this); }
+        addEventListener(name, receive) { this.listeners.set(name, receive); }
+        message(detail) { this.listeners.get('setup-progress')?.({ origin: 'http://fixture.invalid', data: JSON.stringify(detail) }); }
+        close() { this.closed = true; }
+    }
     let detail, responseStatus, unreadable, elapsed = 0, next = 0;
-    const sandbox = { window, AbortSignal, URL, performance: { now: () => elapsed }, location: { origin: 'http://fixture.invalid' },
+    const sandbox = { window, AbortSignal, EventSource: FixtureEventSource, URL, performance: { now: () => elapsed }, location: { origin: 'http://fixture.invalid' },
         setTimeout: (fn, ms) => { const id = ++next; timers.set(id, { fn, ms }); return id; },
         clearTimeout: id => timers.delete(id),
-        document: { getElementById: k => k === 'rebuildOperationProgress' ? meter : journal },
+        document: { getElementById: k => k === 'rebuildOperationProgress' ? meter : journal, createElement: element },
         fetch(url, options) {
             assert.equal(options.method, 'GET');
             urls.push(url);
@@ -57,8 +65,50 @@ async function setup(lang = 'ru') {
         await tick();
     };
     const respond = (body, status, badJson = false) => { detail = body; responseStatus = status; unreadable = badJson; };
-    return { meter, bar, status, stage, percent, wait, progress, state, advance, respond, urls };
+    return { meter, bar, status, stage, percent, wait, log, logRows, progress, state, advance, respond, urls, streams };
 }
+
+test('Setup paints only matching advisory SSE and falls back to the original GET without trusting raw log data', async () => {
+    const p = await setup('en'), nodeId = 'a'.repeat(24), id = randomUUID(), next = randomUUID();
+    const at = '2026-12-20T12:00:00.000Z', secret = '<raw fixture content>';
+    const detail = { operationId: id, kind: 'node-setup', nodeId, status: 'running', percent: 100, completed: 2, total: 5,
+        current: { step: 'core-install', index: 1, count: 1 }, events: [], logs: [secret],
+        setupLog: [{ at, code: 'ssh-ready', stderr: secret }, { at, code: secret }, { at: secret, code: 'verify-ready' }] };
+    const success = { ...detail, status: 'succeeded', completed: 5, current: { step: 'finish', index: 1, count: 1 } };
+    const settled = [];
+    p.respond({ ...detail, percent: 40, setupLog: undefined });
+    p.progress.watchSetup(id, nodeId, status => settled.push(status));
+    await tick();
+    assert.equal(p.streams[0]?.url, `http://fixture.invalid/panel/nodes/${nodeId}/setup/${id}/events`);
+    const [stream] = p.streams;
+    stream.message({ ...detail, nodeId: 'b'.repeat(24) });
+    assert.equal(p.percent.textContent, '40%');
+    stream.message(detail);
+    assert.equal(p.log.hidden, false);
+    assert.equal(p.logRows.items.length, 1);
+    assert.match(p.logRows.items[0].textContent, /SSH connection ready/);
+    assert.ok(!p.logRows.items[0].textContent.includes(secret));
+    assert.equal(p.percent.textContent, '99%');
+    stream.message(success);
+    assert.equal(p.percent.textContent, '99%');
+    assert.deepEqual(settled, []);
+    stream.listeners.get('error')();
+    assert.equal(stream.closed, true);
+    p.respond({ ...detail, setupLog: Array.from({ length: 65 }, () => ({ at, code: 'verify-ready' })) });
+    await p.advance();
+    assert.equal(p.logRows.items.length, 64);
+    p.respond(success);
+    await p.advance();
+    assert.equal(p.percent.textContent, '100%');
+    assert.deepEqual(settled, ['succeeded']);
+    assert.ok(p.urls.every(url => url.endsWith(`/${id}/journal`)));
+    p.respond(null);
+    p.progress.watchSetup(next, nodeId, () => assert.fail('new Setup was not verified'));
+    assert.equal(p.logRows.items.length, 0);
+    stream.message(detail);
+    assert.equal(p.meter.dataset.status, 'unknown');
+    assert.equal(p.logRows.items.length, 0);
+});
 
 test('one rendered widget follows draft, Preview, manual approval and Apply without replay', async () => {
     const p = await setup();

@@ -20,6 +20,7 @@
     const base = `/panel/wizard/progress/${taskId}`;
     const marker = `c3.wizard.pending:${taskId}`;
     let pending, snapshot, refusal, reading, timer, stopAt, outageAt;
+    let closeEvents, streamRevision = 0;
     let reachable = false, confirming = false, sending = false, paused = false, storageOkay = true, expired = false;
 
     // Keep only an indeterminate node receipt, never the approval, tag, or result link.
@@ -55,6 +56,25 @@
             data.nodes.length > 0 && data.nodes.length <= 2 &&
             data.nodes.every(node => nodeId(node?.id) && ['xray', 'hysteria'].includes(node.type) && states.has(node.state)) &&
             new Set(data.nodes.map(node => node.id)).size === data.nodes.length;
+    }
+
+    const scopedProgress = row => row?.kind === 'onboarding-wizard' && row.operationId === taskId &&
+        typeof row.current?.step === 'string' && Array.isArray(row.events) && row.events.length <= 32;
+
+    function disconnectEvents() {
+        closeEvents?.();
+        closeEvents = undefined;
+    }
+
+    function connectEvents() {
+        if (closeEvents || paused) return;
+        closeEvents = window.C3RebuildProgress?.setupEvents?.(`${base}/events`, progress => {
+            // Setup actions, terminal status, navigation and the subscription
+            // are driven exclusively by the scoped status GET and explicit clicks.
+            if (paused || !scopedProgress(progress) || progress.status !== 'running') return;
+            streamRevision++;
+            window.C3Maintenance?.paint(progress);
+        });
     }
 
     function nextNode() {
@@ -133,6 +153,7 @@
         const request = new AbortController();
         reading = request;
         const markAtRead = pending;
+        const streamAtRead = streamRevision;
         let response;
         try {
             response = await wire(`${base}/status`, { method: 'GET',
@@ -146,7 +167,10 @@
             snapshot = response.data;
             outageAt = null;
             const progress = snapshot.progress;
-            if (progress?.kind === 'onboarding-wizard' && progress.operationId === taskId) window.C3Maintenance?.paint(progress);
+            if (scopedProgress(progress) && (snapshot.state !== 'running' || progress.status !== 'running' || streamAtRead === streamRevision)) {
+                const verified = snapshot.state === 'succeeded' && snapshot.nodes.every(node => node.state === 'succeeded');
+                window.C3Maintenance?.paint(progress.status === 'succeeded' && !verified ? { ...progress, status: 'running' } : progress);
+            }
             if (pending && pending === markAtRead) {
                 const row = snapshot.nodes.find(node => node.id === pending.id);
                 if (['succeeded', 'failed', 'unknown'].includes(snapshot.state) || row?.state === 'succeeded' || row?.state === 'unknown' ||
@@ -160,14 +184,19 @@
         const needsPoll = !reachable || snapshot.state === 'running' || Boolean(pending);
         expired = needsPoll && (now >= stopAt || (outageAt != null && now - outageAt >= 20000));
         render();
-        if (needsPoll && !expired) timer = setTimeout(() => void observe(), 1500);
+        if (needsPoll && !expired) {
+            if (pending || snapshot?.state === 'running') connectEvents();
+            timer = setTimeout(() => void observe(), 1500);
+        } else disconnectEvents();
     }
 
     function watch() {
         clearTimeout(timer);
+        disconnectEvents();
         stopAt = performance.now() + 45 * 60_000;
         outageAt = null;
         expired = false;
+        if (pending || sending || snapshot?.state === 'running') connectEvents();
         void observe();
     }
 
@@ -226,6 +255,7 @@
     window.addEventListener('pagehide', () => {
         paused = true;
         clearTimeout(timer);
+        disconnectEvents();
         reading?.abort();
         reading = undefined;
         snapshot = undefined;

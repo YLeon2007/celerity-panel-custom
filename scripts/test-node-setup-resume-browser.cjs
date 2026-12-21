@@ -17,6 +17,8 @@ const { t, getLocale } = require('../src/middleware/i18n');
 const root = join(__dirname, '..');
 const nodeId = '1'.repeat(24), peer = '2'.repeat(24), csrf = 'A'.repeat(43);
 const pathFor = id => `/panel/nodes/${id}`, base = '/api/cascade/rebuild/operations/';
+const eventsFor = id => `${pathFor(nodeId)}/setup/${id}/events`;
+const at = '2026-12-01T12:00:00.000Z', hiddenLine = '<b>private Setup fixture output</b>';
 const secret = 'fixture-session-signing-key';
 const tabScope = who => createHmac('sha256', secret)
     .update(JSON.stringify(['node-setup-tab-v1', who, 'fixture-admin'])).digest('hex');
@@ -29,6 +31,7 @@ const identityVersion = createHash('sha256').update(identityCode).digest('hex').
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const $ = s => `document.querySelector(${JSON.stringify(s)})`;
 const meter = $('#rebuildOperationProgress'), button = $('#btnSetup');
+const log = $('[data-setup-live-log]'), logItems = $('[data-setup-live-log] ol');
 const visible = status => `!${meter}.hidden && ${meter}.dataset.status === '${status}'`;
 const setupDialog = $('#setupIdentityDialog'), submit = '#setupIdentityStart', cancel = '#setupIdentityCancel';
 const consent = '#setupIdentityTofu', fingerprint = '#setupIdentityFingerprint';
@@ -104,7 +107,7 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
                 state.id = req.headers['x-rebuild-operation-id'];
                 state.posts.push(state.id);
                 state.intents.push([req.headers['if-match'], raw && JSON.parse(raw)]);
-                if (state.identity === 'pinned') return send(200, { success: true, message: 'Explicit pinned Setup completed' });
+                if (state.identity === 'pinned') return send(200, { success: true, message: hiddenLine, logs: [hiddenLine] });
                 assert.equal(req.headers['content-type'], 'application/json');
                 if (state.refuse) return send(state.refuseLinks ? 409 : 412, { success: false, code: state.refuse,
                     error: 'raw secret <b>ignored</b>', links: state.refuseLinks });
@@ -122,6 +125,20 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
                 await state.gate.promise;
                 return res.destroy();
             }
+            if (req.method === 'GET' && /^\/panel\/nodes\/[^/]+\/setup\/[^/]+\/events$/.test(pathname)) {
+                state.eventReads.push([who, pathname]);
+                if (pathname !== eventsFor(state.id) || who !== 'owner') return send(404, {});
+                assert.equal(req.headers.accept, 'text/event-stream');
+                if (!state.live) return send(503, {});
+                state.reply = 'missing'; // The 45% stage and first log cannot come from the JSON journal.
+                res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
+                res.write(`event: setup-progress\ndata: ${JSON.stringify({ operationId: state.id, nodeId, kind: 'node-setup',
+                    status: 'running', percent: 45, completed: 2, total: 5,
+                    current: { step: 'core-install', index: 1, count: 1 }, events: [],
+                    setupLog: [{ at, code: 'ssh-ready', stdout: hiddenLine }, { at, code: hiddenLine }],
+                })}\n\n`);
+                return; // Keep the socket open until F5 closes the observer.
+            }
             if (req.method === 'GET' && pathname.startsWith(base)) {
                 const mode = state.reply, id = pathname.slice(base.length, -'/journal'.length);
                 assert.equal(pathname, base + id + '/journal');
@@ -138,6 +155,7 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
                     ...(mode === 'refused' && { error: 'refused' }),
                     completed: done ? 5 : 2, percent: done ? 100 : 40, total: 5,
                     current, events: [{ at: '2026-12-01T12:00:00Z', ...current, result: done ? 'succeeded' : 'started' }],
+                    setupLog: [{ at, code: 'node-config-ready' }],
                 });
             }
             return send(404, {});
@@ -148,7 +166,7 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
     const origin = `http://127.0.0.1:${server.address().port}`;
     const page = origin + pathFor(nodeId);
     const fresh = (lang, identity = 'unbound') => ({ lang, identity, reply: 'running', gate: Promise.withResolvers(),
-        posts: [], intents: [], reads: [], identityReads: [], pages: [] });
+        posts: [], intents: [], reads: [], eventReads: [], identityReads: [], pages: [] });
     const openSetup = async status => {
         await browser.click('#btnSetup');
         await browser.wait(`${setupDialog}?.open && ${setupDialog}.dataset.status === '${status}'`, 4000);
@@ -162,9 +180,9 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
         await browser.evaluate('void setupNode()');
         assert.deepEqual(state.posts, [id]);
     };
-    const waitRead = async mode => {
+    const waitRead = async (mode, after = 0) => {
         for (let i = 0; i < 90; i++) {
-            if (state.reads.some(([who, id, value]) => who === 'owner' && id === state.id && value === mode)) return;
+            if (state.reads.slice(after).some(([who, id, value]) => who === 'owner' && id === state.id && value === mode)) return;
             await sleep(25);
         }
         assert.fail(`No Setup journal GET for ${mode}: ${JSON.stringify(state.reads)}`);
@@ -207,24 +225,40 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
                 await openSetup('unbound');
                 assert.equal(await browser.evaluate(`${$(consent)}.checked`), false);
                 await browser.click(consent);
+                state.live = true;
                 await browser.click(submit);
-                await browser.wait(`${visible('running')} && ${meter}.innerText.includes('40%')`, 5000);
+                await browser.wait(`${visible('running')} && ${meter}.innerText.includes('45%')`, 5000);
                 const id = state.id, oldReads = state.reads.length;
                 assert.deepEqual(state.posts, [id]);
+                assert.deepEqual(state.eventReads, [['owner', eventsFor(id)]]);
                 assert.deepEqual(state.intents, [[cardTag, { identity: { trustOnFirstUse: true } }]]);
                 assert.equal(await browser.evaluate(cardStatus('pinned')), false);
+                assert.equal(await browser.evaluate(`${log}.open`), false);
+                await browser.click('[data-setup-live-log] summary');
+                const liveLabel = t('nodes.setupLiveLog.ssh-ready', lang);
+                await browser.wait(`${log}.open && ${logItems}.innerText.includes(${JSON.stringify(liveLabel)})`);
+                assert.equal(await browser.evaluate(`${logItems}.childElementCount`), 1);
+                assert.equal(await browser.evaluate(`${log}.textContent.includes(${JSON.stringify(hiddenLine)})`), false);
+                await browser.click('[data-setup-live-log] summary');
+                await browser.wait(`!${log}.open`);
+                state.live = false;
+                state.reply = 'running';
                 await reload();
                 state.gate.resolve();
                 const stage = t('network.rebuildProgress.stage.identity', lang);
                 assert.notEqual(stage, 'network.rebuildProgress.stage.identity');
                 await browser.wait(`${visible('running')} && ${meter}.innerText.includes('40%') && ${meter}.innerText.includes(${JSON.stringify(stage)})`, 4000);
+                await browser.wait(`${logItems}.textContent.includes(${JSON.stringify(t('nodes.setupLiveLog.node-config-ready', lang))})`);
+                for (let i = 0; i < 90 && state.eventReads.length < 2; i++) await sleep(25);
+                assert.deepEqual(state.eventReads, [['owner', eventsFor(id)], ['owner', eventsFor(id)]]);
                 assert.ok(!(await browser.evaluate(`${meter}.innerText`)).includes('unsafe name'));
                 assert.equal(await browser.evaluate(`sessionStorage.getItem(${JSON.stringify(ownerKey)})`), id);
                 assert.ok(state.reads.length > oldReads);
                 await blocked(id);
                 for (const mode of ['missing', 'unavailable', 'malformed', 'wrong-id', 'wrong-node', 'wrong-kind']) {
+                    const after = state.reads.length;
                     state.reply = mode;
-                    await waitRead(mode);
+                    await waitRead(mode, after);
                     await browser.wait(`${visible('running')} && ${meter}.innerText.includes('40%')`);
                     await blocked(id);
                 }
@@ -249,7 +283,8 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
                 assert.equal(await browser.evaluate(`${$(consent)}.checkVisibility()`), false);
                 assert.equal(await browser.evaluate(`${$(fingerprint)}.checkVisibility()`), false);
                 await browser.click(submit);
-                await browser.wait(`${$('#setupResult')}.textContent.includes('Explicit pinned Setup completed')`);
+                await browser.wait(`${$('#setupResult')}.textContent === ${JSON.stringify(t('nodes.setupComplete', lang))}`);
+                assert.equal(await browser.evaluate(`${$('#logsOutput')}.textContent.includes(${JSON.stringify(hiddenLine)})`), false);
                 const secondId = state.posts[1];
                 assert.match(secondId, uuid);
                 assert.notEqual(secondId, id);
@@ -257,7 +292,7 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
                 assert.deepEqual(state.intents[1], [newTag, '']);
 
                 state.id = id; // Leave the original successful receipt available to its owner.
-                const reads = state.reads.length;
+                const reads = state.reads.length, eventReads = state.eventReads.length;
                 await browser.evaluate(`void sessionStorage.setItem(${JSON.stringify(ownerKey)}, ${JSON.stringify(id)})`);
                 await browser.navigate(origin + pathFor(peer));
                 assert.equal(await browser.evaluate(`${meter}.hidden && !${button}.disabled`), true);
@@ -265,7 +300,9 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
                 await browser.navigate(page);
                 assert.equal(await browser.evaluate(`${meter}.hidden && !${button}.disabled`), true);
                 assert.equal(state.reads.length, reads);
+                assert.equal(state.eventReads.length, eventReads);
                 assert.equal(await browser.evaluate(`(await fetch(${JSON.stringify(base + id + '/journal')})).status`), 404);
+                assert.equal(await browser.evaluate(`(await fetch(${JSON.stringify(eventsFor(id))}, {headers: {Accept: 'text/event-stream'}})).status`), 404);
                 assert.deepEqual(state.posts, [id, secondId]);
                 assert.deepEqual(errors, []);
                 console.log(JSON.stringify({ lang, finalPosts: state.posts.length, foreignSessionStatus: 404,
