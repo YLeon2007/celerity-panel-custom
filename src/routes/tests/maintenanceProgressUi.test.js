@@ -34,7 +34,9 @@ async function boot(lang, entries, handler, appVersion = '1.6.81') {
     const expectedStage = t('network.maintenanceProgress.pull');
     assert.notEqual(expectedStage, 'network.maintenanceProgress.pull');
     assert.equal(JSON.parse(innerWords).stage.pull, expectedStage);
-    Object.assign(root, { lang, hidden: true, querySelector: control, dataset: { words: innerWords, maintenance: '1' } });
+    const setupLog = widget.includes('data-setup-live-log') ? { ...element(), querySelector: k => control(`setup-log:${k}`) } : null;
+    Object.assign(root, { lang, hidden: true, querySelector: k => k === '[data-setup-live-log]' ? setupLog : control(k),
+        dataset: { words: innerWords, maintenance: '1' } });
     journal.querySelector = control;
     ids.get('updateCard').dataset = { currentVersion: appVersion, totpEnabled: '0' };
     ids.get('updateApplyBtn').disabled = true;

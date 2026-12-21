@@ -905,7 +905,9 @@ test('a scoped runtime journal refusal is only shown after a matching terminal A
     const [, words] = ui.html.match(/data-words="([^"]+)"/);
     progress.lang = lang;
     progress.dataset = { words: words.replace(/&#34;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&') };
-    progress.querySelector = modal.querySelector = () => child;
+    const setupLog = ui.html.includes('data-setup-live-log') ? { querySelector: () => child } : null;
+    progress.querySelector = selector => selector === '[data-setup-live-log]' ? setupLog : child;
+    modal.querySelector = () => child;
     assert.ok(ui.resources.includes(assetUrl('rebuild-operation-progress.js')));
     vm.runInContext(readFileSync(path.join(root, 'public/js/rebuild-operation-progress.js'), 'utf8'), ui.context);
     await ui.get('Lookup').onclick();

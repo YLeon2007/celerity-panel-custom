@@ -32,10 +32,15 @@ async function setup(lang = 'ru') {
     const journal = { querySelector: k => k === 'tbody' ? { replaceChildren() {}, closest: () => element() } : element() };
     const window = { crypto: { randomUUID } }, urls = [], timers = new Map(), streams = [];
     class FixtureEventSource {
+        static CONNECTING = 0;
+        static OPEN = 1;
+        static CLOSED = 2;
+        readyState = FixtureEventSource.OPEN;
         constructor(url) { this.url = url; this.listeners = new Map(); streams.push(this); }
         addEventListener(name, receive) { this.listeners.set(name, receive); }
         message(detail) { this.listeners.get('setup-progress')?.({ origin: 'http://fixture.invalid', data: JSON.stringify(detail) }); }
-        close() { this.closed = true; }
+        error(state) { this.readyState = state; this.listeners.get('error')(); }
+        close() { this.readyState = FixtureEventSource.CLOSED; this.closed = true; }
     }
     let detail, responseStatus, unreadable, elapsed = 0, next = 0;
     const sandbox = { window, AbortSignal, EventSource: FixtureEventSource, URL, performance: { now: () => elapsed }, location: { origin: 'http://fixture.invalid' },
@@ -86,17 +91,23 @@ test('Setup paints only matching advisory SSE and falls back to the original GET
     stream.message(detail);
     assert.equal(p.log.hidden, false);
     assert.equal(p.logRows.items.length, 1);
-    assert.match(p.logRows.items[0].textContent, /SSH connection ready/);
+    const label = require('../src/locales/en.json').nodes.setupLiveLog['ssh-ready'];
+    assert.ok(label);
+    const time = new Intl.DateTimeFormat('en', { dateStyle: 'short', timeStyle: 'medium' }).format(new Date(at));
+    assert.equal(p.logRows.items[0].textContent, `${time} · ${label}`);
     assert.ok(!p.logRows.items[0].textContent.includes(secret));
     assert.equal(p.percent.textContent, '99%');
     stream.message(success);
     assert.equal(p.percent.textContent, '99%');
     assert.deepEqual(settled, []);
-    stream.listeners.get('error')();
+    stream.error(stream.constructor.CONNECTING);
+    assert.equal(stream.closed, undefined);
+    stream.error(stream.constructor.CLOSED);
     assert.equal(stream.closed, true);
     p.respond({ ...detail, setupLog: Array.from({ length: 65 }, () => ({ at, code: 'verify-ready' })) });
     await p.advance();
     assert.equal(p.logRows.items.length, 64);
+    assert.deepEqual(p.streams.map(source => source.url), [stream.url, stream.url]);
     p.respond(success);
     await p.advance();
     assert.equal(p.percent.textContent, '100%');
