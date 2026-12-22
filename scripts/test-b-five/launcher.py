@@ -54,15 +54,22 @@ VM_SCOPE_SECONDS = VM_WATCHDOG_SECONDS + 10
 VM_HARNESS = ('launcher.py', 'vm_timing.py', 'native.py', 'vm.py', 'vm_fabric.py', 'vm_guest.py', 'vm_prepare.py',
               'vm_panel.py', 'vm_panel_seed.py', 'vm_panel_bootstrap.cjs', 'vm_panel_opening.cjs')
 VM_EXERCISE = 'simple-fork'
+VM_MANAGED_FORK = 'managed-fork'
 VM_SETUP_IDENTITY = 'setup-identity'
 VM_ONBOARDING = 'onboarding-wizard'
 VM_IDENTITY_EXERCISES = (VM_SETUP_IDENTITY, VM_ONBOARDING)
-VM_EXERCISES = (VM_EXERCISE, *VM_IDENTITY_EXERCISES)
+VM_EXERCISES = (VM_EXERCISE, VM_MANAGED_FORK, *VM_IDENTITY_EXERCISES)
 VM_SETUP_MODULE = 'vm_setup_identity.py'
 VM_WIZARD_MODULE = 'vm_onboarding_wizard.py'
 VM_EXERCISE_MODULES = ('vm_fork_entry.py', 'simple_fork_baseline.py', 'simple_fork_scenario.py',
                        'subscriber_flow.py', 'r1_ppp.py', 'r1_ppp_runner.py', 'r1_ppp_provision.py',
                        'vm_fork_ppp.py', 'vm_fork_traffic.py')
+VM_MANAGED_MODULE = 'vm_fork_managed.py'
+VM_MANAGED_MODULES = (*VM_EXERCISE_MODULES, VM_MANAGED_MODULE, 'vm_fork_snapshot.py',
+                      'vm_fork_broadcast.py', 'vm_fork_release.py')
+VM_OLD_XRAY = (Path('/home/leon/xray-v26.3.27/xray'),
+               '8255dd939c34cf966cc91517b6324dd3c8d0bcf49ffac8beca049a38c46845ed')
+VM_OLD_XRAY_INPUT = Path('/input/xray-old')
 VM_EXERCISE_CONTROLLER_SECONDS = 1980
 VM_EXERCISE_WATCHDOG_SECONDS = VM_EXERCISE_CONTROLLER_SECONDS + 20
 VM_EXERCISE_SCOPE_SECONDS = VM_EXERCISE_WATCHDOG_SECONDS + 10
@@ -230,11 +237,20 @@ def exercise_modules(harness, exercise=VM_EXERCISE):
         names = (VM_SETUP_MODULE, VM_WIZARD_MODULE) if exercise == VM_ONBOARDING else (VM_SETUP_MODULE,)
         need(set(harness) <= {*VM_HARNESS, *names}, 'VM_EXERCISE_ROSTER')
         return names
-    need(exercise == VM_EXERCISE, 'VM_EXERCISE_MODE')
+    if exercise == VM_MANAGED_FORK:
+        need(set(harness) <= {*VM_HARNESS, *VM_MANAGED_MODULES}, 'VM_MANAGED_ROSTER')
+        return VM_MANAGED_MODULES
+    need(exercise == VM_EXERCISE and VM_MANAGED_MODULE not in harness, 'VM_EXERCISE_MODE')
     extra = set(harness) - set(VM_HARNESS) - set(VM_EXERCISE_MODULES)
     need(len(extra) <= 6 and all(re.fullmatch(r'(?:simple_fork|vm_fork)_[a-z_]{1,30}\.py', n) for n in extra),
          'VM_EXERCISE_ROSTER')
     return (*VM_EXERCISE_MODULES, *sorted(extra))
+
+
+def managed_inputs(run):
+    """Additional individual read-only bwrap inputs for managed-fork only."""
+    from vm_panel_seed import managed_release_inputs
+    return {str(VM_OLD_XRAY_INPUT): VM_OLD_XRAY[0], **managed_release_inputs(run)}
 
 
 def bind_source(run, commit, tree, backend='oci', *, exercise=None, pins=None, factor=1):
@@ -351,6 +367,10 @@ def launch(commit, tree, mode, backend='oci', *, exercise=None, pins=None):
         save(run/'owner.json', owner)
         save(run/'host-before.json', {'watch': watch, 'lock': LOCK_ID, 'gateway': before})
         bind_source(run, commit, tree, backend, exercise=exercise, pins=pins, factor=factor)
+        if exercise == VM_MANAGED_FORK:
+            from vm_panel_seed import build_managed_release
+            verify(*VM_OLD_XRAY)
+            build_managed_release(run, lambda: kernel_guard(watch))
         kernel_guard(watch)
         pulse(run)
         for d in ('home', 'tmp'):
@@ -411,6 +431,8 @@ def launch(commit, tree, mode, backend='oci', *, exercise=None, pins=None):
                      result['originalWaitsSha256'] == digest(run/'vm'/'waits.json'), 'VM_SCOPE_UNEXPECTED_SUCCESS')
                 if exercise in VM_IDENTITY_EXERCISES:
                     need(result['exercise'] == exercise, 'VM_IDENTITY_EXERCISE')
+                if exercise == VM_MANAGED_FORK:
+                    need(result.get('exercise') == exercise, 'VM_MANAGED_EXERCISE')
                 if exercise == VM_SETUP_IDENTITY:
                     need(result['exercise'] == exercise and
                          result['witnessSha256'] == digest(run/'vm'/'setup-identity-witness.json') and
@@ -453,4 +475,6 @@ def main():
 
 
 if __name__ == '__main__':
+    # Keep the outer seed builder's imported launcher and its Hold type shared.
+    sys.modules.setdefault('launcher', sys.modules[__name__])
     sys.exit(main())

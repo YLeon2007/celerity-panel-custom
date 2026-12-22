@@ -3,11 +3,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import tarfile
+import types
 import zipfile
 
 import launcher as l
+import vm_guest as guest
 import vm_panel as panel
 
 DONOR = Path('/home/leon/c3-1658-qualification-mMFqCXsB/lab/panel/redis/usr')
@@ -32,6 +35,48 @@ INPUT_PINS = {
 DEPENDENCY_PIN = '932a1ad0aff013fe84182dffb64287fda87d68951c7ab621db25055e1fd6b863'
 APP = {'index.js', 'config.js', 'package.json', 'package-lock.json', 'src', 'public', 'views',
        'templates', 'deploy', 'updater', 'scripts', 'cc-agent', 'greenlock.d', 'Caddyfile'}
+MANAGED_RELEASE_DIR = 'managed-release'
+MANAGED_RELEASE_PINS = 'managed-release-pins.json'
+MANAGED_RELEASE_INPUT = Path('/release-input')
+
+
+def build_managed_release(run, gate):
+    """Generate the private release seed before bwrap, using enrolled source bytes."""
+    name = 'vm_fork_release.py'
+    raw = (run/'harness'/name).read_bytes()
+    l.need(hashlib.sha256(raw).hexdigest() == l.load(run/'source.json')['harness'][name], 'VM_RELEASE_SOURCE_PIN')
+    release = types.ModuleType('vm_fork_release')
+    exec(compile(raw, name, 'exec'), release.__dict__)
+    l.need((release.SEED_MODES, release.FIXTURE_ROOT, release.FIXTURE_DIR_MODE) ==
+           (guest.RELEASE_MODES, guest.RELEASE_ROOT, guest.RELEASE_DIR_MODE), 'VM_RELEASE_MODE_PARITY')
+    root = run/MANAGED_RELEASE_DIR
+    files = release.build_seed(root, gate=gate)
+    l.need(files == {name: root/Path(name).name for name in guest.RELEASE_MODES}, 'VM_RELEASE_ROSTER')
+    l.save(run/MANAGED_RELEASE_PINS, {name: l.digest(file) for name, file in files.items()})
+
+
+def managed_release_inputs(run):
+    """Expose only generated artifact leaves and their pin record to bwrap."""
+    root = run/MANAGED_RELEASE_DIR
+    names = (Path(name).name for name in guest.RELEASE_MODES)
+    return {str(MANAGED_RELEASE_INPUT/MANAGED_RELEASE_PINS): run/MANAGED_RELEASE_PINS,
+            **{str(MANAGED_RELEASE_INPUT/name): root/name for name in names}}
+
+
+def read_managed_release(gate):
+    root = MANAGED_RELEASE_INPUT
+    path = root/MANAGED_RELEASE_PINS
+    st = path.lstat()
+    l.need(path.resolve() == path and stat.S_ISREG(st.st_mode) and 0 < st.st_size <= 4096, 'VM_RELEASE_PINS')
+    pins = l.load(path)
+    l.need(type(pins) is dict and pins.keys() == guest.RELEASE_MODES.keys() and
+           all(type(value) is str and re.fullmatch(r'[0-9a-f]{64}', value) for value in pins.values()), 'VM_RELEASE_PINS')
+    files = {name: root/Path(name).name for name in guest.RELEASE_MODES}
+    for name, file in files.items():
+        gate()
+        l.need(stat.S_IMODE(file.lstat().st_mode) == guest.RELEASE_MODES[name], 'VM_RELEASE_MODE:'+name)
+        l.verify(file, pins[name])
+    return files
 
 
 def dependency_files(root, lock):

@@ -33,6 +33,19 @@ EXERCISE_ROOT = RUN/'exercise'
 SOURCE_PREFIX = 'exercise-'
 SETUP_SOURCE = 'exercise-vm_setup_identity.py'
 WIZARD_SOURCE = 'exercise-vm_onboarding_wizard.py'
+MANAGED_SOURCE = 'exercise-vm_fork_managed.py'
+# The boot worker cannot import from the exercise directory before verifying it.
+MANAGED_SOURCES = {SOURCE_PREFIX + name + '.py' for name in (
+    'launcher vm_fabric vm_fork_entry simple_fork_baseline simple_fork_scenario subscriber_flow r1_ppp '
+    'r1_ppp_runner r1_ppp_provision vm_fork_ppp vm_fork_traffic vm_fork_controller vm_fork_managed '
+    'vm_fork_snapshot vm_fork_broadcast vm_fork_release').split()}
+RELEASE_ROOT = Path('/run/c3-testb-release')
+RELEASE_DIR_MODE = 0o711
+RELEASE_MODES = {'release/'+name: (0o400 if name == 'leaf.key' else 0o444) for name in (
+    'xray-good.zip xray-good.dgst cc-agent-linux-amd64 cc-agent-linux-arm64 SHA256SUMS '
+    'xray-fault.zip xray-fault.dgst ca.pem leaf.pem leaf.key').split()}
+SUBSCRIBER_XRAY = 'subscriber_xray'
+SUBSCRIBER_XRAY_PATH = '/usr/local/bin/xray-testb-subscriber'
 WIZARD_ORIGIN = '192.0.0.52'  # same isolated address used for a native fork origin
 EXERCISE_MEMBER_MAX = 128*1024
 EXERCISE_SOURCE_UID = 0
@@ -126,7 +139,15 @@ def destinations(role, panel=False, relay=False):
 def seed_destinations(role, files):
     targets = destinations(role, panel='panel_payload' in files, relay='relay_debs' in files)
     sources = sorted(name for name in files if name.startswith(SOURCE_PREFIX))
-    if SETUP_SOURCE in sources:
+    if MANAGED_SOURCE in files:
+        need(role == 'P' and set(sources) == MANAGED_SOURCES and
+             {*RELEASE_MODES, *AGENT_KIT_FILES, SUBSCRIBER_XRAY, 'panel_worker', 'panel_payload', 'lac_debs'} <= set(files),
+             'SEED_MANAGED_ROSTER')
+        targets.update({name: (str(RELEASE_ROOT/Path(name).name), mode) for name, mode in RELEASE_MODES.items()})
+        targets[SUBSCRIBER_XRAY] = (SUBSCRIBER_XRAY_PATH, 0o755)
+    elif SUBSCRIBER_XRAY in files or RELEASE_MODES.keys() & set(files):
+        raise RuntimeError('SEED_MANAGED_ROSTER')
+    elif SETUP_SOURCE in sources:
         need((sources == [SETUP_SOURCE] or role in ('P', 'R1') and set(sources) == {SETUP_SOURCE, WIZARD_SOURCE}) and
              ('panel_worker' in files if role == 'P' else
              role in ('R1', 'R2', 'B') and not set(files) & {'relay_debs', 'lac_debs', 'bridge_main'}), 'SEED_SETUP_ROSTER')
@@ -410,6 +431,10 @@ def install(tar, manifest, worker, root=Path('/')):
     runtime = root/str(RUN).lstrip('/')
     need(runtime.parent.resolve() == runtime.parent, 'SEED_RUNTIME_PATH')
     runtime.mkdir(mode=0o700)
+    if MANAGED_SOURCE in metadata:
+        release = root/str(RELEASE_ROOT).lstrip('/')
+        release.mkdir(mode=RELEASE_DIR_MODE)
+        release.chmod(RELEASE_DIR_MODE)
     for name, (target, mode) in files.items():
         size, sha = metadata[name]
         path = root/target.lstrip('/')
@@ -417,6 +442,8 @@ def install(tar, manifest, worker, root=Path('/')):
             'panel_payload': 180, 'relay_debs': 8, 'lac_debs': 8}.get(name, 48)*1024**2
         if name == 'bridge_main':
             ceiling = 4096
+        elif name in RELEASE_MODES:
+            ceiling = 64 << 20 if name.endswith('.zip') or Path(name).name.startswith('cc-agent-') else 32768
         with member(tar, name, ceiling, size) as data:
             put(path, iter(lambda: data.read(262144), b''), mode, sha if name == 'panel_payload' else None)
         need(name == 'panel_payload' or digest(path) == sha, 'SEED_DIGEST:' + name)

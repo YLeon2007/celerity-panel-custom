@@ -15,6 +15,7 @@ import zlib
 import launcher as l
 import native
 import vm_guest as guest
+import vm_panel_seed as panel_seed
 from vm_fabric import mac
 import vm_timing as timing
 
@@ -169,7 +170,7 @@ def exercise_sources(harness, directory, exercise=l.VM_EXERCISE):
     # The host's staged, verified harness is the sole source of executable
     # exercise bytes. Put this closed projection on P's existing seed disk.
     result = {}
-    helpers = ('launcher.py', 'vm_fabric.py') if exercise == l.VM_EXERCISE else ()
+    helpers = ('launcher.py', 'vm_fabric.py') if exercise in (l.VM_EXERCISE, l.VM_MANAGED_FORK) else ()
     for name in (*helpers, *l.exercise_modules(harness, exercise)):
         file = directory/name
         l.need(name in harness and file.resolve() == file and stat.S_ISREG(file.lstat().st_mode), 'VM_EXERCISE_SOURCE')
@@ -217,8 +218,9 @@ def worker_payload():
     return worker
 
 
-def prepare(work, archive, zip_path, tracked, gate, panel=None, relay=None, *, exercise=None):
+def prepare(work, archive, zip_path, tracked, gate, panel=None, relay=None, *, exercise=None, managed=False):
     gate()
+    l.need(type(managed) is bool and managed == (guest.MANAGED_SOURCE in (exercise or ())), 'VM_MANAGED_MARKER')
     l.verify(Path(XKEYGEN), KEYGEN_SHA)
     worker = worker_payload()
     identity = exercise is not None and guest.SETUP_SOURCE in exercise
@@ -227,6 +229,16 @@ def prepare(work, archive, zip_path, tracked, gate, panel=None, relay=None, *, e
     stock = native.read_candidate_units(archive)
     assets_bytes = assets(zip_path)
     bridge_main = stock_bridge_main(archive)
+    old_xray, release_files = None, {}
+    if managed:
+        gate()
+        path = l.VM_OLD_XRAY_INPUT
+        st = path.lstat()
+        l.need(path.resolve() == path and stat.S_ISREG(st.st_mode) and 0 < st.st_size < 48*1024**2, 'VM_OLD_XRAY_PATH')
+        with path.open('rb') as f:
+            old_xray = f.read(48*1024**2)
+        l.need(len(old_xray) == st.st_size and sha(old_xray) == l.VM_OLD_XRAY[1], 'VM_OLD_XRAY_PIN')
+        release_files = panel_seed.read_managed_release(gate)
     with tempfile.TemporaryDirectory(prefix='seed-keygen-', dir=work) as path:
         keydir = Path(path)
         client, client_public = keygen(keydir/'client')
@@ -236,12 +248,16 @@ def prepare(work, archive, zip_path, tracked, gate, panel=None, relay=None, *, e
         seeds = {}
         for role in l.ROLES:
             gate()
+            role_assets = ({**assets_bytes, 'bin': old_xray} if managed and role in ('P', 'R2') else assets_bytes)
             extra = ({'panel_worker': Path(__file__).with_name('vm_panel.py').read_bytes(), 'panel_payload': panel}
                      if role == 'P' and panel is not None else {})
             if role == 'P' and exercise is not None:
                 extra.update(exercise)
                 if not identity:
                     extra['lac_debs'] = relay
+            if managed and role == 'P':
+                extra.update(release_files)
+                extra[guest.SUBSCRIBER_XRAY] = assets_bytes['bin']
             if identity and role in ('R1', 'R2', 'B'):
                 extra[guest.SETUP_SOURCE] = exercise[guest.SETUP_SOURCE]
                 if role == 'R1' and guest.WIZARD_SOURCE in exercise:
@@ -251,7 +267,7 @@ def prepare(work, archive, zip_path, tracked, gate, panel=None, relay=None, *, e
             if guest.slot(role) == 'xray-bridge' and not (identity and role == 'B'):
                 extra['bridge_main'] = bridge_main
             seeds[role] = put_seed(work/(role+'.seed'), worker, role,
-                                   {**assets_bytes, 'unit': stock[guest.slot(role)], 'host_key': host_keys[role][0],
+                                   {**role_assets, 'unit': stock[guest.slot(role)], 'host_key': host_keys[role][0],
                                     'authorized': client_public+b'\n', **extra,
                                     **({'client': client, 'known_hosts': known} if role == 'P' else {})}, tracked)
     return seeds
