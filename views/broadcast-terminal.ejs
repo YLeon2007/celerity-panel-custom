@@ -10,6 +10,7 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="/css/style.min.css">
+    <link rel="stylesheet" href="/css/rebuild-progress.css?v=bab36f8154770e70">
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@3.19.0/dist/tabler-icons.min.css">
     <style>
         html, body { height: 100%; }
@@ -187,7 +188,30 @@
             display: flex;
             flex-direction: column;
             gap: 12px;
+            flex-shrink: 0;
         }
+
+        /* The shared progress meter is inline so the result table stays with it. */
+        #broadcastUpdates { display: grid; gap: 8px; border-block-start: 1px solid var(--glass-border); padding-block-start: 12px; }
+        #broadcastUpdates h2, #broadcastUpdateDialog h2 { font-size: 1rem; }
+        #broadcastUpdates p, #broadcastUpdateDialog small { color: var(--text-secondary); }
+        #broadcastUpdateMessage:empty { display: none; }
+        .broadcast-update-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+        .broadcast-update-actions [hidden] { display: none; }
+        .broadcast-update-table { overflow: auto; max-height: 18rem; margin-block-start: 8px; }
+        .broadcast-update-table table { width: 100%; border-collapse: collapse; font-size: .875rem; }
+        .broadcast-update-table :is(th, td) { text-align: start; padding: .45rem; border-bottom: 1px solid var(--glass-border); overflow-wrap: anywhere; }
+        .broadcast-update-table :is(th, td):nth-child(4) { font-weight: 600; }
+        #broadcastUpdateDialog:not([open]) { display: none; }
+        #broadcastUpdateDialog {
+            position: fixed; inset: 0; margin: auto; width: min(35rem, calc(100% - 2rem));
+            max-height: calc(100% - 2rem); overflow: auto; padding: 1rem;
+            background: var(--bg-primary); color: var(--text-primary);
+            border: 1px solid var(--glass-border-strong); border-radius: var(--radius);
+        }
+        #broadcastUpdateDialog::backdrop { background: rgb(0 0 0 / 70%); }
+        #broadcastUpdateForm { display: grid; gap: .5rem; margin-block-start: .75rem; overflow-wrap: anywhere; }
+        #broadcastUpdateForm .broadcast-update-actions { justify-content: flex-end; margin-block-start: .5rem; }
 
         .node-selector-block {
             display: flex;
@@ -249,6 +273,7 @@
         }
 
         .node-chip {
+            font: inherit;
             display: inline-flex;
             align-items: center;
             gap: 6px;
@@ -528,17 +553,12 @@
         .summary-stat.fail    { border-color: rgba(239,68,68,0.4);  background: rgba(239,68,68,0.08); }
         .summary-stat.fail strong{ color: #fca5a5; }
 
-        /* ── Overlay ─────────────────────────────────────────────────────── */
+        /* Terminal notices must not obstruct the HTTP update controls. */
         .overlay {
-            position: fixed;
-            inset: 0;
-            background: rgba(8, 8, 10, 0.65);
-            backdrop-filter: blur(10px);
-            -webkit-backdrop-filter: blur(10px);
             display: flex;
             align-items: center;
             justify-content: center;
-            z-index: 100;
+            flex-shrink: 0;
         }
         .overlay.hidden { display: none; }
         .overlay-content {
@@ -620,6 +640,18 @@
         exitCode:           typeof t !== 'undefined' ? t('broadcast.exitCode')          : 'exit',
         empty:              typeof t !== 'undefined' ? t('broadcast.empty')             : 'Execute a command to see output',
     };
+    const updateLabel = key => t('broadcast.updates.' + key);
+    const updateWords = Object.fromEntries(['xray', 'agent', 'chooseCanary', 'starting', 'checking',
+        'unavailable', 'outcomeUnknown', 'refused', 'emptyValue', 'unnamedNode', 'otherReason',
+        'selectNodes', 'conflict'].map(key => [key, updateLabel(key)]));
+    for (const [group, keys] of Object.entries({
+        status: ['queued', 'running', 'skipped', 'succeeded', 'failed', 'rolled-back', 'unknown', 'stopped'],
+        reason: ['ALREADY_CURRENT', 'REBUILD_BUSY', 'CANARY_NOT_VERIFIED', 'NODE_INELIGIBLE', 'IDENTITY_UNBOUND',
+            'UNSUPPORTED_LAYOUT', 'BASELINE_UNVERIFIED', 'RELEASE_UNAVAILABLE', 'ASSET_INVALID', 'STAGE_FAILED',
+            'CANDIDATE_REJECTED', 'UPDATE_REVERTED', 'REMOTE_UNCONFIRMED', 'ROLLBACK_UNCONFIRMED',
+            'LOCK_UNCONFIRMED', 'PANEL_INTERRUPTED', 'AFTER_FAILURE', 'SNAPSHOT_REVIEW_REQUIRED'],
+    })) updateWords[group] = Object.fromEntries(keys.map(key => [key, updateLabel(group + '.' + key)]));
+    const displayNodes = nodes.map(({ _id, name, ip, flag }) => ({ _id, name, ip, flag }));
     %>
 
     <!-- Header -->
@@ -658,19 +690,41 @@
                         <button class="btn btn-sm" id="btnSelectAll" onclick="toggleSelectAll()"><%- i18nKeys.deselectAll %></button>
                     </div>
                 </div>
-                <div class="node-selector" id="nodeSelector">
+                <div class="node-selector" id="nodeSelector" data-nodes="<%= JSON.stringify(displayNodes) %>">
                     <% nodes.forEach(function(node) { %>
-                    <div class="node-chip selected"
+                    <button type="button" class="node-chip selected" aria-pressed="true"
                          id="chip-<%= node._id %>"
-                         onclick="toggleNode('<%= node._id %>')"
+                         data-node-id="<%= node._id %>" onclick="toggleNode(this.dataset.nodeId)"
                          title="<%= node.ip %>:<%= node.sshPort %> (<%= node.sshUsername %>)">
                         <span class="chip-dot"></span>
                         <% if (node.flag) { %><span class="chip-flag"><%= node.flag %></span><% } %>
                         <span class="chip-name"><%= node.name %></span>
-                    </div>
+                    </button>
                     <% }); %>
                 </div>
             </div>
+            <section id="broadcastUpdates" aria-labelledby="broadcastUpdatesHeading"
+                     data-words="<%= JSON.stringify(updateWords) %>" data-csrf-token="<%= typeof csrfToken === 'string' ? csrfToken : '' %>">
+                <h2 id="broadcastUpdatesHeading"><%= updateLabel('heading') %></h2>
+                <p><%= updateLabel('selectionHelp') %></p>
+                <div class="broadcast-update-actions">
+                    <button id="broadcastUpdateXray" type="button" class="btn btn-outline" aria-haspopup="dialog" disabled><%= updateLabel('xray') %></button>
+                    <button id="broadcastUpdateAgent" type="button" class="btn btn-outline" aria-haspopup="dialog" disabled><%= updateLabel('agent') %></button>
+                    <button id="broadcastUpdateRefresh" type="button" class="btn btn-outline" hidden><%= updateLabel('refresh') %></button>
+                </div>
+                <p id="broadcastUpdateMessage" role="status"><%= updateLabel('checking') %></p>
+                <div id="broadcastUpdateResult" hidden>
+                    <%- include('partials/rebuild-progress-meter', { stageLabel: '', progressLabel: updateLabel('heading'), percent: null }) %>
+                    <div class="broadcast-update-table" tabindex="0" role="region" aria-label="<%= updateLabel('results') %>">
+                        <table>
+                            <thead><tr><% for (const key of ['node', 'currentVersion', 'targetVersion', 'statusColumn', 'reasonColumn']) { %>
+                                <th scope="col"><%= updateLabel(key) %></th>
+                            <% } %></tr></thead>
+                            <tbody id="broadcastUpdateRows"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </section>
             <!-- Command input -->
             <div class="command-row">
                 <textarea
@@ -695,6 +749,25 @@
             </div>
         </div>
 
+        <!-- Terminal connection notices -->
+        <div class="overlay" id="connectingOverlay">
+            <div class="overlay-content">
+                <div class="spinner"></div>
+                <h2><%- i18nKeys.connecting %></h2>
+            </div>
+        </div>
+        <div class="overlay hidden" id="errorOverlay">
+            <div class="overlay-content">
+                <div class="error-box">
+                    <h2><i class="ti ti-alert-circle"></i> <%- i18nKeys.wsError %></h2>
+                    <p id="errorText"></p>
+                </div>
+                <button class="btn btn-primary" onclick="doReconnect()" style="margin-top:14px">
+                    <i class="ti ti-refresh"></i> <%- typeof t !== 'undefined' ? t('terminal.tryAgain') : 'Try Again' %>
+                </button>
+            </div>
+        </div>
+
         <!-- Output area -->
         <div class="output-area is-empty" id="outputArea">
             <div class="empty-state" id="emptyState">
@@ -711,30 +784,29 @@
         </div>
     </div>
 
-    <!-- Connecting overlay -->
-    <div class="overlay" id="connectingOverlay">
-        <div class="overlay-content">
-            <div class="spinner"></div>
-            <h2><%- i18nKeys.connecting %></h2>
-        </div>
-    </div>
-
-    <!-- Error overlay -->
-    <div class="overlay hidden" id="errorOverlay">
-        <div class="overlay-content">
-            <div class="error-box">
-                <h2><i class="ti ti-alert-circle"></i> <%- i18nKeys.wsError %></h2>
-                <p id="errorText"></p>
+    <dialog id="broadcastUpdateDialog" aria-labelledby="broadcastUpdateTitle" aria-describedby="broadcastUpdateNotice">
+        <h2 id="broadcastUpdateTitle"></h2>
+        <form id="broadcastUpdateForm" method="dialog">
+            <p id="broadcastUpdateNotice"><%= updateLabel('confirmNotice') %></p>
+            <p><%= updateLabel('selectedNodes') %>: <span id="broadcastUpdateSelection"></span></p>
+            <label for="broadcastUpdateCanary"><%= updateLabel('canary') %></label>
+            <select class="form-input" id="broadcastUpdateCanary" required autofocus></select>
+            <label for="broadcastUpdateWave"><%= updateLabel('wave') %></label>
+            <input class="form-input" id="broadcastUpdateWave" type="number" value="1" min="1" step="1" required>
+            <label for="broadcastUpdateVersion"><%= updateLabel('targetVersion') %></label>
+            <input class="form-input" id="broadcastUpdateVersion" maxlength="64" placeholder="<%= updateLabel('stable') %>"
+                   autocomplete="off" spellcheck="false" aria-describedby="broadcastUpdateVersionHelp">
+            <small id="broadcastUpdateVersionHelp"><%= updateLabel('versionHelp') %></small>
+            <div class="broadcast-update-actions">
+                <button id="broadcastUpdateCancel" type="button" class="btn btn-outline"><%= i18nKeys.cancel %></button>
+                <button id="broadcastUpdateConfirm" type="submit" class="btn btn-primary" disabled><%= updateLabel('confirm') %></button>
             </div>
-            <button class="btn btn-primary" onclick="doReconnect()" style="margin-top:14px">
-                <i class="ti ti-refresh"></i> <%- typeof t !== 'undefined' ? t('terminal.tryAgain') : 'Try Again' %>
-            </button>
-        </div>
-    </div>
+        </form>
+    </dialog>
 
     <script>
         // ── Data from server ──────────────────────────────────────────────
-        const ALL_NODES = <%- JSON.stringify(nodes) %>;
+        const ALL_NODES = JSON.parse(document.getElementById('nodeSelector').dataset.nodes);
         const i18n = <%- JSON.stringify(i18nKeys) %>;
 
         // ── State ─────────────────────────────────────────────────────────
@@ -825,6 +897,11 @@
         }
 
         function syncSelectAllBtn() {
+            const selector = document.getElementById('nodeSelector');
+            selector.querySelectorAll('[data-node-id]').forEach(chip => {
+                chip.setAttribute('aria-pressed', String(selectedNodeIds.has(chip.dataset.nodeId)));
+            });
+            selector.dispatchEvent(new Event('broadcast-selection-change'));
             document.getElementById('btnSelectAll').textContent =
                 selectedNodeIds.size === ALL_NODES.length ? i18n.deselectAll : i18n.selectAll;
             const counter = document.getElementById('selectedCount');
@@ -1086,5 +1163,6 @@
             connect();
         });
     </script>
+    <script defer src="/js/broadcast-updates.js?v=2309fd9e0baa9635"></script>
 </body>
 </html>
