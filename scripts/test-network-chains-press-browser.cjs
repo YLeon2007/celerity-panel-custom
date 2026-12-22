@@ -208,8 +208,8 @@ test('Chains keeps a native down/up on the same control across topology refresh'
             await noInspector();
         });
         for (const moveAfterLeftUp of [false, true]) {
-            await tcase.test(moveAfterLeftUp ? 'mouse chord: move with only the right button held flushes' :
-                'mouse chord: final right-button pointerup flushes without a move', async () => {
+            await tcase.test(moveAfterLeftUp ? 'mouse chord: early left release flushes before further motion' :
+                'mouse chord: early left release flushes before final right release', async () => {
                 await open();
                 const [x, y] = await start(pill);
                 const initial = await downEvent();
@@ -222,18 +222,27 @@ test('Chains keeps a native down/up on the same control across topology refresh'
                     const afterLeftUp = await events();
                     assert.ok(afterLeftUp.some(e => e.type === 'mouseup' && e.trusted && e.button === 0 && e.buttons === 2), 'left released with right still held');
                     assert.ok(!afterLeftUp.some(e => e.type === 'pointerup'), 'left release did not produce pointerup');
-                    await stillDeferred();
-                    if (moveAfterLeftUp) {
-                        await native([move([x + 1, y])]);
-                        assert.ok((await events()).some(e => e.type === 'pointermove' && e.trusted && e.id === initial.id && e.buttons === 2 && e.same),
-                            'same pointer moved within the pill with left released');
-                    } else {
-                        await native([rightUp]); rightHeld = false;
-                        assert.ok((await events()).some(e => e.type === 'pointerup' && e.trusted && e.id === initial.id && e.button === 2 && e.buttons === 0),
-                            'same pointer produced its last pointerup on right release');
-                    }
-                    await wait('!window.pressed.isConnected', 1800);
+                    assert.ok(afterLeftUp.some(e => e.type === 'pointermove' && e.trusted && e.id === initial.id && e.button === 0 && e.buttons === 2 && e.same),
+                        'left release produced a same-pointer move on the original pill');
+                    tcase.diagnostic(`early left release: ${q({ moveAfterLeftUp,
+                        trustedPrimaryClicks: afterLeftUp.filter(e => e.type === 'click' && e.trusted && e.button === 0).map(e => ({ same: e.same })) })}`);
+                    assert.equal(await connected(), false, 'left release already flushed before any other pointer action');
                     await label('chord');
+                    await ev(`window.chordRenderedPill = ${get(pill)}`);
+                    await noInspector();
+                    if (moveAfterLeftUp) {
+                        const beforeMove = (await events()).length;
+                        await native([move([x + 1, y])]);
+                        assert.ok((await events()).slice(beforeMove).some(e => e.type === 'pointermove' && e.trusted && e.id === initial.id && e.buttons === 2),
+                            'same pointer moved after redraw with only right held');
+                    }
+                    await native([rightUp]); rightHeld = false;
+                    assert.ok((await events()).some(e => e.type === 'pointerup' && e.trusted && e.id === initial.id && e.button === 2 && e.buttons === 0),
+                        'same pointer produced its last pointerup on right release');
+                    await label('chord');
+                    await noInspector();
+                    assert.equal(await ev(`!!window.chordRenderedPill && ${get(pill)} === window.chordRenderedPill`), true,
+                        'right release leaves the updated pill and inspector state alone');
                 } finally {
                     if (rightHeld) await native([move(outside), rightUp]);
                 }
@@ -276,8 +285,9 @@ test('Chains keeps a native down/up on the same control across topology refresh'
                 const elapsed = (await ev('window.disconnectedAt')) - initial.t;
                 tcase.diagnostic(`watchdog redraw at ${elapsed.toFixed(1)} ms from trusted down`);
                 assert.ok(elapsed >= 4900 && elapsed < 6500, `watchdog elapsed ${elapsed} ms`);
-                assert.ok(!(await events()).some(e => ['pointerup', 'pointercancel', 'focusout', 'click'].includes(e.type) && e.t < initial.t + elapsed),
-                    'no end event before redraw');
+                assert.ok(!(await events()).some(e => e.trusted && e.same &&
+                    ['pointerup', 'pointercancel', 'focusout', 'click'].includes(e.type) && e.t < initial.t + elapsed),
+                    'no trusted end event on the pressed control before redraw');
                 await label('watchdog');
             } finally { await native([move(outside), up]); }
             await noInspector();
