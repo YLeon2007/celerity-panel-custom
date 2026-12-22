@@ -230,13 +230,14 @@ async function withCoreUpdateSnapshotScope({ nodeId, retain, Link = require('../
         let opening, stock;
         if (initial.links.length) {
             try {
-                need(snapshot, CORE_SNAPSHOT_UNSUPPORTED);
                 need(previousMarker?.reason !== CORE_SNAPSHOT_UNKNOWN || previousMarker.before !== before && previousMarker.attempt !== before,
                     CORE_SNAPSHOT_UNKNOWN);
-                stock = coreScopeLinks(snapshot, initial.nodes, initial.links);
-                opening = await sample();
-                await fresh();
-                need(equal(await storeRead(), snapshot));
+                if (snapshot !== null) {
+                    stock = coreScopeLinks(snapshot, initial.nodes, initial.links);
+                    opening = await sample();
+                    await fresh();
+                    need(equal(await storeRead(), snapshot));
+                }
             } catch (error) {
                 if (error.code === 'REBUILD_LOCK_LOST' || error.code === CORE_SNAPSHOT_UNKNOWN) throw error;
                 censusFailure = error.code === CORE_SNAPSHOT_UNSUPPORTED ? error.code : CORE_SNAPSHOT_MISMATCH;
@@ -252,6 +253,12 @@ async function withCoreUpdateSnapshotScope({ nodeId, retain, Link = require('../
                 need(selectedIdentity && equal(selectedIdentity, pin) && pin.machineId && pin.sshHostKeySha256);
                 if (censusFailure) throw fail(censusFailure);
                 need(equal(await storeRead(), snapshot));
+                // Confirmed absence has no predecessor to reattest. Leave
+                // diagnostics alone so the normal first Capture can run.
+                if (snapshot === null) {
+                    await verify();
+                    return noSnapshot();
+                }
                 const first = await sample(), second = await sample();
                 need(equal(first, second));
                 const original = new Map(opening);

@@ -44,13 +44,13 @@ const managedState = { node: new ObjectId(R2), status: 'installed', desiredState
     installedAt: new Date('2026-11-01T00:00:00Z'), backupId: 'c'.repeat(32), rebuildMachineId: '3'.repeat(32),
     rebuildInstallToken: '129a0000-0000-4000-8000-000000000003' };
 
-// Model only the pinned SSH executor. Production transport factories, stale
+// Model only the SSH executor. Production transport factories, stale
 // guards, byte codecs and controller handoffs stay in the request path. None
 // of the generated host commands is executed by this integration fixture.
-function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, coreProbe }) {
+function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, coreProbe, ordinary }) {
     const contacts = [], reads = [], attempts = [], effects = [], unexpected = [];
     const portalCold = () => coreProbe?.serial ? coreProbe.cold : coldPortal;
-    const allowed = new Set(simple ? [P, R2, A, B] : [P, R2, B]);
+    const allowed = new Set(ordinary ? [P, B] : simple ? [P, R2, A, B] : [P, R2, B]);
     let nextGeneration = 100;
     let controller = { bootId, generation: null, config: null, running: false, enabled: false, release: null };
     let marker;
@@ -62,8 +62,15 @@ function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, co
     };
     const active = new Set();
     const opened = new WeakMap();
+    const plain = new WeakMap();
     const deny = label => { unexpected.push(label); assert.fail(label); };
-    t.mock.method(NodeSSH.prototype, 'connect', () => deny('ordinary SSH connector'));
+    t.mock.method(NodeSSH.prototype, 'connect', async function () {
+        if (!ordinary) return deny('ordinary SSH connector');
+        plain.set(this, await connect.call(this, false));
+    });
+    if (ordinary) t.mock.method(NodeSSH.prototype, 'exec', function (command, options) {
+        return plain.get(this)(command, options);
+    });
     t.mock.method(NodeSSH.prototype, 'disconnect', function () { active.delete(opened.get(this)); });
     let fault, revision = 1;
     const direct = [], proof = () => sha(`settled ${revision}`);
@@ -98,7 +105,7 @@ function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, co
                 return okay(line([row.version, digest, ['1', updated ? '9' : '2', '3']]));
             }
             if (command === '/usr/local/bin/xray version') {
-                const version = coreProbe?.serial ? coreProbe.cores.get(nodeId).version :
+                const version = ordinary || coreProbe?.serial ? coreProbe.cores.get(nodeId).version :
                     (nodeId === P && coldPortal ? '26.3.27' : '26.5.9');
                 return okay(`Xray ${version} (fixture)\n`);
             }
@@ -117,10 +124,39 @@ function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, co
                 if (coreProbe?.active) coreProbe.rawReads.push(slot(nodeId, profile));
                 return okay(state(nodeId, profile).bytes.toString('base64') + '\n');
             }
+            for (const [profile, path] of Object.entries(paths)) {
+                if (command.startsWith(`if test -f ${path}; then cat ${path};`))
+                    return okay(state(nodeId, profile).bytes.toString());
+            }
+            // Ordinary Capture and Apply use the stock byte reader and stage/
+            // rename commands. Model the live rename, not a successful reply
+            // alone, so the ordinary Apply's independent readback must pass.
+            if (ordinary) {
+                for (const [profile, path] of Object.entries(paths)) {
+                    const unit = profile === 'main' ? 'xray' : 'xray-bridge';
+                    if (command === `systemctl show -p LoadState --value ${unit}.service`) return okay('loaded\n');
+                    if (command === `systemctl show -p ExecStart --value ${unit}.service`)
+                        return okay(`path=/usr/local/bin/xray ; argv[]=/usr/local/bin/xray run -config ${path} ;`);
+                    if (command.includes(`cat > ${path}.rebuild-`)) {
+                        attempts.push(slot(nodeId, profile));
+                        staged.set(profile, Buffer.from(options.stdin));
+                        return okay('');
+                    }
+                    if (command.includes(` mv -fT ${path}.rebuild-`) && command.endsWith(` ${path}`)) {
+                        assert.ok(staged.has(profile));
+                        effects.push(['ordinary', slot(nodeId, profile)]);
+                        runtime.set(slot(nodeId, profile), { bytes: staged.get(profile), generation: `1:2:${++nextGeneration}` });
+                        return okay('');
+                    }
+                }
+                if (command.startsWith('rm -f -- ') || command === 'systemctl stop xray-bridge.service' ||
+                    command === 'systemctl disable xray-bridge.service' ||
+                    ['xray', 'xray-bridge'].some(unit => command ===
+                        `systemctl enable ${unit}.service && systemctl restart ${unit}.service && systemctl is-active --quiet ${unit}.service`)) return okay('');
+            }
             if (useDirect) {
                 for (const [profile, path] of Object.entries(paths)) {
                     const unit = profile === 'main' ? 'xray' : 'xray-bridge';
-                    if (command.startsWith(`if test -f ${path}; then cat ${path};`)) return okay(state(nodeId, profile).bytes.toString());
                     if (command === `systemctl show -p LoadState --value ${unit}.service`) return okay(profile === 'main' ? 'loaded\n' : 'not-found\n');
                     if (command === `systemctl show -p ExecStart --value ${unit}.service`) return okay(`path=/usr/local/bin/xray ; argv[]=/usr/local/bin/xray run -config ${path} ;`);
                     if (command.includes(`cat > ${path}.rebuild-`)) {
@@ -291,14 +327,14 @@ async function mount(t, models, env, service, operations) {
     };
 }
 
-async function estate(t, { simple, coldPortal, managed, operations, coreProbe }) {
+async function estate(t, { simple, coldPortal, managed, operations, coreProbe, ordinary }) {
     assert.deepEqual(Object.keys(require('node:os').networkInterfaces()), ['lo']);
     const mongo = fixture();
     t.after(() => mongo.stop());
     await mongo.start();
     const { CascadeLink: Link, HyNode: Node, RelayL2tpState: State, L2tpUser } = mongo.models;
     const db = mongo.connection.db;
-    const cards = [...roles].filter(([nodeId]) => simple || nodeId !== A).map(([nodeId, cascadeRole]) => {
+    const cards = [...roles].filter(([nodeId]) => ordinary ? [P, B].includes(nodeId) : simple || nodeId !== A).map(([nodeId, cascadeRole]) => {
         const n = Number.parseInt(nodeId, 16);
         return { _id: new ObjectId(nodeId), name: `Fixture ${cascadeRole} ${n}`, cascadeRole, type: 'xray', active: true,
             ip: `192.0.2.${n}`, machineId: String(n).repeat(32), sshHostKeySha256: String(n).repeat(64), port: 18000 + n,
@@ -313,12 +349,12 @@ async function estate(t, { simple, coldPortal, managed, operations, coreProbe })
         portalNode: new ObjectId(portalNode), bridgeNode: new ObjectId(bridgeNode), status: 'deployed', mode: 'reverse',
         tunnelPort: 17000 + Number.parseInt(linkId, 16), tunnelProtocol: 'vless', tunnelSecurity: 'none', tunnelEncryption: 'none',
         tunnelTransport: 'tcp', priority: 10, tunnelUuid: `129a0000-0000-4000-8000-${linkId.slice(-12)}`, ...extra });
-    const stock = [edge(ANCHOR, P, R1), edge(PB, R1, B), ...(simple ? [edge(PA, R1, A, {
+    const stock = ordinary ? [edge(ANCHOR, P, B)] : [edge(ANCHOR, P, R1), edge(PB, R1, B), ...(simple ? [edge(PA, R1, A, {
         geoRouting: { enabled: true, domains: [`full:${probeTargets.geo.host}`], ...(!managed && { geoip: ['198.51.100.42/32'] }) },
     })] : [])];
     const env = { NODE_ENV: 'production', C3_REBUILD_ENABLED: 'true', C3_REBUILD_RELAY_RESERVE: '1',
         ENCRYPTION_KEY: 'x'.repeat(32), ...(simple && { C3_REBUILD_SIMPLE_FORK_PROBES: JSON.stringify(probeTargets) }) };
-    if (coreProbe) env.C3_CORE_CARD_FIXTURE = true;
+    if (coreProbe && !ordinary) env.C3_CORE_CARD_FIXTURE = true;
     const composition = { nodes: cards, links: stock, controlPlaneAddresses: cards.map(row => row.ip) };
     const candidates = composeRebuildProfiles(composition);
     if (managed) {
@@ -340,16 +376,18 @@ async function estate(t, { simple, coldPortal, managed, operations, coreProbe })
     await Node.collection.insertMany(cards, write);
     await Link.collection.insertMany(edges, write);
     const snapshots = db.collection(COLLECTION), locks = db.collection(REBUILD_LOCK_COLLECTION);
-    await snapshots.insertOne(createAppliedLinkScopeSnapshot({ nodes: installed, links: edges, composition: { ...composition, nodes: installed },
+    if (!ordinary) await snapshots.insertOne(createAppliedLinkScopeSnapshot({ nodes: installed, links: edges, composition: { ...composition, nodes: installed },
         observed: pins.filter(row => row.nodeId !== R2), candidates: candidates.filter(row => row.nodeId !== R2) }), write);
-    const host = hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, coreProbe });
+    const host = hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, coreProbe, ordinary });
     const publications = [];
-    t.mock.method(require('../../services/cascadeService'), '_invalidateTopologyCache', () => publications.push('topology'));
-    t.mock.method(require('../../services/configGenerator'), 'buildPanelInlineCertificate', () => null);
+    if (!ordinary) {
+        t.mock.method(require('../../services/cascadeService'), '_invalidateTopologyCache', () => publications.push('topology'));
+        t.mock.method(require('../../services/configGenerator'), 'buildPanelInlineCertificate', () => null);
+    }
     const models = { Link, Node, State };
     const service = createRebuildService({ ...models, env, L2tpUser, ...(managed && { grantDb: mongo.connection }),
-        sync: { async _getUsersForNode() { return []; } },
-        cache: { async invalidateAllSubscriptions() { publications.push('subscriptions'); } } });
+        ...(!ordinary && { sync: { async _getUsersForNode() { return []; } },
+            cache: { async invalidateAllSubscriptions() { publications.push('subscriptions'); } } }) });
     const send = await mount(t, models, env, service, operations);
     const normalApply = (expectedPreview, operation, consent, journal) => send('/topology/deploy', { method: 'POST', operation, journal,
         body: { linkId: ANCHOR, expectedPreview, ...(consent !== undefined && { acceptPortalRestart: consent }) } });
@@ -369,6 +407,109 @@ const markerIds = marker => Object.fromEntries(Object.entries(marker).map(([key,
 const getAnchor = rows => rows.find(row => String(row._id) === ANCHOR);
 const assertReply = (reply, label, status = 200) => assert.equal(reply.status, status, `${label}: ${JSON.stringify(reply.body)}`);
 const labels = { timeout: 90_000, skip: !process.env.C3_MONGOD && 'requires owned Mongo in a private loopback namespace' };
+
+for (const mode of ['missing', 'unsupported', 'mismatch']) {
+    test(`real Mongo ordinary Capture and Apply after core update: ${mode}`, labels, async t => {
+        const { withCoreUpdateSnapshotScope, readCoreSnapshotStatus, CORE_SNAPSHOT_MISMATCH, CORE_SNAPSHOT_UNSUPPORTED } =
+            require('../../services/rebuildCoreReattestation');
+        const { STATUS_COLLECTION } = require('../../services/rebuildCoreSnapshotStatus');
+        const { makeLocks } = require('../../services/rebuildLocks');
+        const previousCore = { version: '26.5.9', digest: sha('previous core') };
+        const currentCore = { version: '26.11.9', digest: sha('updated core') };
+        const probe = { cores: new Map([[P, previousCore], [B, previousCore]]), nextDigest: currentCore.digest, observations: [], rawReads: [] };
+        const f = await estate(t, { ordinary: true, coreProbe: probe });
+        const { CascadeLink: Link, HyNode: Node } = f.mongo.models;
+        const statusRows = f.mongo.connection.db.collection(STATUS_COLLECTION);
+        const readMarker = () => statusRows.findOne({ _id: ANCHOR }, majority);
+        const capture = () => f.send('/rebuild/applied-profile-snapshot', { method: 'POST', body: { linkId: ANCHOR } });
+        assert.deepEqual(await f.snapshot(), []);
+        assert.equal(await readMarker(), null);
+        if (mode !== 'missing') {
+            const seeded = await capture();
+            assertReply(seeded, 'stock Capture establishes an existing snapshot');
+            assert.deepEqual(seeded.body, { status: 'prepared' });
+        }
+        const [before] = await f.snapshot();
+        if (before) assert.match(before.generation, /^[a-f0-9]{32}$/);
+        let opening = previousCore;
+        if (mode === 'unsupported') {
+            opening = { ...previousCore, version: '24.9.1' };
+            probe.cores.set(P, opening);
+        }
+        const updateFrom = f.mongo.commands.length;
+        const reply = await makeLocks().run((_verify, retain) => withCoreUpdateSnapshotScope({ nodeId: P, retain, Node, Link },
+            async ({ reattestAfterCoreUpdate }) => {
+                for (const node of [P, B]) assert.equal(nodeLockVerifier(node)(), true);
+                probe.cores.set(P, currentCore);
+                if (mode === 'mismatch') {
+                    const key = slot(B, 'bridge');
+                    const { bytes, generation } = f.runtime.get(key);
+                    f.runtime.set(key, { bytes: Buffer.concat([bytes, Buffer.from('\n')]), generation });
+                }
+                return reattestAfterCoreUpdate({ nodeId: P, previousCore: opening, currentCore,
+                    selectedIdentity: { machineId: '1'.repeat(32), sshHostKeySha256: '1'.repeat(64) } });
+            }), { allowStaleUnlock: false });
+        const marker = await readMarker();
+        const updateCommands = f.mongo.commands.slice(updateFrom);
+        const reason = mode === 'unsupported' ? CORE_SNAPSHOT_UNSUPPORTED : CORE_SNAPSHOT_MISMATCH;
+        assert.deepEqual(await f.snapshot(), before ? [before] : []);
+        assert.deepEqual(f.host.effects, []);
+
+        if (mode === 'missing') {
+            const from = f.mongo.commands.length;
+            const captured = await capture();
+            t.diagnostic(`update=${reply.status} marker=${marker?.reason ?? 'absent'} before=${marker?.before === null ? 'null' : 'absent'} ` +
+                `capture=${captured.status}:${captured.body.error?.code ?? captured.body.status}`);
+            assertReply(captured, 'stock Capture after updating a component with no previous snapshot');
+            assert.deepEqual(captured.body, { status: 'prepared' });
+            assert.deepEqual(reply, { status: 'not-applicable' });
+            assert.equal(marker, null);
+            assert.ok(!updateCommands.some(cmd => cmd.collection === STATUS_COLLECTION && ['insert', 'update', 'delete'].includes(cmd.name)));
+            assert.deepEqual(probe.observations, []);
+            const [capturedSnapshot] = await f.snapshot();
+            assert.match(capturedSnapshot.generation, /^[a-f0-9]{32}$/);
+            assert.ok(f.mongo.commands.slice(from).some(cmd => cmd.name === 'commitTransaction' && cmd.writeConcern?.w === 'majority'));
+        } else {
+            assert.deepEqual(reply, { status: 'review-required', reason });
+            assert.equal(marker.reason, reason);
+            assert.equal(marker.before, before.generation);
+            assert.equal(await readCoreSnapshotStatus({ Node, nodeId: P }), reason);
+        }
+
+        const savedSnapshots = await f.snapshot();
+        assert.equal(savedSnapshots.length, 1);
+        const [savedSnapshot] = savedSnapshots;
+        const priorEpoch = getAnchor(await f.rows()).rebuildApplyEpoch;
+        const preview = await f.preview();
+        assertReply(preview, 'ordinary Preview');
+        assert.equal(preview.body.allowed, true);
+        assert.match(preview.body.previewId, /^[a-f0-9]{128}$/);
+        const operation = randomUUID();
+        const applied = await f.normalApply(preview.body.previewId, operation);
+        assertReply(applied, 'ordinary Apply');
+        assert.equal((await f.status(operation)).body.status, 'succeeded');
+        assert.notEqual(getAnchor(await f.rows()).rebuildApplyEpoch, priorEpoch);
+        const expectedSlots = [P, B].flatMap(node => ['main', 'bridge'].map(profile => slot(node, profile))).sort();
+        assert.deepEqual(f.host.attempts.slice().sort(), expectedSlots);
+        assert.deepEqual(f.host.effects.map(([kind, key]) => { assert.equal(kind, 'ordinary'); return key; }).sort(), expectedSlots);
+        for (const { nodeId, profile, sha256 } of savedSnapshot.profiles)
+            assert.equal(sha(f.runtime.get(slot(nodeId, profile)).bytes), sha256, 'Apply readback matches stock snapshot bytes');
+        assert.deepEqual(await f.snapshot(), [savedSnapshot]);
+        assert.deepEqual(await readMarker(), marker);
+        assert.equal(await readCoreSnapshotStatus({ Node, nodeId: P }), before ? reason : undefined);
+        if (before) {
+            const refused = await capture();
+            t.diagnostic(`ordinary Apply=succeeded marker=${marker.reason} unchanged=true capture=${refused.status}:${refused.body.error?.code}`);
+            assertReply(refused, 'existing-snapshot diagnostic still blocks Capture after ordinary Apply', 409);
+            assert.equal(refused.body.error.code, reason);
+            assert.deepEqual(await f.snapshot(), [before]);
+            assert.deepEqual(await readMarker(), marker);
+        }
+        assert.equal(await f.locks.findOne({ _id: 'apply' }, majority), null);
+        assert.deepEqual(f.host.unexpected, []);
+        assert.equal(f.host.active.size, 0);
+    });
+}
 
 for (const orphan of [false, true]) {
     test(`real Mongo + managed Xray update after reserve Add: ${orphan ? 'orphan anchor refuses before dispatch' : 'R2 then P and hot Remove Preview'}`, labels, async t => {
@@ -584,12 +725,26 @@ for (const mode of ['success', 'unsupported-core', 'neighbor-digest', 'second-pa
             assert.deepEqual(probe.observations, Array.from({ length: 3 }, () => peers.flatMap(node => [node, node])).flat());
             assert.deepEqual(probe.rawReads, Array.from({ length: 3 }, () => peers.flatMap(node => ['main', 'bridge'].map(profile => slot(node, profile)))).flat());
             assert.equal(await readCoreSnapshotStatus({ Node, nodeId: P }), undefined);
+        } else if (mode === 'missing-snapshot') {
+            assert.deepEqual(await call(), { status: 'not-applicable' });
+            assert.equal(await readCoreSnapshotStatus({ Node, nodeId: P }), undefined);
+            assert.deepEqual(await f.snapshot(), []);
+            assert.deepEqual(f.host.contacts, []);
         } else {
-            const reason = ['unsupported-core', 'missing-snapshot'].includes(mode) ? CORE_SNAPSHOT_UNSUPPORTED : CORE_SNAPSHOT_MISMATCH;
+            const reason = mode === 'unsupported-core' ? CORE_SNAPSHOT_UNSUPPORTED : CORE_SNAPSHOT_MISMATCH;
             assert.deepEqual(await call(), { status: 'review-required', reason });
             assert.equal(await readCoreSnapshotStatus({ Node, nodeId: P }), mode === 'inventory-cas' ? undefined : reason);
             assert.deepEqual(await f.snapshot(), mode === 'inventory-cas'
                 ? [{ ...before.snapshots[0], generation: 'f'.repeat(32) }] : before.snapshots);
+            if (mode === 'unsupported-core') {
+                // A genuine existing snapshot can also produce before:null:
+                // the legacy snapshot written by this fixture has no generation.
+                const { STATUS_COLLECTION } = require('../../services/rebuildCoreSnapshotStatus');
+                const marker = await f.mongo.connection.db.collection(STATUS_COLLECTION).findOne({ _id: ANCHOR }, majority);
+                assert.equal(before.snapshots[0].generation, undefined);
+                assert.equal(marker.before, null);
+                assert.equal(marker.reason, CORE_SNAPSHOT_UNSUPPORTED);
+            }
             if (mode === 'inventory-cas' || mode === 'graph-cas') assert.equal(raced, true);
             if (mode === 'second-pass-drift') assert.equal(probe.observations.length, peers.length * 6);
         }
@@ -602,14 +757,23 @@ for (const mode of ['success', 'unsupported-core', 'neighbor-digest', 'second-pa
             assert.ok(observed.some(row => row.name === 'find' && row.collection === COLLECTION && row.readConcern?.level === 'majority'));
         }
         if (!['lost-commit', 'inventory-cas'].includes(mode)) {
+            const from = f.mongo.commands.length;
             const response = await f.preview();
-            if (mode === 'success') {
+            if (mode === 'success' || mode === 'missing-snapshot') {
                 assertReply(response, 'reserve Preview after binary update');
                 assert.equal(response.body.allowed, true);
                 assert.match(response.body.previewId, /^[a-f0-9]{128}$/);
+                if (mode === 'missing-snapshot') {
+                    const captured = await f.snapshot();
+                    assert.equal(captured.length, 1);
+                    assert.match(captured[0].generation, /^[a-f0-9]{32}$/);
+                    assert.deepEqual(captured[0].nodes.map(([nodeId]) => nodeId), peers);
+                    assert.ok(f.mongo.commands.slice(from).some(cmd => cmd.name === 'commitTransaction' && cmd.writeConcern?.w === 'majority'));
+                    t.diagnostic('reserve Preview=200:allowed after stock auto-capture');
+                }
             } else {
                 assertReply(response, 'typed reserve snapshot refusal', 409);
-                assert.equal(response.body.error.code, ['unsupported-core', 'missing-snapshot'].includes(mode) ? CORE_SNAPSHOT_UNSUPPORTED : CORE_SNAPSHOT_MISMATCH);
+                assert.equal(response.body.error.code, mode === 'unsupported-core' ? CORE_SNAPSHOT_UNSUPPORTED : CORE_SNAPSHOT_MISMATCH);
             }
         }
         if (['success', 'unsupported-core', 'lost-commit'].includes(mode)) {
@@ -640,7 +804,7 @@ for (const mode of ['success', 'unsupported-core', 'neighbor-digest', 'second-pa
         assert.deepEqual(f.host.attempts, []);
         assert.deepEqual(f.host.effects, []);
         assert.deepEqual(f.host.unexpected, []);
-        assert.equal(f.host.contacts.includes(R1), mode !== 'missing-snapshot');
+        assert.equal(f.host.contacts.includes(R1), true);
         assert.equal(f.host.active.size, 0);
     });
 }
