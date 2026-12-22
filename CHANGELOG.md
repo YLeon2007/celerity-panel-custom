@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.6.92 · Перепроверка снимка и карточки предпросмотра / Snapshot recheck and Preview cards
+
+### RU
+
+- Из карточки узла можно перепроверить снимок всей связанной группы узлов. Панель читает данные по SSH, не меняя профили и не перезапуская службы. Сбои SSH показываются отдельно от обнаруженных расхождений.
+- В предпросмотре удаления связи и снятия резерва схема теперь использует карточки узлов в стиле карты — без метрик и без редактирования. Если схему не удаётся показать, остаётся текстовый предпросмотр.
+
+### EN
+
+- The node card can recheck the snapshot of the entire connected component. The panel reads over SSH without changing profiles or restarting services. SSH failures are reported separately from observed mismatches.
+- The topology Preview for link removal and reserve withdrawal now uses read-only, map-style node cards without metrics. The text Preview remains available if the graph cannot be displayed.
+
+### zh-CN
+
+- 可在节点卡片中重新核对该节点所在的整个连通分量的快照。面板通过 SSH 读取数据，不修改配置文件，也不重启服务。SSH 连接失败与核对结果不符会分别提示。
+- 删除连接或撤下备用路径时，拓扑预览改用地图样式的只读节点卡片，不显示指标。若无法显示拓扑图，仍可查看文字预览。
+
 ## v1.6.91 · Обновление узлов / Node updates
 
 ### RU
