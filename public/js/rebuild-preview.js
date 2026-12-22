@@ -355,7 +355,7 @@
         };
         try {
             const deadline = performance.now() + 2000;
-            const url = new URL('/js/network/dist/preview-graph.js?v=9f38e0406a4fff1d', window.location.origin);
+            const url = new URL('/js/network/dist/preview-graph.js?v=5fb67c065f1f237a', window.location.origin);
             window.addEventListener('pagehide', stop, { once: true });
             void import(url.href).then(module => {
                 if (!active || !dialog.open || !container.isConnected || performance.now() > deadline) return;

@@ -179,6 +179,7 @@ if (locals.canEditRelayReserve) {
     .rebuild-graph-plot { position: relative; height: clamp(9rem, 25vh, 15rem); background: #0f172a;
         border: 1px solid #475569; border-radius: .5rem; overflow: hidden; pointer-events: none; }
     .rebuild-graph-canvas { position: absolute; inset: 0; }
+    .rebuild-graph-node-title { position: absolute; pointer-events: auto; }
     .rebuild-graph-node-cross { position: absolute; transform: translate(-50%, -50%); font-weight: 700;
         color: #f87171; line-height: 1; }
     .rebuild-graph-legend { display: flex; flex-wrap: wrap; gap: .35rem 1rem; margin: .5rem 0 0;
@@ -303,4 +304,4 @@ if (locals.canEditRelayReserve) {
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
 <%- include('rebuild-operation-progress') %>
-<script src="/js/rebuild-preview.js?v=2d44af51cb3aad63"></script>
+<script src="/js/rebuild-preview.js?v=dfd1f28f28af003b"></script>

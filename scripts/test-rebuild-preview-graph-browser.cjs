@@ -33,9 +33,14 @@ const apply = '#rebuildPreviewApply', cancel = '#rebuildPreviewCancel';
 const quote = JSON.stringify;
 const q = selector => `document.querySelector(${quote(selector)})`;
 
-function report(withdraw) {
-    const label = withdraw ? ['Основной вход', 'Действующий шлюз', 'Резервный узел']
-        : ['Preview portal', 'Preview relay', 'Preview exit <west>'];
+const names = {
+    ru: ['Основной вход', 'Действующий шлюз', 'Резервный узел'],
+    en: ['Preview portal', 'Preview relay', 'Preview exit <west>'],
+    'zh-CN': ['主入口', '华东区域中继节点国际出口网关', '超长名称测试：国际出口备用节点跨区域容灾线路监控及切换验证🌐'],
+};
+
+function report(withdraw, lang) {
+    const label = names[lang];
     return { allowed: true, ...(!withdraw && { removal: true }), previewId: 'a'.repeat(128),
         nodes: [{ nodeId: portal, role: 'portal', profiles: [
             { profile: 'main', change: 'replace', protectedChanged: false, sections: ['routing'] },
@@ -56,7 +61,7 @@ test('native Preview renders only the returned graph; fallbacks and cancel send 
     const scratch = mkdtempSync(join(process.env.TMPDIR, 'preview-graph-'));
     const browser = new Firefox();
     const previews = [], mutations = [], errors = [], assets = [];
-    let mode = 'present', releaseAsset, exit, topologyReads = 0;
+    let mode = 'present', lang = 'en', releaseAsset, exit, topologyReads = 0;
     const server = createServer(async (req, res) => {
         const { pathname, searchParams } = new URL(req.url, 'http://fixture.invalid');
         const send = (body, status = 200, type = 'application/json') => {
@@ -72,7 +77,7 @@ test('native Preview renders only the returned graph; fallbacks and cancel send 
                 const withdraw = mode === 'withdraw';
                 assert.deepEqual(body, withdraw ? { linkId } : { linkId, remove: true });
                 previews.push(body);
-                const view = report(withdraw);
+                const view = report(withdraw, lang);
                 if (mode === 'missing') delete view.previewGraph;
                 if (mode === 'malformed') view.previewGraph.edges[1].target = 'not-in-preview';
                 return send(view);
@@ -120,7 +125,21 @@ test('native Preview renders only the returned graph; fallbacks and cancel send 
         assert.match(await browser.evaluate('navigator.userAgent'), /Firefox\//);
         await browser.send('session.subscribe', { events: ['network.beforeRequestSent'] });
         const origin = `http://127.0.0.1:${server.address().port}`;
-        const page = (lang, map = true) => browser.navigate(`${origin}/panel/nodes?lang=${lang}${map ? '&map=modern' : ''}`);
+        const page = async (locale, map = true) => {
+            lang = locale;
+            await browser.navigate(`${origin}/panel/nodes?lang=${locale}${map ? '&map=modern' : ''}`);
+            await browser.evaluate(`(() => {
+                window.previewGraphPaint = new Set();
+                // Cytoscape can paint text into an offscreen texture first.
+                for (const ctx of [CanvasRenderingContext2D, window.OffscreenCanvasRenderingContext2D].filter(Boolean)) {
+                    const fillText = ctx.prototype.fillText;
+                    ctx.prototype.fillText = function(text, ...args) {
+                        if (this.fillStyle === '#f8fafc') window.previewGraphPaint.add(text.trim());
+                        return fillText.call(this, text, ...args);
+                    };
+                }
+            })()`);
+        };
         const choose = async lang => {
             const selector = `.nmc-pill[data-link="link-${linkId}"]`;
             await browser.wait(`!!${q(selector)}`);
@@ -146,7 +165,7 @@ test('native Preview renders only the returned graph; fallbacks and cancel send 
             assert.equal(await browser.evaluate(`${q(`${graphHost} h3`)}.textContent`), withdraw ? copy.removeReserveTitle : copy.removeLinkTitle);
             const plot = q(`${graphHost} [role="img"]`);
             const label = await browser.evaluate(`${plot}.getAttribute('aria-label')`);
-            const [entry, middle, exit] = report(withdraw).previewGraph.nodes.map(row => row.label);
+            const [entry, middle, exit] = names[lang];
             const affectedLink = withdraw ? copy.reserveRemovedEdge : copy.removedEdge;
             assert.equal(label, [`${entry} (${copy.changedNode})`, `${middle} (${copy.retainedNode})`,
                 `${exit} (${withdraw ? copy.retainedNode : copy.removedNode})`, `${entry} → ${middle} (${copy.retainedEdge})`,
@@ -168,6 +187,34 @@ test('native Preview renders only the returned graph; fallbacks and cancel send 
                 }
                 return ${quote([rgb, [250, 204, 21], [148, 163, 184]])}.every(([r,g,b]) => colors.has(r*65536 + g*256 + b));
             })()`, 5000);
+            const painted = await browser.evaluate('[...window.previewGraphPaint].filter(text => text !== "×")');
+            const expectedLines = {
+                ru: [entry, 'Действующий', 'шлюз', exit],
+                en: [entry, middle, 'Preview exit', '<west>'],
+                'zh-CN': [entry],
+            }[lang];
+            for (const line of expectedLines) assert.ok(painted.includes(line), `Firefox did not paint ${quote(line)}: ${quote(painted)}`);
+            if (lang === 'zh-CN') {
+                const others = painted.filter(line => line !== entry);
+                assert.equal(others.length, 4, quote(painted));
+                const middleLines = others.filter(line => middle.includes(line));
+                assert.equal(middleLines.length, 2, quote(painted));
+                assert.equal(middleLines.join(''), middle);
+                const longLines = others.filter(line => !middleLines.includes(line));
+                assert.match(longLines[1], /…$/);
+                assert.ok(exit.startsWith(longLines.join('').slice(0, -1)), quote(longLines));
+            } else {
+                assert.deepEqual(new Set(painted), new Set(expectedLines));
+            }
+            assert.deepEqual(await browser.evaluate(`(() => {
+                const plot = ${plot}, r = plot.getBoundingClientRect();
+                return [...plot.querySelectorAll('[title]')].map(node => {
+                    const { x, y, width, height } = node.getBoundingClientRect();
+                    const hit = document.elementFromPoint(x + width / 2, y + height / 2);
+                    return [node.title, width > 0 && height > 0 && x >= r.left && y >= r.top
+                        && x + width <= r.right && y + height <= r.bottom, hit === node];
+                });
+            })()`), names[lang].map(name => [name, true, true]));
         };
         const paint = () => browser.evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))');
         const screenshot = async name => {
