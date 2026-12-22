@@ -16,7 +16,7 @@ const graph = { version: 1, kind: 'remove-link', nodes: [
 const report = { allowed: true, removal: true, previewId: 'a'.repeat(128), nodes: [{ nodeId: 'a'.repeat(24), role: 'portal',
     profiles: [{ profile: 'main', change: 'replace', protectedChanged: false, sections: ['routing'] }] }] };
 
-function fixture(load) {
+function fixture(load, clock) {
     const parts = new Map();
     const window = new EventTarget();
     const lang = 'en';
@@ -37,7 +37,8 @@ function fixture(load) {
     let now = 0;
     const document = { readyState: 'loading', getElementById: element, addEventListener() {}, querySelector: () => null };
     // Substitute only the import boundary; the companion Firefox test loads the emitted module unchanged.
-    vm.runInNewContext(shared.replace(/\bimport\(/g, 'load('), { window, document, load, performance: { now: () => now }, URL });
+    vm.runInNewContext(shared.replace(/\bimport\(/g, 'load('),
+        { window, document, load, performance: { now: clock || (() => now) }, URL });
     const part = suffix => element('rebuildPreview' + suffix);
     const show = (previewGraph, value = report) => window.C3RebuildPreview.confirmRemove({
         report: { ...value, previewGraph }, lookupNode: () => ({ label: 'Stock text node' }),
@@ -157,4 +158,17 @@ test('a rejected import from a dismissed dialog cannot clear a newer graph', asy
     assert.equal(ui.part('Graph').childElementCount, 1);
     ui.cancel();
     await second;
+});
+
+test('a synchronous optional graph setup failure cannot close the stock review', async () => {
+    const ui = fixture(() => assert.fail('failed graph clock must not load the bundle'),
+        () => { throw new Error('optional graph clock unavailable'); });
+    const pending = ui.show(graph);
+    const result = pending.then(value => ({ value }), error => ({ error }));
+    await flush();
+    stock(ui);
+    assert.equal(ui.part('Graph').hidden, true);
+    assert.equal(typeof ui.part('Apply').onclick, 'function');
+    ui.cancel();
+    assert.deepEqual(await result, { value: null });
 });

@@ -341,7 +341,8 @@
 
     // Optional display only: never wait for the renderer or consult a map/API for its data.
     function showPreviewGraph(container, dialog, graph, copy) {
-        if (!container || !graph || !copy) return;
+        if (!container?.isConnected || !graph || !copy || typeof container.replaceChildren !== 'function' ||
+            typeof window.addEventListener !== 'function' || typeof window.removeEventListener !== 'function') return;
         let active = true, destroy;
         const stop = () => {
             if (!active) return;
@@ -352,14 +353,16 @@
             container.hidden = true;
             container.replaceChildren();
         };
-        const deadline = performance.now() + 2000;
-        window.addEventListener('pagehide', stop, { once: true });
-        const url = new URL('/js/network/dist/preview-graph.js?v=9f38e0406a4fff1d', window.location.origin);
-        void import(url.href).then(module => {
-            if (!active || !dialog.open || !container.isConnected || performance.now() > deadline) return;
-            container.hidden = false;
-            destroy = module.mount(container, graph, copy, stop);
-        }).catch(stop);
+        try {
+            const deadline = performance.now() + 2000;
+            const url = new URL('/js/network/dist/preview-graph.js?v=9f38e0406a4fff1d', window.location.origin);
+            window.addEventListener('pagehide', stop, { once: true });
+            void import(url.href).then(module => {
+                if (!active || !dialog.open || !container.isConnected || performance.now() > deadline) return;
+                container.hidden = false;
+                destroy = module.mount(container, graph, copy, stop);
+            }).catch(stop);
+        } catch (_) { stop(); }
         return stop;
     }
 
