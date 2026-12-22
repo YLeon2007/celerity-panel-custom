@@ -680,6 +680,19 @@ def r1_baseline_fields(row):
     return {k: row[k] for k in names}
 
 
+def exercise_source(manifest, name):
+    key = SOURCE_PREFIX+name
+    need(key in manifest['files'] and literal(r'[a-z0-9_]{1,48}\.py', name), 'PANEL_ACTIVATION_SOURCE')
+    path = EXERCISE_ROOT/name
+    st = path.lstat()
+    size, pin = manifest['files'][key]
+    need(stat.S_ISREG(st.st_mode) and (st.st_size, st.st_uid, stat.S_IMODE(st.st_mode)) == (size, EXERCISE_SOURCE_UID, 0o400)
+         and 0 < size <= EXERCISE_MEMBER_MAX, 'PANEL_ACTIVATION_SOURCE')
+    raw = path.read_bytes()
+    need(len(raw) == size and hashlib.sha256(raw).hexdigest() == pin, 'PANEL_ACTIVATION_SOURCE_PIN')
+    return raw, pin
+
+
 class ActivationContext:
     """Bound to the single P exercise and its original, synchronous controller."""
 
@@ -730,17 +743,7 @@ class ActivationContext:
             'sha256': pin, 'body': base64.b64encode(zlib.compress(raw, 1)).decode('ascii')}))
 
     def source(self, name):
-        key = SOURCE_PREFIX+name
-        need(key in self._manifest['files'] and key.startswith(SOURCE_PREFIX) and
-             literal(r'[a-z0-9_]{1,48}\.py', name), 'PANEL_ACTIVATION_SOURCE')
-        path = EXERCISE_ROOT/name
-        st = path.lstat()
-        size, pin = self._manifest['files'][key]
-        need(stat.S_ISREG(st.st_mode) and (st.st_size, st.st_uid, stat.S_IMODE(st.st_mode)) == (size, EXERCISE_SOURCE_UID, 0o400)
-             and 0 < size <= EXERCISE_MEMBER_MAX, 'PANEL_ACTIVATION_SOURCE')
-        raw = path.read_bytes()
-        need(len(raw) == size and hashlib.sha256(raw).hexdigest() == pin, 'PANEL_ACTIVATION_SOURCE_PIN')
-        return raw, pin
+        return exercise_source(self._manifest, name)
 
     def arm(self, enrollment):
         from simple_fork_baseline import EDGES
@@ -830,21 +833,35 @@ class WorkerRPC:
         return row['result']
 
 
-def case_summary(receipt, context):
+def case_summary(receipt, context, *, managed=False):
     from simple_fork_scenario import FAULT_LABELS, PPP_LABELS
-    need(type(receipt) is dict and receipt.keys() == {'schema', 'addOperationId', 'removeOperationId', 'faults', 'events', 'ppp'} and
-         receipt['schema'] == 'c3-test-b-simple-fork/v1' and receipt['faults'] == FAULT_LABELS and
-         all(literal(BOOT_ID, receipt[k]) for k in ('addOperationId', 'removeOperationId')) and
-         receipt['addOperationId'] != receipt['removeOperationId'] and len(context._spent) == 3, 'PANEL_ACTIVATION_CASE')
+    schema, last, labels = 'c3-test-b-simple-fork/v1', 'removeOperationId', PPP_LABELS
+    extra = set()
+    if managed:
+        from vm_fork_managed import MANAGED_PPP_LABELS, SCHEMA
+        schema, last, labels = SCHEMA, 'previewOperationId', MANAGED_PPP_LABELS
+        extra = {'updates'}
+    fields = ('schema', 'addOperationId', last, 'faults')
+    need(type(receipt) is dict and receipt.keys() == set(fields) | {'events', 'ppp'} | extra and
+         receipt['schema'] == schema and receipt['faults'] == FAULT_LABELS and len(context._spent) == 3,
+         'PANEL_ACTIVATION_CASE')
+    ids = [receipt['addOperationId'], receipt[last]]
+    if managed:
+        updates = receipt['updates']
+        need(type(updates) is dict and updates.keys() == {'fault', 'xray', 'agent-upgrade', 'agent-current'},
+             'PANEL_ACTIVATION_CASE')
+        ids.extend(updates.values())
+    need(all(literal(BOOT_ID, op) for op in ids) and len(set(ids)) == len(ids), 'PANEL_ACTIVATION_CASE')
     events, ppp = receipt['events'], receipt['ppp']
-    need(type(events) is list and 0 < len(events) <= 32 and all(type(row) is dict for row in events) and
+    # Managed adds the ordered update checkpoints but never emits Remove Apply.
+    need(type(events) is list and 0 < len(events) <= (34 if managed else 32) and all(type(row) is dict for row in events) and
          type(ppp) is dict and type(ppp.get('sshExit')) is int and ppp['sshExit'] == 0 and
-         [row['label'] for row in ppp['checkpoints']] == ['opening', *PPP_LABELS, 'closing'], 'PANEL_ACTIVATION_CASE')
+         [row['label'] for row in ppp['checkpoints']] == ['opening', *labels, 'closing'], 'PANEL_ACTIVATION_CASE')
     def sha(value):
         return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     reserve = [pin for pin, kind in context._evidence.items() if kind == 'r2-card-preparation']
     need(len(reserve) == 1, 'PANEL_RESERVE_CARD_PREPARATION')
-    return {k: receipt[k] for k in ('schema', 'addOperationId', 'removeOperationId', 'faults')} | {
+    return {k: receipt[k] for k in (*fields, *sorted(extra))} | {
         'caseSha256': sha(receipt), 'pppSha256': sha(ppp), 'r2PreparationSha256': reserve[0],
         'pppCheckpoints': [row['label'] for row in ppp['checkpoints']],
         'traffic': {row['phase']: [flow['evidenceSha256'] for flow in row['flows']] for row in events if row.get('kind') == 'traffic'},
@@ -868,13 +885,16 @@ def run_activation(panel, data, manifest, session, rpc, emit):
         return
     entry = importlib.import_module('vm_fork_entry')
     need(callable(getattr(entry, 'run', None)), 'PANEL_ACTIVATION_ENTRY')
-    emit(serial_frame('PANEL_CASE', {'nonce': data['nonce'], 'case': case_summary(entry.run(session, context), context)}))
+    managed = SOURCE_PREFIX+'vm_fork_managed.py' in manifest['files']
+    case = case_summary(entry.run(session, context), context, managed=managed)
+    emit(serial_frame('PANEL_CASE', {'nonce': data['nonce'], 'case': case}))
 
 
 def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None, rpc=None, emit=None):
     deadline = time.monotonic() + timeout
     receipt = panel_identity(nonce, manifest)
     identity = SETUP_SOURCE in manifest['files']
+    managed = SOURCE_PREFIX+'vm_fork_managed.py' in manifest['files']
     worker_sha = manifest['files']['panel_worker'][1]
     phase = 'NETWORK'
     result = None
@@ -889,6 +909,7 @@ def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None,
         report(label)
 
     try:
+        need(not managed or (activation is not None and not identity), 'PANEL_ACTIVATION_MODE')
         if activation is not None:
             need(activation['roles']['P'] == observe(activation['roles']['P']['nonce']), 'PANEL_ACTIVATION_PORTAL')
             put(RUN/'exercise.claim', (nonce.encode(),), 0o400)
@@ -957,8 +978,19 @@ def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None,
                     panel.install_exercise_traces(Path('/app'))
                     options['exercise_environment'].update(C3_REBUILD_L2TP_INSTALL_ENABLED='true',
                         C3_REBUILD_SIMPLE_FORK_PROBES='{"default":{"host":"default.fixture.invalid"},"geo":{"host":"geo.fixture.invalid"}}')
-            result = panel.probe(PANEL_RUNTIME, plan, nonce, timeout=remaining, app=Path('/app'),
-                                 progress=progress, cancelled=cancelled, **options)
+            if managed:
+                source, _ = exercise_source(manifest, 'vm_fork_release.py')
+                release = types.ModuleType('vm_fork_release')
+                release.__file__ = str(EXERCISE_ROOT/'vm_fork_release.py')
+                exec(compile(source, release.__file__, 'exec'), release.__dict__)
+                with release.serve() as env:
+                    check()
+                    result = panel.probe(PANEL_RUNTIME, plan, nonce, timeout=deadline-time.monotonic(), app=Path('/app'),
+                                         progress=progress, cancelled=cancelled, release_environment=env, **options)
+                check()
+            else:
+                result = panel.probe(PANEL_RUNTIME, plan, nonce, timeout=remaining, app=Path('/app'),
+                                     progress=progress, cancelled=cancelled, **options)
         except panel.Refusal as exc:
             return {**receipt, 'status': 'HOLD', 'reason': str(exc), 'waits': exc.waits, 'disposed': exc.disposed}
         progress('NETWORK_AFTER')

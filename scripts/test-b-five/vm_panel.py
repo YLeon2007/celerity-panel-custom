@@ -612,7 +612,7 @@ def health_ps(children):
 
 def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: None, cancelled=lambda: False,
           exercise=None, exercise_environment=None, report_log=None, report_http_error=None, setup_identity=False,
-          onboarding_wizard=False):
+          onboarding_wizard=False, release_environment=None):
     """After exact opening checks, optionally run a trusted synchronous ``exercise(PanelSession)``.
 
     Only the fenced P worker (or the isolated offline TEST) may opt in. No
@@ -631,6 +631,12 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
         'CC_AGENT_OFFLINE_KIT_DIR':'/var/lib/c3-testb-agent', 'C3_REBUILD_L2TP_INSTALL_ENABLED':'true',
         'C3_REBUILD_SIMPLE_FORK_PROBES':'{"default":{"host":"default.fixture.invalid"},"geo":{"host":"geo.fixture.invalid"}}',
     }))), 'PANEL_EXERCISE_ENVIRONMENT')
+    need(release_environment is None or (exercise_environment is not None and exercise is not None and
+         not setup_identity and type(release_environment) is dict and release_environment == {
+             'NODE_USE_ENV_PROXY': '1', 'HTTPS_PROXY': 'http://127.0.0.1:18444',
+             'NO_PROXY': '127.0.0.1,localhost,::1', 'NODE_EXTRA_CA_CERTS': '/run/c3-testb-release/ca.pem',
+         }), 'PANEL_RELEASE_ENVIRONMENT')
+    release_env = dict(release_environment or {})  # freeze before any child starts
     progress('STATE')
     need(not cancelled(), 'PANEL_CANCELLED')
     need(not any(listeners(PORTS.values()).values()), 'PANEL_PORT_OCCUPIED')
@@ -757,7 +763,7 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
                'MONGO_URI': uri, 'REDIS_URL': f"redis://{LO}:{PORTS['redis']}/0", 'LOG_LEVEL': 'info' if report_log is not None else 'warn',
                'AWS_EC2_METADATA_DISABLED': 'true',
                **({'C3_REBUILD_RELAY_RESERVE': '1'} if exercise is not None and not setup_identity else {}),
-               **(exercise_environment or {})},
+               **(exercise_environment or {}), **release_env},
               serve)
         enter('HEALTH')
         phase_end = health_deadline(time.monotonic(), end)

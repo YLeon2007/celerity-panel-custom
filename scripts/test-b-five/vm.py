@@ -116,6 +116,9 @@ def sandbox_args(work, output, owner, source, deadline=0, *, accel):
     agent_files = {str(prep.AGENT_ROOT/name): prep.AGENT_DONOR/name for name in prep.guest.AGENT_KIT_FILES.values()}
     relay_files = {} if owner.get('exercise') in l.VM_IDENTITY_EXERCISES else RELAY_INPUTS
     inputs = FILES | PANEL_INPUTS | relay_files | (agent_files if owner.get('exercise') else {})
+    if 'vm_fork_managed.py' in source['harness']:
+        l.need(owner.get('exercise') == l.VM_MANAGED_FORK, 'VM_MANAGED_MODE')
+        inputs.update(l.managed_inputs(work))
     for path in (*inputs.values(), TOOLS):
         l.need(path.resolve() == path, 'VM_INPUT_PATH:' + path.name)
     return ['/usr/bin/bwrap', '--unshare-all', '--unshare-user', '--disable-userns', '--die-with-parent',
@@ -386,8 +389,11 @@ def scope_run(work, owner, cg):
         else:
             progress = [json.loads(line) for line in (output/'activation-progress.jsonl').read_text().splitlines()]
             errors = [json.loads(line) for line in (output/'panel-http-errors.jsonl').read_text().splitlines()]
-            check_case(joined['case'], ledger, output/'native-evidence', progress, errors, roles=runtime['ssh'])
+            managed = 'vm_fork_managed.py' in source['harness']
+            check_case(joined['case'], ledger, output/'native-evidence', progress, errors, roles=runtime['ssh'], managed=managed)
             result.update(caseSha256=joined['case']['caseSha256'], r2PreparationSha256=joined['case']['r2PreparationSha256'])
+            if managed:
+                result.update(exercise=l.VM_MANAGED_FORK)
         l.save(work/'vm-joined.json', result)
         return
     raise l.Hold(admission['reason'])
@@ -802,29 +808,34 @@ def check_listener_evidence(carrier, root):
         raise l.Hold('VM_FAULT_LISTENER_EVIDENCE') from None
 
 
-def check_reserve_preparation(reserve, case, carriers, progress, errors, roles):
+def check_reserve_preparation(reserve, case, carriers, progress, errors, roles, *, managed=False):
     from simple_fork_baseline import RESERVE_BRIDGE_MISSING
     from simple_fork_scenario import PREVIEW
     baseline_op, observation, preview, apply = (reserve[k] for k in
         ('baselineOperationId','observationOperationId','previewOperationId','operationId'))
-    add, remove = case['addOperationId'], case['removeOperationId']
-    l.need(len({baseline_op, observation, preview, apply, add, remove}) == 6 and carriers and
+    add = case['addOperationId']
+    tail = (case['previewOperationId'], *case['updates'].values()) if managed else (case['removeOperationId'],)
+    ids = (baseline_op, observation, preview, apply, add, *tail)
+    l.need(len(set(ids)) == len(ids) and carriers and
            reserve['anchorLinkId'] == carriers[0]['linkId'] and all(
                (row['boot'],row['dmi']) == (roles[role]['boot'],roles[role]['dmi'])
                for role,row in (('R1',reserve['r1']),('R2',reserve['before']),('R2',reserve['after']))),
            'VM_RESERVE_CARD_PREPARATION')
     order = ('baseline-settled','profile-snapshot-verified','baseline','r2-observation-intent','r2-observation-refused',
              'r2-card-preview-intent','r2-card-preview-verified','r2-card-apply-intent','r2-card-apply-ack',
-             'r2-card-prepared','add-draft','add-preview','add-apply','add','remove-apply','remove')
+             'r2-card-prepared','add-draft','add-preview','add-apply','add')
+    suffix = () if managed else (tail[0], tail[0])
+    if not managed:
+        order += ('remove-apply','remove')
     rows = [r for r in progress if r.get('phase') in order and
             (r['phase'] not in ('baseline','add-draft','add-preview','add-apply','add','remove-apply','remove') or
              r.get('kind') == ({'baseline':'traffic','add':'settled','remove':'settled'}.get(r['phase'],'intent')))]
     add_preview = rows[11].get('operationId') if len(rows) == len(order) else None
     l.need(tuple(r['phase'] for r in rows) == order and
            tuple(r.get('operationId') for r in rows) == (baseline_op,baseline_op,None,observation,observation,
-                preview,preview,apply,apply,apply,None,add_preview,add,add,remove,remove) and
+                 preview,preview,apply,apply,apply,None,add_preview,add,add,*suffix) and
            type(add_preview) is str and re.fullmatch(panel_runtime.OPERATION_ID, add_preview) and
-           add_preview not in {baseline_op, observation, preview, apply, add, remove}, 'VM_RESERVE_CARD_PHASE_ORDER')
+           add_preview not in ids, 'VM_RESERVE_CARD_PHASE_ORDER')
     prepared = {'phase':'r2-card-prepared','operationId':apply,'evidenceSha256':case['r2PreparationSha256']}
     l.need(rows[9]['sha256'] == hashlib.sha256(json.dumps(prepared,sort_keys=True,separators=(',',':')).encode()).hexdigest(),
            'VM_RESERVE_CARD_PHASE_EVIDENCE')
@@ -835,21 +846,64 @@ def check_reserve_preparation(reserve, case, carriers, progress, errors, roles):
            'VM_RESERVE_CARD_OBSERVATION')
 
 
-def check_case(case, ledger, evidence_root, progress, errors, *, roles):
+def check_managed_progress(case, progress):
+    from simple_fork_scenario import FAULT_LABELS
+
+    add, preview, updates = (case[k] for k in ('addOperationId','previewOperationId','updates'))
+    expected = (
+        ('settled','add',add), ('managed-progress','opening',add),
+        ('managed-progress','fault',updates['fault']), ('managed-progress','rollback-verified',updates['fault']),
+        ('managed-progress','xray',updates['xray']), ('managed-progress','reattested',updates['xray']),
+        ('managed-progress','agent-upgrade',updates['agent-upgrade']),
+        ('managed-progress','agent-current',updates['agent-current']),
+        ('managed-progress','agent-no-restart',updates['agent-current']),
+        ('intent','remove-draft',None), ('intent','remove-preview',preview),
+        ('managed-progress','preview',preview), ('traffic','added',None),
+        *(row for leg in FAULT_LABELS for row in (('intent',leg,None), ('traffic',leg+'-cut',None),
+                                                ('traffic',leg+'-returned',None), ('fault-settled',leg,None))),
+    )
+    tracked = {row[:2] for row in expected}
+    rows = [r for r in progress if r.get('kind') in ('managed-progress','managed-terminal') or
+            (r.get('kind'), r.get('phase')) in tracked or r.get('phase') in ('remove-apply','remove','removed')]
+    l.need(tuple((r.get('kind'),r.get('phase'),r.get('operationId')) for r in rows) == expected, 'VM_MANAGED_PROGRESS')
+    for row in rows:
+        if row['kind'] == 'managed-progress' or row['phase'] == 'remove-preview':
+            payload = {k: row[k] for k in ('kind','phase','operationId')}
+            l.need(row['sha256'] == hashlib.sha256(json.dumps(payload,sort_keys=True,separators=(',',':')).encode()).hexdigest(),
+                   'VM_MANAGED_PROGRESS')
+
+
+def check_case(case, ledger, evidence_root, progress, errors, *, roles, managed=False):
     from simple_fork_scenario import FAULT_LABELS, PPP_LABELS, _Book
     from simple_fork_baseline import STOCK_DWELL_SECONDS
     from types import SimpleNamespace
-    l.need(type(case) is dict and case.keys() == {'schema', 'addOperationId', 'removeOperationId', 'faults',
-           'caseSha256','pppSha256','pppCheckpoints','traffic','settled','restores','r2PreparationSha256'} and
-           case['schema'] == 'c3-test-b-simple-fork/v1' and case['faults'] == list(FAULT_LABELS) and
+    schema, last, extra = 'c3-test-b-simple-fork/v1', 'removeOperationId', set()
+    if managed:
+        from vm_fork_managed import MANAGED_PPP_LABELS, SCHEMA
+        schema, last, extra, PPP_LABELS = SCHEMA, 'previewOperationId', {'updates'}, MANAGED_PPP_LABELS
+    l.need(type(case) is dict and case.keys() == {'schema', 'addOperationId', last, 'faults',
+           'caseSha256','pppSha256','pppCheckpoints','traffic','settled','restores','r2PreparationSha256'} | extra and
+           case['schema'] == schema and case['faults'] == list(FAULT_LABELS) and
            case['pppCheckpoints'] == ['opening', *PPP_LABELS, 'closing'] and
-           all(type(case[k]) is str and re.fullmatch(r'[a-f0-9]{64}', case[k]) for k in ('caseSha256','pppSha256')) and
-           all(type(case[k]) is str and re.fullmatch(panel_runtime.OPERATION_ID, case[k]) for k in ('addOperationId','removeOperationId')) and
-           case['addOperationId'] != case['removeOperationId'] and
-           case['settled'] == {'add': case['addOperationId'], 'remove': case['removeOperationId']}, 'VM_NATIVE_CASE')
+           all(type(case[k]) is str and re.fullmatch(r'[a-f0-9]{64}', case[k]) for k in ('caseSha256','pppSha256')),
+           'VM_NATIVE_CASE')
+    ids = [case['addOperationId'], case[last]]
+    settled = {'add': case['addOperationId']}
+    if managed:
+        updates = case['updates']
+        l.need(type(updates) is dict and updates.keys() == {'fault','xray','agent-upgrade','agent-current'}, 'VM_NATIVE_CASE')
+        ids.extend(updates.values())
+    else:
+        settled['remove'] = case[last]
+    l.need(all(type(op) is str and re.fullmatch(panel_runtime.OPERATION_ID, op) for op in ids) and
+           len(set(ids)) == len(ids) and case['settled'] == settled, 'VM_NATIVE_CASE')
     reserve = read_evidence(evidence_root, case['r2PreparationSha256'], 'r2-card-preparation')
-    check_reserve_preparation(reserve, case, ledger['carriers'], progress, errors, roles)
-    phases = {'baseline', 'added', 'removed', *(f'{leg}-{phase}' for leg in FAULT_LABELS for phase in ('cut','returned'))}
+    check_reserve_preparation(reserve, case, ledger['carriers'], progress, errors, roles, managed=managed)
+    if managed:
+        check_managed_progress(case, progress)
+    phases = {'baseline', 'added', *(f'{leg}-{phase}' for leg in FAULT_LABELS for phase in ('cut','returned'))}
+    if not managed:
+        phases.add('removed')
     traffic = case['traffic']
     l.need(type(traffic) is dict and traffic.keys() == phases and
            all(type(rows) is list and len(rows) == 2 and all(type(x) is str and re.fullmatch(r'[a-f0-9]{64}', x)
@@ -1267,7 +1321,7 @@ def host_routes(deadline=None):
     return links, routes
 
 
-def check_sandbox_mounts(accel, *, setup_identity=False):
+def check_sandbox_mounts(accel, *, setup_identity=False, managed=False):
     l.need(not any(os.path.lexists(p) for p in ('/sys', '/home', '/run', '/dev/net/tun')) and
            os.getuid() == os.geteuid() == 1000 and set(os.listdir('/etc')) == {'passwd'} and
            Path('/etc/passwd').read_bytes() == SANDBOX_PASSWD, 'VM_UNEXPECTED_EXPOSURE')
@@ -1279,6 +1333,8 @@ def check_sandbox_mounts(accel, *, setup_identity=False):
     l.need(all(os.statvfs(p).f_flag & os.ST_RDONLY for p in (*FILES, *PANEL_INPUTS, *relay_files, '/tools', '/staged/harness', prep.ARCHIVE,
                                                           prep.XKEYGEN, '/etc/passwd')) and
            not os.statvfs(WORK).f_flag & os.ST_RDONLY, 'VM_MOUNT_ACCESS')
+    if managed:
+        l.need(all(os.statvfs(p).f_flag & os.ST_RDONLY for p in l.managed_inputs(WORK)), 'VM_MANAGED_MOUNT_ACCESS')
 
 
 def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel):
@@ -1286,16 +1342,18 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel):
     private = l.ns(fields=VM_NS)
     l.need(all(private[k] != host_ns[k] for k in private), 'VM_HOST_NAMESPACES_VISIBLE')
     identity = l.VM_SETUP_MODULE in harness
-    check_sandbox_mounts(accel, setup_identity=identity)
-    opening = host_routes()
+    managed = 'vm_fork_managed.py' in harness
     activation = nonce is not None
+    l.need(not managed or (activation and not identity), 'VM_MANAGED_MODE')
+    check_sandbox_mounts(accel, setup_identity=identity, managed=managed)
+    opening = host_routes()
     if activation:
         l.need(all(os.statvfs(prep.AGENT_ROOT/name).f_flag & os.ST_RDONLY for name in prep.guest.AGENT_KIT_FILES.values()),
                'VM_AGENT_KIT_MOUNT_ACCESS')
     l.need(not activation or re.fullmatch(r'[a-f0-9]{32}', nonce), 'VM_ACTIVATION_NONCE')
     l.need(not identity or activation, 'VM_SETUP_IDENTITY_ACTIVATION')
     exercise = (l.VM_ONBOARDING if l.VM_WIZARD_MODULE in harness else
-                l.VM_SETUP_IDENTITY if identity else l.VM_EXERCISE)
+                l.VM_SETUP_IDENTITY if identity else l.VM_MANAGED_FORK if managed else l.VM_EXERCISE)
     check_harness(harness, activation, exercise)
     for name, digest in harness.items():
         l.verify(l.HERE/name, digest)
@@ -1338,7 +1396,7 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel):
                     l.save(WORK/'relay-seed.json', relay_plan)
                 selected = prep.exercise_inputs(Path(prep.ARCHIVE), exercise_sources) if exercise_sources is not None else None
                 seeds = prep.prepare(WORK, Path(prep.ARCHIVE), Path(prep.XRAY_ZIP), media, gate, panel=payload, relay=relay,
-                                     exercise=selected)
+                                     exercise=selected, **({'managed': True} if managed else {}))
             resource.setrlimit(resource.RLIMIT_FSIZE, (96*1024**2, 1024*1024**2))
             seed_pins = {role: {k: seed[k] for k in ('diskSha256', 'slot', 'filesSha256')} for role, seed in seeds.items()}
             l.save(WORK/'seed-plan.json', seed_pins)
