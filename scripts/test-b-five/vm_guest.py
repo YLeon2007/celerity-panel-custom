@@ -723,6 +723,10 @@ class ActivationContext:
         public = {k: row[k] for k in ('kind', 'phase') if literal(r'[a-z][a-z0-9-]{0,62}', row.get(k))}
         public.update(timing_fields(row))
         public.update(r1_baseline_fields(row))
+        if row.get('kind') == 'managed-terminal':
+            need(MANAGED_SOURCE in self._manifest['files'], 'PANEL_ACTIVATION_MANAGED_EVENT')
+            from vm_fork_broadcast import terminal_fields
+            public.update(terminal_fields(row))
         if literal(BOOT_ID, row.get('operationId')):
             public['operationId'] = row['operationId']
         self._emit(serial_frame('PANEL_EVENT', {'nonce': self.nonce, 'seq': self._record_count, **public,

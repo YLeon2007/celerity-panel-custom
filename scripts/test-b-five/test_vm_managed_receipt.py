@@ -43,6 +43,17 @@ def op(number):
 
 
 class MirrorTests(unittest.TestCase):
+    def test_terminal_fields_allow_exact_outcomes_but_not_arbitrary_output(self):
+        from vm_fork_broadcast import Hold, terminal_fields
+        row = {'kind': 'managed-terminal', 'phase': 'xray', 'operationId': op(9),
+               'status': 'unknown', 'reasons': ['LOCK_UNCONFIRMED', 'AFTER_FAILURE']}
+        self.assertEqual(terminal_fields(row | {'stderr': 'private'}),
+                         {'status': 'unknown', 'reasons': ['LOCK_UNCONFIRMED', 'AFTER_FAILURE']})
+        for patch in ({'phase': 'unknown'}, {'status': 'running'}, {'reasons': ['private', None]},
+                      {'reasons': ['LOCK_UNCONFIRMED']}, {'operationId': 'foreign'}):
+            with self.assertRaisesRegex(Hold, 'TERMINAL_FIELDS'):
+                terminal_fields(row | patch)
+
     def test_panel_only_environment_and_exact_allowlist(self):
         def probe(options):
             with tempfile.TemporaryDirectory() as d:

@@ -49,6 +49,15 @@ def need(condition, code):
 def literal(matcher, value):
     return type(value) is str and matcher(value) is not None
 
+def terminal_fields(row):
+    """Closed, credential-free terminal fields for the guest serial receipt."""
+    stage, status, reasons = (row.get(key) for key in ('phase', 'status', 'reasons'))
+    need(row.get('kind') == 'managed-terminal' and literal(UUID, row.get('operationId')) and
+         type(stage) is str and stage in OUTCOME_ERROR and type(status) is str and status in OUTCOMES - ACTIVE and
+         type(reasons) in (list, tuple) and len(reasons) == (1 if stage == 'agent-current' else 2) and
+         all(reason is None or type(reason) is str and reason in REASONS for reason in reasons), 'TERMINAL_FIELDS')
+    return {'status': status, 'reasons': list(reasons)}
+
 
 def dto(body):
     need(type(body) is dict and body.keys() == {'operation'}, 'ENVELOPE')

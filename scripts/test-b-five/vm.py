@@ -977,7 +977,7 @@ class SetupIdentityBridge:
         return {'nonce': self.nonce, 'seq': seq, 'op': row['op'], 'result': reply['snapshot']}
 
 
-def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
+def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, managed=False):
     portal, = (vm for vm in vms if vm['role'] == 'P')
     l.need((activation is None) == (bridge is None), 'VM_ACTIVATION_BRIDGE')
     nonce = uuid.uuid4().hex if bridge is None else bridge.nonce
@@ -989,6 +989,7 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
     catalogue = PANEL_PHASES
     joined = {'nonce': nonce, 'case': None, 'reason': None}
     identity = isinstance(bridge, SetupIdentityBridge)
+    l.need(not managed or (activation is not None and not identity), 'VM_MANAGED_MODE')
     if activation is not None:
         catalogue = ACTIVATION_PHASES
         progress['catalogue'] = catalogue
@@ -1109,6 +1110,14 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None):
                 assert event_log is not None
                 events += 1
                 allowed = {'nonce','seq','sha256','kind','phase','operationId'} | timing_fields(row).keys() | r1_baseline_fields(row).keys()
+                terminal = row.get('kind') == 'managed-terminal'
+                if terminal:
+                    l.need(managed, 'VM_ACTIVATION_MANAGED_EVENT')
+                    from vm_fork_broadcast import Hold as BroadcastHold, terminal_fields
+                    try:
+                        allowed.update(terminal_fields(row))
+                    except BroadcastHold:
+                        raise l.Hold('VM_ACTIVATION_MANAGED_EVENT') from None
                 l.need({'nonce','seq','sha256'} <= row.keys() <= allowed and
                        row['nonce'] == nonce and type(row['seq']) is int and row['seq'] == events <= 384 and
                        all(type(row[k]) is str and re.fullmatch(pattern, row[k]) for k,pattern in
@@ -1436,7 +1445,8 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel):
                         try:
                             with bridge:
                                 panel = qualify_panel(vms, rows, plan, panel_deadline,
-                                                     activation=(seed_pins, runtime, relay_plan, host_boot), bridge=bridge)
+                                                     activation=(seed_pins, runtime, relay_plan, host_boot), bridge=bridge,
+                                                     **({'managed': True} if managed else {}))
                         finally:
                             l.save(WORK/'fabric-control.json', bridge.receipt())
                 else:
