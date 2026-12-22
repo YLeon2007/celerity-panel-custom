@@ -398,19 +398,28 @@ def capture_http_error(method, path, headers, status, raw, *, incomplete=False):
     report(encoded)
 
 
-def _http_request(method, path, timeout, headers, body=None, *, wizard=False):
+def _http_request(method, path, timeout, headers, body=None, *, wizard=False, complete=False):
     conn = http.client.HTTPConnection(LO, PORTS['panel'], timeout=timeout)
     try:
         conn.request(method, path, body, headers)
         with conn.getresponse() as reply:
+            if complete:
+                lengths = reply.headers.get_all('Content-Length', [])
+                encodings = reply.headers.get_all('Transfer-Encoding', [])
+                need((reply.chunked and not lengths and len(encodings) == 1 and encodings[0].lower() == 'chunked') or
+                     (not reply.chunked and not encodings and len(lengths) == 1 and
+                      re.fullmatch(r'(?:0|[1-9][0-9]{0,6})', lengths[0]) and reply.length == int(lengths[0])),
+                     'PANEL_HTTP_FRAMING')
             try:
                 body = reply.read(HTTP_LIMIT + 1)
             except (OSError, http.client.HTTPException) as exc:
                 partial = exc.partial if isinstance(exc, http.client.IncompleteRead) else b''
-                if not wizard:
+                if not wizard and not complete:
                     capture_http_error(method, path, headers, reply.status, partial, incomplete=True)
                 raise
-            if not wizard:
+            if complete and reply.length not in (None, 0):
+                raise http.client.IncompleteRead(b'')
+            if not wizard and not complete:
                 capture_http_error(method, path, headers, reply.status, body)
             need(len(body) <= HTTP_LIMIT, 'PANEL_HTTP_SIZE')
             if wizard:
@@ -451,10 +460,13 @@ class PanelSession:
         self._observer = None
         self._onboarding_wizard = onboarding_wizard
         self._wizard_wire = None
+        # Only the trusted TEST exercise can bind a finite Broadcast plan.
+        self._broadcast_owner = self._broadcast_wire = None
 
     def _close(self):
         self._verify = self._cookie = self._csrf = self._observer = None
         self._wizard_wire = None
+        self._broadcast_owner = self._broadcast_wire = None
 
     def bind_observer(self, factory, **scope):
         self.check()
@@ -475,12 +487,15 @@ class PanelSession:
         exercise_need(not self._onboarding_wizard, 'WIZARD_ROUTE')
         timeout = scaled(8) if timeout is None else timeout
         exercise_need(type(method) is str and type(path) is str and len(path) <= 180, 'ROUTE')
+        broadcast = self._broadcast_wire
         setup = self._setup_identity and method == 'POST' and re.fullmatch(r'/panel/nodes/[a-f0-9]{24}/setup', path)
         if self._setup_identity:
             exercise_need(setup or method == 'POST' and path == '/api/nodes' or
                           method == 'GET' and re.fullmatch(r'/panel/nodes/[a-f0-9]{24}/setup-identity', path), 'ROUTE')
-        else:
+        elif broadcast is None:
             exercise_need(any(re.fullmatch(p, path) for p in EXERCISE_ROUTES.get(method, ())), 'ROUTE')
+        else:
+            exercise_need(broadcast.route(method, path), 'BROADCAST_ROUTE')
         exercise_need(type(if_match) is str and re.fullmatch(r'"[a-f0-9]{64}"', if_match) if setup
                       else if_match is None, 'CARD_TAG')
         exercise_need(type(expect) is int and 200 <= expect < 600 and not 300 <= expect < 400 and
@@ -512,6 +527,9 @@ class PanelSession:
             if setup:
                 sent += (if_match,)
             exercise_need(sent not in self._spent and operation_id not in self._operations, 'REPLAY')
+        if broadcast is not None:
+            broadcast.admit(method, path, expect, body)
+        if write:
             self._spent.add(sent)
             if operation_id is not None:
                 self._operations.add(operation_id)
@@ -519,15 +537,22 @@ class PanelSession:
         # Consume intent before sending. A lost or unexpected reply never
         # permits another mutation on this session; read-only checks may follow.
         try:
-            status, _, raw = _http_request(method, path, budget, headers, body)
+            if broadcast is None:
+                status, _, raw = _http_request(method, path, budget, headers, body)
+            else:
+                status, _, raw = _http_request(method, path, budget, headers, body, complete=True)
             self.check()
             exercise_need(status == expect, 'HTTP_STATUS')
-            payload = json.loads(raw) if raw else None
+            if broadcast is None:
+                payload = json.loads(raw) if raw else None
+            else:
+                payload = json.loads(raw, object_pairs_hook=broadcast.unique_object)
+                broadcast.accept(payload)
         except _ExerciseRefusal:
-            self._unknown |= write
+            self._unknown |= write or (broadcast is not None and broadcast.may_write)
             raise
         except (OSError, http.client.HTTPException, ValueError, RecursionError, RuntimeError):
-            self._unknown |= write
+            self._unknown |= write or (broadcast is not None and broadcast.may_write)
             raise _ExerciseRefusal('PANEL_EXERCISE_HTTP_REPLY') from None
         if write:
             error = payload.get('error') if isinstance(payload, dict) else None
