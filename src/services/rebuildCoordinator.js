@@ -921,7 +921,7 @@ async function runGraph(d, req, retire = false) {
                 const confirmableRemoval=removalMembership&&admissible&&!transitBlocked&&!routingNodes.size;
                 if(exactRemoval&&(result.allowed===true||confirmableRemoval)){
                     const graph=removalPreviewGraph({kind:'remove-link',nodes,links:removal?.beforeLinks,
-                        removedIds:removed.map(id),nameFor:d.nodeName,
+                        removedIds:removed.map(id),nameFor:d.nodeName,cardFor:d.removalPreviewCard,
                         changedIds:report.filter(row=>row.profiles.some(profile=>profile.change!=='unchanged')).map(row=>row.nodeId)});
                     if(graph)result.previewGraph=graph;
                 }

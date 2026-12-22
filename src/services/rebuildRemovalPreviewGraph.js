@@ -5,11 +5,30 @@ const { id, plainName } = require('./rebuildExit');
 const LIMIT = 128;
 const bounded = rows => Array.isArray(rows) && rows.length > 0 && rows.length <= LIMIT;
 const byId = (a, b) => a.id.localeCompare(b.id);
+const roles = new Set(['portal', 'relay', 'bridge', 'standalone', 'cdn']);
+const statuses = new Set(['online', 'offline', 'error', 'pending', 'deployed', 'syncing', 'unknown']);
+const countryFlag = /^\p{RGI_Emoji_Flag_Sequence}(?![\s\S])/v;
+
+function nodeDisplay(cardFor, nodeId) {
+    try {
+        const card = cardFor?.(nodeId);
+        if (card) {
+            const role = card.type === 'cdn' ? 'cdn' : card.role ?? card.cascadeRole;
+            const { flag, status } = card;
+            return {
+                role: roles.has(role) ? role : 'standalone',
+                flag: typeof flag === 'string' && countryFlag.test(flag) ? flag : '',
+                status: statuses.has(status) ? status : 'unknown',
+            };
+        }
+    } catch { /* Missing display metadata must not suppress an otherwise valid graph. */ }
+    return { role: 'standalone', flag: '', status: 'unknown' };
+}
 
 // Optional display data only. The caller supplies the checked before-component,
 // the stock plan's removed links, and its proven profile changes. Detachment
 // does not remove a physical node. Never return a truncated or partial graph.
-function removalPreviewGraph({ kind, nodes, links, removedIds, changedIds, nameFor }) {
+function removalPreviewGraph({ kind, nodes, links, removedIds, changedIds, nameFor, cardFor }) {
     try {
         if (!['remove-link', 'remove-reserve'].includes(kind) || !bounded(nodes) || !bounded(links) || !bounded(removedIds)) return;
         const removed = new Set(removedIds), changed = new Set(changedIds);
@@ -17,7 +36,7 @@ function removalPreviewGraph({ kind, nodes, links, removedIds, changedIds, nameF
         if (removed.size !== removedIds.length || adjacent.size !== nodes.length ||
             [...changed].some(nodeId => !adjacent.has(nodeId))) return;
         const projectedNodes = nodes.map(nodeId => ({ id: nodeId, label: plainName(nameFor(nodeId)),
-            state: changed.has(nodeId) ? 'changed' : 'retained' }));
+            state: changed.has(nodeId) ? 'changed' : 'retained', ...nodeDisplay(cardFor, nodeId) }));
         if (projectedNodes.some(node => !node.id || id(node.id) !== node.id || !node.label)) return;
 
         const seenEdges = new Set();

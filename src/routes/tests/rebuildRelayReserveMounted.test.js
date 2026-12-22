@@ -45,6 +45,7 @@ async function fixture(t, fault = {}) {
     const nodes = [P,M,R,G,S,T,Q].map((_id,i)=>({ _id, name:`Fixture ${i}`, type:'xray', active:true,
         ip:`192.0.2.${i+1}`, port:24000+i, machineId:String(i+1).repeat(32), sshHostKeySha256:'a'.repeat(64),
         ...(dualPrimary && { ipv6:`2001:db8::${i+1}` }),
+        ...(_id === S && fault.siblingFlag && { flag: fault.siblingFlag }),
         cascadeRole:['portal','relay','relay','bridge','relay','bridge','portal'][i],
         xray:{ inboundTag:`client-${i}`, transport:'tcp', security:'none', apiPort:23000+i } }));
     if (fault.reserveGrant || fault.grantMismatch) {
@@ -921,7 +922,8 @@ async function legacyRemoval(t, extra) {
 }
 
 test('legacy portal Xray refresh: Preview is read-only and Apply removes just the owned pair', async t => {
-    const { f, fault, old, fresh } = await legacyRemoval(t);
+    const { f, fault, old, fresh } = await legacyRemoval(t, { siblingFlag: '🇩🇪' });
+    const sibling = f.store.current.nodes.get(S);
     const before = reserveEstate(f), snapshot = f.getSnapshot();
     const matching = await f.preview();
     allowed(matching);
@@ -935,10 +937,19 @@ test('legacy portal Xray refresh: Preview is read-only and Apply removes just th
     const edge = (id, source, target, state = 'retained') => ({ id, source, target, state });
     assert.deepEqual(refreshed.body.previewGraph, {
         version: 1, kind: 'remove-reserve',
-        nodes: [P,M,R,G,S,T].map((id, i) => ({ id, label: `Fixture ${i}`, state: [P,R,G].includes(id) ? 'changed' : 'retained' })),
+        nodes: [P,M,R,G,S,T].map((id, i) => ({ id, label: `Fixture ${i}`, state: [P,R,G].includes(id) ? 'changed' : 'retained',
+            role: ['portal','relay','relay','bridge','relay','bridge'][i], flag: id === S ? '🇩🇪' : '', status: 'unknown' })),
         edges: [edge(INGRESS,P,R,'reserve-removed'), edge(EGRESS,R,G,'reserve-removed'),
             edge(ANCHOR,P,M), edge(EXIT,M,G), edge(SIBLING,P,S), edge(SIBLING_EXIT,S,T)],
     });
+    sibling.status = 'syncing';
+    const withStatus = reserveEstate(f);
+    assert.deepEqual(await f.preview(), { ...refreshed, body: { ...refreshed.body, previewGraph: { ...refreshed.body.previewGraph,
+        nodes: refreshed.body.previewGraph.nodes.map(node => node.id === S ? { ...node, status: 'syncing' } : node),
+    } } });
+    assert.deepEqual(reserveEstate(f),withStatus);
+    assert.deepEqual([f.effects,f.dispatches,f.businessWrites],[[],[],[]]);
+    delete sibling.status;
 
     // A new build with the same version must not consume the old confirmation.
     fault.portalBuildDigest = 'c'.repeat(64);

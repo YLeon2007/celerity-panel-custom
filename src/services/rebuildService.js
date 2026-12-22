@@ -1506,9 +1506,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     .map(({nodeId,profile})=>({nodeId,profile,estimatedSeconds:[5,10],ppp:nodeId===plan.directNodeId})) } : undefined;
                 // The settled opening still contains the owned branch. The
                 // startup roster alone omits untouched primary and sibling nodes.
+                const cardFor = id=>nodes.find(node=>String(node._id)===id);
                 const previewGraph = req.preview && plan.direction==='remove' ? removalPreviewGraph({kind:'remove-reserve',
                     nodes:opening.snapshotNodes.map(row=>String(row._id)),links:opening.snapshotLinks,removedIds:plan.ownedLinkIds,
-                    changedIds:plan.changedProfiles.map(row=>row.nodeId),nameFor:id=>nodes.find(node=>String(node._id)===id)?.name}) : undefined;
+                    changedIds:plan.changedProfiles.map(row=>row.nodeId),nameFor:id=>cardFor(id)?.name,cardFor}) : undefined;
                 return {binding:scopedDigest(linkSnapshotBytes({wire:lane.binding,cores,states:rawStates,reserveRestart,
                     ...(directBinding && { directBinding:relayBindingIdentity(directBinding) })})),
                     portalRestart:plan.simple?undefined:lane.portalRestart,reserveRestart,previewGraph,
@@ -2764,6 +2765,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             },
             nodeRole:id=>roles.get(id),
             nodeName:id=>plainName(inventoryNames.get(id)),
+            removalPreviewCard:id=>removalCards?.find(card=>String(card._id)===id),
             observeIdleRelayPreparation:(id,main)=>observeIdleRelayPreparation?.(id,main),
             async checkIdleRelayBridgeInactive(id){
                 if(!await idleRelayBridgeInactive(transports.get(id)))throw fail('REBUILD_READBACK_MISMATCH');

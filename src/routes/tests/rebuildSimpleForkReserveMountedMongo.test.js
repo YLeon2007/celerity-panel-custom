@@ -1276,7 +1276,7 @@ test('real Mongo mounted simple fork: consented Add and Remove use four stock tr
             assert.deepEqual(preview.body.previewGraph, {
                 version: 1, kind: 'remove-reserve',
                 nodes: [P,R1,R2,A,B].map((id, i) => ({ id, label: `Fixture ${roles.get(id)} ${i+1}`,
-                    state: id === R1 ? 'retained' : 'changed' })),
+                    state: id === R1 ? 'retained' : 'changed', role: roles.get(id), flag: '', status: 'unknown' })),
                 edges: [edge(ANCHOR,P,R1), edge(PA,R1,A), edge(PB,R1,B),
                     edge(branch.inboundLinkId,P,R2,'reserve-removed'), edge(branch.geoOutboundLinkId,R2,A,'reserve-removed'),
                     edge(branch.outboundLinkId,R2,B,'reserve-removed')].sort((a, b) => a.id.localeCompare(b.id)),

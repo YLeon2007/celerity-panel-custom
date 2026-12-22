@@ -676,6 +676,8 @@ test('a duplicate geo edge survives removal, but removing the entire relay/targe
     sibling.portalNode = new ObjectId(ids.relay);
     await assert.rejects(service.previewRetireRelay(ids.relay), { code: 'REBUILD_EXIT_IN_USE' });
     assert.deepEqual(effects, []);
+    const bridge = f.nodes.find(row => String(row._id) === ids.bridge);
+    Object.assign(bridge, { flag: '🇫🇮', status: 'offline', lastError: 'fixture-private-error' });
     const readOnly = unchanged(f, ['connect']);
     const p = await previewRemove();
     assert.equal(p.status, 200, JSON.stringify(p.json));
@@ -687,10 +689,18 @@ test('a duplicate geo edge survives removal, but removing the entire relay/targe
     const edge = (id, source, target, state = 'retained') => ({ id, source, target, state });
     assert.deepEqual(p.json.previewGraph, {
         version: 1, kind: 'remove-link',
-        nodes: f.nodes.map(({ _id, name }) => ({ id: String(_id), label: name, state: changed.has(String(_id)) ? 'changed' : 'retained' })),
+        nodes: f.nodes.map(({ _id, name, cascadeRole }) => ({ id: String(_id), label: name,
+            state: changed.has(String(_id)) ? 'changed' : 'retained', role: cascadeRole,
+            flag: String(_id) === ids.bridge ? '🇫🇮' : '', status: String(_id) === ids.bridge ? 'offline' : 'unknown' })),
         edges: [edge(linkId, ids.portal, ids.relay), edge(ids.exit, ids.relay, ids.bridge, 'removed'),
             edge(ids.otherExit, ids.relay, ids.otherBridge), edge(duplicate, ids.relay, ids.bridge)].sort((a, b) => a.id.localeCompare(b.id)),
     });
+    bridge.status = 'online';
+    const readAgain = unchanged(f, ['connect']);
+    assert.deepEqual(await previewRemove(), { ...p, json: { ...p.json, previewGraph: { ...p.json.previewGraph,
+        nodes: p.json.previewGraph.nodes.map(node => node.id === ids.bridge ? { ...node, status: 'online' } : node),
+    } } });
+    readAgain();
     const removed = await send('DELETE', `/links/${ids.exit}`, { expectedPreview: p.json.previewId });
     assert.equal(removed.status, 200, JSON.stringify(removed.json));
     assert.equal(removed.json.previewGraph, undefined);

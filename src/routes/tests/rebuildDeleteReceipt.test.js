@@ -427,6 +427,7 @@ for (const lang of ['ru', 'en']) test(`${lang}: mounted coordinator removal cons
     assert.deepEqual(previewReplies[1].previewGraph, {
         version: 1, kind: 'remove-link',
         nodes: [{ id: portal, label: f.state.label, state: 'changed' }, { id: relay, label: f.state.label, state: 'retained' }]
+            .map(row => ({ ...row, role: 'standalone', flag: '', status: 'unknown' }))
             .sort((a, b) => a.id.localeCompare(b.id)),
         edges: [{ id: linkId, source: portal, target: relay, state: 'removed' }],
     });
