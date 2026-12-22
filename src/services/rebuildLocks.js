@@ -129,6 +129,29 @@ function withNodes(ids, fn) {
     return take(0);
 }
 
+// Try the actual queues, not an advisory DB status or a second mutex. Every
+// missing queue is reserved synchronously before yielding to any contender.
+async function withIdleNodes(ids, fn) {
+    const keys = writerRoster(ids), existing = new Map(held.getStore() || []);
+    const missing = keys.filter(key => !existing.get(key)?.active);
+    if (missing.some(key => queues.has(key))) throw error('REBUILD_BUSY');
+    let release;
+    const done = new Promise(resolve => { release = resolve; });
+    const admissions = missing.map(key => {
+        let joined;
+        const ready = new Promise(resolve => { joined = resolve; });
+        const wait = enqueueNode(key, () => { joined([key, held.getStore().get(key)]); return done; });
+        return { ready, wait };
+    });
+    try {
+        const fresh = await Promise.all(admissions.map(({ ready, wait }) => Promise.race([ready, wait])));
+        return await held.run(new Map([...existing, ...fresh]), fn);
+    } finally {
+        release();
+        await Promise.allSettled(admissions.map(({ wait }) => wait));
+    }
+}
+
 // Classic entrypoints always join the queue unless an awaited, in-lock caller
 // explicitly supplies its original, live lease. Inheriting an async context
 // (e.g. a setImmediate or an unjoined agent request) grants no write authority.
@@ -412,7 +435,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         }
         if (result === notStarted) throw error('BACKUP_RESTORE_NOT_STARTED');
     }
-    const run=async (fn,{allowStaleUnlock=true,ordinaryMembership=false,reclaimHealthOrphan=true}={},kind)=>{
+    const run=async (fn,{allowStaleUnlock=true,ordinaryMembership=false,reclaimHealthOrphan=true,binaryUpdate=false}={},kind)=>{
         const token=randomUUID(), beat=()=>new Date(clock());
         // Stamp this generation at acquisition, before any Install reservation or dispatch.
         // Marking it only on retain() would leave a crash window after the first write.
@@ -433,7 +456,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         } catch(e) { if(health)active.delete(token); if(e?.code===11000)throw error('REBUILD_BUSY'); throw e; }
         active.add(token);let lost=false, heartbeat, reservation, handedBack=false;
         let live=true, lastBeat=row.heartbeat, cutoverPhase, cutoverFilter, checks=0, drainFailed=false;
-        let membershipOperation, membershipReleased=false;
+        let membershipOperation, membershipReleased=false, binaryPin;
         const canVerifyCutover = () => live && !lost && (cutoverPhase === 'promoted' || cutoverPhase === 'settling');
         const verifyCutover = async note => {
             if (!canVerifyCutover()) {
@@ -458,10 +481,11 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         const verifyCurrent=async (options,note)=>{
             if(cutoverPhase)return verifyCutover(note);
             if(!live || lost)throw error('REBUILD_LOCK_LOST');
-            const current=await store.findOne({_id:rowId,token,...(health&&{healthOnly:true,allowStaleUnlock:false})},health?cutoverRead:options);
+            const current=await store.findOne({_id:rowId,token,...(health&&{healthOnly:true,allowStaleUnlock:false})},health||binaryUpdate?cutoverRead:options);
             // Mongo scalar equality also matches array elements; the bounded
             // observer must prove the exact original scalar generation.
-            if(!current || ((options||health) && (current._id!==rowId || current.token!==token)) ||
+            if(!current || ((options||health||binaryUpdate) && (current._id!==rowId || current.token!==token)) ||
+                (binaryUpdate && (current.allowStaleUnlock !== false || !isDeepStrictEqual(current.binaryUpdate,binaryPin))) ||
                 (health && (current.healthOnly!==true || current.allowStaleUnlock!==false || Reflect.ownKeys(current).length!==5)) ||
                 !live || lost || cutoverPhase)
                 throw error('REBUILD_LOCK_LOST');
@@ -477,6 +501,26 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         },15000);timer.unref();
         let completed=false, retained=false, callbackResult, noDispatchProof, terminalProof, unreachableRecord, releaseNodeQueues;
         const retain=()=>{retained=true;};
+        // Agent writers normally need only their node queue. Publish the
+        // exact component in the same non-expiring singleton before SSH so
+        // those writers remain fenced on panel/transport loss.
+        const pinBinaryUpdate = async (operationId, nodes) => {
+            const ids = writerRoster(nodes), leases = ids.map(nodeLockVerifier);
+            if (!binaryUpdate || row.allowStaleUnlock || !validGeneration(operationId) ||
+                !leases.every(owns => owns()) || retained) throw error('REBUILD_LOCK_LOST');
+            await verifyCurrent(lockRead);
+            const filter = {_id:rowId, token, allowStaleUnlock:false, binaryUpdate:{$exists:false}};
+            const value = { operationId, nodes:ids };
+            try {
+                if (!one(await store.updateMany(filter, {$set:{binaryUpdate:value}}, cutoverWrite), 'matchedCount'))
+                    throw error('REBUILD_LOCK_LOST');
+                const readback = await store.findOne({_id:rowId, token}, cutoverRead);
+                if (!live || lost || !leases.every(owns => owns()) || readback?._id !== rowId || readback.token !== token ||
+                    readback.allowStaleUnlock !== false || !isDeepStrictEqual(readback.binaryUpdate, value))
+                    throw error('REBUILD_LOCK_LOST');
+                binaryPin = value;
+            } catch (e) { retain(); throw e; }
+        };
         if (ordinaryMembership === true && !row.allowStaleUnlock) membershipOwners.set(retain, {
             async pin(db, id, nodes, persist) {
                 if (!live || lost || membershipOperation || retained || cutoverPhase || reservation ||
@@ -624,7 +668,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         try {
             // A lifecycle with unconfirmed settlement must not delete its
             // exclusion record on unwind. The token is never transferred.
-            callbackResult=await applyWriter.run({sameDb,verify:verifyCurrent},()=>fn(verify,retain));
+            callbackResult=await applyWriter.run({sameDb,verify:verifyCurrent},()=>fn(verify,retain,binaryUpdate ? pinBinaryUpdate : undefined));
             completed=true;
             return callbackResult;
         } finally {
@@ -661,7 +705,15 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                             removeUnreachable: unreachableRecord }, majority);
                         released = one(result, 'deletedCount');
                     }
-                } else if(!retained){
+                } else if(binaryUpdate && !retained && !lost){
+                    await heartbeat;
+                    if (!lost) {
+                        const filter = {_id:rowId,token,allowStaleUnlock:false,
+                            binaryUpdate:binaryPin ?? {$exists:false}};
+                        const ack = await store.deleteMany(filter,cutoverWrite);
+                        released = one(ack,'deletedCount') && await store.findOne({_id:rowId,token},cutoverRead) === null;
+                    }
+                } else if(!binaryUpdate && !retained){
                     if(health)await heartbeat;
                     const result=health ? await store.deleteMany(exactLock({...row,heartbeat:lastBeat}),cutoverWrite)
                         : ordinaryMembership===true&&!row.allowStaleUnlock
@@ -693,7 +745,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
     const status=async({inspectCutover=false}={})=>{
         const row=await store.findOne({_id:rowId},inspectCutover ? cutoverRead : undefined);
         if(!row)return {locked:false};
-        const eligible=row.allowStaleUnlock===true&&!Object.hasOwn(row,'cutover')&&!Object.hasOwn(row,'membershipOperation');
+        const eligible=row.allowStaleUnlock===true&&!Object.hasOwn(row,'cutover')&&!Object.hasOwn(row,'membershipOperation')&&!Object.hasOwn(row,'binaryUpdate');
         if(inspectCutover&&Object.hasOwn(row,'cutover')){
             let cutover={phase:'unavailable'};
             try {
@@ -752,7 +804,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         if(typeof token!=='string'||active.has(token))throw error('REBUILD_LOCK_NOT_STALE');
         // Check eligibility inside the delete. An unmarked legacy row could be an unresolved Install.
         const res=await store.deleteOne({_id:rowId,token,heartbeat:{$lte:new Date(clock()-staleMs)},cutover:{$exists:false},
-            membershipOperation:{$exists:false},
+            membershipOperation:{$exists:false},binaryUpdate:{$exists:false},
             $expr:{$eq:['$allowStaleUnlock',true]}});
         if(res?.acknowledged!==true||res.deletedCount!==1)throw error('REBUILD_LOCK_NOT_STALE');
         return {locked:false};
@@ -809,9 +861,10 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         const blocked = () => error('REBUILD_AGENT_WRITER_BLOCKED');
         if (!ownsNode()) throw blocked();
         try {
-            const row = await store.findOne({ _id: rowId, $or: [{cutover: {$exists: true}}, {membershipOperation: {$exists: true}}] },
-                { ...lockRead, projection: { _id: 0, cutoverNodes: 1, membershipNodes: 1 } });
-            if (!ownsNode() || (row !== null && writerRoster(row.membershipNodes ?? row.cutoverNodes).includes(nodeKey(nodeId)))) throw blocked();
+            const row = await store.findOne({ _id: rowId, $or: [{cutover: {$exists: true}}, {membershipOperation: {$exists: true}}, {binaryUpdate: {$exists: true}}] },
+                { ...lockRead, projection: { _id: 0, cutoverNodes: 1, membershipNodes: 1, binaryUpdate: 1 } });
+            const nodes = row && (Object.hasOwn(row,'binaryUpdate') ? row.binaryUpdate?.nodes : row.membershipNodes ?? row.cutoverNodes);
+            if (!ownsNode() || (row !== null && (!Array.isArray(nodes) || writerRoster(nodes).includes(nodeKey(nodeId))))) throw blocked();
         } catch { throw blocked(); }
     }
     return {run:(fn,options)=>afterPathReaders(()=>run(fn,options)),runLinkHealth:fn=>run(fn,undefined,healthPublication),
@@ -819,4 +872,4 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         withMainCutoverRecovery,withMembershipRecovery,membershipActive:id=>activeMembership.has(id)};
 }
 const assertAgentWriterAllowed = async nodeId => makeLocks().assertAgentWriterAllowed(nodeId);
-module.exports={withNode,withNodes,withClassicAgentWriter,nodeLockVerifier,applyWriterVerifier,makeLocks,installOwner,cutoverOwner,membershipOwner,noDispatchHandedBack,assertAgentWriterAllowed,persistUnreachableIntent,REBUILD_LOCK_COLLECTION:lockName};
+module.exports={withNode,withNodes,withIdleNodes,withClassicAgentWriter,nodeLockVerifier,applyWriterVerifier,makeLocks,installOwner,cutoverOwner,membershipOwner,noDispatchHandedBack,assertAgentWriterAllowed,persistUnreachableIntent,REBUILD_LOCK_COLLECTION:lockName};

@@ -76,6 +76,7 @@ const {
 
 const sniScanner = require('../../services/sniScanner');
 const { requirePanelCsrf } = require('./csrf');
+require('./nodeBinaryUpdates').mountNodeBinaryUpdates(router);
 
 function requireSensitiveNodeFormCsrf(req, res, next) {
     if (Object.hasOwn(req.body || {}, FORM_FIELD)

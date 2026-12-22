@@ -585,11 +585,16 @@ async function connectSetupSSH(node, onIdentityStage) {
 
 // Maintenance keeps the legacy policy for a blank card. For a pinned card it
 // also verifies host and machine, without making maintenance an enrollment path.
-async function connectMaintenanceSSH(node) {
+async function connectMaintenanceSSH(node, { requirePin = false } = {}) {
     const store = cardsFor(String(node._id));
     const row = await readCard(store);
     if (!matchCaller(node, row)) throw fail('STALE');
     const binding = identity(row);
+    if (requirePin) {
+        const expected = identity(node);
+        if (binding.status !== 'pinned' || expected.status !== 'pinned' ||
+            binding.pin !== expected.pin || binding.machineId !== expected.machineId) throw fail('STALE');
+    }
     if (binding.status === 'review' || (binding.status === 'unbound' && identity(node).status !== 'unbound')) throw fail('REVIEW');
     const conn = await dial(row, binding.pin, { allowUnpinned: binding.status === 'unbound' });
     try {
