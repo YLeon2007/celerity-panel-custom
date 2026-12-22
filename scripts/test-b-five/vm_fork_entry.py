@@ -113,6 +113,14 @@ class EnrolledWitness:
         self.lac()
         return self.native.flow(request,timeout)
 
+    def managed_marks(self, timeout, **options):
+        self.lac()
+        return self.native.managed_marks(timeout, **options)
+
+    def rebind_after_updates(self, before, timeout, **options):
+        self.lac()
+        return self.native.rebind_after_updates(before, timeout, **options)
+
 
 def settled_wires(captured, phase, rows):
     """Project only the six exact applied fork edges from this P's Mongo."""
@@ -157,6 +165,11 @@ def run(session, context):
     need(set(context.roles) == set(baseline.ROLES), 'ROSTER')
     gate, record = context.remaining, context.record
     need(gate() >= scaled(700), 'BUDGET')
+    marker = 'vm_fork_managed.py'
+    managed = guest.SOURCE_PREFIX + marker in getattr(context, '_manifest', {}).get('files', {})
+    if managed:
+        context.source(marker)
+        import vm_fork_managed
     readback = session.bind_observer(baseline.majority_reader)
     read_wires = session.bind_observer(baseline.majority_reader,wires_only=True)
     actor, actor_sha = context.source('r1_ppp_provision.py')
@@ -177,19 +190,21 @@ def run(session, context):
         gate=gate,deadline=deadline(145),record=record)
     limits = RESERVE_LIMITS.scaled()
     with traffic.provision(context.roles,gate=gate,retain=context.retain,controller_source=controller,
-                           timeout=min(scaled(760),gate()-scaled(15))) as fixture:
+                           timeout=min(scaled(790 if managed else 760),gate()-scaled(15)),
+                           **({'managed_updates': True} if managed else {})) as fixture:
         clients = []
         def before_setup(portal_id, timeout):
             clients.append(subscriber(session,portal_id,timeout))
         key = provision.read_owned(guest.RUN/'client',0o600,16384).decode('ascii')
         settled = baseline.prepare(session,lambda nonce,timeout: identify(context,nonce,timeout),key,readback,
-            geo_target=fixture.geo_target,default_target=fixture.default_target,portal_restart=False,limits=limits,
+            geo_target=fixture.geo_target,default_target=fixture.default_target,portal_restart=managed,limits=limits,
             timeout=min(scaled(350),gate()-scaled(15)),record=record,before_setup=before_setup,access_logs=True)
         del key
         need(len(clients) == 1, 'SUBSCRIBER_ROSTER')
         relay_readback = session.bind_observer(ppp.majority_reader,node_id=settled.plan.primary)
         with ppp.active(session,settled,lac,r1,readback=relay_readback,r1_source=observer,
-                        r1_source_sha256=observer_sha,deadline=deadline(650),record=record,retain=context.retain) as (link,tproxy):
+                        r1_source_sha256=observer_sha,deadline=deadline(780 if managed else 650),
+                        record=record,retain=context.retain) as (link,tproxy):
             captured = baseline.capture_snapshot(session,settled,readback,timeout=min(scaled(110),gate()-scaled(15)),record=record)
             witness = EnrolledWitness(fixture.bind(captured,clients[0],tproxy=tproxy,
                 read_wires=lambda phase,timeout: settled_wires(captured,phase,read_wires(timeout))),context,link)
@@ -199,6 +214,10 @@ def run(session, context):
                     reserve_observe=fixture.reserve_profile,
                     primary_observe=lambda stage,timeout: fixture.reserve_profile(stage,timeout,role='R1'),
                     retain=context.retain,record=record)
+            if managed:
+                return vm_fork_managed.run(session,captured,witness=witness,faults=context.faults,
+                    ppp=scenario.PppInput(substrate=context.substrate,source=observer,digest=observer_sha),
+                    prepare_add=prepare_add,context=context)
             return scenario.run(session,captured.plan,witness=witness,faults=context.faults,
                                 ppp=scenario.PppInput(substrate=context.substrate,source=observer,digest=observer_sha),
                                 prepare_add=prepare_add,record=record)

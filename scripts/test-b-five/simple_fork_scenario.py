@@ -302,8 +302,10 @@ class _Book:
             need(self.clock.monotonic_ns() < end, 'JOURNAL_TIMEOUT')
             self.clock.sleep(min(.15, self.left(), (end - self.clock.monotonic_ns()) / NS))
 
-    def preview(self, adding, operation):
+    def preview(self, adding, operation, *, portal_restart=None):
         p = self.plan
+        if portal_restart is None:
+            portal_restart = p.portal_restart
         # Baseline spent {linkId}; Add selects the exact saved anchor/reserve pair.
         # Remove uses explicit remove:false, not deletion of the primary anchor.
         # Keep all three intent bodies distinct without changing the replay guard.
@@ -331,7 +333,7 @@ class _Book:
         if type(restart) is not dict or not hexstr(restart.get('consentToken'), 64) or restart['consentToken'] == self.consent:
             refuse('RESTART_CONSENT')
         restarts = restart.get('nodes')
-        restart_order = tuple(slot for slot in order if p.portal_restart or slot[0] != p.portal)
+        restart_order = tuple(slot for slot in order if portal_restart or slot[0] != p.portal)
         need(type(restarts) is list and len(restarts) == len(restart_order), 'RESTART_SCOPE')
         for value, (node, profile) in zip(restarts, restart_order):
             need(type(value) is dict and value.keys() == {'nodeId', 'profile', 'estimatedSeconds', 'ppp'} and
@@ -340,11 +342,10 @@ class _Book:
         self.journal(operation, 'preview')
         return reply['previewId'], restart['consentToken']
 
-    def change(self, adding, ppp):
+    def draft_preview(self, adding, *, portal_restart=None):
+        """Save and reread the desired selector; join only the stock Preview."""
         p = self.plan
         label = 'add' if adding else 'remove'
-        self.phase(p.limits.change_phase)
-        ppp.checkpoint('before-' + label)
         with self.timed_change(label + '-draft', p.limits.draft_budget):
             self.selector(None if adding else p.reserve, None if adding else p.reserve)
             self.record({'kind': 'intent', 'phase': label + '-draft'})
@@ -354,7 +355,15 @@ class _Book:
             self.selector(desired, applied, draft)
             self.selector(desired, applied)
         preview = self.operation(label + '-preview')
-        preview_id, self.consent = self.preview(adding, preview)
+        preview_id, self.consent = self.preview(adding, preview, portal_restart=portal_restart)
+        return preview, preview_id, desired
+
+    def change(self, adding, ppp):
+        p = self.plan
+        label = 'add' if adding else 'remove'
+        self.phase(p.limits.change_phase)
+        ppp.checkpoint('before-' + label)
+        preview, preview_id, desired = self.draft_preview(adding)
         need(self.left() >= p.limits.apply_wire + 3 * p.limits.read, 'APPLY_BUDGET')
         operation = self.operation(label + '-apply')
         body = {'linkId': p.anchor, 'expectedPreview': preview_id, 'acceptPortalRestart': self.consent}
