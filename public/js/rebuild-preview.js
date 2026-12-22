@@ -347,6 +347,26 @@
         return { version: 1, kind: graph.kind, nodes, edges };
     }
 
+    let previewGraphStyles;
+    function loadPreviewGraphStyles() {
+        // The modern map already owns this stylesheet. Other surfaces keep it inert
+        // until a valid Preview actually needs the shared card and line styles.
+        const style = document.getElementById('rebuildPreviewGraphStyles')?.content?.firstElementChild;
+        if (!style) return;
+        return previewGraphStyles ??= new Promise((resolve, reject) => {
+            const link = style.cloneNode(true);
+            link.addEventListener('load', resolve, { once: true });
+            link.addEventListener('error', () => {
+                link.remove();
+                reject(new Error('Preview graph stylesheet unavailable'));
+            }, { once: true });
+            document.head.append(link);
+        }).catch(error => {
+            previewGraphStyles = undefined;
+            throw error;
+        });
+    }
+
     // Optional display only: never wait for the renderer or consult a map/API for its data.
     function showPreviewGraph(container, dialog, graph, copy) {
         if (!container?.isConnected || !graph || !copy || typeof container.replaceChildren !== 'function' ||
@@ -365,7 +385,8 @@
             const deadline = performance.now() + 2000;
             const url = new URL('/js/network/dist/preview-graph.js?v=6896890ea86ce5aa', window.location.origin);
             window.addEventListener('pagehide', stop, { once: true });
-            void import(url.href).then(module => {
+            const styles = loadPreviewGraphStyles();
+            void Promise.all([import(url.href), styles]).then(([module]) => {
                 if (!active || !dialog.open || !container.isConnected || performance.now() > deadline) return;
                 container.hidden = false;
                 destroy = module.mount(container, graph, copy, stop);

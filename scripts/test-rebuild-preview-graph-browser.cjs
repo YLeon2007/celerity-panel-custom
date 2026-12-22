@@ -75,7 +75,7 @@ test('native Preview renders only the returned graph; fallbacks and cancel send 
     const scratch = mkdtempSync(join(process.env.TMPDIR, 'preview-graph-'));
     const browser = new Firefox();
     const previews = [], mutations = [], errors = [], assets = [];
-    let mode = 'present', lang = 'en', releaseAsset, exit, topologyReads = 0, pageRoot = root;
+    let mode = 'present', lang = 'en', releaseAsset, exit, topologyReads = 0, styleReads = 0, pageRoot = root;
     const server = createServer(async (req, res) => {
         const { pathname, searchParams } = new URL(req.url, 'http://fixture.invalid');
         const send = (body, status = 200, type = 'application/json') => {
@@ -128,6 +128,7 @@ test('native Preview renders only the returned graph; fallbacks and cancel send 
                         : pathname.endsWith('.json') ? 'application/json' : pathname.endsWith('.svg') ? 'image/svg+xml' : 'application/octet-stream';
                     const bytes = readFileSync(join(pageRoot, 'public', pathname));
                     if (assetPins.has(pathname)) assert.equal(searchParams.get('v'), digest(bytes), pathname);
+                    if (pathname === '/css/network-map.css') styleReads++;
                     return send(bytes, 200, type);
                 } catch (err) { if (err.code !== 'ENOENT') throw err; }
             } else if (pathname.startsWith('/api/')) throw Error(`Unexpected GET ${pathname}`);
@@ -259,13 +260,17 @@ test('native Preview renders only the returned graph; fallbacks and cancel send 
         assert.equal(topologyReads, reads, 'the Preview never re-queries the map');
 
         mode = 'withdraw';
+        const classicStyleBefore = styleReads;
         await page('ru', false);
+        assert.equal(styleReads, classicStyleBefore, 'the idle classic page must not load Preview styles');
         await browser.click(`#nodesTable [data-relay-reserve="${relay}"]`);
         const reserveButton = `[data-reserve-chain="${linkId}"] [data-reserve-preview]`;
         await browser.wait(`${q(reserveButton)}?.getAttribute('aria-disabled') === 'false'`);
         await browser.click(reserveButton);
         await browser.wait(`${dialog}.open && !${q(apply)}.hidden`);
-        await verify('ru', true); await screenshot('reserve-withdrawal-ru'); await close();
+        await verify('ru', true);
+        assert.equal(styleReads, classicStyleBefore + 1, 'a real reserve Preview loads the pinned shared styles');
+        await screenshot('reserve-withdrawal-ru'); await close();
         await browser.wait(`${q('[data-reserve-close]')}.getAttribute('aria-disabled') === null`);
         await browser.click('[data-reserve-close]');
 

@@ -17,7 +17,7 @@ const graph = { version: 1, kind: 'remove-link', nodes: [
 const report = { allowed: true, removal: true, previewId: 'a'.repeat(128), nodes: [{ nodeId: 'a'.repeat(24), role: 'portal',
     profiles: [{ profile: 'main', change: 'replace', protectedChanged: false, sections: ['routing'] }] }] };
 
-function fixture(load, clock) {
+function fixture(load, clock, stylesheet) {
     const parts = new Map();
     const window = new EventTarget();
     const lang = 'en';
@@ -36,7 +36,9 @@ function fixture(load, clock) {
         return parts.get(id);
     };
     let now = 0;
-    const document = { readyState: 'loading', getElementById: element, addEventListener() {}, querySelector: () => null };
+    const document = { readyState: 'loading', getElementById: id =>
+        id === 'rebuildPreviewGraphStyles' && stylesheet ? { content: { firstElementChild: stylesheet } } : element(id),
+    head: { append(link) { link.start(); } }, addEventListener() {}, querySelector: () => null };
     // Substitute only the import boundary; the companion Firefox test loads the emitted module unchanged.
     vm.runInNewContext(shared.replace(/\bimport\(/g, 'load('),
         { window, document, load, performance: { now: clock || (() => now) }, URL });
@@ -162,6 +164,44 @@ test('a rejected import from a dismissed dialog cannot clear a newer graph', asy
     assert.equal(ui.part('Graph').childElementCount, 1);
     ui.cancel();
     await second;
+});
+
+test('classic Preview loads its shared styles only for a valid graph and can recover from a failed stylesheet', async () => {
+    let starts = 0, removals = 0, mounts = 0;
+    let link;
+    const stylesheet = { cloneNode(deep) {
+        assert.equal(deep, true);
+        link = new EventTarget();
+        Object.assign(link, { remove() { removals++; }, start() { starts++; } });
+        return link;
+    } };
+    const ui = fixture(async () => ({ mount() { mounts++; return () => {}; } }), undefined, stylesheet);
+    const absent = ui.show();
+    await flush();
+    stock(ui);
+    assert.equal(starts, 0);
+    ui.cancel();
+    await absent;
+    const failing = ui.show(graph);
+    await flush();
+    assert.equal(starts, 1);
+    assert.equal(mounts, 0);
+    link.dispatchEvent(new Event('error'));
+    await flush();
+    stock(ui);
+    assert.equal(removals, 1);
+    assert.equal(ui.part('Graph').hidden, true);
+    ui.cancel();
+    await failing;
+    const ready = ui.show(graph);
+    await flush();
+    assert.equal(starts, 2);
+    assert.equal(mounts, 0);
+    link.dispatchEvent(new Event('load'));
+    await flush();
+    assert.equal(mounts, 1);
+    ui.cancel();
+    await ready;
 });
 
 test('a synchronous optional graph setup failure cannot close the stock review', async () => {
