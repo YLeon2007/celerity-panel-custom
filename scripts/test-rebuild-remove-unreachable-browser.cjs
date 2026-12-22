@@ -40,6 +40,9 @@ const card = `#nodesTable [data-remove-unreachable-node="${source}"]`;
 const cardLink = `${card} [data-remove-unreachable-link]`;
 const nodeDelete = `#nodesTable [data-delete-rebuild-node="${source}"]`;
 const mapLink = '.nm-insp [data-remove-unreachable-link]';
+const mapEdge = `.nmc-pill[data-link="link-${linkId}"]`;
+const mapEdgeTitle = `${sourceNode.name} → ${targetNode.name}`;
+const mapInspectorTitle = `.nm-insp.open .nm-insp-head:has(.nm-avatar.edge) .nm-insp-title h3[title="${mapEdgeTitle}"]`;
 const previewBody = (mode, applyNodeId = source) => ({ linkId, mode, ...(mode === 'ordinary' ? {} : { token }),
     skipped: mode === 'ordinary' ? [] : mode === 'one-side' ? [applyNodeId === source ? target : source] : [
         { nodeId: target, side: 'target', name: marker }, { nodeId: source, side: 'source', name: 'Portal' },
@@ -89,6 +92,9 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
                 });
                 res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:");
                 return send(`<!doctype html><link rel="stylesheet" href="/css/style.min.css">${html}`, 200, 'text/html; charset=utf-8');
+            }
+            if (req.method === 'GET' && route === `${nodePage}/setup-identity`) {
+                return send({ code: 'SETUP_IDENTITY_UNAVAILABLE', error: 'The Auto Setup identity could not be verified.' }, 503);
             }
             if (req.method === 'GET' && route.startsWith('/api/cascade/rebuild/operations/')) return send({}, 404);
             if (req.method === 'GET' && route === '/favicon.ico') return send('', 404, 'text/plain');
@@ -232,9 +238,14 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
             await browser.click(`${card} summary`);
             await browser.wait(`!!document.querySelector(${JSON.stringify(cardLink)})`);
         };
-        const openMapEdge = async () => {
-            await browser.wait('!!document.querySelector(".nmc-pill[data-link]")');
-            await browser.click('.nmc-pill[data-link]');
+        const openMapEdge = async ({ expectUnreachable = true } = {}) => {
+            await browser.wait(`!!document.querySelector(${JSON.stringify(mapEdge)})`);
+            await browser.click(mapEdge);
+            await browser.wait(`!!document.querySelector(${JSON.stringify(mapInspectorTitle)}) &&
+                !!document.querySelector(${JSON.stringify(`${mapEdge}.sel`)})`);
+            if (expectUnreachable) {
+                await browser.wait(`!!document.querySelector(${JSON.stringify(`${mapLink}[data-remove-unreachable-link="${linkId}"]`)})`);
+            }
         };
         const postPreview = ['POST', `${base}/preview`, {}];
         const confirm = (body = { token }) => ['POST', `${base}/confirm`, body];
@@ -247,15 +258,21 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
         const oneSideWarning = `Сервер ${marker} недоступен. Связь будет удалена из панели. На доступном сервере ${reachableName} её настройки останутся до следующего применения конфигурации ${reachableName}.`;
         const oneSideDeleted = `Связь удалена только из панели. Ни один узел не изменён. На сервере ${reachableName} настройки связи останутся до следующего применения конфигурации ${reachableName}.`;
 
-        const markOrdinaryRemove = () => browser.evaluate(`(() => {
-            const btn = Array.from(document.querySelectorAll('.nm-link-actions button')).find(b => b.textContent === ${JSON.stringify(t('network.map.linkActions.remove', 'en'))});
-            if (!btn) return false;
-            btn.id = 'fixture-ordinary-remove'; return true;
-        })()`);
+        const markOrdinaryRemove = async () => {
+            await browser.wait(`(() => {
+                const inspector = document.querySelector(${JSON.stringify(mapInspectorTitle)})?.closest('.nm-insp');
+                if (!inspector) return false;
+                const btn = Array.from(inspector.querySelectorAll('.nm-link-actions button'))
+                    .find(b => b.textContent === ${JSON.stringify(t('network.map.linkActions.remove', 'en'))});
+                if (!btn) return false;
+                btn.id = 'fixture-ordinary-remove'; return true;
+            })()`);
+            return true;
+        };
         const ordinaryRemove = '#fixture-ordinary-remove';
 
         reset('ordinary');
-        await open({ map: true, enabled: false }); await openMapEdge();
+        await open({ map: true, enabled: false }); await openMapEdge({ expectUnreachable: false });
         assert.equal(await browser.evaluate(`!!document.querySelector(${JSON.stringify(mapLink)})`), false);
         assert.equal(await browser.evaluate('!!document.querySelector("[data-remove-unreachable-node], [data-delete-rebuild-node]")'), false);
         assert.equal(await markOrdinaryRemove(), true, 'ordinary Remove is still available');
@@ -577,7 +594,7 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
                 const timeout = AbortSignal.timeout;
                 AbortSignal.timeout = ms => timeout(ms === 120000 ? 500 : ms);
             })()`);
-            if (map) { await openMapEdge(); assert.equal(await markOrdinaryRemove(), true); } else await openCard();
+            if (map) { await openMapEdge({ expectUnreachable: false }); assert.equal(await markOrdinaryRemove(), true); } else await openCard();
             const button = map ? ordinaryRemove : cardLink;
             await browser.click(button); await browser.wait(visibleDialog);
             await browser.click(apply); await waitForResult(words('en')[expected]);
@@ -585,7 +602,7 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
                 ['DELETE', normalDelete, { expectedPreview: ordinaryToken }]];
             assert.deepEqual(requests, once);
             await browser.click(close); await browser.wait(`!${visibleDialog} && !C3RebuildPreview.isRemovingUnreachable()`);
-            if (map) { await openMapEdge(); assert.equal(await markOrdinaryRemove(), true); }
+            if (map) { await openMapEdge({ expectUnreachable: false }); assert.equal(await markOrdinaryRemove(), true); }
             await browser.click(button);
             if (expected === 'confirmUnknown') {
                 await waitForResult(words('en').confirmUnknown);
