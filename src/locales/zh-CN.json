@@ -250,6 +250,26 @@
     "logsDisconnected": "已断开"
   },
   "rebuildL2tp": {
+    "oneWindow": {
+      "label": "安装 L2TP",
+      "grantAndInstall": "授权并安装 L2TP",
+      "progress": "L2TP 安装进度",
+      "probe": "第 1 步（共 4 步）· 读取中继的 SSH 指纹",
+      "verify": "第 2 步（共 4 步）· 验证中继身份",
+      "confirm": "第 3 步（共 4 步）· 确认中继授权",
+      "install": "第 4 步（共 4 步）· 安装 L2TP 服务",
+      "cleanup": "第 4 步（共 4 步）· 检查中继上已有的配置",
+      "finished": "安装已完成",
+      "consequences": "请确认机器 ID 属于目标中继。确认后，面板将获准管理该中继上的 L2TP 并开始安装。",
+      "installEffects": "安装可能会添加软件包，并更改服务和网络设置。更改非本面板管理的现有配置前，需要另行确认。",
+      "grantNotStarted": "已授权，尚未启动安装。",
+      "trackingUnavailable": "此标签页无法保存操作编号，未发送新的请求。",
+      "continuationInvalid": "一次性安装授权已失效，安装请求被拒绝，未自动重试。",
+      "notFresh": "此中继不是全新环境。请检查是否已安装 L2TP，或选择未使用的中继。",
+      "pppNotChecked": "客户端 PPP 会话：未检查。",
+      "checkResult": "检查结果",
+      "openNetwork": "打开网络拓扑图检查中继链路"
+    },
     "accountExit": {
       "label": "账号出口",
       "inherit": "继承中继路由",

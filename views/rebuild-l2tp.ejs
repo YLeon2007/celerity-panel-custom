@@ -24,6 +24,8 @@ const exitHint = key => t(`network.rebuildPreview.${key}`);
 const admissionMessages = ['granted', 'revoked', 'checkUnavailable', 'recoveryIneligible',
     'challengeInvalid', 'identityChanged', 'envReadOnly', 'grantConflict', 'grantUnavailable', 'blocked',
     'conflictField', 'conflictSources', 'legacySingletonInUse'];
+const oneWindowMessages = ['label', 'grantAndInstall', 'probe', 'verify', 'confirm', 'install', 'cleanup', 'finished',
+    'grantNotStarted', 'trackingUnavailable', 'continuationInvalid', 'notFresh'];
 const conflictFields = ['nodeId', 'machineId', 'sshHostKeySha256', 'endpoint', 'host', 'port', 'username'];
 const problemKeys = new Map([
     ['REBUILD_L2TP_IDENTITY_CHANGED', 'identityChanged'], ['REBUILD_L2TP_INSTALL_DISABLED', 'disabled'],
@@ -107,6 +109,7 @@ function secretControl(kind, url, index, login) {
          FOREIGN_CONFIG_RESTORED: l('installChecks.FOREIGN_CONFIG_RESTORED') }) %>"
      data-admission-messages="<%= JSON.stringify({ ...Object.fromEntries(admissionMessages.map(key => [key, l(`admission.${key}`)])),
          conflictFields: Object.fromEntries(conflictFields.map(key => [key, l(`admission.conflictFields.${key}`)])) }) %>"
+     data-one-window-messages="<%= JSON.stringify(Object.fromEntries(oneWindowMessages.map(key => [key, l(`oneWindow.${key}`)]))) %>"
      data-messages="<%= JSON.stringify(Object.fromEntries(messages.map(key => [key, l(`messages.${key}`)]))) %>">
     <div class="card-body">
         <p data-action-status role="status"><%= removalMessage || (mismatch ? l('admission.identityChanged') : '') %></p>
@@ -145,12 +148,14 @@ function secretControl(kind, url, index, login) {
                                 && validId(relay.id) && source === 'db' && relay.canReconfirm === true;
                             const canRevoke = actionableOverview && !relay.grantProblem && validId(relay.id) && source === 'db' && relay.canRevoke === true;
                             const changed = mismatch === relay.id;
+                            const installWithAdmission = canGrant && !changed && status === 'not_installed';
                         %>
                             <tr <% if (validId(relay.id)) { %>id="relay-<%= relay.id %>"<% } %>>
                                 <th scope="row"><%= relay.name %></th>
                                 <td><code><%= relay.ip %></code></td>
                                 <td>
                                     <span class="badge <%= status === 'installed' ? 'badge-success' : 'badge-secondary' %>"><%= l(`status.${status}`) %></span>
+                                    <% if (status === 'installed') { %><p class="text-muted"><%= l('oneWindow.pppNotChecked') %></p><% } %>
                                     <% if (actionable && !changed && ['pending', 'protected', 'unspecified', 'unreadable'].includes(relay.installBlockedReason)) { %>
                                         <p class="text-muted" data-install-blocked><%= l(`installBlocked.${relay.installBlockedReason}`) %></p>
                                     <% } %>
@@ -170,6 +175,11 @@ function secretControl(kind, url, index, login) {
                                 </td>
                                 <td><% if (actionable && !changed && relay.canRevealPsk === true) { secretControl('psk', `${relayPath(relay.id)}/psk/reveal`, index); } %></td>
                                 <td>
+                                    <% if (installWithAdmission) { %>
+                                        <span data-relay-control aria-label="<%= l('oneWindow.label') %>" aria-describedby="relay-refresh-<%= relay.id %>"><button type="button" class="btn btn-sm btn-primary" disabled
+                                                data-install-with-admission="<%= relayPath(relay.id) %>/install" data-admission-url="<%= relayPath(relay.id) %>/admission"
+                                                data-node-id="<%= relay.id %>" data-node-name="<%= relay.name %>" aria-haspopup="dialog"><%= l('oneWindow.label') %></button></span>
+                                    <% } %>
                                     <% if (canGrant || canReconfirm || canRevoke) { %>
                                         <% for (const [allowed, action] of [[canGrant, 'grant'], [canReconfirm, 'reconfirm'], [canRevoke && !changed, 'revoke']]) { if (allowed) { %>
                                             <span data-relay-control aria-label="<%= l(`admission.${action}`) %>" aria-describedby="relay-refresh-<%= relay.id %>"><button type="button" class="btn btn-sm btn-secondary" disabled data-admission-action="<%= action %>"
@@ -311,8 +321,13 @@ function secretControl(kind, url, index, login) {
     </section>
     </div>
     <dialog class="card" data-admission-dialog aria-labelledby="rebuild-l2tp-admission-title">
-        <div class="card-header"><h2 id="rebuild-l2tp-admission-title"><%= l('admission.label') %></h2></div>
+        <div class="card-header"><h2 id="rebuild-l2tp-admission-title" data-admission-title data-standalone-title="<%= l('admission.label') %>"><%= l('admission.label') %></h2></div>
         <div class="card-body">
+            <div data-admission-install-progress hidden>
+                <p data-admission-install-phase role="status"></p>
+                <progress max="100" value="0" aria-label="<%= l('oneWindow.progress') %>"></progress>
+                <span data-admission-install-percent aria-hidden="true"></span>
+            </div>
             <dl>
                 <div><dt><%= l('relay') %></dt><dd data-admission-name></dd></div>
                 <div data-admission-identity hidden>
@@ -327,6 +342,8 @@ function secretControl(kind, url, index, login) {
             </dl>
             <p data-admission-step="verify" hidden><%= l('admission.verifyInstructions') %></p>
             <p data-admission-step="confirm" hidden><%= l('admission.confirmInstructions') %></p>
+            <p data-admission-install-consequences hidden><%= l('oneWindow.consequences') %></p>
+            <p data-admission-install-effects hidden><%= l('oneWindow.installEffects') %></p>
             <div data-admission-console hidden>
                 <p data-admission-console-label><%= l('admission.consoleLabel') %></p>
                 <pre><code data-admission-command>for f in /etc/ssh/ssh_host_*_key.pub; do printf "%-22s %s\n" "$(cut -d" " -f1 "$f")" "$(cut -d" " -f2 "$f" | base64 -d | sha256sum | cut -d" " -f1)"; done; echo; cat /etc/machine-id</code></pre>
@@ -335,9 +352,13 @@ function secretControl(kind, url, index, login) {
             </div>
             <p data-admission-step="revoke" hidden><%= l('admission.revokeInstructions') %></p>
             <p data-admission-status role="status"></p>
+            <p data-admission-install-ppp hidden><%= l('oneWindow.pppNotChecked') %></p>
+            <a class="btn btn-secondary" href="/panel/network" data-admission-install-guide hidden><%= l('oneWindow.openNetwork') %></a>
             <% for (const [action, key] of [['verify', 'approveKey'], ['confirm', 'confirmGrant'], ['revoke', 'confirmRevoke']]) { %>
-                <button type="button" class="btn btn-primary" data-admission-approve="<%= action %>" hidden><%= l(`admission.${key}`) %></button>
+                <button type="button" class="btn btn-primary" data-admission-approve="<%= action %>" data-standalone-label="<%= l(`admission.${key}`) %>" hidden><%= l(`admission.${key}`) %></button>
             <% } %>
+            <button type="button" class="btn btn-primary" data-admission-manual-install hidden><%= l('oneWindow.label') %></button>
+            <button type="button" class="btn btn-secondary" data-admission-check-result hidden><%= l('oneWindow.checkResult') %></button>
             <button type="button" class="btn btn-secondary" data-admission-cancel><%= l('admission.cancel') %></button>
         </div>
     </dialog>

@@ -3418,6 +3418,26 @@
     "modalSubtitle": "A file backup, MongoDB dump, and ROLLBACK.sh will be created before updating."
   },
   "rebuildL2tp": {
+    "oneWindow": {
+      "label": "Install L2TP",
+      "grantAndInstall": "Grant access and install L2TP",
+      "progress": "L2TP installation progress",
+      "probe": "1 of 4 · Read the relay SSH fingerprint",
+      "verify": "2 of 4 · Verify the relay identity",
+      "confirm": "3 of 4 · Confirm the relay grant",
+      "install": "4 of 4 · Install the L2TP service",
+      "cleanup": "4 of 4 · Review existing relay configuration",
+      "finished": "Installation finished",
+      "consequences": "Check that the machine ID belongs to the intended relay. Confirming grants this panel access to manage L2TP on that relay and starts installation there.",
+      "installEffects": "Installation can add packages and change service and network settings. Changing existing foreign configuration requires separate confirmation.",
+      "grantNotStarted": "Grant issued. Installation was not started.",
+      "trackingUnavailable": "This tab cannot save the operation reference. No new request was sent.",
+      "continuationInvalid": "The one-time installation approval is no longer valid. Installation was refused. No automatic retry was made.",
+      "notFresh": "This relay is not fresh. Check for an existing L2TP installation or choose an unused relay.",
+      "pppNotChecked": "Client PPP session: not checked.",
+      "checkResult": "Check result",
+      "openNetwork": "Open the network map to review the relay links"
+    },
     "accountExit": {
       "label": "Account exit",
       "inherit": "Inherit the relay route",

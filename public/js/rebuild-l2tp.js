@@ -20,8 +20,12 @@
 
     async function request(url, body, headers, signal) {
         const response = await fetch(url, { ...requestOptions, method: 'POST', headers, body, signal });
-        const data = await response.json().catch(() => null);
-        return { response, data };
+        let bodyUnavailable = false;
+        const data = await response.json().catch(error => {
+            bodyUnavailable = error?.name === 'TypeError' || error?.name === 'AbortError';
+            return null;
+        });
+        return { response, data, bodyUnavailable };
     }
 
     const unknownOutcome = data => data?.outcome === 'unknown' || data?.error?.outcome === 'unknown';
@@ -157,6 +161,7 @@
     const words = JSON.parse(page.dataset.messages);
     const installChecks = JSON.parse(page.dataset.installChecks || '{}');
     const admissionWords = JSON.parse(page.dataset.admissionMessages || '{}');
+    const windowWords = JSON.parse(page.dataset.oneWindowMessages || '{}');
 
     function post(url, body, signal, token, csrf = page.dataset.csrf, journalHeaders) {
         return request(url, JSON.stringify(body), { 'Content-Type': 'application/json', 'x-csrf-token': csrf,
@@ -324,7 +329,7 @@
 
     function followRemoveLink(event) {
         const link = event.currentTarget;
-        if (!isCurrent(link) || busy || flow || requireRefresh) { event.preventDefault(); return; }
+        if (!isCurrent(link) || busy || flow || requireRefresh || windowPointer) { event.preventDefault(); return; }
         if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
         const row = link.closest('tr');
         const nodeId = row?.id.slice('relay-'.length);
@@ -419,7 +424,7 @@
         }
 
         async function useSecret(show) {
-            if (!active || busy || requireRefresh || flow || !isCurrent(widget)) return;
+            if (!active || busy || requireRefresh || windowPointer || flow || !isCurrent(widget)) return;
             const clipboard = navigator.clipboard;
             const visible = !value.hidden;
             if (!show && (visible ? typeof clipboard?.writeText !== 'function'
@@ -490,6 +495,72 @@
     let busy = false, requireRefresh = false;
     let identityReview = false, reviewId = null, flow = null;
     const hex = (value, n) => typeof value === 'string' && value.length === n && /^[a-f0-9]+$/.test(value);
+    const windowKey = operationKey('install-window');
+    const windowStages = new Set(['probe', 'verify', 'confirm', 'install']);
+    const refusedWindowStages = { 'confirm-invalid': 'confirm', 'install-refused': 'install' };
+    const invalidPointer = Symbol('invalid L2TP operation pointer');
+    function readWindowPointer() {
+        let raw;
+        try { raw = window.sessionStorage?.getItem(windowKey); } catch { return null; }
+        if (raw == null) return null;
+        try {
+            const pointer = JSON.parse(raw);
+            if (Object.keys(pointer).length === 3 && typeof pointer.stage === 'string'
+                && (windowStages.has(pointer.stage) || Object.hasOwn(refusedWindowStages, pointer.stage))
+                && journalId(pointer.id) && hex(pointer.nodeId, 24)) return pointer;
+        } catch { /* A malformed marker cannot authorize a fresh dispatch. */ }
+        return invalidPointer;
+    }
+
+    let windowPointer = readWindowPointer();
+    const samePointer = (a, b) => journalId(a?.id) && a.id === b?.id && a.stage === b.stage && a.nodeId === b.nodeId;
+    // This is only the exact session-bound receipt lookup key, not permission to write.
+    // Reuse the UUID bits so no challenge, ticket, identity or proof is persisted.
+    const windowNonce = ({ id }) => id.replaceAll('-', '');
+
+    function forgetWindowPointer(pointer) {
+        if (!samePointer(pointer, windowPointer)) return;
+        try {
+            if (!samePointer(pointer, readWindowPointer())) return;
+            window.sessionStorage.removeItem(windowKey);
+            windowPointer = readWindowPointer();
+        } catch { /* Leave the tab fenced if the marker cannot be cleared. */ }
+    }
+
+    function storeWindowPointer(pointer) {
+        try {
+            window.sessionStorage.setItem(windowKey, JSON.stringify(pointer));
+            windowPointer = readWindowPointer();
+            return samePointer(pointer, windowPointer);
+        } catch { return false; }
+    }
+
+    function markWindowRefusal(pointer, stage) {
+        if (samePointer(pointer, readWindowPointer())) storeWindowPointer({ ...pointer, stage });
+    }
+
+    async function sendWindowStage(current, stage, url, body, acknowledged) {
+        const progress = window.C3RebuildProgress;
+        const id = progress?.newId?.();
+        if (!progress?.observe || !journalId(id) || !current.csrf) return null;
+        const headers = progress.headers?.(id);
+        if (headers?.['X-Rebuild-Operation-Id'] !== id || headers['X-Rebuild-Operation-Journal'] !== '1') return null;
+        const prior = readWindowPointer();
+        if (prior === invalidPointer || (prior && !samePointer(prior, windowPointer)) || (windowPointer && !prior)) return null;
+        const pointer = { stage, id, nodeId: current.nodeId };
+        if (!storeWindowPointer(pointer)) return null;
+        // In particular Install replaces the Confirm marker before even invoking
+        // fetch, so reload must never claim non-dispatch once Install is armed.
+        const continuation = stage === 'confirm' ? { 'x-rebuild-l2tp-install-continuation': '1' } : {};
+        const token = stage === 'confirm' || stage === 'install' ? windowNonce(pointer) : null;
+        try {
+            const result = await progress.observe(id, operationKinds[stage], () => {
+                if (!active || current !== flow || !dialog.open || !samePointer(pointer, readWindowPointer())) throw new Error();
+                return post(url, body, undefined, token, current.csrf, { ...headers, ...continuation });
+            }, ({ response, data }) => response.ok && !ambiguous(response, data) && !noRetry(data) && acknowledged(data));
+            return { ...result, pointer };
+        } catch { return {}; } // Lost reply, not a retry signal.
+    }
     const relayResults = new Map();
     function drawRelayResult(nodeId) {
         const row = page.querySelector(`#relay-${nodeId}`);
@@ -546,18 +617,18 @@
             const blocked = control.disabled || control.getAttribute('aria-disabled') === 'true';
             if (blocked) wrapper.tabIndex = 0;
             else wrapper.removeAttribute('tabindex');
-            reason.hidden = !requireRefresh || !active || busy;
-            if (requireRefresh && !busy) reason.textContent = words.refreshRequired;
+            reason.hidden = (!requireRefresh && !windowPointer) || !active || busy;
+            if (!reason.hidden) reason.textContent = words.refreshRequired;
         }
     }
 
     function updateMutations() {
-        const locked = !active || busy || !!flow || requireRefresh;
+        const locked = !active || busy || !!flow || requireRefresh || !!windowPointer;
         for (const button of mutations) button.disabled = locked;
-        for (const button of admissionButtons) button.disabled = !active || busy || !!flow || (requireRefresh && !canReview(button));
+        for (const button of admissionButtons) button.disabled = !active || busy || !!flow || !!windowPointer || (requireRefresh && !canReview(button));
         for (const link of removeLinks) link.setAttribute('aria-disabled', String(locked));
         updateRelayControls();
-        refresh.hidden = !requireRefresh || busy;
+        refresh.hidden = (!requireRefresh && !windowPointer) || busy;
         if (review) {
             review.hidden = !identityReview;
             review.href = reviewId === null ? '#rebuild-l2tp-relays' : `#relay-${reviewId}`;
@@ -655,7 +726,7 @@
         };
     }
 
-    let openAdmission;
+    let openAdmission, openWindowInstall, resumeWindowInstall;
 
     if (dialog) {
         const field = name => dialog.querySelector(`[data-admission-${name}]`);
@@ -664,12 +735,25 @@
         const consoleCheck = field('console'), copyStatus = field('copy-status');
         const fields = ['name', 'endpoint', 'login', 'key-type', 'key', 'machine'];
         const hostKeyTypes = new Set(['ssh-ed25519', 'ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp384', 'ecdsa-sha2-nistp521', 'ssh-rsa', 'ssh-dss']);
+        const installMeter = field('install-progress'), manualInstall = field('manual-install'), checkResult = field('check-result');
+        const windowPercent = { probe: 0, verify: 25, confirm: 50, install: 75, cleanup: 75, finished: 100 };
+
+        function showWindowStage(stage) {
+            field('install-phase').textContent = windowWords[stage];
+            const percent = windowPercent[stage];
+            installMeter.querySelector('progress').value = percent;
+            field('install-percent').textContent = `${percent}%`;
+        }
 
         function draw(step, data) {
             flow.step = step;
-            for (const item of dialog.querySelectorAll('[data-admission-step]')) item.hidden = item.dataset.admissionStep !== step;
+            for (const item of dialog.querySelectorAll('[data-admission-step]')) {
+                item.hidden = item.dataset.admissionStep !== step || (flow.oneWindow && step === 'confirm');
+            }
             field('identity').hidden = !data;
             field('machine-row').hidden = step !== 'confirm';
+            field('install-consequences').hidden = !flow.oneWindow || step !== 'confirm';
+            field('install-effects').hidden = !flow.oneWindow || step !== 'confirm';
             consoleCheck.hidden = !data;
             copyStatus.textContent = '';
             if (data) {
@@ -680,15 +764,27 @@
                 field('key').textContent = data.sshHostKeySha256;
                 field('machine').textContent = step === 'confirm' ? data.machineId : '';
             }
-            for (const button of approvals) button.hidden = button.dataset.admissionApprove !== step;
+            for (const button of approvals) {
+                button.hidden = button.dataset.admissionApprove !== step;
+                if (button.dataset.admissionApprove === 'confirm' && button.dataset.standaloneLabel) {
+                    button.textContent = flow.oneWindow ? windowWords.grantAndInstall : button.dataset.standaloneLabel;
+                }
+            }
         }
 
         function dismiss() {
+            const oneWindow = flow?.oneWindow;
             flow = null;
             for (const name of fields) field(name).textContent = '';
             notice.textContent = '';
             copyStatus.textContent = '';
             consoleCheck.hidden = true;
+            if (oneWindow) {
+                installMeter.hidden = manualInstall.hidden = checkResult.hidden = true;
+                field('install-guide').hidden = field('install-ppp').hidden = true;
+                const title = field('title');
+                title.textContent = title.dataset.standaloneTitle;
+            }
             if (dialog.open) dialog.close();
             updateMutations();
         }
@@ -704,6 +800,241 @@
             if (!hostKeyTypes.has(data.sshHostKeyType) || (action === 'verify' && data.sshHostKeyType !== current.identity?.sshHostKeyType)) return false;
             return hex(data.challenge, 64) && data.challenge !== current.identity?.challenge;
         }
+
+        const continuationReceipt = (current, data) => matchesReceipt(current, 'confirm', data)
+            && ['nodeId', 'host', 'port', 'username', 'sshHostKeySha256', 'machineId', 'continuationTicket']
+                .every(key => Object.hasOwn(data, key)) && Object.keys(data).length === 7 && hex(data.continuationTicket, 64);
+        const alive = current => active && flow === current && dialog.open;
+        const stockInstall = current => page.querySelector(`#relay-${current.nodeId} [data-install-url]`);
+        const canManuallyInstall = current => {
+            const button = stockInstall(current);
+            return button?.dataset.nodeId === current.nodeId && button.dataset.installUrl === current.installUrl;
+        };
+        const windowNotice = (current, message) => {
+            notice.textContent = message;
+            setActionStatus(message, current.nodeId);
+        };
+        function showInstalled(current) {
+            showWindowStage('finished');
+            field('install-ppp').hidden = false;
+            windowNotice(current, words.installed);
+        }
+
+        async function readWindowResult(current) {
+            const pointer = windowPointer;
+            if (!alive(current) || !pointer?.id || current.checking || !samePointer(pointer, readWindowPointer())) return;
+            current.checking = true;
+            checkResult.disabled = true;
+            const stage = refusedWindowStages[pointer.stage] ?? pointer.stage;
+            const kind = operationKinds[stage];
+            let journalRead;
+            if (current.observing !== pointer.id) {
+                current.observing = pointer.id;
+                // Journal success is advisory; only the exact operation nonce
+                // can acknowledge a Grant or Install whose HTTP reply was lost.
+                journalRead = window.C3RebuildProgress?.resume?.(pointer.id, kind)?.catch(() => {});
+            }
+            try {
+                if (stage !== 'confirm' && stage !== 'install') return; // No lost one-use challenge can be restored.
+                if (pointer.stage === 'confirm') {
+                    current.manual = null;
+                    manualInstall.hidden = true;
+                    field('install-effects').hidden = true;
+                    windowNotice(current, words.uncertain);
+                }
+                const reply = await readOverview(current.csrf, windowNonce(pointer), makeDeadline(interval));
+                if (!alive(current) || !samePointer(pointer, readWindowPointer()) || !reply?.current()) return;
+                if (pointer.stage === 'confirm' && !current.rejectManual && reply.outcome === 'granted' && applyOverview(reply)) {
+                    current.manual = pointer;
+                    showWindowStage('install');
+                    windowNotice(current, windowWords.grantNotStarted);
+                    manualInstall.hidden = !canManuallyInstall(current);
+                    field('install-effects').hidden = manualInstall.hidden;
+                } else if (pointer.stage === 'install' && reply.outcome === 'installed' && applyOverview(reply)) {
+                    forgetWindowPointer(pointer);
+                    checkResult.hidden = true;
+                    showInstalled(current);
+                }
+            } finally {
+                current.checking = false;
+                checkResult.disabled = false;
+                updateMutations();
+                if (pointer.stage === 'confirm' || pointer.stage === 'install') void journalRead?.then(detail => {
+                    if (alive(current) && samePointer(pointer, windowPointer) && !current.manual && !checkResult.hidden
+                        && detail?.operationId === pointer.id && detail.kind === kind && detail.status === 'succeeded') {
+                        // A late terminal journal can prompt one new read, never a write.
+                        void readWindowResult(current);
+                    }
+                });
+            }
+        }
+
+        function suspendWindow(current, message) {
+            current.identity = current.manual = null;
+            manualInstall.hidden = true;
+            draw(null, null);
+            windowNotice(current, message);
+            checkResult.hidden = !windowPointer?.id;
+            if (windowPointer?.id) void readWindowResult(current);
+        }
+
+        async function settleWindow(current, message, installed, pointer) {
+            forgetWindowPointer(pointer);
+            requireRefresh = true;
+            checkResult.hidden = true;
+            if (installed) showInstalled(current);
+            else windowNotice(current, message);
+            // Stale row controls are never used as a fallback for the spent
+            // continuation. A fresh overview can expose a new explicit action.
+            const reply = await readOverview(current.csrf, null, makeDeadline(interval));
+            if (!alive(current)) return;
+            requireRefresh = !reply || !applyOverview(reply);
+        }
+
+        async function installFromWindow(current, body) {
+            const installed = data => data?.executionMode === 'rebuild' && data.status === 'installed'
+                && data.nodeId === current.nodeId && !data.error;
+            showWindowStage('install');
+            windowNotice(current, words.working);
+            while (alive(current)) {
+                const result = await sendWindowStage(current, 'install', current.installUrl, body, installed);
+                if (!alive(current)) return;
+                if (!result?.response) return suspendWindow(current, result ? words.uncertain : windowWords.trackingUnavailable);
+                const { response, data, pointer } = result;
+                if (response.ok && !ambiguous(response, data) && !noRetry(data) && installed(data)) {
+                    return settleWindow(current, words.installed, true, pointer);
+                }
+                const { code, check, outcome } = data?.error ?? {};
+                if (response.status === 409 && !unknownOutcome(data) && outcome === 'refused' && code === continuationInvalid) {
+                    // Do not enable stock Install even if an unrelated grant is now visible.
+                    markWindowRefusal(pointer, 'install-refused');
+                    return suspendWindow(current, windowWords.continuationInvalid);
+                }
+                if (response.status === 409 && !unknownOutcome(data) && outcome === 'installed' && code === 'REBUILD_L2TP_INSTALLED_CLEANUP_FAILED') {
+                    field('install-ppp').hidden = false;
+                    return suspendWindow(current, words.installCleanupFailed);
+                }
+                const challenge = response.status === 409 && !noRetry(data) && cleanupChallenge(data?.error);
+                const modal = challenge && page.querySelector('[data-foreign-cleanup-dialog]');
+                if (modal && (!body.foreignCleanup || challenge.token !== body.foreignCleanup.token)) {
+                    showWindowStage('cleanup');
+                    windowNotice(current, words.installAwaitingCleanup);
+                    const choice = await askForeignCleanup(modal, field('name').textContent, challenge);
+                    if (!alive(current)) return;
+                    if (!choice) return settleWindow(current, words.installCanceled, false, pointer);
+                    // The server has spent the continuation. Foreign cleanup is
+                    // a new explicitly approved request with its own scoped token.
+                    body = { foreignCleanup: { token: challenge.token, fixXrayUnitMode: choice.fixXrayUnitMode } };
+                    showWindowStage('install');
+                    windowNotice(current, words.working);
+                    continue;
+                }
+                if (response.status === 409 && !noRetry(data) && ['refused', 'busy', 'rolled_back'].includes(outcome)) {
+                    const reason = installCheckNote(code, check);
+                    const guide = (code === 'REBUILD_L2TP_TOPOLOGY_NOT_APPLIED' && check === 'REBUILD_LINKS_NOT_APPLIED')
+                        || (code === 'REBUILD_L2TP_KCP_LISTENER_UNSUPPORTED' && check === 'KCP_LISTENER_UNSUPPORTED');
+                    field('install-guide').hidden = !guide;
+                    const label = code === 'REBUILD_L2TP_IDENTITY_CHANGED' && outcome === 'refused'
+                        ? admissionWords.identityChanged : words[installOutcomes.get(outcome)];
+                    return settleWindow(current, label + reason, false, pointer);
+                }
+                if (!ambiguous(response, data) && !noRetry(data) && knownRefusal(response, data)) {
+                    return settleWindow(current, words[response.status === 429 ? 'rateLimited' : 'requestFailed'], false, pointer);
+                }
+                return suspendWindow(current, words.uncertain);
+            }
+        }
+
+        async function runWindowAction(current, action) {
+            if (!alive(current) || busy || current.checking) return;
+            lockForAction();
+            cancel.disabled = true;
+            manualInstall.hidden = checkResult.hidden = true;
+            for (const button of approvals) button.disabled = true;
+            try {
+                if (action === 'install') {
+                    current.manual = null;
+                    return await installFromWindow(current, {});
+                }
+                showWindowStage(action);
+                notice.textContent = words.working;
+                const body = action === 'probe' ? {} : { challenge: current.identity.challenge };
+                const matches = data => action === 'confirm' ? continuationReceipt(current, data) : matchesReceipt(current, action, data);
+                const result = await sendWindowStage(current, action, `${current.url}/${action}`, body, matches);
+                const { response, data, pointer, bodyUnavailable } = result ?? {};
+                const accepted = response?.ok && !ambiguous(response, data) && !noRetry(data) && matches(data);
+                if (active && action === 'confirm' && response?.ok && !bodyUnavailable && !accepted) {
+                    // Record an invalid receipt even if the original dialog has
+                    // closed. Its exact marker must not offer stock Install later.
+                    current.rejectManual = true;
+                    markWindowRefusal(pointer, 'confirm-invalid');
+                }
+                if (!alive(current)) return;
+                if (!response) return suspendWindow(current, result ? words.uncertain : windowWords.trackingUnavailable);
+                if (accepted) {
+                    if (action === 'confirm') {
+                        // A valid reply is usable only in this live dialog. A GET
+                        // can never recover a ticket or trigger this transition.
+                        current.identity = null;
+                        draw(null, null);
+                        return await installFromWindow(current, { continuationTicket: data.continuationTicket });
+                    }
+                    forgetWindowPointer(pointer);
+                    current.identity = data;
+                    const next = action === 'probe' ? 'verify' : 'confirm';
+                    draw(next, data);
+                    showWindowStage(next);
+                    notice.textContent = '';
+                    return;
+                }
+                const code = data?.error?.code, key = admissionErrors.get(code);
+                if (!ambiguous(response, data) && !noRetry(data) && (knownRefusal(response, data) || (response.status === 409 && key))) {
+                    current.identity = null;
+                    draw(null, null);
+                    let message = admissionWords[key] ?? words[response.status === 429 ? 'rateLimited' : 'requestFailed'];
+                    if (code === 'REBUILD_L2TP_GRANT_CONFLICT') message += conflictNote(data.error.conflict);
+                    return await settleWindow(current, message, false, pointer);
+                }
+                suspendWindow(current, words.uncertain);
+            } catch {
+                if (alive(current)) suspendWindow(current, words.uncertain);
+            } finally {
+                busy = false;
+                cancel.disabled = false;
+                for (const button of approvals) button.disabled = false;
+                updateMutations();
+            }
+        }
+
+        function showInstallWindow(nodeId, nodeName) {
+            const base = `/panel/rebuild/relays/${nodeId}/l2tp`;
+            flow = { oneWindow: true, nodeId, url: `${base}/admission`, installUrl: `${base}/install`, csrf: page.dataset.csrf };
+            field('title').textContent = windowWords.label;
+            field('name').textContent = nodeName || nodeId;
+            installMeter.hidden = false;
+            draw(null, null);
+            dialog.showModal();
+            updateMutations();
+            return flow;
+        }
+
+        openWindowInstall = button => {
+            if (!isCurrent(button) || button.disabled || busy || flow || requireRefresh || windowPointer) return;
+            const { nodeId, nodeName, admissionUrl, installWithAdmission } = button.dataset;
+            const base = `/panel/rebuild/relays/${nodeId}/l2tp`;
+            if (!hex(nodeId, 24) || admissionUrl !== `${base}/admission` || installWithAdmission !== `${base}/install`
+                || [...windowStages].some(stage => pendingId(stage))) return;
+            void runWindowAction(showInstallWindow(nodeId, nodeName), 'probe');
+        };
+
+        resumeWindowInstall = () => {
+            if (windowPointer === invalidPointer) return setActionStatus(words.uncertain);
+            if (!windowPointer || flow || busy || !active) return;
+            const { nodeId, stage } = windowPointer;
+            const current = showInstallWindow(nodeId, page.querySelector(`#relay-${nodeId} th[scope="row"]`)?.textContent);
+            showWindowStage(refusedWindowStages[stage] ?? stage);
+            suspendWindow(current, stage === 'install-refused' ? windowWords.continuationInvalid : words.uncertain);
+        };
 
         async function advance(action) {
             const current = flow;
@@ -805,7 +1136,7 @@
         }
 
         openAdmission = button => {
-            if (!isCurrent(button) || busy || flow || (requireRefresh && !canReview(button))) return;
+            if (!isCurrent(button) || busy || flow || windowPointer || (requireRefresh && !canReview(button))) return;
             const { admissionAction, admissionUrl, nodeId, nodeName } = button.dataset;
             if (hex(nodeId, 24)) {
                 relayResults.delete(nodeId);
@@ -819,8 +1150,20 @@
             if (admissionAction !== 'revoke') void advance('probe');
         };
         for (const button of approvals) button.addEventListener('click', event => {
-            if (event.detail <= 1 && button.dataset.admissionApprove === flow?.step) void advance(flow.step);
+            if (event.detail > 1 || button.dataset.admissionApprove !== flow?.step) return;
+            if (flow.oneWindow) void runWindowAction(flow, flow.step);
+            else void advance(flow.step);
         });
+        if (windowWords.label) {
+            manualInstall.addEventListener('click', () => {
+                if (manualInstall.hidden || !flow?.manual || !samePointer(flow.manual, readWindowPointer()) || !canManuallyInstall(flow)) return;
+                void runWindowAction(flow, 'install');
+            });
+            checkResult.addEventListener('click', () => {
+                if (!busy && flow?.oneWindow && !checkResult.hidden) void readWindowResult(flow);
+            });
+            dialog.addEventListener('close', () => { if (!dialog.open && flow?.oneWindow) dismiss(); });
+        }
         field('copy-command').addEventListener('click', async () => {
             const identity = flow?.identity;
             if (!identity || consoleCheck.hidden) return;
@@ -849,7 +1192,7 @@
 
     async function reconcileAccounts() {
         const url = recover?.dataset.reconcileUrl;
-        if (!active || busy || flow || requireRefresh || !url) return;
+        if (!active || busy || flow || requireRefresh || windowPointer || !url) return;
         if (pendingId('reconcile')) { status.textContent = words.reconcileUnconfirmed; return; }
         lockForAction();
         status.textContent = words.working;
@@ -937,6 +1280,12 @@
     const xrayModeKeys = new Set(['XRAY_UNIT_0666', 'XRAY_BRIDGE_UNIT_0666']);
     const foreignCode = 'REBUILD_L2TP_FOREIGN_CONFIG';
     const changedForeignCode = 'REBUILD_L2TP_FOREIGN_CONFIG_CHANGED';
+    const continuationInvalid = 'REBUILD_L2TP_INSTALL_CONTINUATION_INVALID';
+    function installCheckNote(code, check) {
+        if (typeof check === 'string' && Object.hasOwn(installChecks, check)) return ` ${installChecks[check]}`;
+        if (code === 'REBUILD_L2TP_NOT_FRESH_RELAY' && windowWords.notFresh) return ` ${windowWords.notFresh}`;
+        return '';
+    }
     function cleanupChallenge(error) {
         if (!error || ![foreignCode, changedForeignCode].includes(error.code)
             || error.outcome !== 'refused' || error.check !== 'L2TP_FOREIGN_CONFIG') return;
@@ -1011,7 +1360,7 @@
     }
 
     async function mutate(action, url, body, match, nodeId, installButton) {
-        if (!active || busy || flow || requireRefresh) return;
+        if (!active || busy || flow || requireRefresh || windowPointer) return;
         if (pendingId(action)) { setActionStatus(words.uncertain, nodeId); return; }
         lockForAction();
         setActionStatus(words.working, nodeId);
@@ -1100,7 +1449,7 @@
                     && (check !== 'FOREIGN_CONFIG_RESTORED' || outcome === 'rolled_back')
                     && (check === undefined || (typeof check === 'string' && Object.hasOwn(installChecks, check)))) {
                     result = installOutcomes.get(outcome);
-                    if (check !== undefined) note = ` ${installChecks[check]}`;
+                    note = installCheckNote(code, check);
                     const keys = data.error.keys;
                     if ([foreignCode, changedForeignCode].includes(code) && outcome === 'refused' && check === 'L2TP_FOREIGN_CONFIG'
                         && Array.isArray(keys) && keys.length > 0 && keys.length <= 24 && new Set(keys).size === keys.length
@@ -1144,7 +1493,7 @@
     }
 
     async function recoverInstall({ installRecoveryUrl, nodeId }) {
-        if (!active || busy || flow || requireRefresh) return;
+        if (!active || busy || flow || requireRefresh || windowPointer) return;
         if (pendingId('recover')) { setActionStatus(words.installRecoveryUnconfirmed, nodeId); return; }
         lockForAction();
         setActionStatus(words.working, nodeId);
@@ -1195,13 +1544,14 @@
         hideSecrets = Array.from(page.querySelectorAll('[data-secret-url]'), bindSecret);
         form = page.querySelector('[data-create]');
         installs = page.querySelectorAll('[data-install-url]');
+        const windowInstalls = page.querySelectorAll('[data-install-with-admission]');
         installRecoveries = page.querySelectorAll('[data-install-recovery-url]');
         accountButtons = page.querySelectorAll('[data-account-action]');
         const exitForms = Array.from(page.querySelectorAll('[data-account-exit]'));
         admissionButtons = page.querySelectorAll('[data-admission-action]');
         removeLinks = page.querySelectorAll('[data-remove-link]');
         recover = page.querySelector('[data-reconcile]');
-        mutations = [...installs, ...installRecoveries, ...accountButtons, ...exitForms.map(form => form.querySelector('button')),
+        mutations = [...installs, ...windowInstalls, ...installRecoveries, ...accountButtons, ...exitForms.map(form => form.querySelector('button')),
             ...[form?.querySelector('button[type="submit"]'), recover].filter(Boolean)];
         relayControls = Array.from(page.querySelectorAll('[data-relay-control]'), wrapper => {
             const control = wrapper.firstElementChild;
@@ -1232,6 +1582,7 @@
             toggle.setAttribute('aria-expanded', String(open));
         });
         for (const button of admissionButtons) button.addEventListener('click', () => openAdmission?.(button));
+        for (const button of windowInstalls) button.addEventListener('click', event => { if (event.detail <= 1) openWindowInstall?.(button); });
         for (const link of removeLinks) link.addEventListener('click', followRemoveLink);
         for (const button of installs) button.addEventListener('click', () => {
             if (!isCurrent(button)) return;
@@ -1242,7 +1593,7 @@
             if (isCurrent(button)) void recoverInstall(button.dataset);
         });
         for (const button of accountButtons) button.addEventListener('click', () => {
-            if (!isCurrent(button) || busy || flow || requireRefresh) return;
+            if (!isCurrent(button) || busy || flow || requireRefresh || windowPointer) return;
             const { accountAction: action, login, confirm } = button.dataset;
             if (action === 'disable' || (action === 'delete' && window.confirm(`${confirm}\n${login}`))) accountAction(action, login);
         });
@@ -1284,7 +1635,8 @@
         for (const hint of page.querySelectorAll('.l2tp-hint.is-open')) hint.classList.remove('is-open');
     });
     bindView();
-    resumeOperations(Object.keys(operationKinds), () => {
-        if (!busy && !flow) void refreshAcknowledged(page.dataset.csrf);
+    if (windowPointer) resumeWindowInstall?.();
+    else resumeOperations(Object.keys(operationKinds), () => {
+        if (!busy && !flow && !windowPointer) void refreshAcknowledged(page.dataset.csrf);
     });
 })();
