@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.6.93 · Установка L2TP в одном окне / L2TP installation in one dialog
+
+### RU
+
+- Если у релея ещё нет допуска, в окне установки можно сверить SSH-отпечаток и подтвердить допуск и установку. Панель продолжит только с тем допуском, который только что записала. Чужая конфигурация по-прежнему требует отдельного согласия.
+- При потере ответа окно проверяет статус исходной операции без повторной отправки. Установка службы отображается отдельно от проверки клиентской PPP-сессии.
+
+### EN
+
+- If the relay has no grant, the install dialog lets you review its SSH fingerprint and approve the grant and installation. The panel continues only with the grant it just recorded. Existing foreign configuration still requires separate consent.
+- If a response is lost, the dialog checks the original operation without resending it. Service installation is shown separately from client PPP session verification.
+
+### zh-CN
+
+- 如果中继尚未获得授权，可以在安装窗口核对 SSH 指纹，并确认授权和安装。面板只会使用本次写入的授权继续安装。处理已有的外部配置仍须单独确认。
+- 如果响应丢失，窗口会查询原操作的状态，不会重新提交。服务安装状态与客户端 PPP 会话验证状态分别显示。
+
 ## v1.6.92 · Перепроверка снимка и карточки предпросмотра / Snapshot recheck and Preview cards
 
 ### RU
