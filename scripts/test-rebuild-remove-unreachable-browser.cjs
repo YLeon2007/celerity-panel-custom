@@ -240,7 +240,30 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
         };
         const openMapEdge = async ({ expectUnreachable = true } = {}) => {
             await browser.wait(`!!document.querySelector(${JSON.stringify(mapEdge)})`);
-            await browser.click(mapEdge);
+            const point = await browser.evaluate(`new Promise((resolve, reject) => {
+                const selector = ${JSON.stringify(mapEdge)};
+                document.querySelector(selector)?.scrollIntoView({block:'center', behavior:'instant'});
+                let frame, last, stable = 0;
+                const deadline = setTimeout(() => {
+                    cancelAnimationFrame(frame);
+                    reject(Error('Map pill did not settle: ' + selector));
+                }, 3000);
+                const sample = () => {
+                    const el = document.querySelector(selector);
+                    const r = el?.getBoundingClientRect();
+                    if (r?.width && r.height && el.style.left && el.style.top) {
+                        const x = Math.round(r.x + r.width / 2), y = Math.round(r.y + r.height / 2);
+                        const hit = el.contains(document.elementFromPoint(x, y));
+                        const rect = [r.x, r.y, r.width, r.height].join(',');
+                        stable = hit ? last?.el === el && last.rect === rect ? stable + 1 : 1 : 0;
+                        last = { el, rect };
+                        if (stable === 4) { clearTimeout(deadline); resolve({ x, y }); return; }
+                    } else { stable = 0; last = null; }
+                    frame = requestAnimationFrame(sample);
+                };
+                frame = requestAnimationFrame(sample);
+            })`);
+            await browser.pointer(point.x, point.y);
             await browser.wait(`!!document.querySelector(${JSON.stringify(mapInspectorTitle)}) &&
                 !!document.querySelector(${JSON.stringify(`${mapEdge}.sel`)})`);
             if (expectUnreachable) {

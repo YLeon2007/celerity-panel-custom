@@ -32,6 +32,88 @@ export function mount(el, { store, toolbar, clientConnections }) {
     let currentRoots = [];
     let hover = null;
     let animated = 0;
+    let press = null;
+    let redrawPending = false;
+    let releaseTimer;
+    let destroyed = false;
+    const pressListeners = new AbortController();
+    const controls = new WeakMap();
+
+    // Pointer activation belongs to the original DOM node through click, not
+    // just through pointerup. Do not capture the pointer or synthesize a click.
+    function clearPress() {
+        clearTimeout(releaseTimer);
+        press = null;
+    }
+
+    function flushPress() {
+        clearPress();
+        if (!redrawPending) return;
+        redrawPending = false;
+        if (clientConnections) clientConnections.preserve(render);
+        else render();
+    }
+
+    function endPressAfter(delay) {
+        clearTimeout(releaseTimer);
+        releaseTimer = setTimeout(flushPress, delay);
+    }
+
+    function targetExists(target) {
+        return target.kind === 'link' ? !!model.edgeOf(index(), target.id) : !!model.nodeOf(index(), target.id);
+    }
+
+    function selectTarget(target, event) {
+        if (!targetExists(target) || (event?.detail && press?.control === event.currentTarget && press.removed)) return false;
+        store.select(target);
+        return true;
+    }
+
+    function interactive(control, target) {
+        controls.set(control, target);
+        return control;
+    }
+
+    const listen = (target, event, fn, capture = false) => target?.addEventListener(event, fn, { capture, signal: pressListeners.signal });
+    listen(window, 'pointerdown', event => {
+        if (!event.isPrimary || event.button !== 0) return;
+        let control = el.contains(event.target) ? event.target : null;
+        while (control && control !== el && !controls.has(control)) control = control.parentElement;
+        const target = controls.get(control);
+        if (!target) { if (press) flushPress(); return; }
+        clearPress();
+        press = { control, target, pointerId: event.pointerId, released: false, removed: !targetExists(target) };
+    }, true);
+    listen(window, 'pointerup', event => {
+        if (!press || press.pointerId !== event.pointerId || event.button !== 0) return;
+        if (!press.control.contains(document.elementFromPoint(event.clientX, event.clientY))) { flushPress(); return; }
+        press.released = true;
+        // Some gestures do not produce click; mobile compatibility click may
+        // also arrive later. The click listener normally flushes in the next task.
+        endPressAfter(400);
+    }, true);
+    listen(window, 'click', event => {
+        if (press?.released && event.detail && press.control.contains(event.target)) endPressAfter(0);
+    }, true);
+    listen(window, 'pointercancel', event => {
+        if (press?.pointerId === event.pointerId) flushPress();
+    }, true);
+    listen(el, 'pointerout', event => {
+        if (press && !press.released && press.pointerId === event.pointerId &&
+            press.control.contains(event.target) && !press.control.contains(event.relatedTarget)) flushPress();
+    }, true);
+    listen(el, 'pointermove', event => {
+        // Touch and pen can implicitly capture the pointer and hide pointerout.
+        if (press && !press.released && press.pointerId === event.pointerId && event.pointerType !== 'mouse' &&
+            !press.control.contains(document.elementFromPoint(event.clientX, event.clientY))) flushPress();
+    }, true);
+    listen(el, 'focusout', event => {
+        if (press?.control.contains(event.target) && !press.control.contains(event.relatedTarget)) flushPress();
+    });
+    listen(window, 'blur', flushPress);
+    listen(window, 'pagehide', flushPress);
+    listen(document, 'visibilitychange', () => { if (document.hidden) flushPress(); });
+    listen(el.closest('#viewNetwork'), 'network:hide', flushPress);
 
     // ==================== TOOLBAR ====================
 
@@ -105,6 +187,7 @@ export function mount(el, { store, toolbar, clientConnections }) {
     }
 
     function card(node, isRoot, lane, branch) {
+        const target = { kind: 'node', id: node.id };
         const role = model.roleOf(node);
         const status = model.attentionStatus('node', node);
         const shared = !isRoot && lane.sharedCount(node.id) > 1;
@@ -113,7 +196,7 @@ export function mount(el, { store, toolbar, clientConnections }) {
             dataset: { node: node.id },
             class: isMatch(node) ? 'match' : '',
             on: {
-                click: () => store.select({ kind: 'node', id: node.id }),
+                click: e => selectTarget(target, e),
                 mouseenter: e => { hoverOn({ kind: 'node', id: node.id }); if (!e.target.querySelector('.nm-client-count:hover')) tip.show(e.clientX, e.clientY, nodeTip(node)); },
                 mousemove: e => { if (!e.target.closest('.nm-client-count')) tip.show(e.clientX, e.clientY, nodeTip(node)); },
                 mouseleave: hoverOff,
@@ -125,10 +208,11 @@ export function mount(el, { store, toolbar, clientConnections }) {
             node.onlineUsers || clientConnections?.eligible(node)
                 ? countFor(node, `chains:card:${lane.rootId}:${branch}`, 'span', icon('users'), ` ${node.onlineUsers || 0}`) : h('span.mono', null, node.ip || '')));
         lane.cards.push(el);
-        return el;
+        return interactive(el, target);
     }
 
     function pill(link, lane) {
+        const target = { kind: 'link', id: link.id };
         const status = model.attentionStatus('link', link);
         const el = h(`div.nm-pill.nmc-pill.${status}`, {
             dataset: { link: link.id },
@@ -138,16 +222,16 @@ export function mount(el, { store, toolbar, clientConnections }) {
             on: {
                 click: e => {
                     e.stopPropagation();
-                    store.select({ kind: 'link', id: link.id });
+                    selectTarget(target, e);
                 },
-                keydown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); store.select({ kind: 'link', id: link.id }); } },
+                keydown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectTarget(target); } },
                 mouseenter: e => { hoverOn({ kind: 'link', id: link.id }); tip.show(e.clientX, e.clientY, linkTip(index(), link)); },
                 mousemove: e => tip.show(e.clientX, e.clientY, linkTip(index(), link)),
                 mouseleave: hoverOff,
             },
         }, pillContent(link));
         lane.pills.push(el);
-        return el;
+        return interactive(el, target);
     }
 
     function tree(nodeId, isRoot, path, lane, branch = '', incoming = null) {
@@ -293,14 +377,15 @@ export function mount(el, { store, toolbar, clientConnections }) {
                 h('div.meta', null, h('span', null, `${count(list.length, 'map.nodesPlural')} · ${t('map.directExit')}`), summaryBadge(summary))),
             h('div.nmc-solo-grid', null, list.map(n => {
                 const status = model.attentionStatus('node', n);
+                const target = { kind: 'node', id: n.id };
                 const c = h(`div.nmc-solo.s-${status}`, {
                     dataset: { node: n.id },
                     role: 'button',
                     tabindex: '0',
                     class: isMatch(n) ? 'match' : '',
                     on: {
-                        click: () => store.select({ kind: 'node', id: n.id }),
-                        keydown: e => { if (e.key === 'Enter') store.select({ kind: 'node', id: n.id }); },
+                        click: e => selectTarget(target, e),
+                        keydown: e => { if (e.key === 'Enter') selectTarget(target); },
                     },
                 },
                 h('div.row1', null, h('span.flag', null, n.flag || '🖥️'), h('span.nm', null, n.label || n.ip || ''), dot(status)),
@@ -308,7 +393,7 @@ export function mount(el, { store, toolbar, clientConnections }) {
                     h('span', null, n.onlineUsers || clientConnections?.eligible(n)
                         ? [countFor(n, 'chains:solo', 'span', icon('users'), ` ${n.onlineUsers || 0}`), ' · '] : null, h('span.mono', null, n.ip || ''))));
                 lane.cards.push(c);
-                return c;
+                return interactive(c, target);
             })));
         return lane;
     }
@@ -348,19 +433,19 @@ export function mount(el, { store, toolbar, clientConnections }) {
 
     function sideRow(laneId, target, isRoot, depth, dotEl, label, right, sel) {
         const active = sel && sel.kind === target.kind && sel.id === target.id;
-        return h(`button.nmc-srow${isRoot ? '.root' : ''}${active ? '.active' : ''}`, {
+        const control = h(`button.nmc-srow${isRoot ? '.root' : ''}${active ? '.active' : ''}`, {
             type: 'button',
             dataset: { target: `${target.kind}:${target.id}` },
             style: depth ? { paddingLeft: `${8 + depth * 14}px` } : null,
             on: {
-                click: () => {
-                    store.select(target);
-                    reveal(laneId);
+                click: e => {
+                    if (selectTarget(target, e)) reveal(laneId);
                 },
                 mouseenter: () => hoverOn(target),
                 mouseleave: hoverOff,
             },
         }, depth ? h('span.tree', null, '└') : null, dotEl, h('span.nm', null, label), right);
+        return interactive(control, target);
     }
 
     function render() {
@@ -448,6 +533,7 @@ export function mount(el, { store, toolbar, clientConnections }) {
     }
 
     const scheduleDraw = rafThrottle(() => {
+        if (destroyed) return;
         animated = 0;
         for (const lane of lanes) drawLane(lane);
         main.classList.toggle('nm-calm', animated > MAX_ANIMATED);
@@ -544,15 +630,24 @@ export function mount(el, { store, toolbar, clientConnections }) {
         update(change) {
             if (change.type === 'select') { applySelection(); return; }
             if (change.type === 'data') {
+                if (press && !targetExists(press.target)) press.removed = true;
                 const sig = dataSignature();
                 if (!change.structural && sig === lastSig) return;
                 lastSig = sig;
+                if (press) { redrawPending = true; return; }
             }
+            // Explicit view/filter actions still render immediately.
+            clearPress();
+            redrawPending = false;
             render();
         },
         focus,
         resize: () => scheduleDraw(),
         destroy() {
+            destroyed = true;
+            pressListeners.abort();
+            clearPress();
+            redrawPending = false;
             if (ro) ro.disconnect();
             tip.hide();
             clear(el);

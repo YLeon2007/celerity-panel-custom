@@ -75,11 +75,77 @@ function mount(t, locale = 'ru') {
             if (timer.at <= now) { timers.delete(id); timer.fn(); }
         }
     };
-    return { one, all, text, store, events, advance, now: () => now, toolbar, network,
+    return { one, all, text, store, events, advance, now: () => now, toolbar, network, window: w,
         refresh: fixture => { next = fixture; return store.refresh(); },
         status: () => text(one('.nm-attention')), kpi: () => text(one('.nmc-kpis [data-attention] .v')),
     };
 }
+
+const pressNodes = [node('A', 'online'), node('B', 'online')];
+const pressTopology = label => topo(pressNodes, label ? [link('AB', 'A', 'B', 'online', { label })] : []);
+const pressPill = '.nmc-pill[data-link="AB"]';
+
+function pointer(ui, el, type, id = 1, options = {}) {
+    // jsdom 24 does not implement PointerEvent or layout; the Firefox test
+    // covers real hit testing and native event order separately.
+    const e = new ui.window.MouseEvent(type, { bubbles: true, button: 0, ...options });
+    Object.defineProperties(e, { pointerId: { value: id }, isPrimary: { value: id === 1 }, pointerType: { value: 'mouse' } });
+    el.dispatchEvent(e);
+}
+
+test('Chains keeps the pressed node through click and coalesces refreshes into the latest render', async t => {
+    const ui = mount(t);
+    await ui.refresh(pressTopology('initial'));
+    const el = ui.one(pressPill);
+    ui.window.document.elementFromPoint = () => el;
+    pointer(ui, el, 'pointerdown');
+    await ui.refresh(pressTopology('first'));
+    pointer(ui, el, 'pointerup');
+    await ui.refresh(pressTopology('latest'));
+    assert.deepEqual(ui.events, [true, true, true]);
+    assert.equal(ui.one(pressPill), el);
+    pointer(ui, el, 'click', 1, { detail: 1 });
+    assert.equal(ui.store.state.selection?.id, 'AB');
+    assert.equal(ui.one(pressPill), el);
+    ui.advance(0);
+    assert.equal(el.isConnected, false);
+    assert.ok(ui.one(`${pressPill}.sel`));
+    assert.match(ui.one(pressPill).getAttribute('aria-label'), /latest/);
+});
+
+test('Chains cannot select a link removed during a press, even if its ID reappears', async t => {
+    const ui = mount(t);
+    await ui.refresh(pressTopology('initial'));
+    const el = ui.one(pressPill);
+    ui.window.document.elementFromPoint = () => el;
+    pointer(ui, el, 'pointerdown');
+    await ui.refresh(pressTopology(null));
+    await ui.refresh(pressTopology('recreated'));
+    assert.equal(ui.one(pressPill), el);
+    pointer(ui, el, 'pointerup');
+    pointer(ui, el, 'click', 1, { detail: 1 });
+    ui.advance(0);
+    assert.equal(ui.store.state.selection, null);
+    assert.equal(el.isConnected, false);
+    assert.ok(ui.one(pressPill));
+});
+
+test('Chains clears a released press with no click; foreign cancellation cannot clear it', async t => {
+    const ui = mount(t);
+    await ui.refresh(pressTopology('initial'));
+    const el = ui.one(pressPill);
+    ui.window.document.elementFromPoint = () => el;
+    pointer(ui, el, 'pointerdown');
+    await ui.refresh(pressTopology('deferred'));
+    pointer(ui, el, 'pointercancel', 2);
+    assert.equal(ui.one(pressPill), el);
+    pointer(ui, el, 'pointerup');
+    ui.advance(399);
+    assert.equal(ui.one(pressPill), el);
+    ui.advance(1);
+    assert.equal(el.isConnected, false);
+    assert.equal(ui.store.state.selection, null);
+});
 
 test('severity classifies projected mKCP, explicit failures and bounded reverse evidence', () => {
     for (const mode of ['forward', 'reverse']) {
