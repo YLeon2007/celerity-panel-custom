@@ -70,8 +70,8 @@ export function ago(value, now = Date.now()) {
     return rtf ? rtf.format(val, unit) : new Date(time).toLocaleString();
 }
 
-export function roleTag(role) {
-    return h(`span.nm-role.${role}`, null, roleName(role));
+export function roleTag(role, label = roleName(role)) {
+    return h(`span.nm-role.${role}`, null, label);
 }
 
 export function reserveTag(node) {

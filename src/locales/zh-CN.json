@@ -2288,6 +2288,20 @@
       "exitOutsideBalancer": "不参与负载均衡"
     },
     "rebuildPreview": {
+      "removeTitle": "移除此级联链路并应用所示变更？",
+      "remove": "移除链路",
+      "unknownNode": "节点 #{number}",
+      "portal": "门户",
+      "bridge": "出口",
+      "relay": "中继",
+      "standalone": "节点",
+      "changes": "将更改{sections}",
+      "changesPlural": "将更改{sections}",
+      "otherChanges": "其他配置变更",
+      "unchanged": "无变更",
+      "routing": "路由",
+      "settingsUnchanged": "客户端连接设置不会更改。",
+      "settingsChanged": "客户端连接设置将更改。",
       "previewGraph": {
         "removeLinkTitle": "移除后的拓扑",
         "removeReserveTitle": "撤销备用路径后的拓扑",

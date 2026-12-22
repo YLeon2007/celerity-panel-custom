@@ -18,7 +18,7 @@
     font-display: swap;
 }
 
-#networkRoot {
+:is(#networkRoot, #rebuildPreviewGraph) {
     --nm-portal: #6366f1;
     --nm-relay: #a855f7;
     --nm-bridge: #f59e0b;
@@ -35,7 +35,9 @@
     --nm-card: #141417;
     --nm-card-border: #2a2a2f;
     --nm-stage: #0b0b0d;
+}
 
+#networkRoot {
     position: relative;
     display: flex;
     flex-direction: column;
@@ -219,7 +221,7 @@
 }
 #networkRoot .nm-seg button.active { background: var(--bg-hover); color: var(--text-primary); }
 
-#networkRoot .nm-role {
+:is(#networkRoot, #rebuildPreviewGraph) .nm-role {
     display: inline-flex;
     align-items: center;
     gap: 4px;
@@ -231,11 +233,11 @@
     line-height: 17px;
     white-space: nowrap;
 }
-#networkRoot .nm-role.portal     { background: rgba(99, 102, 241, 0.16); color: #a5b4fc; }
-#networkRoot .nm-role.relay      { background: rgba(168, 85, 247, 0.16); color: #d8b4fe; }
-#networkRoot .nm-role.bridge     { background: rgba(245, 158, 11, 0.16); color: #fcd34d; }
-#networkRoot .nm-role.standalone { background: rgba(100, 116, 139, 0.2); color: #cbd5e1; }
-#networkRoot .nm-role.cdn        { background: rgba(56, 189, 248, 0.16); color: #7dd3fc; }
+:is(#networkRoot, #rebuildPreviewGraph) .nm-role.portal     { background: rgba(99, 102, 241, 0.16); color: #a5b4fc; }
+:is(#networkRoot, #rebuildPreviewGraph) .nm-role.relay      { background: rgba(168, 85, 247, 0.16); color: #d8b4fe; }
+:is(#networkRoot, #rebuildPreviewGraph) .nm-role.bridge     { background: rgba(245, 158, 11, 0.16); color: #fcd34d; }
+:is(#networkRoot, #rebuildPreviewGraph) .nm-role.standalone { background: rgba(100, 116, 139, 0.2); color: #cbd5e1; }
+:is(#networkRoot, #rebuildPreviewGraph) .nm-role.cdn        { background: rgba(56, 189, 248, 0.16); color: #7dd3fc; }
 #networkRoot .nm-role.internet   { background: rgba(34, 197, 94, 0.14); color: #86efac; }
 #networkRoot span.nm-reserve {
     border: 1px solid currentColor;
@@ -270,13 +272,13 @@
 #networkRoot .nm-st.syncing  { background: rgba(234, 179, 8, 0.14); color: #facc15; }
 #networkRoot .nm-st.syncing::before { animation: nm-blink 1s infinite; }
 
-#networkRoot .nm-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
-#networkRoot .nm-dot.online   { background: var(--nm-online); box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.15); }
-#networkRoot .nm-dot.offline  { background: var(--nm-offline); }
-#networkRoot .nm-dot.error    { background: var(--nm-error); box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.2); }
-#networkRoot .nm-dot.pending, #networkRoot .nm-dot.unknown, #networkRoot .nm-dot.unverified { background: transparent; border: 1.5px solid var(--nm-pending); }
-#networkRoot .nm-dot.deployed { background: var(--nm-deployed); }
-#networkRoot .nm-dot.syncing  { background: var(--nm-syncing); animation: nm-blink 1s infinite; }
+:is(#networkRoot, #rebuildPreviewGraph) .nm-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+:is(#networkRoot, #rebuildPreviewGraph) .nm-dot.online   { background: var(--nm-online); box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.15); }
+:is(#networkRoot, #rebuildPreviewGraph) .nm-dot.offline  { background: var(--nm-offline); }
+:is(#networkRoot, #rebuildPreviewGraph) .nm-dot.error    { background: var(--nm-error); box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.2); }
+:is(#networkRoot, #rebuildPreviewGraph) .nm-dot.pending, :is(#networkRoot, #rebuildPreviewGraph) .nm-dot.unknown, :is(#networkRoot, #rebuildPreviewGraph) .nm-dot.unverified { background: transparent; border: 1.5px solid var(--nm-pending); }
+:is(#networkRoot, #rebuildPreviewGraph) .nm-dot.deployed { background: var(--nm-deployed); }
+:is(#networkRoot, #rebuildPreviewGraph) .nm-dot.syncing  { background: var(--nm-syncing); animation: nm-blink 1s infinite; }
 
 @keyframes nm-blink { 50% { opacity: 0.3; } }
 @keyframes nm-spin { to { transform: rotate(360deg); } }
@@ -524,11 +526,11 @@ body > .nm-client-popover a { color: #a5b4fc; text-decoration: underline; }
 
 /* ==================== SHARED EDGE LOOK (chains + graph) ==================== */
 
-#networkRoot path.nm-conn { fill: none; stroke-width: 2; transition: opacity 0.18s; }
-#networkRoot path.nm-conn.online   { stroke: #4ade80; opacity: 0.55; }
-#networkRoot path.nm-conn.deployed { stroke: #60a5fa; opacity: 0.6; }
-#networkRoot path.nm-conn.error    { stroke: #ef4444; stroke-width: 2.5; }
-#networkRoot path.nm-conn.pending, #networkRoot path.nm-conn.unverified, #networkRoot path.nm-conn.unknown { stroke: #64748b; stroke-dasharray: 6 5; }
+:is(#networkRoot, #rebuildPreviewGraph) path.nm-conn { fill: none; stroke-width: 2; transition: opacity 0.18s; }
+:is(#networkRoot, #rebuildPreviewGraph) path.nm-conn.online   { stroke: #4ade80; opacity: 0.55; }
+:is(#networkRoot, #rebuildPreviewGraph) path.nm-conn.deployed { stroke: #60a5fa; opacity: 0.6; }
+:is(#networkRoot, #rebuildPreviewGraph) path.nm-conn.error    { stroke: #ef4444; stroke-width: 2.5; }
+:is(#networkRoot, #rebuildPreviewGraph) path.nm-conn.pending, :is(#networkRoot, #rebuildPreviewGraph) path.nm-conn.unverified, :is(#networkRoot, #rebuildPreviewGraph) path.nm-conn.unknown { stroke: #64748b; stroke-dasharray: 6 5; }
 #networkRoot path.nm-conn.offline  { stroke: #52525b; stroke-dasharray: 6 5; }
 #networkRoot path.nm-conn.syncing  { stroke: #facc15; stroke-dasharray: 6 5; animation: nm-dash 0.8s linear infinite; }
 #networkRoot path.nm-conn.cdn      { stroke: #38bdf8; opacity: 0.55; stroke-dasharray: 4 4; }
@@ -729,7 +731,7 @@ body > .nm-client-popover a { color: #a5b4fc; text-decoration: underline; }
 #networkRoot .nmg-pills.tiny .nm-pill { display: none; }
 #networkRoot .nmg-edges .hidden, #networkRoot .nmg-pills .hidden { display: none; }
 
-#networkRoot .nmg-card {
+:is(#networkRoot, #rebuildPreviewGraph) .nmg-card {
     --rc: var(--nm-standalone);
     position: absolute;
     left: 0;
@@ -748,20 +750,20 @@ body > .nm-client-popover a { color: #a5b4fc; text-decoration: underline; }
     transition: opacity 0.18s, border-color 0.15s, box-shadow 0.15s;
     will-change: transform;
 }
-#networkRoot .nmg-card.r-portal { --rc: var(--nm-portal); }
-#networkRoot .nmg-card.r-relay { --rc: var(--nm-relay); }
-#networkRoot .nmg-card.r-bridge { --rc: var(--nm-bridge); }
-#networkRoot .nmg-card.r-cdn { --rc: var(--nm-cdn); }
-#networkRoot .nmg-card .flag { font-size: 22px; line-height: 1; }
-#networkRoot .nmg-card .body { flex: 1; min-width: 0; }
-#networkRoot .nmg-card .nm { font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#networkRoot .nmg-card .meta { display: flex; align-items: center; gap: 8px; margin-top: 4px; color: var(--text-muted); font-size: 11px; min-width: 0; white-space: nowrap; overflow: hidden; }
-#networkRoot .nmg-card .meta i { font-size: 12px; }
-#networkRoot .nmg-card .users { display: inline-flex; align-items: center; gap: 3px; }
-#networkRoot .nmg-card .st { position: absolute; top: 9px; right: 10px; }
-#networkRoot .nmg-card.s-error { border-color: rgba(239, 68, 68, 0.7); box-shadow: inset 3px 0 0 var(--rc), 0 0 0 3px rgba(239, 68, 68, 0.12), 0 4px 14px rgba(0, 0, 0, 0.35); }
-#networkRoot .nmg-card.s-offline { opacity: 0.62; }
-#networkRoot .nmg-card.s-offline .flag { filter: grayscale(1); }
+:is(#networkRoot, #rebuildPreviewGraph) .nmg-card.r-portal { --rc: var(--nm-portal); }
+:is(#networkRoot, #rebuildPreviewGraph) .nmg-card.r-relay { --rc: var(--nm-relay); }
+:is(#networkRoot, #rebuildPreviewGraph) .nmg-card.r-bridge { --rc: var(--nm-bridge); }
+:is(#networkRoot, #rebuildPreviewGraph) .nmg-card.r-cdn { --rc: var(--nm-cdn); }
+:is(#networkRoot, #rebuildPreviewGraph) .nmg-card .flag { font-size: 22px; line-height: 1; }
+:is(#networkRoot, #rebuildPreviewGraph) .nmg-card .body { flex: 1; min-width: 0; }
+:is(#networkRoot, #rebuildPreviewGraph) .nmg-card .nm { font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+:is(#networkRoot, #rebuildPreviewGraph) .nmg-card .meta { display: flex; align-items: center; gap: 8px; margin-top: 4px; color: var(--text-muted); font-size: 11px; min-width: 0; white-space: nowrap; overflow: hidden; }
+:is(#networkRoot, #rebuildPreviewGraph) .nmg-card .meta i { font-size: 12px; }
+:is(#networkRoot, #rebuildPreviewGraph) .nmg-card .users { display: inline-flex; align-items: center; gap: 3px; }
+:is(#networkRoot, #rebuildPreviewGraph) .nmg-card .st { position: absolute; top: 9px; right: 10px; }
+:is(#networkRoot, #rebuildPreviewGraph) .nmg-card.s-error { border-color: rgba(239, 68, 68, 0.7); box-shadow: inset 3px 0 0 var(--rc), 0 0 0 3px rgba(239, 68, 68, 0.12), 0 4px 14px rgba(0, 0, 0, 0.35); }
+:is(#networkRoot, #rebuildPreviewGraph) .nmg-card.s-offline { opacity: 0.62; }
+:is(#networkRoot, #rebuildPreviewGraph) .nmg-card.s-offline .flag { filter: grayscale(1); }
 #networkRoot .nmg-card.hover { border-color: var(--border-light); }
 #networkRoot .nmg-card.sel { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--rc), 0 0 0 3px rgba(99, 102, 241, 0.3), 0 6px 20px rgba(0, 0, 0, 0.45); }
 #networkRoot .nmg-card.drop { border-color: #4ade80; box-shadow: inset 3px 0 0 var(--rc), 0 0 0 4px rgba(34, 197, 94, 0.3); }

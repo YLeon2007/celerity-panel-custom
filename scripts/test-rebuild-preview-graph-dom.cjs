@@ -11,7 +11,8 @@ const partial = readFileSync(require.resolve('../views/partials/rebuild-preview.
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const deferred = () => Promise.withResolvers();
 const graph = { version: 1, kind: 'remove-link', nodes: [
-    { id: 'portal', label: 'Preview portal', state: 'changed' }, { id: 'gateway', label: 'Preview gateway', state: 'retained' },
+    { id: 'portal', label: 'Preview portal', state: 'changed', role: 'portal', flag: '🇺🇸', status: 'online' },
+    { id: 'gateway', label: 'Preview gateway', state: 'retained', role: 'bridge', flag: '', status: 'unknown' },
 ], edges: [{ id: 'selected', source: 'portal', target: 'gateway', state: 'removed' }] };
 const report = { allowed: true, removal: true, previewId: 'a'.repeat(128), nodes: [{ nodeId: 'a'.repeat(24), role: 'portal',
     profiles: [{ profile: 'main', change: 'replace', protectedChanged: false, sections: ['routing'] }] }] };
@@ -96,7 +97,10 @@ test('invalid graphs, late imports and partial renderer failure leave the stock 
     const ui = fixture(() => { imports++; return module.promise; });
     const malformed = [null, { ...graph, version: 2 }, { ...graph, kind: 'remove-reserve' },
         { ...graph, nodes: [graph.nodes[0], graph.nodes[0]] }, { ...graph, edges: [{ ...graph.edges[0], target: 'unknown' }] },
-        { ...graph, nodes: [{ ...graph.nodes[0], label: { html: 'invalid' } }, graph.nodes[1]] }];
+        { ...graph, nodes: [{ ...graph.nodes[0], label: { html: 'invalid' } }, graph.nodes[1]] },
+        ...['role', 'flag', 'status', 'ip'].map(key => ({ ...graph, nodes: [
+            { ...graph.nodes[0], [key]: '<unexpected>' }, graph.nodes[1],
+        ] }))];
     for (const candidate of malformed) {
         const pending = ui.show(candidate);
         stock(ui);

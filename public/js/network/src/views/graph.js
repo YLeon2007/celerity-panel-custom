@@ -11,8 +11,9 @@ import model from '../core/model.js';
 import { createRebuildClient, isObjectId, RebuildRequestError, SessionChanged } from '../core/api.js';
 import { t } from '../core/i18n.js';
 import { h, svg, icon, clear, tip, toast } from '../ui/dom.js';
-import { ROLE_ORDER, roleName, roleTag, reserveTag, dot, pillContent, linkTip, nodeTip, hasUnappliedChanges, linkPillLabel, linkLatency, linkPause } from '../ui/format.js';
+import { ROLE_ORDER, roleName, reserveTag, pillContent, linkTip, nodeTip, hasUnappliedChanges, linkPillLabel, linkLatency, linkPause } from '../ui/format.js';
 import { edgeLanes } from './edge-lanes.js';
+import { CARD_W, CARD_H, renderGraphCard, graphCurve } from './graph-card.js';
 
 let dagreRegistered = false;
 function ensureDagre() {
@@ -21,8 +22,6 @@ function ensureDagre() {
     dagreRegistered = true;
 }
 
-const CARD_W = 200;
-const CARD_H = 60;
 const INET = 76;
 /** Above this many animated edges the flow animation is switched off. */
 const MAX_ANIMATED = 80;
@@ -317,11 +316,9 @@ export function mount(el, { store, toolbar, canSavePositions, clientConnections 
             if (sig === rec.sig) return;
             rec.sig = sig;
             const status = model.attentionStatus('node', node);
-            rec.el.className = `nmg-card r-${role} s-${status}${role === 'internet' ? ' internet' : ''}`;
             clientConnections?.dismiss(rec.el);
-            clear(rec.el);
             if (role === 'internet') {
-                rec.el.append(h('div.flag', null, '🌐'), h('div.nm', null, t('map.internet')));
+                renderGraphCard(rec.el, { role, status });
                 return;
             }
             const users = node.onlineUsers || clientConnections?.eligible(node)
@@ -332,16 +329,8 @@ export function mount(el, { store, toolbar, canSavePositions, clientConnections 
                 users.addEventListener('click', () => store.select({ kind: 'node', id }));
                 forwardWheel(users);
             }
-            rec.el.append(
-                h('div.flag', null, node.flag || '🖥️'),
-                h('div.body', null,
-                    h('div.nm', null, node.label || node.ip || ''),
-                    h('div.meta', null,
-                        roleTag(role),
-                        reserveTag(node),
-                        users,
-                        role === 'cdn' ? h('span', null, node.domain || '') : null)),
-                h('span.st', null, dot(status)));
+            renderGraphCard(rec.el, { role, status, flag: node.flag, label: node.label || node.ip || '',
+                extras: [reserveTag(node), users, role === 'cdn' ? h('span', null, node.domain || '') : null] });
         });
         for (const [id, rec] of cards) {
             if (!seen.has(id)) { clientConnections?.dismiss(rec.el); rec.el.remove(); cards.delete(id); }
@@ -440,24 +429,9 @@ export function mount(el, { store, toolbar, canSavePositions, clientConnections 
     function geometry(e) {
         const s = e.source();
         const tg = e.target();
-        const z = cy.zoom();
-        const sp = s.renderedPosition();
-        const tp = tg.renderedPosition();
-        const direction = sp.x <= tp.x ? 1 : -1;
-        const x1 = sp.x + direction * halfWidth(s);
-        const y1 = sp.y;
-        const x2 = tp.x - direction * halfWidth(tg);
-        const y2 = tp.y;
-        const dx = direction * Math.max(40 * z, Math.abs(x2 - x1) * 0.5);
-        const c1 = x1 + dx;
-        const c2 = x2 - dx;
-        // Separate the painted curves and their 14px hit strokes, not just the pills.
-        const bend = (lanes.get(e.id()) || 0) * 28;
-        return {
-            d: `M${x1},${y1} C${c1},${y1 + bend} ${c2},${y2 + bend} ${x2},${y2}`,
-            px: (x1 + 3 * c1 + 3 * c2 + x2) / 8,
-            py: (y1 + y2) / 2 + 0.75 * bend,
-        };
+        // Separate painted curves and their hit strokes, not just the pills.
+        return graphCurve(s.renderedPosition(), tg.renderedPosition(), halfWidth(s), halfWidth(tg),
+            cy.zoom(), (lanes.get(e.id()) || 0) * 28);
     }
 
     let classes = { nodes: new Map(), edges: new Map() };

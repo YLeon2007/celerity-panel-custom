@@ -318,16 +318,24 @@
             !Array.isArray(graph.edges) || graph.edges.length > 256) return;
         const validId = id => typeof id === 'string' && id.length > 0 && id.length <= 128 &&
             !/[^\w.:-]/.test(id);
+        const roles = ['portal', 'relay', 'bridge', 'standalone', 'cdn'];
+        const statuses = ['online', 'offline', 'error', 'pending', 'deployed', 'syncing', 'unknown'];
+        const countryFlag = /^[\u{1f1e6}-\u{1f1ff}]{2}$/u;
         const nodeIds = new Set(), edgeIds = new Set();
         const nodes = [], edges = [];
         for (const node of graph.nodes) {
-            if (!exactFields(node, ['id', 'label', 'state']) || !validId(node.id) || nodeIds.has(node.id) ||
+            const legacy = exactFields(node, ['id', 'label', 'state']);
+            if ((!legacy && (!exactFields(node, ['id', 'label', 'state', 'role', 'flag', 'status']) ||
+                !roles.includes(node.role) || !statuses.includes(node.status) ||
+                !(node.flag === '' || typeof node.flag === 'string' && node.flag.length === 4 && countryFlag.test(node.flag)))) ||
+                !validId(node.id) || nodeIds.has(node.id) ||
                 typeof node.label !== 'string' || node.label.length > 160 ||
                 !['retained', 'changed', 'removed'].includes(node.state)) return;
             const label = oneLine(node.label);
             if (!label) return;
             nodeIds.add(node.id);
-            nodes.push({ id: node.id, label, state: node.state });
+            nodes.push({ id: node.id, label, state: node.state, role: legacy ? 'standalone' : node.role,
+                flag: legacy ? '' : node.flag, status: legacy ? 'unknown' : node.status });
         }
         for (const edge of graph.edges) {
             if (!exactFields(edge, ['id', 'source', 'target', 'state']) || !validId(edge.id) || edgeIds.has(edge.id) ||
@@ -355,7 +363,7 @@
         };
         try {
             const deadline = performance.now() + 2000;
-            const url = new URL('/js/network/dist/preview-graph.js?v=5fb67c065f1f237a', window.location.origin);
+            const url = new URL('/js/network/dist/preview-graph.js?v=6896890ea86ce5aa', window.location.origin);
             window.addEventListener('pagehide', stop, { once: true });
             void import(url.href).then(module => {
                 if (!active || !dialog.open || !container.isConnected || performance.now() > deadline) return;

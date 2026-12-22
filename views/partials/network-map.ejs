@@ -21,7 +21,7 @@ networkI18n.pathGroup = locales.network.pathGroup;
 networkI18n.relayReserve = Object.fromEntries(['draft', 'applied', 'draftAndApplied'].map(key => [key, t('network.relayReserve.' + key)]));
 const scriptJson = value => JSON.stringify(value).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
 %>
-<link rel="stylesheet" href="/css/network-map.css?v=9bf6150b8d0f688c">
+<link rel="stylesheet" href="/css/network-map.css?v=a03a8e454aab1a46">
 <script type="application/json" id="networkI18n"><%- scriptJson(networkI18n) %></script>
 <% if (canManageLinks) { %>
 <script>window._networkCsrfToken = <%- scriptJson(panelToken) %>;</script>
