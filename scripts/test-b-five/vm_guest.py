@@ -641,7 +641,10 @@ def activation_args(line, manifest, ssh_challenge=None):
     need(line.startswith(b'ACTIVATE ') and len(line) < SERIAL_LIMIT and manifest['role'] == 'P' and
          required | {'panel_payload'} <= set(manifest['files']), 'ACTIVATION_COMMAND')
     data = json.loads(line[9:])
-    need(type(data) is dict and data.keys() == {'nonce', 'budget', 'roles', 'seeds', 'sshChallenge', 'relay', 'hostBoot'} and
+    continuation = type(data) is dict and 'l2tpInstallContinuation' in data
+    fields = {'nonce', 'budget', 'roles', 'seeds', 'sshChallenge', 'relay', 'hostBoot'}
+    need(type(data) is dict and data.keys() == fields | ({'l2tpInstallContinuation'} if continuation else set()) and
+         (not continuation or (data['l2tpInstallContinuation'] is True and not identity and MANAGED_SOURCE not in manifest['files'])) and
          literal(NONCE, data['nonce']) and literal(NONCE, data['sshChallenge']) and data['nonce'] != data['sshChallenge'] and
          (ssh_challenge is None or data['sshChallenge'] == ssh_challenge) and
          literal(BOOT_ID, data['hostBoot']) and
@@ -723,6 +726,7 @@ class ActivationContext:
     def __init__(self, data, manifest, session, rpc, emit):
         self.nonce, self.roles, self.seeds, self.relay = (data[k] for k in ('nonce', 'roles', 'seeds', 'relay'))
         self.host_boot = data['hostBoot']
+        self.l2tp_install_continuation = data.get('l2tpInstallContinuation', False)
         challenge = data['sshChallenge']
         self.substrate = {'status': 'VM_PRIVATE_STOCK_SSH_SUBSTRATE', 'sshFrom': 'P', 'challenge': challenge,
                           'ssh': {k: {**v, 'nonce': challenge} for k,v in self.roles.items()}}

@@ -681,7 +681,7 @@ class WireTest(unittest.TestCase):
         ]
         self.session = vm_panel.PanelSession(lambda: 180, 'synthetic-session', 'z'*43)
 
-    def stock(self, *, drops=None):
+    def stock(self, *, drops=None, continuation=False):
         existing = vm_panel.EXERCISE_ROUTES
         post = dict(existing,POST=tuple(existing['POST'])+ppp.EXERCISE_ROUTES['POST'])
         todo = iter(self.calls)
@@ -690,6 +690,10 @@ class WireTest(unittest.TestCase):
             expected, payload, code, response = next(todo)
             self.assertEqual((method,path,json.loads(body)), ('POST',expected,payload))
             self.assertEqual(headers['X-CSRF-Token'], 'z'*43)
+            self.assertEqual(headers.get('x-rebuild-l2tp-install-continuation'),
+                             '1' if continuation and path == self.base+'/admission/confirm' else None)
+            if path == self.base+'/install':
+                self.assertEqual(body, json.dumps(payload, separators=(',', ':')).encode())
             self.events.append(path)
             if path == drops:
                 raise TimeoutError(self.password)
@@ -702,7 +706,76 @@ class WireTest(unittest.TestCase):
             return {'machine':self.binding['machineId'],'main':'9'*64}
         with patch.object(vm_panel,'EXERCISE_ROUTES',post), patch.object(vm_panel,'_http_request',wire):
             return ppp._stock_calls(self.session,read,self.binding,time.monotonic()+180,lambda:None,native,
-                                    self.intents.append,self.password, before_install=lambda: self.events.append('unit-snapshot'))
+                                    self.intents.append,self.password, before_install=lambda: self.events.append('unit-snapshot'),
+                                    **({'continuation': True} if continuation else {}))
+
+    def continued(self):
+        # Modeled public DTOs: the real serializer, guards and one-shot fixture
+        # orchestration run; no grant or ticket is minted by these unit tests.
+        ticket = 'a'*64
+        self.calls[2] = (*self.calls[2][:3], dict(self.binding, continuationTicket=ticket))
+        self.calls[3] = (self.calls[3][0], {'continuationTicket': ticket}, *self.calls[3][2:])
+        return ticket
+
+    def test_continuation_writes_only_exact_ticket_after_grant_and_unit_readback(self):
+        ticket = self.continued()
+        self.stock(continuation=True)
+        self.assertEqual(self.events[:8], ['majority', *(row[0] for row in self.calls[:3]), 'majority',
+                                          'unit-snapshot', self.base+'/install', 'majority'])
+        self.assertEqual(self.events.count(self.base+'/install'), 1)
+        self.assertNotIn(ticket, json.dumps(self.intents))
+
+    def test_continuation_requires_complete_strict_confirm_receipt(self):
+        for change in ('missing', 'bad-token', 'wrong-pin', 'extra-field', 'wrong-type'):
+            with self.subTest(change=change):
+                self.setUp()
+                self.continued()
+                confirm = self.calls[2][3]
+                if change == 'missing':
+                    del confirm['continuationTicket']
+                elif change == 'bad-token':
+                    confirm['continuationTicket'] = 'A'*64
+                elif change == 'wrong-pin':
+                    confirm['sshHostKeySha256'] = '9'*64
+                elif change == 'extra-field':
+                    confirm['generation'] = 'not-public'
+                else:
+                    confirm['port'] = 22.0
+                with self.assertRaisesRegex(ppp.Hold, '^FORK_PPP_CONFIRM_ACK$'):
+                    self.stock(continuation=True)
+                self.assertEqual(self.events[-2:], [self.base+'/admission/confirm', 'majority'])
+                self.assertNotIn(self.base+'/install', self.events)
+
+    def test_continuation_lost_confirm_or_install_never_falls_back(self):
+        for phase in ('confirm', 'install'):
+            with self.subTest(phase=phase):
+                self.setUp()
+                self.continued()
+                path = self.base+('/admission/confirm' if phase == 'confirm' else '/install')
+                with self.assertRaisesRegex(ppp.Hold, '^FORK_PPP_'+phase.upper()+'_NO_ACK$'):
+                    self.stock(drops=path, continuation=True)
+                self.assertEqual(self.events[-2:], [path, 'majority'])
+                self.assertEqual(self.events.count(path), 1)
+                self.assertEqual(self.events.count(self.base+'/install'), int(phase == 'install'))
+                self.assertNotIn(ppp.ACCOUNT, self.events)
+                self.assertTrue(self.session._unknown)
+                self.assertEqual(self.intents[-1]['phase'], phase+'-majority-observed')
+
+    def test_lost_confirm_and_unavailable_majority_read_keeps_original_hold(self):
+        self.continued()
+        self.reads = self.reads[:1]
+        path = self.base+'/admission/confirm'
+        with self.assertRaisesRegex(ppp.Hold, '^FORK_PPP_CONFIRM_NO_ACK$'):
+            self.stock(drops=path, continuation=True)
+        self.assertEqual(self.events[-2:], [path, 'majority'])
+        self.assertNotIn(self.base+'/install', self.events)
+        self.assertEqual(self.intents[-1]['phase'], 'confirm-inconclusive')
+
+    def test_direct_rejects_unsolicited_ticket_in_legacy_confirm(self):
+        self.continued()
+        with self.assertRaisesRegex(ppp.Hold, '^FORK_PPP_CONFIRM_ACK$'):
+            self.stock()
+        self.assertNotIn(self.base+'/install', self.events)
 
     def test_actual_panel_session_uses_fresh_challenges_and_reads_each_boundary(self):
         local, peer, psk, policy = self.stock()
@@ -740,7 +813,7 @@ class WireTest(unittest.TestCase):
         install = self.base+'/install'
         with self.assertRaisesRegex(ppp.Hold, '^FORK_PPP_INSTALL_NO_ACK$'):
             self.stock(drops=install)
-        self.assertEqual(self.events[-2:], ['unit-snapshot',install])
+        self.assertEqual(self.events[-3:], ['unit-snapshot',install,'majority'])
         self.assertEqual(self.events.count(install), 1)
         self.assertNotIn(ppp.ACCOUNT,self.events)
         self.assertTrue(self.session._unknown)

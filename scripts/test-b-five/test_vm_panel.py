@@ -219,6 +219,56 @@ process.stdout.write(JSON.stringify(wrap()));
 
 
 class PanelTests(unittest.TestCase):
+    def test_l2tp_continuation_header_is_confirm_only_and_does_not_reset_replay(self):
+        root = '/panel/rebuild/relays/'+'a'*24+'/l2tp'
+        confirm = root+'/admission/confirm'
+        session = panel.PanelSession(lambda: 4, 'connect.sid=fixture', 'fixture-csrf')
+        body = {'challenge': 'a'*64}
+        with patch.object(panel, '_http_request', return_value=(200, [], b'{}')) as wire:
+            for path, payload in ((root+'/install', body), (root+'/admission/verify', body),
+                                  (confirm, {}), (confirm, {'challenge': ['a'*64]})):
+                with self.assertRaisesRegex(RuntimeError, '^PANEL_EXERCISE_L2TP_CONTINUATION_ROUTE$'):
+                    session.request('POST', path, expect=200, json_body=payload, install_continuation=True)
+            wire.assert_not_called()
+            session.request('POST', confirm, expect=200, json_body=body, install_continuation=True)
+            self.assertEqual(wire.call_args.args[3]['x-rebuild-l2tp-install-continuation'], '1')
+            with self.assertRaisesRegex(RuntimeError, '^PANEL_EXERCISE_REPLAY$'):
+                session.request('POST', confirm, expect=200, json_body=body)
+            self.assertEqual(wire.call_count, 1)
+
+    def test_l2tp_confirm_rejects_short_and_duplicate_json_over_real_http_parser(self):
+        path = '/panel/rebuild/relays/'+'a'*24+'/l2tp/admission/confirm'
+        for payload, extra, failure in ((b'{"nodeId":"1"}', 3, 'HTTP_REPLY'),
+                                         (b'{"nodeId":"1","nodeId":"2"}', 0, 'L2TP_REPLY_KEYS'),
+                                         (b'{"nodeId":"1"}', 0, None)):
+            client, peer = socket.socketpair()
+            with self.subTest(failure=failure), client, peer, peer.makefile('rb') as sent:
+                client.settimeout(2)
+                peer.settimeout(2)
+                peer.sendall(f'HTTP/1.1 200 OK\r\nContent-Length: {len(payload)+extra}\r\n'
+                             'Connection: close\r\n\r\n'.encode()+payload)
+                peer.shutdown(socket.SHUT_WR)
+                conn = panel.http.client.HTTPConnection('unused')
+                conn.sock = client
+                session = panel.PanelSession(lambda: 4, 'connect.sid=fixture', 'fixture-csrf')
+                with patch.object(panel.http.client, 'HTTPConnection', return_value=conn) as transport:
+                    def confirm():
+                        return session.request('POST', path, expect=200, json_body={'challenge': 'a'*64},
+                                               install_continuation=True)
+                    if failure:
+                        with self.assertRaisesRegex(RuntimeError, '^PANEL_EXERCISE_'+failure+'$'):
+                            confirm()
+                        self.assertTrue(session._unknown)
+                        with self.assertRaisesRegex(RuntimeError, '^PANEL_EXERCISE_WRITE_UNKNOWN$'):
+                            session.request('POST', path.removesuffix('/admission/confirm')+'/install', expect=200, json_body={})
+                    else:
+                        self.assertEqual(confirm(), {'nodeId':'1'})
+                    transport.assert_called_once()
+                wire = sent.read()
+                headers, body = wire.split(b'\r\n\r\n', 1)
+                self.assertIn(b'\r\nx-rebuild-l2tp-install-continuation: 1\r\n', headers+b'\r\n')
+                self.assertEqual(body, b'{"challenge":"'+b'a'*64+b'"}')
+
     def test_exercise_wire_is_same_origin_one_shot_and_fenced_after_lost_reply(self):
         session = panel.PanelSession(lambda: 4, 'connect.sid=fixture', 'fixture-csrf')
         path = '/api/cascade/topology/deploy'

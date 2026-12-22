@@ -138,7 +138,7 @@ def sandbox_args(work, output, owner, source, deadline=0, *, accel):
             *(arg for name, path in inputs.items() for arg in ('--ro-bind', path, name)),
             '--bind', output, '/work', '--chdir', '/work', '--', PY, '-Bs', '/staged/harness/vm.py', 'inner',
             json.dumps(owner['vmHostNamespaces']), owner['boot'], json.dumps(source['harness']), source['archiveSha256'], str(deadline),
-            owner.get('nonce', '-'), accel]
+            owner.get('nonce', '-'), accel, owner.get('exercise', '-')]
 
 
 PID_SOCKET = 'vm-cgroup.sock'
@@ -387,13 +387,18 @@ def scope_run(work, owner, cg):
             result.update(exercise=exercise, caseSha256=l.digest(case_path),
                           witnessSha256=l.digest(output/'setup-identity-witness.json'))
         else:
-            progress = [json.loads(line) for line in (output/'activation-progress.jsonl').read_text().splitlines()]
+            progress_path = output/'activation-progress.jsonl'
+            progress = [json.loads(line) for line in progress_path.read_text().splitlines()]
             errors = [json.loads(line) for line in (output/'panel-http-errors.jsonl').read_text().splitlines()]
             managed = 'vm_fork_managed.py' in source['harness']
             check_case(joined['case'], ledger, output/'native-evidence', progress, errors, roles=runtime['ssh'], managed=managed)
             result.update(caseSha256=joined['case']['caseSha256'], r2PreparationSha256=joined['case']['r2PreparationSha256'])
             if managed:
                 result.update(exercise=l.VM_MANAGED_FORK)
+            else:
+                mode = 'continuation' if exercise == l.VM_FORK_CONTINUATION else 'existing-grant'
+                check_l2tp_install_progress(progress, mode)
+                result.update(exercise=exercise, l2tpInstallPath=mode, progressSha256=l.digest(progress_path))
         l.save(work/'vm-joined.json', result)
         return
     raise l.Hold(admission['reason'])
@@ -949,12 +954,26 @@ def check_case(case, ledger, evidence_root, progress, errors, *, roles, managed=
                child[clocks[3]] >= child[clocks[2]] + STOCK_DWELL_SECONDS*1_000_000_000, 'VM_NATIVE_RESTORE_JOIN')
 
 
-def activation_command(nonce, budget, rows, seeds, runtime, relay, host_boot):
+def check_l2tp_install_progress(progress, mode):
+    intent = 'fork-ppp-panel-intent'
+    expected = ((intent, 'probe'), (intent, 'verify'), (intent, 'confirm'),
+                ('fork-ppp-grant-verified', None), ('fork-ppp-r1-units-before-install', None),
+                ('fork-ppp-install-path', mode), (intent, 'install'), ('fork-ppp-install-verified', None),
+                (intent, 'account'), ('fork-ppp-account-verified', None), (intent, 'psk'),
+                ('fork-ppp-r1-opening-verified', None))
+    kinds = {kind for kind, _ in expected} | {'fork-ppp-uncertain-read'}
+    l.need(mode in ('existing-grant', 'continuation') and
+           tuple((row.get('kind'), row.get('phase')) for row in progress if row.get('kind') in kinds) == expected,
+           'VM_L2TP_INSTALL_PROGRESS')
+
+
+def activation_command(nonce, budget, rows, seeds, runtime, relay, host_boot, *, continuation=False):
     fields = ('role','nonce','boot','dmi','release','pid1','address','mac','slot','filesSha256')
     return serial_frame('ACTIVATE', {'nonce': nonce, 'budget': budget,
         'roles': {r: {k: row[k] for k in fields} for r,row in rows.items()}, 'seeds': seeds,
         'hostBoot': host_boot, 'sshChallenge': runtime['challenge'],
-        'relay': None if relay is None else {k: relay[k] for k in ('role','archiveSha256')}})
+        'relay': None if relay is None else {k: relay[k] for k in ('role','archiveSha256')},
+        **({'l2tpInstallContinuation': True} if continuation else {})})
 
 
 class SetupIdentityBridge:
@@ -993,7 +1012,7 @@ class SetupIdentityBridge:
         return {'nonce': self.nonce, 'seq': seq, 'op': row['op'], 'result': reply['snapshot']}
 
 
-def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, managed=False):
+def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, managed=False, continuation=False):
     portal, = (vm for vm in vms if vm['role'] == 'P')
     l.need((activation is None) == (bridge is None), 'VM_ACTIVATION_BRIDGE')
     nonce = uuid.uuid4().hex if bridge is None else bridge.nonce
@@ -1006,6 +1025,7 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
     joined = {'nonce': nonce, 'case': None, 'reason': None}
     identity = isinstance(bridge, SetupIdentityBridge)
     l.need(not managed or (activation is not None and not identity), 'VM_MANAGED_MODE')
+    l.need(not continuation or (activation is not None and not identity and not managed), 'VM_L2TP_INSTALL_PATH')
     if activation is not None:
         catalogue = ACTIVATION_PHASES
         progress['catalogue'] = catalogue
@@ -1029,7 +1049,8 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
         os.fsync(directory)
         gate()
         portal['socket'].sendall(f'PANEL {nonce} {budget}\n'.encode() if activation is None else
-                                 activation_command(nonce, budget, rows, *activation))
+                                 activation_command(nonce, budget, rows, *activation,
+                                                    **({'continuation': True} if continuation else {})))
         while not (line := serial_line(portal, deadline)).startswith('PANEL '):
             if line.startswith('PANEL_PHASE '):
                 phase = panel_phase(line, nonce, progress['phase'], catalogue)
@@ -1369,7 +1390,7 @@ def check_sandbox_mounts(accel, *, setup_identity=False, managed=False):
         l.need(all(os.statvfs(p).f_flag & os.ST_RDONLY for p in l.managed_inputs(WORK)), 'VM_MANAGED_MOUNT_ACCESS')
 
 
-def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel):
+def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel, exercise):
     resource.setrlimit(resource.RLIMIT_FSIZE, (320*1024**2, 1024*1024**2))
     private = l.ns(fields=VM_NS)
     l.need(all(private[k] != host_ns[k] for k in private), 'VM_HOST_NAMESPACES_VISIBLE')
@@ -1384,9 +1405,11 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel):
                'VM_AGENT_KIT_MOUNT_ACCESS')
     l.need(not activation or re.fullmatch(r'[a-f0-9]{32}', nonce), 'VM_ACTIVATION_NONCE')
     l.need(not identity or activation, 'VM_SETUP_IDENTITY_ACTIVATION')
-    exercise = (l.VM_ONBOARDING if l.VM_WIZARD_MODULE in harness else
-                l.VM_SETUP_IDENTITY if identity else l.VM_MANAGED_FORK if managed else l.VM_EXERCISE)
-    check_harness(harness, activation, exercise)
+    seeded_mode = (l.VM_ONBOARDING if l.VM_WIZARD_MODULE in harness else
+                   l.VM_SETUP_IDENTITY if identity else l.VM_MANAGED_FORK if managed else l.VM_EXERCISE)
+    l.need(exercise is None if not activation else (exercise == seeded_mode or
+           (exercise == l.VM_FORK_CONTINUATION and seeded_mode == l.VM_EXERCISE)), 'VM_EXERCISE_MODE')
+    check_harness(harness, activation, exercise or l.VM_EXERCISE)
     for name, digest in harness.items():
         l.verify(l.HERE/name, digest)
     if activation:
@@ -1470,7 +1493,7 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel):
                             with bridge:
                                 panel = qualify_panel(vms, rows, plan, panel_deadline,
                                                      activation=(seed_pins, runtime, relay_plan, host_boot), bridge=bridge,
-                                                     **({'managed': True} if managed else {}))
+                                                     managed=managed, continuation=exercise == l.VM_FORK_CONTINUATION)
                         finally:
                             l.save(WORK/'fabric-control.json', bridge.receipt())
                 else:
@@ -1533,7 +1556,7 @@ if __name__ == '__main__':
     os.umask(0o077)
     if sys.argv[1] == 'inner':
         inner(json.loads(sys.argv[2]), sys.argv[3], json.loads(sys.argv[4]), sys.argv[5], float(sys.argv[6]),
-              None if sys.argv[7] == '-' else sys.argv[7], sys.argv[8])
+              None if sys.argv[7] == '-' else sys.argv[7], sys.argv[8], None if sys.argv[9] == '-' else sys.argv[9])
     else:
         try:
             sys.exit(controller(Path(sys.argv[1]), sys.argv[2]))

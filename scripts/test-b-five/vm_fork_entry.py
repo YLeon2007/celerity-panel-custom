@@ -205,7 +205,7 @@ def run(session, context):
         relay_readback = session.bind_observer(ppp.majority_reader,node_id=settled.plan.primary)
         with ppp.active(session,settled,lac,r1,readback=relay_readback,r1_source=observer,
                         r1_source_sha256=observer_sha,deadline=deadline(780 if managed else 650),
-                        record=record,retain=context.retain) as (link,tproxy):
+                        record=record,retain=context.retain,continuation=context.l2tp_install_continuation) as (link,tproxy):
             captured = baseline.capture_snapshot(session,settled,readback,timeout=min(scaled(110),gate()-scaled(15)),record=record)
             witness = EnrolledWitness(fixture.bind(captured,clients[0],tproxy=tproxy,
                 read_wires=lambda phase,timeout: settled_wires(captured,phase,read_wires(timeout))),context,link)

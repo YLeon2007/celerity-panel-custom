@@ -12,7 +12,7 @@ R1 continuity window. On HOLD do not replay or send panel recovery/cleanup;
 the original owner disposes the guests. No CLI or host dispatch entry point.
 """
 from collections import Counter
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 import base64
@@ -1462,7 +1462,8 @@ def _account(row, login, binding, network):
     return str(ip)
 
 
-def _stock_calls(session, readback, binding, deadline, gate, native, record, password, *, before_install):
+def _stock_calls(session, readback, binding, deadline, gate, native, record, password, *, before_install,
+                 continuation=False):
     """Execute stock wire and compare independently read opening/grant/install/account stages."""
     base = RELAY_ROUTE.format(node=binding['nodeId'])
     discovery = {k:v for k,v in binding.items() if k != 'machineId'}
@@ -1480,29 +1481,71 @@ def _stock_calls(session, readback, binding, deadline, gate, native, record, pas
         record({'kind': 'fork-ppp-panel-intent', 'phase': label, 'nodeId': binding['nodeId']})
         try:
             reply = session.request('POST', path, expect=status, json_body=body,
-                                    timeout=min(_remaining(deadline, cap), session.check()))
+                                    timeout=min(_remaining(deadline, cap), session.check()),
+                                    **({'install_continuation': True} if continuation and label == 'confirm' else {}))
         except Exception:
             raise Hold('FORK_PPP_'+label.upper()+'_NO_ACK') from None
         gate()
         need(type(reply) is dict, label.upper()+'_ACK')
         return reply
+
+    def exact(reply, expected, phase):
+        need(reply == expected and all(type(reply[k]) is type(v) for k,v in expected.items()), phase+'_ACK')
+
+    @contextmanager
+    def ack_boundary(phase):
+        try:
+            yield
+        except Exception:
+            session._unknown = True
+            status = 'inconclusive'
+            # Best effort, under the existing clock. A durable row is not a
+            # substitute for the lost ACK or native proof, even when observed.
+            with suppress(Exception):
+                observed = read()
+                need(observed['grants'] == [binding], 'UNCERTAIN_GRANT')
+                if phase == 'confirm':
+                    need(not (observed['states'] or observed['accounts']), 'UNCERTAIN_GRANT')
+                else:
+                    need(len(observed['states']) == len(observed['accounts']) == 1, 'UNCERTAIN_INSTALL')
+                    owner = observed['states'][0]
+                    _account(observed['accounts'][0], 'relay-bootstrap', binding, _state_view(owner, binding))
+                    TproxyPolicy(owner['cidr'], owner['fwmark'], owner['routeTable'])
+                status = 'majority-observed'
+            with suppress(Exception):
+                record({'kind': 'fork-ppp-uncertain-read', 'phase': phase+'-'+status})
+            raise
+
     opening = read()
     need(not (opening['grants'] or opening['states'] or opening['accounts']), 'NONPRISTINE_MAJORITY')
     first = post('probe', base+'/admission/probe', {})
     one = first.get('challenge')
-    need(stock.literal(HEX64, one) and first == {**discovery, 'challenge': one, 'sshHostKeyType': 'ssh-ed25519'}, 'PROBE_ACK')
+    need(stock.literal(HEX64, one), 'PROBE_ACK')
+    exact(first, {**discovery, 'challenge': one, 'sshHostKeyType': 'ssh-ed25519'}, 'PROBE')
     second = post('verify', base+'/admission/verify', {'challenge': one})
     two = second.get('challenge')
-    need(stock.literal(HEX64, two) and two != one and second == {**binding, 'challenge': two, 'sshHostKeyType': 'ssh-ed25519'}, 'VERIFY_ACK')
-    need(post('confirm', base+'/admission/confirm', {'challenge': two}) == binding, 'CONFIRM_ACK')
-    del first, second, one, two
+    need(stock.literal(HEX64, two) and two != one, 'VERIFY_ACK')
+    exact(second, {**binding, 'challenge': two, 'sshHostKeyType': 'ssh-ed25519'}, 'VERIFY')
+    install_body = {}
+    with ack_boundary('confirm'):
+        confirmed = post('confirm', base+'/admission/confirm', {'challenge': two})
+        if continuation:
+            ticket = confirmed.get('continuationTicket')
+            need(stock.literal(HEX64, ticket), 'CONFIRM_ACK')
+            install_body = {'continuationTicket': ticket}
+            del ticket
+        exact(confirmed, {**binding, **install_body}, 'CONFIRM')
+    del first, second, one, two, confirmed
     grant = read()
     need(grant['grants'] == [binding] and not (grant['states'] or grant['accounts']), 'GRANT_MAJORITY')
     record({'kind': 'fork-ppp-grant-verified', 'nodeId': binding['nodeId']})
     node = binding['nodeId']
     before_install()
-    need(post('install', base+'/install', {}, cap=150) ==
-         {'executionMode':'rebuild','status':'installed','nodeId':node}, 'INSTALL_ACK')
+    record({'kind': 'fork-ppp-install-path', 'phase': 'continuation' if continuation else 'existing-grant', 'nodeId': node})
+    with ack_boundary('install'):
+        exact(post('install', base+'/install', install_body, cap=150),
+              {'executionMode':'rebuild','status':'installed','nodeId':node}, 'INSTALL')
+    del install_body
     installed = read()
     need(installed['grants'] == [binding] and len(installed['states']) == len(installed['accounts']) == 1, 'INSTALL_ROSTER')
     owner = installed['states'][0]
@@ -1532,7 +1575,8 @@ def _stock_calls(session, readback, binding, deadline, gate, native, record, pas
 
 
 @contextmanager
-def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_source_sha256, deadline, record, retain):
+def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_source_sha256, deadline, record, retain,
+           continuation=False):
     """Use the same acknowledged baseline session; hold LAC across the caller's work.
 
     readback must be the independent majority_reader below (separate original
@@ -1543,7 +1587,7 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
     """
     from simple_fork_baseline import Baseline
     from vm_panel import PanelSession
-    need(isinstance(session, PanelSession) and type(baseline) is Baseline and type(prep) is PreparedLac and
+    need(type(continuation) is bool and isinstance(session, PanelSession) and type(baseline) is Baseline and type(prep) is PreparedLac and
          getattr(session, '_simple_fork_baseline_ack', None) is baseline and not baseline.snapshot_verified and
          not getattr(session, '_fork_ppp_spent', False) and not session._unknown and
          type(r1_source) is bytes and 0 < len(r1_source) <= 32768 and stock.literal(HEX64, r1_source_sha256) and
@@ -1582,7 +1626,8 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
         password = secrets.token_urlsafe(24)
         local, peer, psk, tproxy = _stock_calls(session, readback, binding, deadline, gate,
                                                 lambda: _r1_read(prep, deadline, installed=True), record, password,
-                                                before_install=lambda: _r1_unit_snapshot(prep, deadline, binding, retain, record))
+                                                before_install=lambda: _r1_unit_snapshot(prep, deadline, binding, retain, record),
+                                                continuation=continuation)
         with ExitStack() as cleanup:
             check = cleanup.enter_context(_dial(prep, gate, deadline, password, psk, local, peer, record, retain))
             del password, psk

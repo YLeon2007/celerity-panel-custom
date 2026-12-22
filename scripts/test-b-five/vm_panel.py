@@ -112,6 +112,10 @@ LOG_LINES = 200
 LOG_LIMIT = 64 * 1024
 EXERCISE_CLEANUP_RESERVE = 15
 OBJECT_ID = '[a-f0-9]{24}'
+L2TP_RELAY = f'/panel/rebuild/relays/{OBJECT_ID}/l2tp'
+L2TP_CONFIRM = L2TP_RELAY+'/admission/confirm'
+L2TP_WRITES = (L2TP_RELAY+r'/(?:admission/(?:probe|verify|confirm)|install|psk/reveal)',
+               '/panel/rebuild/relays/l2tp/accounts/create')
 OPERATION_ID = r'[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}'
 CASCADE = '/api/cascade'
 LINK = f'{CASCADE}/links/{OBJECT_ID}'
@@ -124,8 +128,7 @@ EXERCISE_ROUTES = {
             f'{CASCADE}/rebuild/lock', f'{CASCADE}/rebuild/operations/{OPERATION_ID}(?:/journal|/delete)?',
             '/api/nodes', f'/api/nodes/{OBJECT_ID}'),
     'POST': (*JOURNALED['POST'], f'{CASCADE}/links', f'{CASCADE}/topology/positions', '/api/nodes', '/api/groups', '/api/users',
-             f'/panel/rebuild/relays/{OBJECT_ID}/l2tp/(?:admission/(?:probe|verify|confirm)|install|psk/reveal)',
-             '/panel/rebuild/relays/l2tp/accounts/create'),
+             *L2TP_WRITES),
     'PUT': (LINK, RESERVE, PUBLICATION, f'/api/nodes/{OBJECT_ID}'),
     'DELETE': JOURNALED['DELETE'],
 }
@@ -398,12 +401,23 @@ def capture_http_error(method, path, headers, status, raw, *, incomplete=False):
     report(encoded)
 
 
+def _l2tp_write(method, path):
+    return method == 'POST' and any(re.fullmatch(route, path) for route in L2TP_WRITES)
+
+
+def _unique_l2tp_object(pairs):
+    obj = dict(pairs)
+    exercise_need(len(obj) == len(pairs), 'L2TP_REPLY_KEYS')
+    return obj
+
+
 def _http_request(method, path, timeout, headers, body=None, *, wizard=False, complete=False):
+    framed = complete or _l2tp_write(method, path)
     conn = http.client.HTTPConnection(LO, PORTS['panel'], timeout=timeout)
     try:
         conn.request(method, path, body, headers)
         with conn.getresponse() as reply:
-            if complete:
+            if framed:
                 lengths = reply.headers.get_all('Content-Length', [])
                 encodings = reply.headers.get_all('Transfer-Encoding', [])
                 need((reply.chunked and not lengths and len(encodings) == 1 and encodings[0].lower() == 'chunked') or
@@ -417,7 +431,9 @@ def _http_request(method, path, timeout, headers, body=None, *, wizard=False, co
                 if not wizard and not complete:
                     capture_http_error(method, path, headers, reply.status, partial, incomplete=True)
                 raise
-            if complete and reply.length not in (None, 0):
+            if framed and reply.length not in (None, 0):
+                if not wizard and not complete:
+                    capture_http_error(method, path, headers, reply.status, body, incomplete=True)
                 raise http.client.IncompleteRead(b'')
             if not wizard and not complete:
                 capture_http_error(method, path, headers, reply.status, body)
@@ -481,7 +497,8 @@ class PanelSession:
             raise _ExerciseRefusal('PANEL_EXERCISE_CLOSED')
         return verify()
 
-    def request(self, method, path, *, expect, json_body=None, operation_id=None, timeout=None, if_match=None):
+    def request(self, method, path, *, expect, json_body=None, operation_id=None, timeout=None, if_match=None,
+                install_continuation=False):
         """No redirects or retries. Caller must check exact product reply and independent readback."""
         self.check()
         exercise_need(not self._onboarding_wizard, 'WIZARD_ROUTE')
@@ -506,6 +523,11 @@ class PanelSession:
                       if journal else operation_id is None, 'OPERATION_ID')
         exercise_need(json_body is None or write and type(json_body) is dict and '_csrf' not in json_body,
                       'BODY')
+        exercise_need(install_continuation is False or (install_continuation is True and
+                      not self._setup_identity and broadcast is None and method == 'POST' and
+                      re.fullmatch(L2TP_CONFIRM, path) and expect == 200 and type(json_body) is dict and
+                      json_body.keys() == {'challenge'} and type(json_body['challenge']) is str and
+                      re.fullmatch(r'[a-f0-9]{64}', json_body['challenge'])), 'L2TP_CONTINUATION_ROUTE')
         try:
             body = (json.dumps(json_body, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
                     if json_body is not None else None)
@@ -520,6 +542,8 @@ class PanelSession:
             headers.update({'X-Rebuild-Operation-Id': operation_id, 'X-Rebuild-Operation-Journal': '1'})
         if setup:
             headers['If-Match'] = if_match
+        if install_continuation:
+            headers['x-rebuild-l2tp-install-continuation'] = '1'
         budget = min(timeout, self.check())
         if write:
             exercise_need(not self._unknown, 'WRITE_UNKNOWN')
@@ -544,7 +568,7 @@ class PanelSession:
             self.check()
             exercise_need(status == expect, 'HTTP_STATUS')
             if broadcast is None:
-                payload = json.loads(raw) if raw else None
+                payload = json.loads(raw, object_pairs_hook=_unique_l2tp_object if _l2tp_write(method, path) else None) if raw else None
             else:
                 payload = json.loads(raw, object_pairs_hook=broadcast.unique_object)
                 broadcast.accept(payload)

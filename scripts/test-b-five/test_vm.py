@@ -45,7 +45,37 @@ class VMTests(unittest.TestCase):
                 else:
                     self.assertNotIn('/dev/kvm', argv)
                 self.assertTrue({'/sys', '/home', '/run', '/dev/net/tun'}.isdisjoint(argv))
-                self.assertEqual(argv[-1], accel)
+                self.assertEqual(argv[-2:], [accel, '-'])
+
+    def test_simple_fork_continuation_uses_same_seed_closure_and_sandbox(self):
+        import vm_prepare as prep
+        roster = {name: l.digest(l.HERE/name) for name in (*l.VM_HARNESS, *l.VM_EXERCISE_MODULES)}
+        source = {'harness': roster, 'archiveSha256': 'a'*64}
+        owner = {'vmHostNamespaces': {}, 'boot': 'fixture', 'nonce': 'b'*32}
+        direct, continued = l.VM_SIMPLE_FORKS
+        first, second = (vm.sandbox_args(Path('/fixture'), Path('/fixture/vm'), dict(owner, exercise=mode),
+                                        source, accel='tcg') for mode in l.VM_SIMPLE_FORKS)
+        self.assertEqual(first[:-1], second[:-1])
+        self.assertEqual((first[-1], second[-1]), (direct, continued))
+        for mode in l.VM_SIMPLE_FORKS:
+            vm.check_harness(roster, True, mode)
+        self.assertEqual(prep.exercise_sources(roster, l.HERE, direct), prep.exercise_sources(roster, l.HERE, continued))
+
+    def test_l2tp_install_progress_requires_one_mode_bound_install_after_grant_and_native_check(self):
+        intent = 'fork-ppp-panel-intent'
+        valid = [{'kind': intent, 'phase': phase} for phase in ('probe', 'verify', 'confirm')]+[
+            {'kind':'fork-ppp-grant-verified'}, {'kind':'fork-ppp-r1-units-before-install'},
+            {'kind':'fork-ppp-install-path', 'phase':'continuation'}, {'kind':intent, 'phase':'install'},
+            {'kind':'fork-ppp-install-verified'}, {'kind':intent, 'phase':'account'},
+            {'kind':'fork-ppp-account-verified'}, {'kind':intent, 'phase':'psk'}, {'kind':'fork-ppp-r1-opening-verified'}]
+        vm.check_l2tp_install_progress(valid, 'continuation')
+        vm.check_l2tp_install_progress([*valid[:5], dict(valid[5], phase='existing-grant'), *valid[6:]], 'existing-grant')
+        for rows, mode in ((valid, 'existing-grant'), (valid[:3]+valid[4:], 'continuation'),
+                           (valid[:5]+[valid[6],valid[5]]+valid[7:], 'continuation'),
+                           (valid+[valid[6]], 'continuation'), (valid[:-1], 'continuation'),
+                           (valid+[{'kind':'fork-ppp-uncertain-read', 'phase':'install-majority-observed'}], 'continuation')):
+            with self.assertRaisesRegex(l.Hold, 'VM_L2TP_INSTALL_PROGRESS'):
+                vm.check_l2tp_install_progress(rows, mode)
 
     def test_only_portal_uses_two_vcpus_and_multithreaded_tcg(self):
         for role in l.ROLES:
@@ -167,8 +197,35 @@ wire.write(serial_frame('PANEL', dict(nonce=nonce, boot=boot, payloadSha256=payl
         with self.assertRaisesRegex(RuntimeError, 'ACTIVATION_COMMAND'):
             guest.activation_args(b'ACTIVATE {}', {'role': 'R1', 'files': {}})
 
+    def test_continuation_actuate_frame_is_explicit_and_never_managed(self):
+        rows, _ = self.live()
+        runtime, seeds = self.runtime(rows)
+        for i, seed in enumerate(seeds.values(), 1):
+            seed['diskSha256'] = str(i)*64
+        relay = {'role':'R1', 'archiveSha256':'b'*64}
+        manifest = {'role':'P', 'files': {'panel_payload':[1,'c'*64], 'lac_debs':[1,'b'*64],
+                    guest.SOURCE_PREFIX+'vm_fork_entry.py':[1,'d'*64]}}
+        args = ('9'*32, 300, rows, seeds, runtime, relay, str(uuid.uuid4()))
+        direct = guest.activation_args(vm.activation_command(*args).rstrip(b'\n'), manifest, runtime['challenge'])
+        line = vm.activation_command(*args, continuation=True).rstrip(b'\n')
+        continued = guest.activation_args(line, manifest, runtime['challenge'])
+        self.assertEqual(continued, dict(direct, l2tpInstallContinuation=True))
+        self.assertTrue(guest.ActivationContext(continued, manifest, None, None, None).l2tp_install_continuation)
+        self.assertFalse(guest.ActivationContext(direct, manifest, None, None, None).l2tp_install_continuation)
+        for bogus in (False, 1, 'true', None):
+            frame = vm.serial_frame('ACTIVATE', dict(direct, l2tpInstallContinuation=bogus)).rstrip(b'\n')
+            with self.assertRaisesRegex(RuntimeError, 'ACTIVATION_IDENTITY'):
+                guest.activation_args(frame, manifest)
+        with self.assertRaisesRegex(RuntimeError, 'ACTIVATION_IDENTITY'):
+            guest.activation_args(line, dict(manifest, files={**manifest['files'], guest.MANAGED_SOURCE:[1,'e'*64]}))
+
     @patch.object(vm, 'gate')
     def test_staged_invocation_joins_real_serial_to_original_fabric_but_holds_without_native_case(self, _gate):
+        for continuation in (False, True):
+            with self.subTest(continuation=continuation):
+                self._staged_invocation(continuation)
+
+    def _staged_invocation(self, continuation):
         rows, vms = self.live()
         runtime, seeds = self.runtime(rows)
         nonce, payload_sha = '9'*32, 'a'*64
@@ -182,6 +239,7 @@ wire.write(serial_frame('PANEL', dict(nonce=nonce, boot=boot, payloadSha256=payl
     import simple_fork_scenario as s
     assert context.roles['P']['boot'] == context.substrate['ssh']['P']['boot']
     assert context.relay['archiveSha256'] == 'b'*64
+    assert context.l2tp_install_continuation is EXPECTED_CONTINUATION
     def keep(row):
         raw = json.dumps(row).encode(); pin = hashlib.sha256(raw).hexdigest()
         context.retain(pin, raw)
@@ -245,7 +303,7 @@ wire.write(serial_frame('PANEL', dict(nonce=nonce, boot=boot, payloadSha256=payl
                       'unit':'c3-testb-lac-ipsec.service','state':{'ActiveState':'failed','Job':''},
                       'stop':{'before':{'ActiveState':'active','MainPID':'42'},'exit':0}}]})
     raise RuntimeError('SIMPLE_FORK_BASELINE_TEST_WITHOUT_NATIVE')
-'''
+'''.replace(b'EXPECTED_CONTINUATION', repr(continuation).encode())
         child_source = '''import json, os, pathlib, sys, types
 sys.path.insert(0, sys.argv[1]); import vm_guest as g, vm_panel as panel
 g.EXERCISE_ROOT = pathlib.Path(sys.argv[2]); g.EXERCISE_SOURCE_UID = os.geteuid()
@@ -294,7 +352,8 @@ emit(g.serial_frame('PANEL',{'nonce':nonce,'boot':data['roles']['P']['boot'],
                 future = pool.submit(supervise)
                 try:
                     reply = vm.qualify_panel(vms, rows, plan, time.monotonic()+50,
-                                            activation=(seeds, runtime, relay, host_boot), bridge=bridge)
+                                            activation=(seeds, runtime, relay, host_boot), bridge=bridge,
+                                            continuation=continuation)
                     self.assertEqual(reply['status'], 'HOLD')
                     candidate = l.load(root/'activation-receipt.json')
                     self.assertIsNone(candidate['case'])

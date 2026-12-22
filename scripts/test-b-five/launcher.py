@@ -54,11 +54,13 @@ VM_SCOPE_SECONDS = VM_WATCHDOG_SECONDS + 10
 VM_HARNESS = ('launcher.py', 'vm_timing.py', 'native.py', 'vm.py', 'vm_fabric.py', 'vm_guest.py', 'vm_prepare.py',
               'vm_panel.py', 'vm_panel_seed.py', 'vm_panel_bootstrap.cjs', 'vm_panel_opening.cjs')
 VM_EXERCISE = 'simple-fork'
+VM_FORK_CONTINUATION = 'simple-fork-continuation'
+VM_SIMPLE_FORKS = (VM_EXERCISE, VM_FORK_CONTINUATION)
 VM_MANAGED_FORK = 'managed-fork'
 VM_SETUP_IDENTITY = 'setup-identity'
 VM_ONBOARDING = 'onboarding-wizard'
 VM_IDENTITY_EXERCISES = (VM_SETUP_IDENTITY, VM_ONBOARDING)
-VM_EXERCISES = (VM_EXERCISE, VM_MANAGED_FORK, *VM_IDENTITY_EXERCISES)
+VM_EXERCISES = (*VM_SIMPLE_FORKS, VM_MANAGED_FORK, *VM_IDENTITY_EXERCISES)
 VM_SETUP_MODULE = 'vm_setup_identity.py'
 VM_WIZARD_MODULE = 'vm_onboarding_wizard.py'
 VM_EXERCISE_MODULES = ('vm_fork_entry.py', 'simple_fork_baseline.py', 'simple_fork_scenario.py',
@@ -240,7 +242,7 @@ def exercise_modules(harness, exercise=VM_EXERCISE):
     if exercise == VM_MANAGED_FORK:
         need(set(harness) <= {*VM_HARNESS, *VM_MANAGED_MODULES}, 'VM_MANAGED_ROSTER')
         return VM_MANAGED_MODULES
-    need(exercise == VM_EXERCISE and VM_MANAGED_MODULE not in harness, 'VM_EXERCISE_MODE')
+    need(exercise in VM_SIMPLE_FORKS and VM_MANAGED_MODULE not in harness, 'VM_EXERCISE_MODE')
     extra = set(harness) - set(VM_HARNESS) - set(VM_EXERCISE_MODULES)
     need(len(extra) <= 6 and all(re.fullmatch(r'(?:simple_fork|vm_fork)_[a-z_]{1,30}\.py', n) for n in extra),
          'VM_EXERCISE_ROSTER')
@@ -433,6 +435,10 @@ def launch(commit, tree, mode, backend='oci', *, exercise=None, pins=None):
                     need(result['exercise'] == exercise, 'VM_IDENTITY_EXERCISE')
                 if exercise == VM_MANAGED_FORK:
                     need(result.get('exercise') == exercise, 'VM_MANAGED_EXERCISE')
+                if exercise in VM_SIMPLE_FORKS:
+                    need(result.get('exercise') == exercise and result.get('l2tpInstallPath') ==
+                         ('continuation' if exercise == VM_FORK_CONTINUATION else 'existing-grant') and
+                         result.get('progressSha256') == digest(run/'vm'/'activation-progress.jsonl'), 'VM_L2TP_INSTALL_PATH')
                 if exercise == VM_SETUP_IDENTITY:
                     need(result['exercise'] == exercise and
                          result['witnessSha256'] == digest(run/'vm'/'setup-identity-witness.json') and
