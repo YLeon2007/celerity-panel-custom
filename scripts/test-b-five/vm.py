@@ -493,7 +493,12 @@ def compute_args(role, accel):
     return ['-accel', f'tcg,thread={thread},tb-size=32', '-cpu', 'max', '-smp', cpus]
 
 
-def start_guest(role, overlays, seed, fabric, accel):
+def qemu_file_caps(*, managed):
+    # Managed R2 keeps its old ELF, a staged candidate and rollback scratch.
+    return VM_FILE_CAP | ({'R2': 320 << 20} if managed else {})
+
+
+def start_guest(role, overlays, seed, fabric, accel, *, file_cap):
     overlay = WORK/(role+'.qcow2')
     l.absent(overlay, 'VM_OVERLAY_EXISTS')
     try:
@@ -522,7 +527,7 @@ def start_guest(role, overlays, seed, fabric, accel):
         args += [*fabric.backend(endpoint), '-device', f'virtio-net-pci,id=fixture-nic,netdev=fixture,addr=0x8,romfile=,mac={mac(role)}']
         limits = resource.getrlimit(resource.RLIMIT_FSIZE)
         try:
-            resource.setrlimit(resource.RLIMIT_FSIZE, (VM_FILE_CAP[role], limits[1]))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (file_cap, limits[1]))
             proc = sp.Popen(vm_exec_argv(role, args), stdin=sp.DEVNULL, stdout=log, stderr=log,
                             pass_fds=(endpoint.fileno(),))
         finally:
@@ -1377,10 +1382,11 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel):
         gate()
         with open(path, 'rb') as file:
             l.need(hashlib.file_digest(file, alg).hexdigest() == pin, 'VM_INPUT_PIN:' + path)
+    file_caps = qemu_file_caps(managed=managed)
     l.save(WORK/'inputs.json', {'pins': PINS, 'partUUID': PARTUUID, 'release': RELEASE, 'privateNamespaces': private,
                                'links': opening[0], 'routes': opening[1], 'hostMountsInGuest': False, 'hostDevicesInGuest': False,
                                'nic': 'one explicit virtio per guest; default NIC disabled', 'accel': accel,
-                               'qemuFileLimitBytes': VM_FILE_CAP,
+                               'qemuFileLimitBytes': file_caps,
                                'compute': {role: compute_args(role, accel) for role in l.ROLES}})
     vms, overlays, media = [], {}, {}
     attested = False
@@ -1412,7 +1418,7 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel):
             for role in l.ROLES:
                 gate()
                 fabric.snapshot()
-                vms.append(start_guest(role, overlays, seeds[role], fabric, accel))
+                vms.append(start_guest(role, overlays, seeds[role], fabric, accel, file_cap=file_caps[role]))
             rows = attest(vms, seeds, host_boot, started+149)
             l.need(l.independent_boots(rows, host_boot) and all(v['proc'].poll() is None for v in vms), 'VM_BOOT_ROSTER')
             attested = True

@@ -363,6 +363,13 @@ class SerialCaseTests(unittest.TestCase):
 
 
 class SandboxModeTests(unittest.TestCase):
+    def test_only_managed_reserve_overlay_grows_for_binary_staging(self):
+        ordinary = vm.qemu_file_caps(managed=False)
+        self.assertEqual(ordinary, {k: mib << 20 for k, mib in
+                         {'P': 1024, 'R1': 1024, 'R2': 96, 'A': 96, 'B': 96}.items()})
+        self.assertEqual(vm.qemu_file_caps(managed=True), ordinary | {'R2': 320 << 20})
+        self.assertEqual(vm.VM_FILE_CAP, ordinary)
+
     def test_managed_input_binds_are_read_only_and_mode_bound(self):
         work = Path('/fixture')
         owner = {'vmHostNamespaces': {}, 'boot': 'fixture', 'nonce': NONCE}
