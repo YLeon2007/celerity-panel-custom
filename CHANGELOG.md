@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.6.90 · Схема изменений в предпросмотре / Topology in removal Preview
+
+### RU
+
+- Перед удалением связи в цепочке или снятием резерва Preview показывает затронутую часть карты. Красный крест отмечает удаляемую связь, пунктир с крестом обозначает снимаемый резерв, жёлтый цвет отмечает узлы, где изменится профиль.
+- Схема строится только по ответу Preview. Текст и порядок подтверждения прежние. Если схему нельзя отобразить, текстовый предпросмотр остаётся доступен.
+
+### EN
+
+- Before removing a link in a chain or withdrawing a reserve, Preview shows the affected part of the topology. A red cross marks a link that will be removed, a dashed crossed link marks reserve withdrawal, and yellow marks nodes whose profiles will change.
+- The graph uses only the Preview response. Text and confirmation are unchanged. If the graph cannot be rendered, the text Preview remains available.
+
+### zh-CN
+
+- 删除链路中的连接或撤下备用路径前，预览会显示受影响的拓扑。红色叉号标记将删除的连接，带叉号的虚线标记将撤下的备用路径，黄色标记配置将变更的节点。
+- 拓扑图仅使用预览响应。文字说明和确认流程保持不变。如果无法绘制拓扑图，仍可查看文字预览。
+
 ## v1.6.88 · Подготовка R2 в окне резерва / Prepare R2 in the reserve dialog
 
 ### RU
