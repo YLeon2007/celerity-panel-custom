@@ -81,6 +81,7 @@ function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, co
         assert.equal(useDirect, Boolean(managed && nodeId === R2));
         assert.ok(nodeLockVerifier(nodeId)());
         assert.ok(await locks.findOne({ _id: 'apply' }, majority));
+        if (coreProbe?.beforeConnect) await coreProbe.beforeConnect(nodeId);
         const connection = {};
         active.add(connection);
         opened.set(this, connection);
@@ -88,6 +89,16 @@ function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, co
         const staged = new Map();
         let pending;
         return Object.assign(async (rawCommand, options, handoff) => {
+            if (coreProbe?.readOnly) {
+                const kind = rawCommand === '/usr/bin/head -c 34 /etc/machine-id' ? 'identity'
+                    : rawCommand === require('../../services/rebuildCoreReadback').CORE_READ_COMMAND ? 'core'
+                    : rawCommand.startsWith('exec /usr/bin/timeout ') && rawCommand.includes('profile-pins-open') ? 'pins'
+                    : rawCommand.startsWith('exec /usr/bin/timeout ') && rawCommand.includes('scoped-profile-open') ? 'profile'
+                    : 'forbidden';
+                coreProbe.wire.push({ nodeId, kind });
+                assert.notEqual(kind, 'forbidden', 'snapshot recheck attempted a non-read SSH command');
+                assert.equal(options?.stdin, undefined, 'snapshot recheck never writes on SSH stdin');
+            }
             assert.ok(verify());
             assert.ok(nodeLockVerifier(nodeId)());
             const machineId = peer(nodeId).machineId;
@@ -296,12 +307,44 @@ async function mount(t, models, env, service, operations) {
     runInNewContext(sanitizer, { app, process: { env } });
     const session = { authenticated: true, adminUsername: 'fixture' };
     const csrf = issuePanelCsrfToken({ session });
-    app.use(express.json(), (req, _res, next) => {
+    app.use(express.json(), express.urlencoded({ extended: true }), (req, _res, next) => {
         req.session = session;
         req.sessionID = req.headers['x-fixture-session'] || 'mounted-reserve-fixture';
         next();
     });
     app.use('/api/cascade', auth, routerForRebuild({ ...models, env, service, ...(operations && { operations }) }));
+    if (env.C3_CORE_RECHECK_FIXTURE) {
+        const { mountCoreSnapshotRecheck, takeCoreSnapshotRecheckResult } = require('../panel/rebuildCoreSnapshotRecheck');
+        const { recheckCoreSnapshot } = require('../../services/rebuildCoreReattestation');
+        const { readCoreSnapshotCard } = require('../../services/rebuildCoreSnapshotStatus');
+        const panel = express.Router();
+        mountCoreSnapshotRecheck(panel, { enabled: () => true, recheck: input => recheckCoreSnapshot({ ...input, ...models }) });
+        if (env.C3_CORE_RECHECK_CONTENTION_FIXTURE) {
+            const { mountNodeBinaryUpdates } = require('../panel/nodeBinaryUpdates');
+            const { createNodeBinaryUpdates, createMongoStore } = require('../../services/nodeBinaryUpdates');
+            const { createUpdateNodeLock } = require('../../services/nodeBinaryUpdatesLock');
+            const { makeLocks } = require('../../services/rebuildLocks');
+            const { Node, Link } = models;
+            const updates = createNodeBinaryUpdates({
+                store: createMongoStore(() => Node.db.db.collection('c3_node_binary_updates')),
+                loadRoster: ids => Node.collection.find({ _id: { $in: ids.map(id => new ObjectId(id)) } }, majority).toArray(),
+                resolveRelease: async () => ({ version: '26.11.9' }),
+                withNode: createUpdateNodeLock({ Node, Link, locks: makeLocks, enabled: () => true,
+                    checkAccounts: () => assert.fail('contending updater entered admission') }),
+                updateNode: () => assert.fail('contending updater entered effect lane'),
+            });
+            mountNodeBinaryUpdates(panel, { service: updates });
+        }
+        panel.get('/nodes/:id', async (req, res) => {
+            const { reason, canRecheck } = await readCoreSnapshotCard({ nodeId: req.params.id, Node: models.Node });
+            res.send(await ejs.renderFile(resolve(root, 'views/partials/core-snapshot-status.ejs'), {
+                t: key => translate(key, 'en'), node: { _id: req.params.id }, c3Rebuild: true, csrfToken: csrf,
+                coreSnapshotReason: reason, coreSnapshotCanRecheck: canRecheck,
+                coreSnapshotRecheckResult: takeCoreSnapshotRecheckResult(req, req.params.id),
+            }));
+        });
+        app.use('/panel', auth, panel);
+    }
     if (env.C3_CORE_CARD_FIXTURE) {
         app.set('views', resolve(root, 'views'));
         app.set('view engine', 'ejs');
@@ -314,16 +357,19 @@ async function mount(t, models, env, service, operations) {
     t.after(async () => { await new Promise((done, reject) => server.close(error => error ? reject(error) : done())); });
     await once(server, 'listening');
     const base = `http://127.0.0.1:${server.address().port}`;
-    return async (path, { method = 'GET', body, operation, sessionId, journal } = {}) => {
+    return async (path, { method = 'GET', body, operation, sessionId, journal, form } = {}) => {
         const res = await fetch(base + (path.startsWith('/panel/') ? '' : '/api/cascade') + path, { method,
-            headers: { origin: base, 'x-csrf-token': csrf, 'sec-fetch-site': 'same-origin', 'accept-language': 'en',
+            headers: { origin: base, ...(form === undefined && { 'x-csrf-token': csrf }), 'sec-fetch-site': 'same-origin', 'accept-language': 'en',
                 ...(body !== undefined && { 'content-type': 'application/json' }),
+                ...(form && { 'content-type': 'application/x-www-form-urlencoded' }),
                 ...(operation && { 'x-rebuild-operation-id': operation }),
                 ...(journal && { 'x-rebuild-operation-journal': '1' }),
                 ...(sessionId && { 'x-fixture-session': sessionId }) },
-            body: body === undefined ? undefined : JSON.stringify(body) });
+            redirect: form ? 'manual' : 'follow',
+            body: form ? new URLSearchParams({ ...form, _csrf: form._csrf ?? csrf }) : body === undefined ? undefined : JSON.stringify(body) });
         const text = await res.text();
-        return { status: res.status, body: res.headers.get('content-type')?.includes('application/json') ? JSON.parse(text) : text };
+        return { status: res.status, body: res.headers.get('content-type')?.includes('application/json') ? JSON.parse(text) : text,
+            ...(form && { location: res.headers.get('location') }) };
     };
 }
 
@@ -355,6 +401,8 @@ async function estate(t, { simple, coldPortal, managed, operations, coreProbe, o
     const env = { NODE_ENV: 'production', C3_REBUILD_ENABLED: 'true', C3_REBUILD_RELAY_RESERVE: '1',
         ENCRYPTION_KEY: 'x'.repeat(32), ...(simple && { C3_REBUILD_SIMPLE_FORK_PROBES: JSON.stringify(probeTargets) }) };
     if (coreProbe && !ordinary) env.C3_CORE_CARD_FIXTURE = true;
+    if (coreProbe?.recheck) env.C3_CORE_RECHECK_FIXTURE = true;
+    if (coreProbe?.contention) env.C3_CORE_RECHECK_CONTENTION_FIXTURE = true;
     const composition = { nodes: cards, links: stock, controlPlaneAddresses: cards.map(row => row.ip) };
     const candidates = composeRebuildProfiles(composition);
     if (managed) {
@@ -510,6 +558,325 @@ for (const mode of ['missing', 'unsupported', 'mismatch']) {
         assert.equal(f.host.active.size, 0);
     });
 }
+
+for (const mode of ['ssh-then-success', 'profile-mismatch', 'generation-race', 'marker-race', 'graph-race',
+    'graph-race-after-snapshot-read', 'unknown', 'lost-commit', 'concurrent-writers']) {
+    test(`real Mongo mounted core snapshot recheck: ${mode}`, labels, async t => {
+        const { withCoreUpdateSnapshotScope } = require('../../services/rebuildCoreReattestation');
+        const { makeLocks, withNode } = require('../../services/rebuildLocks');
+        const { STATUS_COLLECTION, CORE_SNAPSHOT_MISMATCH, CORE_SNAPSHOT_UNKNOWN } = require('../../services/rebuildCoreSnapshotStatus');
+        const previousCore = { version: '26.5.9', digest: sha('prior recheck core') };
+        const currentCore = { version: '26.11.9', digest: sha('new recheck core') };
+        const probe = { recheck: true, contention: mode === 'concurrent-writers', active: true,
+            cores: new Map([[P, previousCore], [B, previousCore]]),
+            nextDigest: currentCore.digest, observations: [], rawReads: [] };
+        const f = await estate(t, { ordinary: true, coreProbe: probe });
+        const { CascadeLink: Link, HyNode: Node } = f.mongo.models;
+        const markerRows = f.mongo.connection.db.collection(STATUS_COLLECTION);
+        const snapRows = f.mongo.connection.db.collection(COLLECTION);
+        const readMarker = () => markerRows.findOne({ _id: ANCHOR }, majority);
+        const capture = () => f.send('/rebuild/applied-profile-snapshot', { method: 'POST', body: { linkId: ANCHOR } });
+        assertReply(await capture(), 'stock Capture');
+        const [before] = await f.snapshot();
+        const result = await makeLocks().run((_verify, retain) => withCoreUpdateSnapshotScope({ nodeId: P, retain, Node, Link },
+            async ({ reattestAfterCoreUpdate }) => {
+                probe.cores.set(P, currentCore);
+                probe.beforeConnect = async node => {
+                    assert.equal(node, P);
+                    throw Object.assign(new Error('synthetic link failure'), { code: 'ECONNREFUSED', syscall: 'connect' });
+                };
+                return reattestAfterCoreUpdate({ nodeId: P, previousCore, currentCore,
+                    selectedIdentity: { machineId: '1'.repeat(32), sshHostKeySha256: '1'.repeat(64) } });
+            }), { allowStaleUnlock: false });
+        probe.beforeConnect = undefined;
+        assert.deepEqual(result, { status: 'review-required', reason: CORE_SNAPSHOT_MISMATCH });
+        assert.deepEqual(await f.snapshot(), [before]);
+        let marker = await readMarker();
+        assert.equal(marker.before, before.generation);
+        if (mode === 'unknown') {
+            assert.equal((await markerRows.updateOne({ _id: ANCHOR }, { $set: { reason: CORE_SNAPSHOT_UNKNOWN } }, write)).modifiedCount, 1);
+            marker = await readMarker();
+        }
+        if (mode === 'profile-mismatch') {
+            const key = slot(B, 'bridge'), current = f.runtime.get(key);
+            f.runtime.set(key, { ...current, bytes: Buffer.concat([current.bytes, Buffer.from('\n')]) });
+        }
+        const path = `/panel/nodes/${P}`, action = `${path}/recheck-core-snapshot`;
+        const beforeCard = f.host.contacts.length;
+        const card = await f.send(path);
+        assertReply(card, 'recheck card');
+        assert.equal(f.host.contacts.length, beforeCard, 'GET does not contact any node');
+        const token = card.body.match(/name="_csrf" value="([A-Za-z0-9_-]+)"/)?.[1];
+        assert.equal(Boolean(token), mode !== 'unknown');
+        if (token) assert.ok(card.body.includes(`action="${action}"`));
+        // UNKNOWN hides the action but must also refuse a valid direct POST.
+        const submit = async () => {
+            const reply = await f.send(action, { method: 'POST', form: { _csrf: token } });
+            assert.equal(reply.status, 303);
+            assert.equal(reply.location, path);
+            const rendered = await f.send(reply.location);
+            assertReply(rendered, 'read back recheck result');
+            return rendered.body;
+        };
+        if (mode === 'ssh-then-success') {
+            const opening = f.mongo.commands.length;
+            const blocked = await capture();
+            assertReply(blocked, 'Capture is blocked by the original marker', 409);
+            assert.equal(blocked.body.error.code, CORE_SNAPSHOT_MISMATCH);
+            assert.deepEqual(await f.snapshot(), [before]);
+            assert.deepEqual(await readMarker(), marker);
+            assert.ok(!f.mongo.commands.slice(opening).some(cmd => cmd.name === 'commitTransaction'));
+        }
+        if (mode === 'concurrent-writers') {
+            const opening = f.host.contacts.length;
+            await makeLocks().run(async () => {
+                const owner = await f.locks.findOne({ _id: 'apply' }, majority);
+                const refused = await submit();
+                assert.ok(refused.includes(translate('network.rebuildPreview.operationErrors.REBUILD_BUSY', 'en')));
+                assert.equal(f.host.contacts.length, opening);
+                assert.equal((await f.locks.findOne({ _id: 'apply' }, majority)).token, owner.token);
+                assert.deepEqual(await f.snapshot(), [before]);
+                assert.deepEqual(await readMarker(), marker);
+            }, { allowStaleUnlock: false });
+        }
+        const original = await f.readback();
+        let generation;
+        const from = f.host.contacts.length;
+        const execFrom = probe.observations.length, rawFrom = probe.rawReads.length;
+        if (mode === 'ssh-then-success') {
+            probe.beforeConnect = async () => { throw Object.assign(new Error('synthetic link failure'), { code: 'ECONNREFUSED' }); };
+            assert.ok((await submit()).includes(translate('nodes.coreSnapshotRecheck.unreachable', 'en')));
+            assert.deepEqual(await f.snapshot(), [before]);
+            assert.deepEqual(await readMarker(), marker);
+            assert.deepEqual(f.host.contacts.slice(from), [P]);
+            probe.beforeConnect = undefined;
+        }
+        let racedMarker, racedLink;
+        if (['generation-race', 'marker-race', 'graph-race'].includes(mode)) {
+            const startSession = f.mongo.connection.startSession.bind(f.mongo.connection);
+            t.mock.method(f.mongo.connection, 'startSession', async (...args) => {
+                assert.deepEqual(f.host.contacts.slice(from), [P, B, P, B]);
+                if (mode === 'generation-race') {
+                    generation = '9'.repeat(32);
+                    assert.equal((await snapRows.updateOne({ _id: ANCHOR, generation: before.generation }, { $set: { generation } }, write)).matchedCount, 1);
+                } else if (mode === 'marker-race') {
+                    racedMarker = { ...marker, attempt: '8'.repeat(32) };
+                    assert.equal((await markerRows.replaceOne({ _id: ANCHOR, attempt: marker.attempt }, racedMarker, write)).modifiedCount, 1);
+                } else {
+                    racedLink = { ...getAnchor(original.rows), name: 'Independently edited edge' };
+                    assert.equal((await Link.collection.updateOne({ _id: racedLink._id }, { $set: { name: racedLink.name } }, write)).modifiedCount, 1);
+                }
+                return startSession(...args);
+            });
+        }
+        if (mode === 'graph-race-after-snapshot-read') {
+            const collection = f.mongo.connection.collection(COLLECTION);
+            const findOne = collection.findOne.bind(collection);
+            t.mock.method(collection, 'findOne', async (query, options) => {
+                const found = await findOne(query, options);
+                if (options?.session?.inTransaction() && !racedLink) {
+                    assert.equal(found.generation, before.generation);
+                    racedLink = { ...getAnchor(original.rows), name: 'Graph changed after transaction snapshot opened' };
+                    assert.equal((await Link.collection.updateOne({ _id: racedLink._id }, { $set: { name: racedLink.name } }, write)).modifiedCount, 1);
+                }
+                return found;
+            });
+        }
+        let lost = 0;
+        if (mode === 'lost-commit') {
+            const client = f.mongo.connection.getClient(), getDb = client.db.bind(client);
+            t.mock.method(client, 'db', function (name, ...opts) {
+                const db = getDb(name, ...opts);
+                if (name === 'admin') {
+                    const command = db.command.bind(db);
+                    db.command = async (body, ...args) => {
+                        const reply = await command(body, ...args);
+                        if (body.commitTransaction === 1) {
+                            lost++;
+                            throw Error('fixture lost reply after genuine majority commit');
+                        }
+                        return reply;
+                    };
+                }
+                return db;
+            });
+        }
+        const commandFrom = f.mongo.commands.length;
+        probe.wire = [];
+        probe.readOnly = true;
+        let body;
+        if (mode === 'concurrent-writers') {
+            const entered = Promise.withResolvers(), release = Promise.withResolvers();
+            probe.beforeConnect = async node => {
+                assert.equal(node, P);
+                probe.beforeConnect = undefined;
+                entered.resolve();
+                await release.promise;
+            };
+            const pending = submit();
+            try {
+                await Promise.race([entered.promise, pending.then(() => assert.fail('recheck did not reach held readback'))]);
+                const owner = await f.locks.findOne({ _id: 'apply' }, majority);
+                assert.deepEqual(owner?.binaryUpdate?.nodes, [P, B]);
+                const rebuild = await f.preview();
+                assertReply(rebuild, 'concurrent Rebuild refuses', 409);
+                assert.equal(rebuild.body.error.code, 'REBUILD_BUSY');
+                const { createUpdateNodeLock } = require('../../services/nodeBinaryUpdatesLock');
+                const update = createUpdateNodeLock({ Node, Link, locks: makeLocks, enabled: () => true,
+                    checkAccounts: () => assert.fail('contending updater entered admission') });
+                await assert.rejects(update(P, randomUUID(), () => assert.fail('contending updater entered effect lane'), 'xray'),
+                    { code: 'REBUILD_BUSY' });
+                const updatePath = '/panel/broadcast-updates';
+                const queued = await f.send(updatePath, { method: 'POST', body: { kind: 'xray', nodeIds: [P], canaryId: P } });
+                assertReply(queued, 'node update journal admitted for evaluation', 202);
+                const { operationId } = queued.body.operation;
+                assert.match(operationId, /^[a-f0-9-]{36}$/);
+                const end = performance.now() + 5000;
+                let settled;
+                do {
+                    const polled = await f.send(`${updatePath}/${operationId}`);
+                    assertReply(polled, 'read the original update receipt');
+                    settled = polled.body.operation;
+                    if (!['queued', 'running'].includes(settled.status)) break;
+                    await new Promise(resolve => setTimeout(resolve, 30));
+                } while (performance.now() < end);
+                assert.equal(settled.status, 'failed');
+                assert.deepEqual(settled.rows.map(({ nodeId, status, reason }) => [nodeId, status, reason]), [[P, 'skipped', 'REBUILD_BUSY']]);
+                assert.equal((await f.locks.findOne({ _id: 'apply' }, majority)).token, owner.token);
+                assert.deepEqual(f.host.contacts.slice(from), [P]);
+            } finally {
+                release.resolve();
+                body = await pending;
+            }
+        } else body = await submit();
+        probe.readOnly = false;
+        if (mode === 'profile-mismatch') {
+            assert.ok(body.includes('The configuration on Fixture bridge 5 differs from the snapshot.'));
+            assert.ok(!body.includes(translate('nodes.coreSnapshotRecheck.unreachable', 'en')));
+        }
+        const business = new Set([COLLECTION, STATUS_COLLECTION]);
+        const commands = f.mongo.commands.slice(commandFrom);
+        const writes = commands.filter(cmd => business.has(cmd.collection) && ['insert', 'update', 'delete'].includes(cmd.name));
+        const commits = commands.filter(cmd => cmd.name === 'commitTransaction');
+        const after = await f.readback();
+        if (['graph-race', 'graph-race-after-snapshot-read'].includes(mode)) assert.ok(racedLink);
+        const graphWrites = commands.filter(cmd => cmd.collection === Link.collection.name && ['insert', 'update', 'delete'].includes(cmd.name));
+        assert.deepEqual(graphWrites.map(cmd => cmd.name), racedLink ? ['update'] : []);
+        assert.deepEqual({ ...after, snapshots: original.snapshots }, {
+            ...original, rows: racedLink ? original.rows.map(row => String(row._id) === ANCHOR ? racedLink : row) : original.rows,
+        }, 'recheck leaves nodes, topology, runtime bytes and publications alone; only the competing graph write is visible');
+        assert.deepEqual(f.host.attempts, []);
+        assert.ok(probe.wire.every(({ kind }) => kind !== 'forbidden'));
+        assert.deepEqual(f.host.effects, []);
+        assert.deepEqual(f.host.unexpected, []);
+        assert.equal(f.host.active.size, 0);
+        const retained = await f.locks.findOne({ _id: 'apply' }, majority);
+        if (mode === 'lost-commit') {
+            assert.equal(lost, 1);
+            assert.ok(body.includes(translate(`network.rebuildPreview.operationErrors.${CORE_SNAPSHOT_UNKNOWN}`, 'en')));
+            assert.equal(retained?.allowStaleUnlock, false);
+            assert.deepEqual(retained?.binaryUpdate?.nodes, [P, B]);
+            const locks = makeLocks();
+            for (const node of [P, B]) await withNode(node, () =>
+                assert.rejects(locks.assertAgentWriterAllowed(node), { code: 'REBUILD_AGENT_WRITER_BLOCKED' }));
+            const contacts = f.host.contacts.length;
+            assert.ok((await submit()).includes(translate('network.rebuildPreview.operationErrors.REBUILD_BUSY', 'en')));
+            assert.equal(f.host.contacts.length, contacts);
+            assert.deepEqual(await f.locks.findOne({ _id: 'apply' }, majority), retained);
+            assert.equal(commands.filter(cmd => cmd.name === 'abortTransaction').length, 0);
+        } else assert.equal(retained, null);
+        if (['ssh-then-success', 'lost-commit', 'concurrent-writers'].includes(mode)) {
+            if (mode !== 'lost-commit') assert.ok(body.includes(translate('nodes.coreSnapshotRecheck.success', 'en')));
+            assert.doesNotMatch(body, /data-core-snapshot-recheck/);
+            const [successor] = after.snapshots;
+            assert.notEqual(successor.generation, before.generation);
+            assert.deepEqual(successor.coreIdentities, [[P, currentCore], [B, previousCore]]);
+            assert.deepEqual(successor.profiles, before.profiles);
+            assert.equal(await readMarker(), null);
+            assert.deepEqual(f.host.contacts.slice(from + (mode === 'ssh-then-success' ? 1 : 0)), [P, B, P, B]);
+            assert.deepEqual(probe.observations.slice(execFrom), [P, P, B, B, P, P, B, B]);
+            assert.deepEqual(probe.rawReads.slice(rawFrom), [P, B, P, B].flatMap(node => ['main', 'bridge'].map(p => slot(node, p))));
+            assert.deepEqual(writes.map(cmd => [cmd.name, cmd.collection]), [['update', COLLECTION], ['delete', STATUS_COLLECTION]]);
+            assert.equal(commits.length, 1);
+            assert.equal(commits[0].writeConcern.w, 'majority');
+            for (const cmd of writes) assert.deepEqual([cmd.lsid, cmd.txnNumber, cmd.autocommit],
+                [commits[0].lsid, commits[0].txnNumber, false]);
+            for (const nodeId of [P, B]) for (const kind of ['core', 'pins', 'profile'])
+                assert.equal(probe.wire.filter(row => row.nodeId === nodeId && row.kind === kind).length, 4);
+            if (mode === 'ssh-then-success') {
+                const captured = await capture();
+                assertReply(captured, 'stock Capture after removing the marker');
+                assert.deepEqual(captured.body, { status: 'prepared' });
+            }
+        } else {
+            const code = mode === 'unknown' ? CORE_SNAPSHOT_UNKNOWN : CORE_SNAPSHOT_MISMATCH;
+            if (mode !== 'profile-mismatch') assert.ok(body.includes(translate(`network.rebuildPreview.operationErrors.${code}`, 'en')));
+            assert.deepEqual(after.snapshots, [generation ? { ...before, generation } : before]);
+            assert.deepEqual(await readMarker(), racedMarker ?? marker);
+            assert.equal(commits.length, 0);
+            assert.deepEqual(writes.map(cmd => [cmd.name, cmd.collection]), generation ? [['update', COLLECTION]]
+                : racedMarker ? [['update', STATUS_COLLECTION]] : [], 'no write by recheck after a conflict');
+            if (mode === 'unknown') assert.deepEqual(f.host.contacts.slice(from), []);
+        }
+    });
+}
+
+test('real Mongo mounted core snapshot recheck: restores reserve Add Preview', labels, async t => {
+    const { withCoreUpdateSnapshotScope } = require('../../services/rebuildCoreReattestation');
+    const { makeLocks } = require('../../services/rebuildLocks');
+    const { STATUS_COLLECTION, CORE_SNAPSHOT_MISMATCH } = require('../../services/rebuildCoreSnapshotStatus');
+    const peers = [P, R1, A, B];
+    const cores = new Map(peers.map(nodeId => [nodeId, { version: '26.5.9', digest: sha(nodeId) }]));
+    const previousCore = cores.get(P), currentCore = { version: '26.11.9', digest: sha('updated test core') };
+    const probe = { recheck: true, active: true, cores, nextDigest: currentCore.digest, observations: [], rawReads: [] };
+    const f = await estate(t, { simple: true, coreProbe: probe });
+    const { CascadeLink: Link, HyNode: Node } = f.mongo.models;
+    assertReply(await f.save(R2), 'save separate reserve draft');
+    const initial = await f.readback();
+    f.host.setMarker(markerIds(getAnchor(initial.rows).rebuildRelayReserve));
+    const statusRows = f.mongo.connection.db.collection(STATUS_COLLECTION);
+    const review = await makeLocks().run((_verify, retain) => withCoreUpdateSnapshotScope({ nodeId: P, retain, Node, Link },
+        async ({ reattestAfterCoreUpdate }) => {
+            cores.set(P, currentCore);
+            probe.beforeConnect = async () => { throw Object.assign(new Error('fixture SSH unavailable'), { code: 'ECONNREFUSED' }); };
+            return reattestAfterCoreUpdate({ nodeId: P, previousCore, currentCore,
+                selectedIdentity: { machineId: '1'.repeat(32), sshHostKeySha256: '1'.repeat(64) } });
+        }), { allowStaleUnlock: false });
+    probe.beforeConnect = undefined;
+    assert.deepEqual(review, { status: 'review-required', reason: CORE_SNAPSHOT_MISMATCH });
+    assert.equal((await statusRows.findOne({ _id: ANCHOR }, majority)).reason, CORE_SNAPSHOT_MISMATCH);
+    const blocked = await f.preview();
+    assertReply(blocked, 'reserve Preview before recovery', 409);
+    assert.equal(blocked.body.error.code, CORE_SNAPSHOT_MISMATCH);
+    const path = `/panel/nodes/${P}`, old = await f.send(path);
+    const csrf = old.body.match(/name="_csrf" value="([A-Za-z0-9_-]+)"/)?.[1];
+    assert.ok(csrf);
+    probe.wire = [];
+    probe.readOnly = true;
+    const post = await f.send(`${path}/recheck-core-snapshot`, { method: 'POST', form: { _csrf: csrf } });
+    assertReply(post, 'stock recheck form POST', 303);
+    assert.equal(post.location, path);
+    probe.readOnly = false;
+    const returned = await f.send(path);
+    assert.ok(returned.body.includes(translate('nodes.coreSnapshotRecheck.success', 'en')));
+    assert.equal(await statusRows.findOne({ _id: ANCHOR }, majority), null);
+    assert.deepEqual([...new Set(probe.wire.map(row => row.nodeId))], peers);
+    for (const nodeId of peers) for (const kind of ['core', 'pins', 'profile'])
+        assert.equal(probe.wire.filter(row => row.nodeId === nodeId && row.kind === kind).length, 4);
+    const allowed = await f.preview();
+    assertReply(allowed, 'reserve Add Preview after recheck');
+    assert.equal(allowed.body.allowed, true);
+    assert.match(allowed.body.previewId, /^[a-f0-9]{128}$/);
+    const after = await f.readback();
+    assert.equal(after.snapshots.length, 1);
+    assert.notEqual(after.snapshots[0].generation, initial.snapshots[0].generation);
+    assert.deepEqual(after.snapshots[0].coreIdentities, [...cores]);
+    assert.deepEqual({ ...after, snapshots: initial.snapshots }, initial);
+    assert.deepEqual(f.host.attempts, []);
+    assert.deepEqual(f.host.effects, []);
+    assert.deepEqual(f.host.unexpected, []);
+    assert.equal(await f.locks.findOne({ _id: 'apply' }, majority), null);
+});
 
 for (const orphan of [false, true]) {
     test(`real Mongo + managed Xray update after reserve Add: ${orphan ? 'orphan anchor refuses before dispatch' : 'R2 then P and hot Remove Preview'}`, labels, async t => {

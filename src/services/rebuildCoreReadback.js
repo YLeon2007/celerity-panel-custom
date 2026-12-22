@@ -1,9 +1,10 @@
 'use strict';
 
-const { createMainApplyTransport } = require('./rebuildTransport');
+const { createMainApplyTransport, coreReadbackIssue } = require('./rebuildTransport');
 const { observeProfilePins } = require('./rebuildOrdinaryLifecycle');
+const { execFailureReason, isExecConnectionFailure } = require('./sshExecFailure');
 const { isDeepStrictEqual: equal } = require('node:util');
-const { hex, CORE_SNAPSHOT_UNSUPPORTED, CORE_SNAPSHOT_MISMATCH } = require('./rebuildCoreSnapshotStatus');
+const { hex, CORE_SNAPSHOT_UNSUPPORTED, CORE_SNAPSHOT_MISMATCH, CORE_SNAPSHOT_UNREACHABLE } = require('./rebuildCoreSnapshotStatus');
 const fail = code => Object.assign(new Error(code), { code });
 
 // Execute `version` from the descriptor whose bytes we hash, not from a
@@ -46,35 +47,50 @@ const supportedCore = core => {
 function openCoreReadback(node, identity, verify) {
     const transport = createMainApplyTransport(node, identity, verify);
     let attested = false;
+    async function observe(recheck) {
+        if (!attested) {
+            await transport.attest();
+            attested = true;
+        }
+        const core = async () => {
+            const reply = await transport.observeOrdinaryScopedPath(CORE_READ_COMMAND);
+            if (reply?.code !== 0 || reply.stderr !== '' || typeof reply.stdout !== 'string' || reply.stdout.length > 384)
+                throw fail(CORE_SNAPSHOT_UNSUPPORTED);
+            let parsed;
+            try { parsed = JSON.parse(reply.stdout); } catch { throw fail(CORE_SNAPSHOT_UNSUPPORTED); }
+            if (!Array.isArray(parsed) || parsed.length !== 3) throw fail(CORE_SNAPSHOT_UNSUPPORTED);
+            const [version, digest, generation] = parsed;
+            if (!isCore({ version, digest }) || !Array.isArray(generation) || generation.length !== 3 ||
+                !generation.every(s => typeof s === 'string' && /^(0|[1-9][0-9]{0,24})(?![\s\S])/.test(s))) throw fail(CORE_SNAPSHOT_UNSUPPORTED);
+            return [{ version, digest }, generation];
+        };
+        const first = await core();
+        const pins = await observeProfilePins(transport);
+        const bytes = [];
+        for (const [i, profile] of ['main', 'bridge'].entries()) {
+            // This decoder verifies SHA on the transported original bytes;
+            // neither pretty-printing nor semantic equality is accepted.
+            const data = await transport.readOrdinaryScopedProfile(profile, pins[i][0]);
+            if (recheck) bytes.push(data);
+        }
+        const after = await observeProfilePins(transport);
+        const last = await core();
+        if (!equal(pins, after) || !equal(first, last)) throw fail(CORE_SNAPSHOT_MISMATCH);
+        return { core: first[0], coreGeneration: first[1], profiles: pins, ...(recheck && { bytes }) };
+    }
     return Object.freeze({
-        async observe() {
-            if (!attested) {
-                await transport.attest();
-                attested = true;
+        async observe({ recheck = false } = {}) {
+            if (!recheck) return observe(false);
+            try { return await observe(true); }
+            catch (error) {
+                if (['REBUILD_LOCK_LOST', CORE_SNAPSHOT_MISMATCH, CORE_SNAPSHOT_UNSUPPORTED].includes(error?.code)) throw error;
+                const issue = coreReadbackIssue(error);
+                if (issue === 'mismatch' || ['STEP:profile-pins-bridge-missing', 'STEP:profile-pins-generation'].includes(error?.detail))
+                    throw fail(CORE_SNAPSHOT_MISMATCH);
+                if (issue === 'unreachable' || isExecConnectionFailure(error) || execFailureReason(error) === 'timeout' ||
+                    (attested && transport.mainConnectionIssue() === 'connection')) throw fail(CORE_SNAPSHOT_UNREACHABLE);
+                throw fail(CORE_SNAPSHOT_UNSUPPORTED);
             }
-            const core = async () => {
-                const reply = await transport.observeOrdinaryScopedPath(CORE_READ_COMMAND);
-                if (reply?.code !== 0 || reply.stderr !== '' || typeof reply.stdout !== 'string' || reply.stdout.length > 384)
-                    throw fail(CORE_SNAPSHOT_UNSUPPORTED);
-                let parsed;
-                try { parsed = JSON.parse(reply.stdout); } catch { throw fail(CORE_SNAPSHOT_UNSUPPORTED); }
-                if (!Array.isArray(parsed) || parsed.length !== 3) throw fail(CORE_SNAPSHOT_UNSUPPORTED);
-                const [version, digest, generation] = parsed;
-                if (!isCore({ version, digest }) || !Array.isArray(generation) || generation.length !== 3 ||
-                    !generation.every(s => typeof s === 'string' && /^(0|[1-9][0-9]{0,24})(?![\s\S])/.test(s))) throw fail(CORE_SNAPSHOT_UNSUPPORTED);
-                return [{ version, digest }, generation];
-            };
-            const first = await core();
-            const pins = await observeProfilePins(transport);
-            for (const [i, profile] of ['main', 'bridge'].entries()) {
-                // This decoder verifies SHA on the transported original bytes;
-                // neither pretty-printing nor semantic equality is accepted.
-                await transport.readOrdinaryScopedProfile(profile, pins[i][0]);
-            }
-            const after = await observeProfilePins(transport);
-            const last = await core();
-            if (!equal(pins, after) || !equal(first, last)) throw fail(CORE_SNAPSHOT_MISMATCH);
-            return { core: first[0], coreGeneration: first[1], profiles: pins };
         },
         close: () => transport.close(),
     });

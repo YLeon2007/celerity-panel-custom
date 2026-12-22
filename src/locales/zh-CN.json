@@ -453,6 +453,12 @@
     "title": "节点",
     "addNode": "添加节点",
     "editNode": "编辑节点",
+    "coreSnapshotRecheck": {
+        "action": "重新检查快照",
+        "success": "快照已验证并更新。节点设置未更改。",
+        "unreachable": "由于 SSH 连接故障，无法读取节点数据。快照未更新。请检查连接后重试。",
+        "mismatch": "节点「{node}」的配置与快照不一致。快照未更新。"
+    },
     "newNode": "新节点",
     "nodeName": "名称 *",
     "nodeNamePlaceholder": "德国、荷兰...",

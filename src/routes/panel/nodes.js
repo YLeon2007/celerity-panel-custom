@@ -76,7 +76,9 @@ const {
 
 const sniScanner = require('../../services/sniScanner');
 const { requirePanelCsrf } = require('./csrf');
+const { mountCoreSnapshotRecheck, takeCoreSnapshotRecheckResult } = require('./rebuildCoreSnapshotRecheck');
 require('./nodeBinaryUpdates').mountNodeBinaryUpdates(router);
+mountCoreSnapshotRecheck(router);
 
 function requireSensitiveNodeFormCsrf(req, res, next) {
     if (Object.hasOwn(req.body || {}, FORM_FIELD)
@@ -750,16 +752,21 @@ router.get('/nodes/:id', async (req, res) => {
         const exitOptions = rebuild && renderNode.type === 'xray' && renderNode.cascadeRole === 'portal' && !renderNode.useCustomConfig
             ? [...projectExtraInboundExitOptions(exitPortal, cascadeLinks || []),
                 ...await readRelayExitOptions(exitPortal, cascadeLinks || [])] : undefined;
-        let coreSnapshotReason;
+        let coreSnapshotCard, coreSnapshotRecheckResult;
         if (rebuild && node.type === 'xray' && HyNode.db?.db) {
-            const { readCoreSnapshotStatus, CORE_SNAPSHOT_UNKNOWN } = require('../../services/rebuildCoreSnapshotStatus');
-            coreSnapshotReason = await readCoreSnapshotStatus({ nodeId: String(node._id), Node: HyNode }).catch(() => CORE_SNAPSHOT_UNKNOWN);
+            const { readCoreSnapshotCard, CORE_SNAPSHOT_UNKNOWN } = require('../../services/rebuildCoreSnapshotStatus');
+            const nodeId = String(node._id);
+            coreSnapshotCard = await readCoreSnapshotCard({ nodeId, Node: HyNode }).catch(() => ({ reason: CORE_SNAPSHOT_UNKNOWN }));
+            coreSnapshotRecheckResult = takeCoreSnapshotRecheckResult(req, nodeId);
+            if (coreSnapshotCard.reason || coreSnapshotRecheckResult) res.set('Cache-Control', 'no-store');
         }
         render(res, 'node-form', {
             title: `${res.locals.t('nodes.editNode')}: ${node.name}`,
             page: 'nodes',
             node: renderNode,
-            coreSnapshotReason,
+            coreSnapshotReason: coreSnapshotCard?.reason,
+            coreSnapshotCanRecheck: coreSnapshotCard?.canRecheck,
+            coreSnapshotRecheckResult,
             setupTabScope,
             portalIdentityEnabled,
             portalIdentityRotationOnly: rebuild && !portalIdentityEnabled && portalIdentity.setupCandidate(exitPortal),

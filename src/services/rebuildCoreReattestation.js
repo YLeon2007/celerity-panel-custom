@@ -1,18 +1,19 @@
 'use strict';
 
-const { randomBytes } = require('node:crypto');
+const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const { isDeepStrictEqual: equal } = require('node:util');
 const { Types: { ObjectId } } = require('mongoose');
-const { applyWriterVerifier, cutoverOwner, nodeLockVerifier, withIdleNodes, withNodes } = require('./rebuildLocks');
+const { applyWriterVerifier, cutoverOwner, makeLocks, nodeLockVerifier, withIdleNodes, withNodes,
+    REBUILD_LOCK_COLLECTION } = require('./rebuildLocks');
 const { mainCardIdentity } = require('./rebuildMainAuthority');
 const { withoutNodeTelemetry } = require('./rebuildMainPublicationEvidence');
 const { openCoreReadback, supportedCore } = require('./rebuildCoreReadback');
-const { COLLECTION, coreScopeLinks, snapshotRefusal } = require('./rebuildShortLinkScope');
+const { COLLECTION, coreScopeLinks, snapshotProfileEvidence, snapshotRefusal, UNPROVED } = require('./rebuildShortLinkScope');
 const { transactOnce } = require('./rebuildRelayInstallTransaction');
 const { linkSnapshotBytes } = require('./rebuildLinkSnapshot');
 const { assertRealityFingerprint, realityEndpoints } = require('./rebuildRealityFingerprint');
-const { STATUS_COLLECTION, majority, hex, readCoreSnapshotStatus,
-    CORE_SNAPSHOT_UNSUPPORTED, CORE_SNAPSHOT_MISMATCH, CORE_SNAPSHOT_UNKNOWN } = require('./rebuildCoreSnapshotStatus');
+const { STATUS_COLLECTION, majority, hex, readCoreSnapshotStatus, canRecheckCoreSnapshot,
+    CORE_SNAPSHOT_UNSUPPORTED, CORE_SNAPSHOT_MISMATCH, CORE_SNAPSHOT_UNKNOWN, coreMismatchOnNode } = require('./rebuildCoreSnapshotStatus');
 
 const MAX_NODES = 16, MAX_LINKS = 128, MAX_INCIDENT_ROWS = 256;
 const fail = code => Object.assign(new Error(code), { code });
@@ -333,6 +334,149 @@ async function withCoreUpdateSnapshotScope({ nodeId, retain, Link = require('../
     });
 }
 
-module.exports = { withCoreUpdateSnapshotScope, reattestAfterCoreUpdate, readCoreSnapshotStatus,
+function coreRecheckSuccessor({ snapshot, nodeId, first, second, mismatch = () => fail(CORE_SNAPSHOT_MISMATCH) }) {
+    const peers = snapshot.nodes.map(([peer]) => peer);
+    need(peers.includes(nodeId) && equal(first.map(([peer]) => peer), peers) && equal(second.map(([peer]) => peer), peers));
+    const prior = new Map(snapshot.coreIdentities ?? []), versions = new Map(snapshot.versions);
+    const pins = new Map(snapshot.profiles.map(({ nodeId, profile, sha256 }) => [`${nodeId}:${profile}`, sha256]));
+    const closing = second.map(([peer, value], index) => {
+        const same = condition => { if (!condition) throw mismatch(peer); };
+        same(equal(first[index][1], value));
+        need(supportedCore(value.core), CORE_SNAPSHOT_UNSUPPORTED);
+        if (peer !== nodeId) {
+            same(!prior.has(peer) || equal(prior.get(peer), value.core));
+            same(!versions.has(peer) || versions.get(peer) === value.core.version);
+        }
+        need(value.profiles.length === 2 && value.bytes.length === 2);
+        for (const [i, profile] of ['main', 'bridge'].entries()) {
+            const [digest] = value.profiles[i];
+            same(digest === pins.get(`${peer}:${profile}`) && Buffer.isBuffer(value.bytes[i]) &&
+                createHash('sha256').update(value.bytes[i]).digest('hex') === digest);
+        }
+        return [peer, value.core];
+    });
+    const core = new Map(closing).get(nodeId);
+    return { ...snapshot, generation: randomBytes(16).toString('hex'), coreIdentities: closing,
+        versions: snapshot.versions.map(row => row[0] === nodeId ? [nodeId, core.version] : row) };
+}
+
+// This explicit panel action does not issue an updater capability or call an
+// Apply path. Only the original snapshot and diagnostic can change in Mongo.
+async function recheckCoreSnapshot({ nodeId, Link = require('../models/cascadeLinkModel'), Node = require('../models/hyNodeModel') }) {
+    need(hex(nodeId, 24) && Link.db && Link.db === Node.db, CORE_SNAPSHOT_UNSUPPORTED);
+    const db = Link.db, locks = makeLocks(db.collection(REBUILD_LOCK_COLLECTION));
+    const snaps = db.collection(COLLECTION), diagnostics = db.collection(STATUS_COLLECTION);
+    const options = session => session ? { session, timeoutMS: 5000 } : majority;
+    let commitAttempted = false;
+    try {
+        return await locks.run(async (_verify, retain, pinCoreComponent) => {
+            const owner = applyWriterVerifier(db);
+            await owner();
+            const initial = await census(Link, Node, nodeId);
+            const selected = initial.nodes.find(node => id(node._id) === nodeId);
+            need(initial.links.length > 0 && selected?.type === 'xray' && selected.active === true &&
+                selected.useCustomConfig !== true, CORE_SNAPSHOT_UNSUPPORTED);
+            return withIdleNodes(initial.ids, async () => {
+                const local = initial.ids.map(nodeLockVerifier);
+                const verify = async () => {
+                    need(local.every(held => held()), 'REBUILD_LOCK_LOST');
+                    await owner();
+                    need(local.every(held => held()), 'REBUILD_LOCK_LOST');
+                    return true;
+                };
+                const unchangedCensus = async session => {
+                    await verify();
+                    const current = await census(Link, Node, nodeId, session);
+                    need(current.scopeId === initial.scopeId && equal(current.ids, initial.ids) && equal(current.image, initial.image));
+                    await verify();
+                };
+                const snapshotAt = session => snaps.findOne({ _id: initial.scopeId }, options(session));
+                const markerAt = session => diagnostics.findOne({ _id: initial.scopeId }, options(session));
+                await unchangedCensus();
+                const snapshot = await snapshotAt(), marker = await markerAt();
+                need(marker?.reason !== CORE_SNAPSHOT_UNKNOWN, CORE_SNAPSHOT_UNKNOWN);
+                need(canRecheckCoreSnapshot(marker, snapshot, nodeId), CORE_SNAPSHOT_UNSUPPORTED);
+                snapshotProfileEvidence(snapshot);
+                const stock = coreScopeLinks(snapshot, initial.nodes, initial.links);
+                const unchangedOpening = async session => {
+                    await unchangedCensus(session);
+                    const currentMarker = await markerAt(session);
+                    need(currentMarker?.reason !== CORE_SNAPSHOT_UNKNOWN, CORE_SNAPSHOT_UNKNOWN);
+                    need(equal(currentMarker, marker) && equal(await snapshotAt(session), snapshot));
+                    await verify();
+                };
+                const deadline = performance.now() + 180_000;
+                const sample = async () => {
+                    const result = [];
+                    let bytes = 0;
+                    for (const node of initial.nodes) {
+                        need(performance.now() < deadline, CORE_SNAPSHOT_UNSUPPORTED);
+                        const identity = mainCardIdentity(node);
+                        need(identity.machineId && identity.sshHostKeySha256, CORE_SNAPSHOT_UNSUPPORTED);
+                        const reader = openCoreReadback(node, identity, verify);
+                        let observed;
+                        try { observed = await reader.observe({ recheck: true }); }
+                        catch (error) {
+                            try { await reader.close(); } catch { /* Keep the original refusal. */ }
+                            if (error?.code === CORE_SNAPSHOT_MISMATCH) throw coreMismatchOnNode(node.name);
+                            throw error;
+                        }
+                        await reader.close();
+                        bytes += observed.bytes.reduce((total, value) => total + value.length, 0);
+                        need(bytes <= 64 * 1024 * 1024, CORE_SNAPSHOT_UNSUPPORTED);
+                        result.push([id(node._id), observed]);
+                    }
+                    await unchangedOpening();
+                    need(performance.now() < deadline, CORE_SNAPSHOT_UNSUPPORTED);
+                    return result;
+                };
+                await unchangedOpening();
+                // Share the updater's durable component fence, not its updater
+                // capability. Agent writers stay excluded if COMMIT is unknown.
+                try { await pinCoreComponent(randomUUID(), initial.ids); }
+                catch { throw fail(CORE_SNAPSHOT_UNKNOWN); }
+                await unchangedOpening();
+                const first = await sample(), second = await sample();
+                const names = new Map(initial.nodes.map(node => [id(node._id), node.name]));
+                const successor = coreRecheckSuccessor({ snapshot, nodeId, first, second,
+                    mismatch: peer => coreMismatchOnNode(names.get(peer)) });
+                assertCompatibleCoreSnapshot(snapshot, initial.nodes, stock, successor.coreIdentities);
+                try {
+                    await transactOnce(Link, Node, async session => {
+                        await unchangedOpening(session);
+                        // Recheck the latest majority view too: a transaction
+                        // snapshot cannot see an intervening graph/card edit.
+                        // Normal writers are excluded by the original owner.
+                        await unchangedOpening();
+                        const write = { session, timeoutMS: 5000, collation: { locale: 'simple' } };
+                        const result = await snaps.updateMany({ ...exact(snapshot), version: snapshot.version,
+                            generation: snapshot.generation === undefined ? { $exists: false } : snapshot.generation },
+                        { $set: { generation: successor.generation, versions: successor.versions, coreIdentities: successor.coreIdentities } }, write);
+                        need(result.acknowledged === true && result.matchedCount === 1 && result.modifiedCount === 1);
+                        const cleared = await diagnostics.deleteMany(exact(marker), write);
+                        need(cleared.acknowledged === true && cleared.deletedCount === 1);
+                        need(equal(await snapshotAt(session), successor) && await markerAt(session) === null);
+                        await unchangedCensus(session);
+                        await unchangedOpening();
+                    }, () => { commitAttempted = true; });
+                    await unchangedCensus();
+                    need(equal(await snapshotAt(), successor) && await markerAt() === null);
+                    await verify();
+                    return { status: 'reattested' };
+                } catch (error) {
+                    if (!commitAttempted) throw error;
+                    retain();
+                    throw fail(CORE_SNAPSHOT_UNKNOWN);
+                }
+            });
+        }, { allowStaleUnlock: false, reclaimHealthOrphan: false, binaryUpdate: true });
+    } catch (error) {
+        if (commitAttempted) throw fail(CORE_SNAPSHOT_UNKNOWN);
+        if (error?.code === UNPROVED) throw fail(CORE_SNAPSHOT_MISMATCH);
+        throw error;
+    }
+}
+
+module.exports = { withCoreUpdateSnapshotScope, reattestAfterCoreUpdate, readCoreSnapshotStatus, recheckCoreSnapshot, coreRecheckSuccessor,
     coreSuccessor, assertCompatibleCoreSnapshot, verifyPublishedCoreSnapshot,
     CORE_SNAPSHOT_UNSUPPORTED, CORE_SNAPSHOT_MISMATCH, CORE_SNAPSHOT_UNKNOWN };

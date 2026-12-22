@@ -276,6 +276,12 @@
     "title": "Nodes",
     "addNode": "Add Node",
     "editNode": "Edit Node",
+    "coreSnapshotRecheck": {
+        "action": "Recheck snapshot",
+        "success": "The snapshot was verified and updated. Node settings did not change.",
+        "unreachable": "An SSH connection failure prevented node readback. The snapshot was not updated. Check connectivity and try again.",
+        "mismatch": "The configuration on {node} differs from the snapshot. The snapshot was not updated."
+    },
     "newNode": "New Node",
     "nodeName": "Name *",
     "nodeNamePlaceholder": "Germany, Netherlands...",

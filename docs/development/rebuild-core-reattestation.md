@@ -15,3 +15,11 @@ Publication updates only the snapshot generation and core hints/identities, usin
 | `REBUILD_CORE_SNAPSHOT_UNSUPPORTED` | No supported snapshot proof, or an incompatible core/profile option. |
 | `REBUILD_CORE_SNAPSHOT_MISMATCH` | The original applied inventory, identity, binary or exact profile bytes did not match. |
 | `REBUILD_CORE_SNAPSHOT_UNKNOWN` | Snapshot settlement was not acknowledged under the original owner. Do not retry blindly. |
+
+## Explicit snapshot recheck
+
+An authenticated panel session can submit the CSRF-protected recheck from the affected node's card. The server accepts only the original `MISMATCH` or `UNSUPPORTED` marker for that node and the current snapshot generation. `UNKNOWN` does not permit a recheck. The card's GET is advisory and does not connect to any node.
+
+The service holds the Rebuild owner and the component's node queues. It opens fresh read-only SSH channels for each of two complete passes, checks the core version and digest, and compares the exact MAIN and BRIDGE bytes and their file generations. Both passes must agree with each other and the applied profile evidence. Already recorded peer core identities must still match. The action never updates Xray, writes profiles or restarts services. A connection failure is reported separately from an observed mismatch.
+
+Only after those checks does a single Mongo transaction replace the snapshot's generation and core hints and delete the exact original marker. Neither change is acknowledged until primary-majority readback confirms both. A lost commit reply still returns `UNKNOWN` and retains the component writer fence, even if the transaction committed. The service does not replay the transaction or restore a deleted marker after an uncertain commit.

@@ -32,6 +32,14 @@ function transientDial(error){
     if(error?.level==='client-timeout')return error.code==null||error.code==='ETIMEDOUT';
     return (error?.level==null||error.level==='client-socket'||error.level==='client-dns')&&transientDialCodes.has(error?.code);
 }
+// Preserve a closed distinction for read-only core rechecks without
+// changing existing transport errors, exception messages, or wire DTOs.
+const coreReadbackIssues = new WeakMap();
+const coreReadbackIssue = error => coreReadbackIssues.get(error);
+function withCoreReadbackIssue(error, issue){
+    if(issue)coreReadbackIssues.set(error,issue);
+    return error;
+}
 const scopedSha256=/^[a-f0-9]{64}(?![\s\S])/;
 const scopedProfileLimit=8<<20, scopedProfileWireLimit=Math.ceil(scopedProfileLimit/3)*4+1;
 const scopedProfileChecks=new Map(['scoped-profile-open','scoped-profile-metadata','scoped-profile-read',
@@ -771,6 +779,8 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         const error=authority.merged
             ? (mismatch?identityChanged():fail('REBUILD_L2TP_SSH_CONNECT_FAILED'))
             : fail(mismatch?'REBUILD_L2TP_MACHINE_ID_MISMATCH':machineUnavailable);
+        if(mismatch)withCoreReadbackIssue(error,'mismatch');
+        else if(reason==='connection'||reason==='timeout')withCoreReadbackIssue(error,'unreachable');
         try {
             const id=String(node._id??'');
             const nodeId=/^[a-f0-9]{24}(?![\s\S])/i.test(id)?id:'unknown';
@@ -821,7 +831,9 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
                 if(authority.merged&&error?.code==='SSH_HOST_KEY_MISMATCH')throw identityChanged();
                 const delay=connectBackoff[attempt];
                 if(!retry||delay===undefined||!transientDial(error)||closed||performance.now()+delay>=deadline)
-                    throw fail('REBUILD_L2TP_SSH_CONNECT_FAILED');
+                    throw withCoreReadbackIssue(fail('REBUILD_L2TP_SSH_CONNECT_FAILED'),
+                        error?.code==='SSH_HOST_KEY_MISMATCH'?'mismatch':transientDial(error)||
+                            error?.level==='client-dns'&&error.code==='ENOTFOUND'?'unreachable':undefined);
                 await new Promise(resolve=>setTimeout(resolve,delay));
                 if(closed)throw fail('REBUILD_L2TP_TRANSPORT_NOT_ATTESTED');
                 if(performance.now()>=deadline)throw fail('REBUILD_L2TP_SSH_CONNECT_FAILED');
@@ -1288,8 +1300,9 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         if(reply?.code!==0||reply.stderr!==''||typeof reply.stdout!=='string'||reply.stdout.length>scopedProfileWireLimit)
             throw refused();
         const data=Buffer.from(reply.stdout,'base64');
-        if(!data.length||data.length>scopedProfileLimit||reply.stdout!==`${data.toString('base64')}\n`||profileSha256(data)!==sha256)
+        if(!data.length||data.length>scopedProfileLimit||reply.stdout!==`${data.toString('base64')}\n`)
             throw refused();
+        if(profileSha256(data)!==sha256)throw withCoreReadbackIssue(refused(),'mismatch');
         const text=data.toString('utf8');
         if(!Buffer.from(text).equals(data))throw refused();
         // Reuse the classic decoder after authenticating the raw bytes.
@@ -1771,4 +1784,4 @@ async function prepareOrdinaryScopedNative(input){
     return require('./rebuildOrdinaryScopedNative').prepareOrdinaryScopedNative(input);
 }
 module.exports={createTransport,createBoundRelayTransport,createMainApplyTransport,createBridgeBindingTransport,createUnreachableTransport,
-    profileBytes,profileSha256,hasAccountMapReceiver,prepareOrdinaryScopedNative,proveIpv6Pair};
+    profileBytes,profileSha256,hasAccountMapReceiver,prepareOrdinaryScopedNative,proveIpv6Pair,coreReadbackIssue};

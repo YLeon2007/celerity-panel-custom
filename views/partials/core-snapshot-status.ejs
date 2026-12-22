@@ -1,0 +1,17 @@
+<% const { status: recheck, mismatchName } = locals.coreSnapshotRecheckResult ?? {};
+   const recheckUnknown = recheck === 'REBUILD_CORE_SNAPSHOT_UNKNOWN';
+   const resultKey = recheck === 'reattested' ? 'nodes.coreSnapshotRecheck.success'
+       : recheck === 'REBUILD_CORE_SNAPSHOT_UNREACHABLE' ? 'nodes.coreSnapshotRecheck.unreachable'
+        : recheck === 'REBUILD_CORE_SNAPSHOT_MISMATCH' && mismatchName ? 'nodes.coreSnapshotRecheck.mismatch'
+       : recheck ? 'network.rebuildPreview.operationErrors.' + recheck : null; %>
+<% if (resultKey) { %>
+    <p class="alert <%= recheck === 'reattested' ? 'alert-success' : 'alert-warning' %>" role="status"><%= resultKey === 'nodes.coreSnapshotRecheck.mismatch' ? t(resultKey).replace('{node}', () => mismatchName) : t(resultKey) %></p>
+<% } else if (locals.coreSnapshotReason) { %>
+    <p class="alert alert-warning" role="status"><%= t('network.rebuildPreview.operationErrors.' + locals.coreSnapshotReason) %></p>
+<% } %>
+<% if (locals.coreSnapshotCanRecheck === true && !recheckUnknown && node?._id && locals.c3Rebuild && locals.csrfToken) { %>
+    <form method="post" action="/panel/nodes/<%= node._id %>/recheck-core-snapshot" data-core-snapshot-recheck>
+        <input type="hidden" name="_csrf" value="<%= csrfToken %>">
+        <button type="submit" class="btn btn-secondary"><%= t('nodes.coreSnapshotRecheck.action') %></button>
+    </form>
+<% } %>
