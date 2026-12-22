@@ -39,10 +39,8 @@ fi
 if [[ -n ${C3_FIREFOX_SHA256:-} ]]; then
     printf '%s  %s\n' "$C3_FIREFOX_SHA256" "$firefox_path" | sha256sum --check --status
 fi
-x11=()
 if [[ $mode == f5 ]]; then
-    for command in Xvfb xauth xdotool xvfb-run; do command -v "$command" >/dev/null; done
-    x11=(/usr/bin/xvfb-run -a -s '-screen 0 1680x1200x24 -nolisten tcp')
+    for command in Xvfb xauth xdotool xdpyinfo mcookie; do command -v "$command" >/dev/null; done
 fi
 fonts_mount=()
 if [[ -n ${C3_FIREFOX_FONTS:-} ]]; then
@@ -87,5 +85,21 @@ printf 'Evidence (TAP, receipt.json, Firefox log and PNGs): %s\n' "$out"
     /bin/bash -euc '
         chmod 700 "$XDG_RUNTIME_DIR"
         [[ -n $(/usr/bin/fc-list :lang=zh-cn) ]] || { printf "No local zh-CN font; set C3_FIREFOX_FONTS\n"; exit 2; }
-        exec "$@"
-    ' browser "${x11[@]}" /node --test scripts/test-rebuild-l2tp-one-window-browser.cjs | tee "$out/browser.tap"
+        if [[ $C3_BROWSER_RELOAD != f5 ]]; then exec "$@"; fi
+        # Private /tmp and netns give this invocation its own X socket on :99.
+        umask 077
+        export DISPLAY=:99 XAUTHORITY=/tmp/home/.Xauthority
+        touch "$XAUTHORITY"
+        /usr/bin/xauth add "$DISPLAY" MIT-MAGIC-COOKIE-1 "$(/usr/bin/mcookie)"
+        /usr/bin/Xvfb "$DISPLAY" -screen 0 1680x1200x24 -nolisten tcp -auth "$XAUTHORITY" > /evidence/xvfb.log 2>&1 &
+        xvfb=$!
+        trap '\''kill -TERM "$xvfb" 2>/dev/null || :; wait "$xvfb" || :'\'' EXIT
+        ready=0
+        for ((i=0; i<100; i++)); do
+            kill -0 "$xvfb" || break
+            if /usr/bin/xdpyinfo > /dev/null 2> /evidence/x11-probe.stderr; then ready=1; break; fi
+            sleep 0.05
+        done
+        [[ $ready == 1 ]] || { printf "Private Xvfb did not become ready\n"; exit 2; }
+        "$@"
+    ' browser /node --test scripts/test-rebuild-l2tp-one-window-browser.cjs | tee "$out/browser.tap"
