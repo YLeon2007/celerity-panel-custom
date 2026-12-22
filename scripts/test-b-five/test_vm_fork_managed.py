@@ -213,9 +213,14 @@ class ManagedTests(unittest.TestCase):
                     source=Mock(return_value=(b'fixture', '2'*64)), _manifest=manifest, record=Mock(), retain=Mock(),
                     relay={'archiveSha256': '3'*64}, substrate={}, host_boot='fixture', faults=Mock())
                 controller = SimpleNamespace(FAILURES=3, PERIOD=.625, API_TIMEOUT=.42)
-                fixture = SimpleNamespace(geo_target=lab.plan.geo_target, default_target=lab.plan.default_target, bind=Mock())
+                fixture = SimpleNamespace(geo_target=lab.plan.geo_target, default_target=lab.plan.default_target,
+                                          bind=Mock(), agent_store=Mock(return_value='ready'))
                 def setup(_, __, ___, ____, *, before_setup, portal_restart, **options):
                     self.assertIs(portal_restart, opted_in)
+                    if opted_in:
+                        self.assertIs(options['managed_agent_store'], fixture.agent_store)
+                    else:
+                        self.assertNotIn('managed_agent_store', options)
                     before_setup(lab.plan.portal, 8)
                     return SimpleNamespace(plan=lab.plan)
                 with patch.object(entry.traffic, 'load_controller', return_value=controller), \
