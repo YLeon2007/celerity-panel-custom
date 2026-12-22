@@ -27,6 +27,7 @@ const unusedKey = wireKey('ecdsa-sha2-nistp256', 'synthetic unused relay key');
 const bridgeId = 'e'.repeat(24), bridgeHost = '192.0.2.6', linkId = 'f'.repeat(24);
 const GRANTS = 'c3_rebuild_l2tp_relay_grants', AUDIT = 'c3_rebuild_l2tp_relay_grant_audit';
 const STATES = 'relayl2tpstates', USERS = 'l2tpusers', LOCK = 'c3_rebuild_locks', DIRECTORY = 'c3_rebuild_relay_accounts';
+const CONSENTS = 'rebuild_l2tp_cleanup_consents_v1';
 const { BSON } = mongoose.mongo;
 const copy = value => BSON.deserialize(BSON.serialize(value));
 const bsonEqual = (left, right) => BSON.serialize({ value: left }).equals(BSON.serialize({ value: right }));
@@ -51,7 +52,7 @@ function appliedTopology() {
 
 // Model the driver API, not the workflow, grant store, Mongoose queries, or
 // Install reservations. Raw collection reads and Mongoose see the same rows.
-function mongoFixture(t, classicNeighbor, topologyCut) {
+function mongoFixture(t, classicNeighbor, topologyCut, cleanupConsent) {
     // Seed the same encrypted representation that saving the node card writes.
     const password = require('../../../services/cryptoService').encrypt(sshPassword);
     const topology = appliedTopology();
@@ -63,7 +64,7 @@ function mongoFixture(t, classicNeighbor, topologyCut) {
         ['hynodes', [{ ...relay, ssh }, { ...relay, _id: new mongoose.Types.ObjectId(unusedId), ip: unusedHost,
             active: unusedId !== classicNeighbor, ssh }, bridge]],
         ['cascadelinks', topologyCut === 'absent link' ? [] : [link]],
-        ...[GRANTS, AUDIT, STATES, USERS, LOCK, DIRECTORY, 'c3_rebuild_l2tp_retired_relays', operations, 'remoteadmissions',
+        ...[GRANTS, AUDIT, STATES, USERS, LOCK, DIRECTORY, ...(cleanupConsent ? [CONSENTS] : []), 'c3_rebuild_l2tp_retired_relays', operations, 'remoteadmissions',
             'nodeoperationlocks', 'servergroups'].map(name => [name, []]),
     ]);
     const writes = [], commits = [];
@@ -137,6 +138,11 @@ function mongoFixture(t, classicNeighbor, topologyCut) {
         return copy(result);
     };
     const faults = {};
+    const replaceGrant = generation => {
+        const rows = tables.get(GRANTS);
+        assert.equal(rows.length, 1);
+        if (generation === null) rows.pop(); else rows[0].generation = generation;
+    };
     class Session {
         transaction = { transition: state => {
             assert.equal(state, 'TRANSACTION_COMMITTED');
@@ -180,6 +186,10 @@ function mongoFixture(t, classicNeighbor, topologyCut) {
         };
         return {
             collectionName: name,
+            async createIndex(_keys, options) {
+                assert.equal(name, CONSENTS);
+                return options.name;
+            },
             async createIndexes(specs, options) {
                 assert.equal(name, GRANTS);
                 assert.equal(options.writeConcern.w, 'majority');
@@ -190,6 +200,7 @@ function mongoFixture(t, classicNeighbor, topologyCut) {
                 // The joined consumers sort the resulting inventories themselves.
                 return { limit(n) { limit = n; return this; }, sort() { return this; },
                     async toArray() {
+                        if (name === GRANTS) faults.readGrants?.();
                         const selected = rows(session).filter(row => match(row, where)).slice(0, limit).map(row => project(row, projection));
                         return promoteValues === false ? selected.map(row => BSON.deserialize(BSON.serialize(row), { promoteValues })) : selected;
                     } };
@@ -214,6 +225,7 @@ function mongoFixture(t, classicNeighbor, topologyCut) {
                     }
                     assert.ok(row._id === undefined || !data.some(other => equal(other._id, row._id)));
                     data.push(copy(row));
+                    if (name === LOCK) faults.afterLockInsert?.();
                     return { acknowledged: true };
                 }, options);
             },
@@ -238,6 +250,22 @@ function mongoFixture(t, classicNeighbor, topologyCut) {
             },
             async updateMany(where, update, options) {
                 return write(data => {
+                    if (name === CONSENTS) {
+                        // Model only issue and the exact owner CAS for this
+                        // fixture. A matching owner would spend the row.
+                        if (options.upsert) {
+                            assert.ok(!data.some(row => row._id === where._id));
+                            const { version, state, owner, proof } = update[0].$set;
+                            data.push({ _id: where._id, version, state, owner: copy(owner.$literal), proof: copy(proof.$literal) });
+                            return { acknowledged: true, matchedCount: 0, modifiedCount: 0, upsertedCount: 1, upsertedId: where._id };
+                        }
+                        const [{ $eq: [path, owner] }] = where.$expr.$and;
+                        assert.equal(path, '$owner');
+                        const row = data.find(row => row._id === where._id && row.state === where.state && row.version === where.version
+                            && equal(row.owner, owner.$literal));
+                        if (row) row.state = 'spent';
+                        return { acknowledged: true, matchedCount: Number(!!row), modifiedCount: Number(!!row), upsertedCount: 0 };
+                    }
                     const selected = data.filter(row => match(row, where));
                     assert.ok(selected.length <= 1);
                     if (selected.length) {
@@ -260,7 +288,7 @@ function mongoFixture(t, classicNeighbor, topologyCut) {
                 return write(data => {
                     const index = data.findIndex(row => match(row, where));
                     if (index !== -1) data.splice(index, 1);
-                    return { acknowledged: true, deletedCount: Number(index !== -1) };
+                    return { acknowledged: !(name === LOCK && faults.loseLockRelease), deletedCount: Number(index !== -1) };
                 }, options);
             },
         };
@@ -283,14 +311,14 @@ function mongoFixture(t, classicNeighbor, topologyCut) {
             return session.commit();
         } };
     } }));
-    return { rows: name => tables.get(name).map(copy), commits, writes: () => writes.splice(0), password, faults, topology };
+    return { rows: name => tables.get(name).map(copy), commits, writes: () => writes.splice(0), password, faults, topology, replaceGrant };
 }
 
 function hostFixture(t, mongo, classicNeighbor) {
     const bindWire = require('../../../services/tests/helpers/rebuildRelayInstallJoined')({ wireOnly: true });
     const ready = { machineId, ppp: true, masked: false, unitsLoaded: true };
     const { main, appliedMain } = mongo.topology;
-    const remote = { key, machineId, main, ppp: true, checks: [], effects: [], mainProofs: [] };
+    const remote = { key, machineId, main, ppp: true, checks: [], effects: [], mainProofs: [], directConnections: [] };
     let candidate, installedId, chapLogins;
     const census = 'f'.repeat(64);
     const logins = users => users.map(user => user.login).sort();
@@ -320,6 +348,8 @@ function hostFixture(t, mongo, classicNeighbor) {
         }
         case 'preflight':
             if (remote.machineId !== machineId) return { status: 70, stdout: '', stderr: 'DIRECT_IDENTITY\n' };
+            if (remote.foreign && !req.foreignCleanup) return { status: 70, stdout: '',
+                stderr: `DIRECT_L2TP_FOREIGN_CONFIG OPTIONS_PRESENT ${'e'.repeat(64)} OPTIONS_PRESENT\n` };
             return ok({ ...ready, ppp: remote.ppp, ...(remote.ppp && { pppPreparation: true }) });
         case 'prepare': return ok({ ...ready, main: remote.main, bridge: null, mainSha256: hash(remote.main), bridgeSha256: null, baseline: 'd'.repeat(64) });
         case 'check':
@@ -415,6 +445,7 @@ function hostFixture(t, mongo, classicNeighbor) {
     const connectInstall = Client.prototype.connect, execInstall = Client.prototype.exec;
     t.mock.method(Client.prototype, 'connect', function (options) {
         if (!options.sock) {
+            remote.directConnections.push(options.host);
             directHosts.set(this, options.host);
             return connectInstall.call(this, options);
         }
@@ -497,16 +528,18 @@ function mount(panel, mongo) {
     app.use('/panel', panel.createPanelRouter());
     const session = { authenticated: true, adminUsername: actor };
     const csrf = issuePanelCsrfToken({ session });
-    const send = (action, body = {}, { csrfToken = csrf, expected = 200, id = nodeId, html = false } = {}) => new Promise((resolve, reject) => {
+    const send = (action, body = {}, { csrfToken = csrf, expected = 200, id = nodeId, html = false,
+        continuation = false, sessionId = sessionID } = {}) => new Promise((resolve, reject) => {
         const payload = Buffer.from(JSON.stringify(body)), wire = [];
         const socket = new Duplex({ read() {}, write(chunk, _, done) { wire.push(chunk.toString()); done(); } });
         socket.remoteAddress = '192.0.2.10';
         const req = new IncomingMessage(socket);
         const path = action.startsWith('accounts/') ? 'l2tp' : `${id}/l2tp`;
         const url = action.startsWith('/') ? action : `/panel/rebuild/relays/${path}/${action}`;
-        Object.assign(req, { method: 'POST', url, session, sessionID, complete: true, headers: {
+        Object.assign(req, { method: 'POST', url, session, sessionID: sessionId, complete: true, headers: {
             host: 'panel.fixture.invalid', 'content-type': 'application/json', 'content-length': String(payload.length), 'x-csrf-token': csrfToken,
             ...(html && { accept: 'text/html', 'accept-language': 'ru' }),
+            ...(continuation && { 'x-rebuild-l2tp-install-continuation': '1' }),
         } });
         req.push(payload);
         req.push(null);
@@ -552,11 +585,13 @@ const ok = action => [action, 'success', 'OK'];
 const CHALLENGE = 'REBUILD_L2TP_ADMISSION_CHALLENGE_INVALID';
 const CHANGED = 'REBUILD_L2TP_IDENTITY_CHANGED';
 const CONFLICT = 'REBUILD_L2TP_GRANT_CONFLICT';
+const CONTINUATION_INVALID = 'REBUILD_L2TP_INSTALL_CONTINUATION_INVALID';
 const refused = code => ({ error: { code } });
+const installRefused = code => ({ error: { code, outcome: 'refused' } });
 
-function joined(t, { classicNeighbor, topologyCut } = {}) {
+function joined(t, { classicNeighbor, topologyCut, cleanupConsent } = {}) {
     const panel = configure(t);
-    const mongo = mongoFixture(t, classicNeighbor, topologyCut);
+    const mongo = mongoFixture(t, classicNeighbor, topologyCut, cleanupConsent);
     const wire = hostFixture(t, mongo, classicNeighbor);
     const app = mount(panel, mongo);
     const probe = () => app.admission('probe');
@@ -564,6 +599,186 @@ function joined(t, { classicNeighbor, topologyCut } = {}) {
     const confirm = (challenge, expected) => app.admission('confirm', { challenge }, { expected });
     return { ...app, mongo, ...wire, probe, verify, confirm };
 }
+
+async function optIn(f, expected) {
+    const { challenge } = await f.verify((await f.probe()).challenge);
+    return f.admission('confirm', { challenge }, { expected, continuation: true });
+}
+
+test('opt-in Confirm publishes only the old receipt plus an opaque ticket; concurrent Install spends it once', async t => {
+    const f = joined(t);
+    const { continuationTicket, ...receipt } = await optIn(f);
+    assert.deepEqual(receipt, { nodeId, host, port: 22, username: 'root', sshHostKeySha256: pin, machineId });
+    assert.match(continuationTicket, /^[a-f0-9]{64}$/);
+    assert.deepEqual(f.mongo.rows(LOCK), []);
+    assert.deepEqual(f.mongo.commits, [['grant', GRANTS, AUDIT]]);
+
+    const body = { continuationTicket };
+    const [installed, refused] = await Promise.all([f.send('install', body), f.send('install', body, { expected: 409 })]);
+    assert.deepEqual(installed, { executionMode: 'rebuild', status: 'installed', nodeId });
+    assert.deepEqual(refused, installRefused(CONTINUATION_INVALID));
+    assert.deepEqual(await f.send('install', body, { expected: 409 }), refused);
+    assert.deepEqual(f.remote.effects, ['install']);
+});
+
+test('continuation requires valid JSON, action, actor, node and session without burning a matched owner’s ticket', async t => {
+    const f = joined(t);
+    const { continuationTicket } = await optIn(f);
+    const body = { continuationTicket }, checks = [...f.remote.checks];
+    f.mongo.writes();
+    for (const options of [{ sessionId: 'peer-session' }, { sessionId: '' }, { id: unusedId }]) {
+        assert.deepEqual(await f.send('install', body, { ...options, expected: 409 }), installRefused(CONTINUATION_INVALID));
+    }
+    f.session.adminUsername = 'peer-actor';
+    assert.deepEqual(await f.send('install', body, { expected: 409 }), installRefused(CONTINUATION_INVALID));
+    f.session.adminUsername = actor;
+    assert.deepEqual(await f.send('install', { ...body, foreignCleanup: { token: 'b'.repeat(64), fixXrayUnitMode: false } },
+        { expected: 400 }), installRefused('REBUILD_INVALID_REQUEST'));
+    assert.deepEqual(await f.admission('verify', { challenge: continuationTicket }, { expected: 409 }), refused(CHALLENGE));
+    assert.deepEqual(f.mongo.writes(), [AUDIT]);
+    assert.deepEqual(f.remote.checks, checks);
+    assert.deepEqual(f.frames, []);
+    assert.equal((await f.send('install', body)).status, 'installed');
+});
+
+test('continuation refuses unknown strings and invalid values without reading the grant or dialing the relay', async t => {
+    const f = joined(t);
+    f.mongo.faults.readGrants = () => assert.fail('grant registry must not be read');
+    for (const continuationTicket of [null, ['b'.repeat(64)], 1234, 'B'.repeat(64), 'a'.repeat(63) + '\n',
+        'b'.repeat(64) + '\n', 'b'.repeat(64)]) {
+        assert.deepEqual(await f.send('install', { continuationTicket }, { expected: 409 }), installRefused(CONTINUATION_INVALID));
+    }
+    assert.deepEqual(f.mongo.writes(), []);
+    assert.deepEqual(f.remote.checks, []);
+    assert.deepEqual(f.frames, []);
+});
+
+test('continuation expires at the same deadline as admission challenges', async t => {
+    const f = joined(t);
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const { continuationTicket } = await optIn(f);
+    f.mongo.writes();
+    now = 120_000;
+    assert.deepEqual(await f.send('install', { continuationTicket }, { expected: 409 }), installRefused(CONTINUATION_INVALID));
+    assert.deepEqual(f.mongo.writes(), []);
+    assert.deepEqual(f.frames, []);
+});
+
+const replacementGeneration = '00000000-0000-4000-8000-000000000001';
+
+test('opt-in reconfirm issues a successor ticket; the ticket for its predecessor cannot start Install', async t => {
+    const f = joined(t);
+    const first = await optIn(f);
+    const [old] = f.mongo.rows(GRANTS);
+    const next = await optIn(f);
+    assert.notEqual(f.mongo.rows(GRANTS)[0].generation, old.generation);
+    assert.match(next.continuationTicket, /^[a-f0-9]{64}$/);
+    assert.notEqual(next.continuationTicket, first.continuationTicket);
+    assert.deepEqual(f.mongo.commits.map(([action]) => action), ['grant', 'reconfirm']);
+    const checks = [...f.remote.checks];
+    f.mongo.writes();
+    assert.deepEqual(await f.send('install', { continuationTicket: first.continuationTicket }, { expected: 409 }), installRefused(CONTINUATION_INVALID));
+    assert.deepEqual(f.mongo.writes(), []);
+    assert.deepEqual(f.remote.checks, checks);
+    assert.deepEqual(f.remote.directConnections, []);
+    assert.deepEqual(f.frames, []);
+    assert.equal((await f.send('install', { continuationTicket: next.continuationTicket })).status, 'installed');
+});
+
+test('standalone reconfirm keeps exactly the old receipt and no-ticket Install still works', async t => {
+    const f = joined(t);
+    const { challenge } = await f.verify((await f.probe()).challenge);
+    const receipt = await f.confirm(challenge);
+    const [old] = f.mongo.rows(GRANTS);
+    assert.deepEqual(await f.confirm((await f.verify((await f.probe()).challenge)).challenge), receipt);
+    assert.notEqual(f.mongo.rows(GRANTS)[0].generation, old.generation);
+    assert.deepEqual(receipt, { nodeId, host, port: 22, username: 'root', sshHostKeySha256: pin, machineId });
+    assert.deepEqual(await f.send('install'), { executionMode: 'rebuild', status: 'installed', nodeId });
+    assert.deepEqual(await f.send('install', {}, { expected: 409 }), installRefused('REBUILD_L2TP_NOT_FRESH_RELAY'));
+});
+
+test('continuation binds the acknowledged commit row, not a postcommit read of its successor', async t => {
+    const f = joined(t);
+    let committed, readsAfterCommit = 0;
+    f.mongo.faults.afterAcknowledgedCommit = modified => {
+        if (!modified.has(GRANTS)) return;
+        committed = f.mongo.rows(GRANTS)[0].generation;
+        f.mongo.replaceGrant(replacementGeneration);
+        f.mongo.faults.readGrants = () => { readsAfterCommit++; };
+    };
+    const { continuationTicket } = await optIn(f);
+    assert.match(continuationTicket, /^[a-f0-9]{64}$/);
+    assert.notEqual(committed, replacementGeneration);
+    assert.equal(readsAfterCommit, 0);
+    assert.deepEqual(await f.send('install', { continuationTicket }, { expected: 409 }), installRefused(CONTINUATION_INVALID));
+    assert.deepEqual(f.frames, []);
+    assert.deepEqual(f.mongo.rows(STATES), []);
+});
+
+test('continuation cannot use an ENV binding even when it matches the former DB grant', async t => {
+    const f = joined(t);
+    const { continuationTicket, ...binding } = await optIn(f);
+    f.mongo.replaceGrant(null);
+    process.env.C3_REBUILD_L2TP_RELAYS_JSON = JSON.stringify([binding]);
+    f.mongo.writes();
+    assert.deepEqual(await f.send('install', { continuationTicket }, { expected: 409 }), installRefused(CONTINUATION_INVALID));
+    assert.deepEqual(f.mongo.writes(), []);
+    assert.deepEqual(f.remote.directConnections, []);
+    assert.deepEqual(f.frames, []);
+});
+
+test('post-capture generation drift under the writer lock preserves the old identity refusal', async t => {
+    const f = joined(t);
+    const { continuationTicket } = await optIn(f);
+    const checks = [...f.remote.checks];
+    f.mongo.writes();
+    f.mongo.faults.afterLockInsert = () => f.mongo.replaceGrant(replacementGeneration);
+    assert.deepEqual(await f.send('install', { continuationTicket }, { expected: 409 }), installRefused(CHANGED));
+    assert.deepEqual(f.mongo.writes(), [LOCK, LOCK]);
+    assert.deepEqual(f.remote.checks, checks);
+    assert.deepEqual(f.remote.directConnections, []);
+    assert.deepEqual(f.frames, []);
+    assert.deepEqual(f.mongo.rows(STATES), []);
+});
+
+test('neither unknown grant commit nor unconfirmed lock release publishes a continuation', async t => {
+    for (const cut of ['commit', 'release']) await t.test(cut, async t => {
+        const f = joined(t);
+        const commit = cut === 'commit';
+        if (commit) f.mongo.faults.afterCommit = () => { throw Error(privateError); };
+        else f.mongo.faults.loseLockRelease = true;
+        assert.deepEqual(await optIn(f, 503), { error: {
+            code: commit ? 'REBUILD_L2TP_GRANT_OUTCOME_UNKNOWN' : 'REBUILD_LOCK_RELEASE_UNCONFIRMED',
+            outcome: commit ? 'unknown' : 'applied', retryAllowed: false,
+        } });
+        assert.equal(f.mongo.rows(GRANTS).length, 1, 'the modeled grant write happened');
+        assert.deepEqual(f.frames, []);
+    });
+});
+
+test('foreign cleanup after a spent continuation cannot mutate after grant replacement', async t => {
+    const f = joined(t, { cleanupConsent: true });
+    const { continuationTicket } = await optIn(f);
+    f.remote.foreign = true;
+    const { error } = await f.send('install', { continuationTicket }, { expected: 409 });
+    assert.deepEqual(error, { code: 'REBUILD_L2TP_FOREIGN_CONFIG', outcome: 'refused', check: 'L2TP_FOREIGN_CONFIG',
+        keys: ['OPTIONS_PRESENT'], cleanable: ['OPTIONS_PRESENT'], manual: [], cleanupToken: error.cleanupToken });
+    assert.match(error.cleanupToken, /^[a-f0-9]{64}$/);
+    const consents = f.mongo.rows(CONSENTS);
+    assert.equal(consents[0].owner.generation, f.mongo.rows(GRANTS)[0].generation);
+    const frames = [...f.frames];
+    assert.deepEqual(await f.send('install', { continuationTicket }, { expected: 409 }), installRefused(CONTINUATION_INVALID));
+    assert.deepEqual(f.frames, frames);
+
+    f.mongo.replaceGrant(replacementGeneration);
+    const denied = await f.send('install', { foreignCleanup: { token: error.cleanupToken, fixXrayUnitMode: false } }, { expected: 409 });
+    assert.deepEqual(denied.error, { code: 'REBUILD_L2TP_CLEANUP_CONSENT_REQUIRED', outcome: 'refused', check: 'CLEANUP_CONSENT_REQUIRED' });
+    assert.deepEqual(f.mongo.rows(CONSENTS), consents);
+    assert.deepEqual(f.mongo.rows(STATES), []);
+    assert.deepEqual(f.remote.effects, []);
+    assert.ok(f.frames.every(([, action]) => action === 'preflight'));
+});
 
 test('guarded DB-only admission joins Install and refuses replay and installed revoke', { timeout: 5000 }, async t => {
     const f = joined(t);

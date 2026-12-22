@@ -148,6 +148,7 @@ const failed = 'REBUILD_L2TP_INSTALL_FAILED';
 // can have a different outcome depending on rollback and reservation cleanup.
 const codeOutcomes = new Map([
     ['REBUILD_INVALID_REQUEST', 'refused'],
+    ['REBUILD_L2TP_INSTALL_CONTINUATION_INVALID', 'refused'],
     ...Array.from(conflictCodes, code => [code, 'refused']),
     ['REBUILD_BUSY', 'busy'],
     ['REBUILD_LOCK_LOST', 'unknown'],

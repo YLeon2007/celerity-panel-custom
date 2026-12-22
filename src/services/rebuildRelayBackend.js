@@ -138,7 +138,7 @@ async function precheckSource({ node, fence, installation, currentUsers }, creat
 
 function createRebuildRelayBackend({ Node, Link, State, L2tpUser, locks, env, relayGrantStore, actor: defaultActor,
     createRelayDirect = defaultDriver, getCleanupConsent }) {
-    return async function installRelay(id, { actor = defaultActor, cleanupSessionId, foreignCleanup } = {}) {
+    return async function installRelay(id, { actor = defaultActor, cleanupSessionId, foreignCleanup, installContinuation } = {}) {
         let enabled;
         try { enabled = validateRebuildMode(env); } catch { /* Conflicting mode. */ }
         if (enabled !== true || env.C3_REBUILD_L2TP_INSTALL_ENABLED !== 'true' || typeof id !== 'string'
@@ -146,7 +146,15 @@ function createRebuildRelayBackend({ Node, Link, State, L2tpUser, locks, env, re
             throw fail('REBUILD_L2TP_INSTALL_DISABLED');
         }
         const snapshot = relayGrantStore ? await relayGrantStore.snapshot() : readRelayAuthority(env);
+        let checkContinuation;
+        if (installContinuation !== undefined) {
+            const { assertInstallContinuation, invalidContinuation } = require('./rebuildRelayAdmission');
+            if (foreignCleanup !== undefined || !relayGrantStore || snapshot.sourceFor(id) !== 'db') throw invalidContinuation();
+            const scope = { nodeId: id, actor, sessionId: cleanupSessionId };
+            checkContinuation = fence => assertInstallContinuation(installContinuation, scope, fence);
+        }
         const fence = captureRelayEffect(env, relayGrantStore, snapshot, id);
+        checkContinuation?.(fence);
         const { machineId } = fence.binding;
         const getNode = (nodeId = id) => read(Node.findById(nodeId).select('ip domain active type cascadeRole useCustomConfig ssh'));
         let store, owner;
@@ -186,6 +194,9 @@ function createRebuildRelayBackend({ Node, Link, State, L2tpUser, locks, env, re
                 const authority = await readRelayAuthority(env, relayGrantStore);
                 await fence.check(node, authority);
                 const bound = relayGrantStore && captureRelayEffect(env, relayGrantStore, authority, id, node);
+                // Inventory runs under the writer lock, before any relay IO.
+                // The existing live fence check above owns post-capture drift.
+                checkContinuation?.(bound);
                 store = createStore(State, L2tpUser ?? require('../modules/relay-l2tp/models/l2tpUserModel'), fence.listMode);
                 const snapshot = await store.snapshot(id);
                 if (!snapshot.pristine) return snapshot;

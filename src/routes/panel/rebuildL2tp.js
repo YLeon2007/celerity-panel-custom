@@ -417,6 +417,7 @@ function mountMainReattest(router, limiter) {
 function createRoutes(service, admission) {
     // No service construction or query at startup or on a refused request.
     const getOverview = () => service ??= require('../../services/rebuildL2tpOverview').createRebuildL2tpOverview();
+    const getAdmission = () => admission ??= require('../../services/rebuildRelayAdmission').createRebuildRelayAdmission();
     const reconcile = () => require('../../services/rebuildService').createRebuildService().reconcileRelayAccounts();
     return {
         mountNoStore,
@@ -441,8 +442,9 @@ function createRoutes(service, admission) {
         mountReveals: router => mountReveals(router, getOverview),
         mountInstallRecovery,
         mountMainReattest,
-        mountAdmission: (router, limiter) => mountAdmission(router, admission,
+        mountAdmission: (router, limiter) => mountAdmission(router, getAdmission,
             { requireSessionId, checkCsrf, requireCompletedOnboarding }, limiter),
+        installRelay: require('./rebuildRelayInstall').handler(undefined, getAdmission),
         mountRetire: (router, limiter) => mountRetire(router,
             { requireSessionId, checkCsrf, requireCompletedOnboarding }, limiter),
     };

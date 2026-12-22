@@ -6,6 +6,7 @@ const { l2tpProgress } = require('../../services/rebuildInstallProgress');
 
 const { requireAuth } = require('./helpers');
 const { isSshHostKeyType } = require('../../services/rebuildRelayIdentityProbe');
+const { CONTINUATION_UNAVAILABLE, validContinuationTicket } = require('../../services/rebuildRelayAdmission');
 
 // Match the raw URL; don't let Express decode an alternate spelling of a node ID.
 const admissionPath = /^\/rebuild\/relays\/[^/]+\/l2tp\/admission\/[^/]+$/;
@@ -30,6 +31,7 @@ const errorStatuses = new Map([
     ['REBUILD_L2TP_ADMISSION_CHALLENGE_INVALID', 409],
     ['REBUILD_L2TP_GRANT_LEGACY_SINGLETON_IN_USE', 409],
     ['REBUILD_L2TP_INSTALL_DISABLED', 409], ['REBUILD_L2TP_GRANT_OUTCOME_UNKNOWN', 503],
+    [CONTINUATION_UNAVAILABLE, 503],
     ['REBUILD_LOCK_RELEASE_UNCONFIRMED', 503], ['REBUILD_L2TP_IDENTITY_UNAVAILABLE', 503],
     ['REBUILD_L2TP_ACCOUNTS_PERSISTENCE_UNAVAILABLE', 503],
     ['REBUILD_L2TP_ACCOUNTS_BLOCKED', 409], ['REBUILD_BUSY', 409], ['REBUILD_LOCK_LOST', 409],
@@ -49,7 +51,7 @@ function validAdmissionJson(path, bytes) {
     return (needsChallenge(actionFrom(path)) ? challengeJson : emptyJson).test(bytes.toString('utf8'));
 }
 
-function publicReceipt(action, nodeId, value) {
+function publicReceipt(action, nodeId, value, installContinuation) {
     if (value?.nodeId !== nodeId) return null;
     if (action === 'revoke') return { nodeId };
     const { host, port, username, sshHostKeySha256, machineId, challenge, sshHostKeyType } = value;
@@ -64,6 +66,10 @@ function publicReceipt(action, nodeId, value) {
         if (!matches(pinPattern, challenge) || !isSshHostKeyType(sshHostKeyType)) return null;
         result.sshHostKeyType = sshHostKeyType;
         result.challenge = challenge;
+    }
+    if (installContinuation) {
+        if (!validContinuationTicket(value.continuationTicket)) return null;
+        result.continuationTicket = value.continuationTicket;
     }
     return result;
 }
@@ -80,8 +86,7 @@ function publicConflict(error) {
     return Object.keys(detail).length ? detail : undefined;
 }
 
-function mountAdmission(router, service, { requireSessionId, checkCsrf, requireCompletedOnboarding }, limiter) {
-    const getService = () => service ??= require('../../services/rebuildRelayAdmission').createRebuildRelayAdmission();
+function mountAdmission(router, getService, { requireSessionId, checkCsrf, requireCompletedOnboarding }, limiter) {
     router.post(admissionPath, requireAuth, requireSessionId, (req, res, next) => {
         if (!validActor(req.session.adminUsername)) return errorResponse(res, 403, 'REBUILD_L2TP_SESSION_REQUIRED');
         next();
@@ -100,13 +105,18 @@ function mountAdmission(router, service, { requireSessionId, checkCsrf, requireC
         const [,,, nodeId] = req.path.split('/');
         const action = actionFrom(req.path);
         const acknowledge = action === 'confirm' || action === 'revoke' ? observe(req) : null;
+        const installContinuation = action === 'confirm' && req.get('x-rebuild-l2tp-install-continuation') === '1';
         const journal = l2tpProgress('l2tp-admission');
         journal?.plan(['snapshot', 'l2tp-admission', 'finish']);
         try {
             journal?.advance('l2tp-admission');
             const result = publicReceipt(action, nodeId, await getService().perform({ action, nodeId,
-                actor: req.session.adminUsername, sessionId: req.sessionID, challenge: req.body.challenge }));
-            if (!result) return errorResponse(res, 503, unavailable);
+                actor: req.session.adminUsername, sessionId: req.sessionID, challenge: req.body.challenge,
+                ...(installContinuation && { installContinuation }),
+            }), installContinuation);
+            if (!result) return installContinuation
+                ? res.status(503).json({ error: { code: unavailable, outcome: 'unknown', retryAllowed: false } })
+                : errorResponse(res, 503, unavailable);
             acknowledge?.(action === 'confirm' ? 'granted' : 'revoked');
             // Do not derive an ETag from the one-use challenge.
             const reply = res.type('application/json').end(JSON.stringify(result));
@@ -118,9 +128,12 @@ function mountAdmission(router, service, { requireSessionId, checkCsrf, requireC
             if (!status) return errorResponse(res, 503, unavailable);
             const conflict = code === grantConflict ? publicConflict(error) : undefined;
             const identityRefused = code === identityChanged && error.outcome === 'refused' && error.retryAllowed !== false;
+            const grantApplied = installContinuation && error?.outcome === 'applied'
+                && (code === CONTINUATION_UNAVAILABLE || code === 'REBUILD_LOCK_RELEASE_UNCONFIRMED');
             if (identityRefused || code === 'REBUILD_L2TP_ADMISSION_CHALLENGE_INVALID') complete('refused');
             return res.status(status).json({ error: { code, ...(conflict && { conflict }),
                 ...(identityRefused && { outcome: 'refused' }),
+                ...(grantApplied && { outcome: 'applied' }),
                 ...(error?.outcome === 'unknown' && { outcome: 'unknown' }),
                 ...((refreshCodes.has(code) || error?.retryAllowed === false || error?.outcome === 'unknown') && { retryAllowed: false }) } });
         }

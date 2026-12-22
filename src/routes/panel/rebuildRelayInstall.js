@@ -1,6 +1,7 @@
 'use strict';
 
 const { publicInstallFailure } = require('../../services/rebuildRelayInstallDiagnostics');
+const { invalidContinuation, validContinuationTicket } = require('../../services/rebuildRelayAdmission');
 const { identityChanged, grantEffectStatus, validActor } = require('./rebuildRelayAdmission');
 const { observe } = require('./rebuildL2tpObservation');
 
@@ -9,12 +10,13 @@ const validCleanup = value => value && typeof value === 'object' && !Array.isArr
     && Object.keys(value).length === 2 && Object.hasOwn(value, 'token') && Object.hasOwn(value, 'fixXrayUnitMode')
     && typeof value.token === 'string' && token.test(value.token) && typeof value.fixXrayUnitMode === 'boolean';
 
-function handler(service = () => require('../../services/rebuildService').createRebuildService()) {
+function handler(service = () => require('../../services/rebuildService').createRebuildService(), getAdmission) {
     return async (req, res) => {
+        const hasContinuation = req.body != null && Object.hasOwn(req.body, 'continuationTicket');
         if (!/^[a-f0-9]{24}(?![\s\S])/.test(req.params.id) || Object.keys(req.query || {}).length ||
             (req.body !== undefined && (!req.body || typeof req.body !== 'object' || Array.isArray(req.body) ||
-            Object.keys(req.body).some(k => k !== '_csrf' && k !== 'foreignCleanup') ||
-            (Object.hasOwn(req.body, 'foreignCleanup') && !validCleanup(req.body.foreignCleanup))))) {
+            Object.keys(req.body).some(k => k !== '_csrf' && k !== 'foreignCleanup' && k !== 'continuationTicket') ||
+            (Object.hasOwn(req.body, 'foreignCleanup') && (hasContinuation || !validCleanup(req.body.foreignCleanup)))))) {
             return res.status(400).json({ error: { code: 'REBUILD_INVALID_REQUEST', outcome: 'refused' } });
         }
         const acknowledge = observe(req);
@@ -32,6 +34,15 @@ function handler(service = () => require('../../services/rebuildService').create
             // A cleanup challenge is available only to an actual panel session.
             if (options && sessionId) Object.defineProperty(options, 'cleanupSessionId', { value: sessionId });
             if (foreignCleanup) options.foreignCleanup = { token: foreignCleanup.token, fixXrayUnitMode: foreignCleanup.fixXrayUnitMode };
+            if (hasContinuation) {
+                const { continuationTicket } = req.body;
+                if (!req.is('application/json') || !options || !sessionId || !validContinuationTicket(continuationTicket)) {
+                    throw invalidContinuation();
+                }
+                const proof = getAdmission?.().consumeInstallContinuation?.({ nodeId: req.params.id, actor, sessionId, continuationTicket });
+                if (!proof) throw invalidContinuation();
+                options.installContinuation = proof;
+            }
             const result = await service().installRelay(req.params.id, options);
             if (result?.status !== 'installed' || (result.nodeId !== undefined && result.nodeId !== req.params.id)) {
                 return res.status(503).json({ error: { outcome: 'unknown', retryAllowed: false } });

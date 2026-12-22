@@ -18,6 +18,9 @@ const DISABLED = 'REBUILD_L2TP_INSTALL_DISABLED';
 const GRANT_UNAVAILABLE = 'REBUILD_L2TP_GRANT_UNAVAILABLE';
 const UNKNOWN = 'REBUILD_L2TP_GRANT_OUTCOME_UNKNOWN';
 const RELEASE = 'REBUILD_LOCK_RELEASE_UNCONFIRMED';
+const CONTINUATION_ACTION = 'install-continuation';
+const CONTINUATION_INVALID = 'REBUILD_L2TP_INSTALL_CONTINUATION_INVALID';
+const CONTINUATION_UNAVAILABLE = 'REBUILD_L2TP_INSTALL_CONTINUATION_UNAVAILABLE';
 const allowedCodes = new Set([INVALID, CHALLENGE, CONFLICT, CHANGED, UNAVAILABLE, DISABLED, UNKNOWN, RELEASE, GRANT_UNAVAILABLE,
     'REBUILD_L2TP_GRANT_INVALID', 'REBUILD_L2TP_GRANT_LEGACY_SINGLETON_IN_USE', 'REBUILD_L2TP_IDENTITY_UNAVAILABLE',
     'REBUILD_BUSY', 'REBUILD_LOCK_LOST', 'REBUILD_L2TP_ACCOUNTS_BLOCKED', 'REBUILD_L2TP_ACCOUNTS_PERSISTENCE_UNAVAILABLE']);
@@ -34,6 +37,17 @@ const fail = (code, detail, outcome) => Object.assign(new Error(code), { code,
     ...(['unknown', 'applied'].includes(outcome) && { retryAllowed: false }) });
 const hex = (v, size) => typeof v === 'string' && v.length === size && /^[a-f0-9]+(?![\s\S])/.test(v);
 const bounded = (v, size) => typeof v === 'string' && v.length > 0 && v.length <= size && !/[\p{C}\u2028\u2029]/u.test(v);
+const validScope = ({ nodeId, actor, sessionId }) => hex(nodeId, 24) && bounded(actor, 256) && actor.trim() === actor && bounded(sessionId, 256);
+const validContinuationTicket = value => hex(value, 64);
+const invalidContinuation = () => fail(CONTINUATION_INVALID, undefined, 'refused');
+// Only the successful, same-scope consumer can create backend authority.
+const consumedContinuations = new WeakMap();
+function assertInstallContinuation(proof, scope, fence) {
+    const consumed = consumedContinuations.get(proof);
+    if (!consumed || !equal(consumed.scope, scope) || fence?.source !== 'db' || fence.generation !== consumed.generation) {
+        throw invalidContinuation();
+    }
+}
 const bindingFor = ({ nodeId, host, port, username, machineId, sshHostKeySha256 }) => Object.freeze({
     nodeId, host, port, username, machineId, sshHostKeySha256,
 });
@@ -365,12 +379,12 @@ function createRebuildRelayAdmission({ db = require('mongoose').connection, env 
         if (!equal(await footprint(id, binding, old), view)) throw fail(CONFLICT, 'ownership-conflict');
     };
     async function perform(input) {
-        const { action, nodeId, actor, sessionId, challenge } = input ?? {};
+        const { action, nodeId, actor, sessionId, challenge, installContinuation } = input ?? {};
         const next = action === 'probe' ? 'verify' : action === 'verify' ? 'confirm' : null;
         const needsTicket = action === 'verify' || action === 'confirm';
-        if ((!next && action !== 'confirm' && action !== 'revoke') || !hex(nodeId, 24) || !bounded(actor, 256) || actor.trim() !== actor
-            || !bounded(sessionId, 256) || (!needsTicket && challenge !== undefined)) throw fail(INVALID);
         const scope = { nodeId, actor, sessionId };
+        if ((!next && action !== 'confirm' && action !== 'revoke') || !validScope(scope) || (!needsTicket && challenge !== undefined)
+            || (installContinuation !== undefined && (action !== 'confirm' || installContinuation !== true))) throw fail(INVALID);
         const audit = (outcome, code) => store.audit({ action, nodeId, actor, outcome, ...(code && { code }) });
         let acknowledged = false, issued;
         try {
@@ -403,7 +417,7 @@ function createRebuildRelayAdmission({ db = require('mongoose').connection, env 
             // revoke must not silently target a successor grant.
             const previous = ticket ? ticket.proof.previous : await prior(nodeId);
             if (!ticket && !previous.binding) throw fail(CONFLICT, 'no-db-grant');
-            return await locks.run(verify => withNode(nodeId, async () => {
+            const result = await locks.run(verify => withNode(nodeId, async () => {
                 const verifyLock = async () => {
                     if (await verify() === false) throw fail('REBUILD_LOCK_LOST');
                 };
@@ -435,20 +449,39 @@ function createRebuildRelayAdmission({ db = require('mongoose').connection, env 
                 await verifyLock();
                 enabled();
                 if (ticket) fresh(ticket);
+                let committed;
                 try {
                     // Store owns the final generation CAS, unique checks and
                     // transactional mutation+success audit. Do not replay it.
-                    await store.mutate({ action: mutation, binding, expectedGeneration: previous.generation, actor });
+                    committed = await store.mutate({ action: mutation, binding, expectedGeneration: previous.generation, actor });
                 } catch (error) {
                     if (error?.code === 11000) throw fail(CONFLICT);
                     throw error;
                 }
                 acknowledged = true;
+                if (installContinuation) {
+                    try {
+                        // Use the acknowledged row, not a snapshot that may
+                        // already describe a successor. A bad receipt or full
+                        // challenge map cannot turn an applied grant into a refusal.
+                        const generation = committed?.generation;
+                        if (require('./rebuildRelayGrantStore').validGeneration(generation) && generation !== previous.generation
+                            && committed.confirmedBy === actor && equal(bindingFor(committed), binding)) {
+                            issued = issue(CONTINUATION_ACTION, scope, generation);
+                        }
+                    } catch { /* The release still has to settle. No ticket is published. */ }
+                }
                 return mutation === 'revoke' ? { nodeId, source: null } : { ...binding, source: 'db' };
             }));
+            if (installContinuation) {
+                const ready = challenges.get(issued);
+                if (!ready || !(clock() < ready.expires)) throw fail(CONTINUATION_UNAVAILABLE);
+                result.continuationTicket = issued;
+            }
+            return result;
         } catch (error) {
             if (issued) challenges.delete(issued);
-            if (acknowledged) throw fail(RELEASE, undefined, 'applied');
+            if (acknowledged) throw fail(error?.code === CONTINUATION_UNAVAILABLE ? CONTINUATION_UNAVAILABLE : RELEASE, undefined, 'applied');
             const cause = error?.code;
             const code = mappedCodes.get(cause) ?? (allowedCodes.has(cause) ? cause : UNAVAILABLE);
             const value = cause === 'REBUILD_L2TP_GRANT_CHANGED' ? 'grant-changed' : error?.detail ?? error?.field;
@@ -471,7 +504,21 @@ function createRebuildRelayAdmission({ db = require('mongoose').connection, env 
             throw refusal;
         }
     }
-    return { perform };
+    function consumeInstallContinuation({ nodeId, actor, sessionId, continuationTicket } = {}) {
+        const scope = { nodeId, actor, sessionId };
+        if (!validScope(scope) || !validContinuationTicket(continuationTicket)) throw invalidContinuation();
+        try {
+            const { proof: generation } = consume(CONTINUATION_ACTION, scope, continuationTicket);
+            const proof = Object.freeze({});
+            consumedContinuations.set(proof, { scope, generation });
+            return proof;
+        } catch (error) {
+            if (error?.code === CHALLENGE) throw invalidContinuation();
+            throw error;
+        }
+    }
+    return { perform, consumeInstallContinuation };
 }
 
-module.exports = { createRebuildRelayAdmission };
+module.exports = { createRebuildRelayAdmission, assertInstallContinuation, validContinuationTicket, invalidContinuation,
+    CONTINUATION_INVALID, CONTINUATION_UNAVAILABLE };

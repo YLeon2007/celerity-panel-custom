@@ -53,7 +53,7 @@ function fixture(options = {}) {
             f.writes.push(input);
             if (f.writeError) throw f.writeError;
             f.row = input.action === 'revoke' ? null : { ...input.binding, generation: 'generation-' + f.writes.length };
-            return { privateValue: 'never public' };
+            return f.commitReceipt ? f.commitReceipt(input) : { privateValue: 'never public' };
         },
         async audit(input) { f.audits.push(input); },
     };
@@ -112,6 +112,32 @@ test('probe is credential-free; verify and confirm both read pinned identity and
     assert.deepEqual(f.writes, [{ action: 'grant', binding, expectedGeneration: null, actor: 'operator' }]);
     assert.deepEqual(f.audits.map(x => [x.action, x.outcome]), [['probe', 'success'], ['verify', 'success']]);
     assert.ok(f.audits.every(x => JSON.stringify(x).indexOf('session-secret') < 0));
+});
+
+const generation = '01234567-89ab-4cde-8f01-23456789abcd';
+
+test('opt-in confirm does not treat a malformed acknowledged grant receipt as a refusal or a successful continuation', async () => {
+    for (const malformed of [undefined, [], generation + '\n', [generation], generation.toUpperCase(), '01234567-89ab-1cde-8f01-23456789abcd']) {
+        const f = fixture();
+        f.commitReceipt = input => ({ ...input.binding, confirmedBy: input.actor, generation: malformed });
+        const { challenge } = await f.approve();
+        await assert.rejects(f.perform('confirm', challenge, { installContinuation: true }), {
+            code: 'REBUILD_L2TP_INSTALL_CONTINUATION_UNAVAILABLE', outcome: 'applied', retryAllowed: false,
+        });
+        assert.equal(f.writes.length, 1);
+        assert.deepEqual(f.audits.map(item => item.outcome), ['success', 'success']);
+    }
+});
+
+test('unconfirmed release discards an issued continuation from the shared challenge budget', async () => {
+    const f = fixture({ maxChallenges: 1 });
+    f.commitReceipt = input => ({ ...input.binding, confirmedBy: input.actor, generation });
+    const { challenge } = await f.approve();
+    f.loseRelease = true;
+    await assert.rejects(f.perform('confirm', challenge, { installContinuation: true }), {
+        code: 'REBUILD_LOCK_RELEASE_UNCONFIRMED', outcome: 'applied', retryAllowed: false,
+    });
+    assert.match((await f.perform('probe')).challenge, /^[a-f0-9]{64}$/);
 });
 
 test('phase, actor, session and node scope are checked before any further SSH; concurrent use wins once', async () => {

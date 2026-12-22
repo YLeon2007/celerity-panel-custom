@@ -133,7 +133,7 @@ function createPanelRouter({
         // Same panel IP whitelist, authenticated session, onboarding, CSRF and
         // rate limiter as the stock installer. No API-key-only install route.
         router.post('/rebuild/relays/:id/l2tp/install', requireAuth, requireOnboarding,
-            requirePanelCsrf, injectedL2tpRateLimiter, observedRoute('l2tp-install', require('./rebuildRelayInstall'),
+            requirePanelCsrf, injectedL2tpRateLimiter, observedRoute('l2tp-install', rebuildL2tp.installRelay,
                 dispositionFor(['installed'], sameNode)));
         router.post('/rebuild/relays/:id/l2tp/remove', requireAuth, requireOnboarding,
             requirePanelCsrf, injectedL2tpRateLimiter, observedRoute('l2tp-remove', submitRemoval,

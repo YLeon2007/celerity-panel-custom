@@ -349,4 +349,4 @@ function createRelayGrantStore({ db, env = process.env }) {
     return { snapshot, mutate, audit };
 }
 
-module.exports = { createRelayGrantStore, GRANTS, RETIRED, authorityKeys: Object.freeze(authorityKeys), legacyBinding };
+module.exports = { createRelayGrantStore, GRANTS, RETIRED, authorityKeys: Object.freeze(authorityKeys), legacyBinding, validGeneration };
