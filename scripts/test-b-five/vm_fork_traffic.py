@@ -50,6 +50,14 @@ REMOTE = ('R1', 'R2', *EXIT_ROLES)
 LANES = {'geo': ('geo.fixture.invalid', '192.0.0.52'),
          'default': ('default.fixture.invalid', '192.0.0.53')}
 XRAY = '/usr/local/bin/xray'
+SUBSCRIBER_XRAY = '/usr/local/bin/xray-testb-subscriber'
+OLD_XRAY_SHA256 = '8255dd939c34cf966cc91517b6324dd3c8d0bcf49ffac8beca049a38c46845ed'
+# Only the trusted managed Witness selects a phase, after an external ACK.
+MANAGED_OLD_ROLES = {'baseline': ('P','R2'), 'after-add': ('P','R2'),
+                     'after-r2': ('P',), 'after-p': (), 'after-remove': ()}
+MANAGED_NEXT = {None: ('baseline',), 'baseline': ('after-add',),
+                'after-add': ('after-r2','after-p'), 'after-r2': ('after-p',),
+                'after-p': ('after-remove',), 'after-remove': ()}
 LOG = '/var/log/xray/access.log'
 API = 61000
 RUN = Path('/run/c3-testb')
@@ -547,19 +555,33 @@ def listeners(pid, ports):
 _BINARY_PINS = {}
 
 
-def binary(pid):
-    installed = os.stat(XRAY, follow_symlinks=False)
-    with open(f'/proc/{pid}/exe','rb') as f:
+def phase_pin(role, phase):
+    need(role in sf.ROLES and (phase is None or
+         type(phase) is str and phase in MANAGED_OLD_ROLES), 'XRAY_PHASE')
+    return OLD_XRAY_SHA256 if phase is not None and role in MANAGED_OLD_ROLES[phase] else sf.XRAY_SHA256
+
+
+def binary_identity(pid, expected):
+    installed = _version(os.stat(XRAY, follow_symlinks=False))
+    source = f'/proc/{pid}/exe' if pid is not None else XRAY
+    flags = os.O_RDONLY | os.O_NONBLOCK | (os.O_NOFOLLOW if pid is None else 0)
+    with os.fdopen(os.open(source,flags),'rb') as f:
         inode = os.fstat(f.fileno())
         token = _version(inode)
-        need(stat.S_ISREG(inode.st_mode) and token == _version(installed), 'XRAY_LIVE_EXE')
+        need(stat.S_ISREG(inode.st_mode) and token == installed, 'XRAY_LIVE_EXE')
         pin = _BINARY_PINS.get(token)
         if pin is None:
             from hashlib import file_digest
             pin = file_digest(f,'sha256').hexdigest()
             _BINARY_PINS[token] = pin
-        need(pin == sf.XRAY_SHA256 and _version(os.fstat(f.fileno())) == token, 'XRAY_PIN')
-    return pin
+        need(pin == expected and _version(os.fstat(f.fileno())) == token, 'XRAY_PIN')
+        need(_version(os.stat(XRAY, follow_symlinks=False)) == token and
+             _version(os.stat(source, follow_symlinks=pid is not None)) == token, 'XRAY_LIVE_EXE')
+    return [pin,*token]
+
+
+def binary(pid, expected=None):
+    return binary_identity(pid,sf.XRAY_SHA256 if expected is None else expected)[0]
 
 
 def window_mark(opening, current):
@@ -705,21 +727,30 @@ def prove_api_log(role, log, before, port, end):
         time.sleep(min(.025,remaining))
 
 
-def snapshot(role, end, offset=None, login=None, *, wires):
+def snapshot(role, end, offset=None, login=None, *, wires, phase=None):
+    expected = phase_pin(role,phase)
     is_exit = role in EXIT_ROLES
     unit = 'xray-bridge.service' if is_exit else 'xray.service'
     profile = '/usr/local/etc/'+unit.removesuffix('.service')+'/config.json'
     opening = service(unit,end)
     if role == 'R2' and opening['ActiveState'] == 'inactive':
+        need(phase is None or phase in ('baseline','after-remove'), 'RESERVE_XRAY_PHASE')
         project_profile({'inbounds':[],'outbounds':[]},role,wires)
+        exe = binary_identity(None,expected) if phase is not None else None
         need(opening['MainPID'] == '0' and service(unit,end) == opening and offset in (None,0), 'IDLE_UNIT')
         mark = {'epoch':[0,'0'],'invocation':opening['InvocationID'],'profile':None,'log':None,'offset':0,
                 'in':[],'out':[],'owners':{}}
+        if phase is not None:
+            mark.update(phase=phase,exe=exe)
         return mark if offset is None else dict(mark,data='')
+    need(role != 'R2' or phase != 'baseline', 'RESERVE_XRAY_PHASE')
     pid = int(opening['MainPID']); epoch = proc_epoch(pid)
     need(opening['ActiveState']=='active' and opening['SubState']=='running' and pid > 1 and
          matches(sf.NONCE,opening['InvocationID']) and opening['InvocationID'] != '0'*32, 'RUNNING_UNIT')
-    binary(pid)
+    if phase is None:
+        binary(pid)
+    else:
+        exe = binary_identity(pid,expected)
     argv = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
     need(argv == [XRAY.encode(), b'run', b'-config', profile.encode(), b''], 'SERVING_ARGV')
     raw, meta = readfile(profile, 4*1024*1024); config = decode(raw)
@@ -756,11 +787,16 @@ def snapshot(role, end, offset=None, login=None, *, wires):
             raise LogProbeHold(role,'api-listener') from None
     mark = {'epoch':epoch,'invocation':opening['InvocationID'],'profile':digest(raw),'log':list(logmark.generation[2:]),
             'offset':logmark.offset,'in':inbound,'out':outbound,'owners':owners}
+    if phase is not None:
+        mark.update(phase=phase,exe=exe)
     if offset is not None:
         mark.update(data=b64(data), offset=offset+len(data))
     try:
         need(proc_epoch(pid)==epoch and service(unit,end)==opening and
              _version(os.stat(profile,follow_symlinks=False))==_version(meta), 'SERVING_EPOCH')
+        if phase is not None:
+            need(binary_identity(pid,expected)==exe and listeners(pid,ports)==owners and
+                 log.mark().generation==logmark.generation, 'SERVING_EPOCH')
     except (OSError,Refused):
         raise LogProbeHold(role,'unit-epoch') from None
     return mark
@@ -772,11 +808,11 @@ def timestamp(text):
     return calendar.timegm(dt.utctimetuple())*10**9 + dt.microsecond*1000
 
 
-def rpc_info(pid, port, group, rt, end, *, absent=None):
+def rpc_info(pid, port, group, rt, end, *, absent=None, expected=None):
     need(listeners(pid,{port})[str(port)][0] == '127.0.0.1', 'API_LOOPBACK')
-    binary(pid)
+    exe = binary_identity(pid, sf.XRAY_SHA256 if expected is None else expected)
     with open(f'/proc/{pid}/exe','rb') as f:
-        need(_version(os.fstat(f.fileno())) == _version(os.stat(XRAY,follow_symlinks=False)), 'XRAY_LIVE_EXE')
+        need(list(_version(os.fstat(f.fileno()))) == exe[1:], 'XRAY_LIVE_EXE')
         tag=group['balancerTag'] if group else absent
         result = run([f'/proc/self/fd/{f.fileno()}','api','bi' if tag else 'lso',
                       f'--server=127.0.0.1:{port}','-t=1',*([tag] if tag else [])],
@@ -1045,7 +1081,9 @@ def remote(frame):
     os.umask(0o077)
     row,lease,nonce,materials = (frame[k] for k in ('boot','lease','nonce','materials'))
     role = row['role']
-    need(set(frame)=={'boot','lease','nonce','materials'} and role in REMOTE and
+    fields = {'boot','lease','nonce','materials'}
+    managed = frame.get('managed_updates',False)
+    need(set(frame) in (fields, fields | {'managed_updates'}) and type(managed) is bool and role in REMOTE and
          type(lease) is int and 1<=lease<=scaled(800) and matches(sf.NONCE,nonce), 'REMOTE_FRAME')
     def stop(*_):
         raise Refused('SIMPLE_FORK_TRAFFIC_GUEST_LEASE')
@@ -1057,7 +1095,7 @@ def remote(frame):
             origin = (stack.enter_context(exit_fixture(role,materials,min(lease_end,time.monotonic()+scaled(15))))
                       if role in EXIT_ROLES else None)
             emit({'ready':nonce,'role':role,'boot':row['boot'],'dmi':row['dmi']})
-            opening = tproxy = reserve_main = None
+            opening = tproxy = reserve_main = opening_phase = None
             reserve_phase = 'before'
             while True:
                 data = sys.stdin.buffer.readline(4097)
@@ -1074,7 +1112,7 @@ def remote(frame):
                     # This authenticated boot-bound pipe was opened before
                     # Install. Arm once, with the initial R1 observation only.
                     need(role == 'R1' and op == 'mark' and opening is None and tproxy is None and
-                         request.keys() == {'op','ms','wires','tproxy'}, 'TPROXY_WIRE')
+                         request.keys() == {'op','ms','wires','tproxy'} | ({'phase'} if managed else set()), 'TPROXY_WIRE')
                     tproxy = TproxyPolicy.from_wire(request.pop('tproxy'))
                 guest(row,end,tproxy=tproxy)
                 if role in ('R1','R2') and op == 'reserve-profile' and request.keys() == {'op','ms','stage'}:
@@ -1088,11 +1126,18 @@ def remote(frame):
                         profile, result = reserve_profile_sample(row, stage, end, reserve_main)
                         reserve_main = profile if stage == 'before' else None
                     reserve_phase = 'after' if stage == 'before' else 'done'
-                elif op == 'mark' and request.keys()=={'op','ms','wires'}:
+                elif op == 'mark' and request.keys()=={'op','ms','wires'} | ({'phase'} if managed else set()):
+                    phase = request.get('phase')
+                    if managed:
+                        need(type(phase) is str and (phase == opening_phase or phase in MANAGED_NEXT[opening_phase]),
+                             'XRAY_PHASE')
                     opening_wires = request['wires']
-                    opening = snapshot(role,end,wires=opening_wires); result = opening
+                    opts = {'phase':phase} if managed else {}
+                    opening = snapshot(role,end,wires=opening_wires,**opts); result = opening
+                    opening_phase = phase
                 elif op == 'window' and request.keys()=={'op','ms'} and opening is not None:
-                    result = snapshot(role,end,opening['offset'],wires=opening_wires)
+                    opts = {'phase':opening_phase} if managed else {}
+                    result = snapshot(role,end,opening['offset'],wires=opening_wires,**opts)
                 elif op == 'arm' and origin is not None and request.keys()=={'op','ms','lane','port','nonce'}:
                     if opening is None or proc_epoch(opening['epoch'][0])!=opening['epoch']:
                         raise Refused('SIMPLE_FORK_TRAFFIC_ORIGIN_BRIDGE_EPOCH')
@@ -1254,7 +1299,7 @@ def reserve_probe_diagnostic(group_id, at, config_sha, controller, end):
     return None
 
 
-def route_read(rt, group_id,dwell,primary_tag,end):
+def route_read(rt, group_id,dwell,primary_tag,end,*,managed_portal=None):
     portal=service('xray.service',end); pid=int(portal['MainPID']); ep=proc_epoch(pid)
     controller=service('c3-path-controller.service',end); ctrl=int(controller['MainPID']); cp=proc_epoch(ctrl)
     need(all(x['ActiveState']=='active' and x['SubState']=='running' and matches(sf.NONCE,x['InvocationID'])
@@ -1271,10 +1316,14 @@ def route_read(rt, group_id,dwell,primary_tag,end):
          [p['pathId'] for p in paths]==['primary','reserve'] and all(p['family']==4 for p in paths) and
          paths[0]['tag']==primary_tag, 'CONTROLLER_SCOPE')
     probe_ports=rt.group_probe_ports(group)
+    expected_pin = None
+    if managed_portal is not None:
+        expected_pin = phase_pin('P',managed_portal['phase'])
+        check_managed_portal(pid,ep,portal,managed_portal,expected_pin)
     bindings=listeners(pid,{API,*probe_ports})
     need(all(host=='127.0.0.1' for host,_ in bindings.values()),'PROBE_OWNER')
     expected=[[bindings[str(API)][1],bindings[str(port)][1]] for port in probe_ports]
-    override,reply=rpc_info(pid,API,group,rt,end)
+    override,reply=rpc_info(pid,API,group,rt,end,**({'expected':expected_pin} if expected_pin else {}))
     state, sm=readfile(CONTROL_STATUS,65536)
     uid=os.stat(f'/proc/{ctrl}').st_uid
     need(61184<=uid<=65519 and sm.st_uid==uid and stat.S_IMODE(sm.st_mode)==0o600 and sm.st_nlink==1,'STATUS_OWNER')
@@ -1296,12 +1345,41 @@ def route_read(rt, group_id,dwell,primary_tag,end):
          service('xray.service',end)==portal and service('c3-path-controller.service',end)==controller and
          proc_epoch(pid)==ep and proc_epoch(ctrl)==cp and listeners(pid,{API,*probe_ports})==bindings and
          _version(CONTROL_CONFIG.stat())==_version(cm) and _version(CONTROL_PROGRAM.stat())==_version(pm), 'SELECTOR_EPOCH')
+    if managed_portal is not None:
+        check_managed_portal(pid,ep,portal,managed_portal,expected_pin)
     generation = {'portal':[ep,portal['InvocationID']], 'controller':[cp,controller['InvocationID']],
                   'configSha256':digest(raw),'listeners':bindings,'runtimeSha256':rt.testb_runtime_sha,
                   'stockRuntimeSha256':CONTROLLER_PIN}
     probes = None if status['paths'][1]['ok'] else reserve_probe_diagnostic(
         group_id,status['observedAt'],generation['configSha256'],controller,end)
     return generation,status,reply.decode('ascii'),observed,switched,probes
+
+
+def check_managed_portal(pid,epoch,unit,mark,pin):
+    need(epoch==mark['epoch'] and unit['InvocationID']==mark['invocation'] and
+         binary_identity(pid,pin)==mark['exe'] and
+         listeners(pid,{int(p) for p in mark['owners']})==mark['owners'], 'MANAGED_PORTAL_EPOCH')
+
+
+def same_mark(before, after):
+    return (all(after[k] == before[k] for k in ('epoch','invocation','exe','owners','profile','log','in','out')) and
+            after['offset'] >= before['offset'])
+
+
+def fresh_mark(before, after, *, binary_update):
+    old_pid, old_start = before['epoch']
+    pid, start = after['epoch']
+    old_ports, ports = before['owners'], after['owners']
+    need(pid > 1 and pid != old_pid and int(start) > int(old_start) and
+         after['invocation'] != before['invocation'] and
+         not {row[1] for row in old_ports.values()} & {row[1] for row in ports.values()} and
+         (after['log'] != before['log'] or after['offset'] >= before['offset']), 'MANAGED_FRESH_EPOCH')
+    if binary_update:
+        need(after['exe'][1:3] != before['exe'][1:3] and old_ports and
+             {p:r[0] for p,r in old_ports.items()} == {p:r[0] for p,r in ports.items()} and
+             all(after[k]==before[k] for k in ('profile','in','out')), 'MANAGED_UPDATE_SCOPE')
+    else:
+        need(after['exe']==before['exe'], 'MANAGED_ADD_EXE')
 
 
 def load_controller(source):
@@ -1317,6 +1395,10 @@ class Witness:
     def __init__(self,fixture,baseline,login,*,tproxy,wires,read_wires):
         self.f,self.baseline,self.login=fixture,baseline,login
         self.tproxy=tproxy
+        self.managed_updates=getattr(fixture,'managed_updates',False)
+        self.managed_phase='baseline' if self.managed_updates else None
+        self._managed_epoch=self._managed_ticket=None
+        self._managed_failed=self._managed_rolled_back=False
         self.wires,self.read_wires,self.wire_phase=wires,read_wires,'baseline'
         self.spent=set(); self.next=sf.ORIGIN_PORTS.start; self.enrolled=False
 
@@ -1355,12 +1437,15 @@ class Witness:
                 result[role] = (None,sf.error_receipt(exc,refusal=(Refused,sf.Refused)))
         return result
 
-    def _read_marks(self,end,opening=None):
+    def _read_marks(self,end,opening=None,*,phase=None):
         # Read native generations for all roles; P is the actual panel worker,
         # not an SSH proxy on the host. Inactive R2 alone has an empty window.
         self.f.gate(); guest(self.f.rows['P'],end)
-        row=snapshot('P',end,None if opening is None else opening['P']['offset'],self.login,wires=self.wires)
-        return {'P':row,**(self._batch(REMOTE,'mark',end,wires=self.wires) if opening is None else
+        opts={}
+        if self.managed_updates:
+            opts={'phase':(phase or self.managed_phase) if opening is None else opening['P']['phase']}
+        row=snapshot('P',end,None if opening is None else opening['P']['offset'],self.login,wires=self.wires,**opts)
+        return {'P':row,**(self._batch(REMOTE,'mark',end,wires=self.wires,**opts) if opening is None else
                           self._batch(REMOTE,'window',end))}
 
     def _destination(self,lane,target):
@@ -1368,10 +1453,19 @@ class Witness:
         self.next+=1
         return endpoint
 
-    def _verified_marks(self,end):
+    def _verified_marks(self,end,*,phase=None,check=None):
         # Bridge units have no loopback API. Verify them by visiting both
         # dedicated exit lanes with the existing, pinned subscriber transport.
-        opening=self._read_marks(end)
+        need(not self._managed_failed, 'MANAGED_OBSERVATION_CLOSED')
+        opts = {'phase':phase} if phase is not None else {}
+        opening=self._read_marks(end,**opts)
+        if self.managed_updates:
+            need(opening.keys()==set(sf.ROLES) and all(row['phase']==(phase or self.managed_phase) and
+                 row['exe'][0]==phase_pin(r,row['phase']) for r,row in opening.items()), 'MANAGED_PHASE_MARK')
+            if check is not None:
+                check(opening)
+            elif self._managed_epoch is not None:
+                need(all(same_mark(self._managed_epoch[r],opening[r]) for r in sf.ROLES), 'MANAGED_EPOCH_DRIFT')
         draft=opening
         for role,lane in zip(EXIT_ROLES,LANES):
             endpoint=self._destination(lane,self.f.targets[lane])
@@ -1379,11 +1473,94 @@ class Witness:
             draft={r:{k:v for k,v in row.items() if k!='data'} for r,row in proof['windows'].items()}
         return draft,opening
 
+    def _change_wires(self, phase, end):
+        if (self.wire_phase,phase) not in (('baseline','added'),('added','removed')):
+            return
+        if not self.managed_updates:
+            self.wires=self.read_wires(phase,left(end))
+            self.wire_phase=phase
+            return
+        previous = self._managed_epoch
+        target = 'after-add' if phase == 'added' else 'after-remove'
+        need(previous is not None and target in MANAGED_NEXT[self.managed_phase] and
+             not self._managed_failed and self._managed_ticket is None, 'MANAGED_WIRE_SEQUENCE')
+        def check(opening):
+            old, now = previous['P'], opening['P']
+            if phase == 'added':
+                fresh_mark(old,now,binary_update=False)
+                fresh_mark(previous['R2'],opening['R2'],binary_update=False)
+            else:
+                need(all(now[k]==old[k] for k in ('epoch','invocation','exe','log')) and
+                     now['offset']>=old['offset'] and
+                     all(now['owners'][str(port)]==old['owners'][str(port)] for port in (443,API)),
+                     'MANAGED_HOT_REMOVE')
+        try:
+            self.wires=self.read_wires(phase,left(end))
+            marks,opening=self._verified_marks(end,phase=target,check=check)
+        except Exception:
+            # Some pipes may already have moved to the candidate phase.
+            self._managed_failed=True
+            raise
+        self.managed_phase,self.wire_phase,self._managed_epoch=target,phase,marks
+        return marks,opening
+
+    @clean
+    def managed_marks(self,timeout,*,added=False):
+        """Capture the native preimage; added=True can join acknowledged Add first."""
+        need(self.managed_updates and self.enrolled and not self._managed_failed and
+             self._managed_ticket is None and type(added) is bool,'MANAGED_MARK_INPUT')
+        end=self.f.deadline(timeout)
+        joined=self._change_wires('added',end) if added else None
+        need(self.managed_phase in ('after-add','after-r2'),'MANAGED_MARK_PHASE')
+        marks,_=joined if joined is not None else self._verified_marks(end)
+        self.f.gate(); left(end)
+        self._managed_ticket=(self.managed_phase,digest(encode(marks)))
+        return decode(encode(marks))
+
+    @clean
+    def rebind_after_updates(self,before,timeout,*,role=None,rollback=False):
+        """After a known ACK only: R2, then P, or a fully acknowledged batch.
+
+        An explicit R2 rollback still requires a distinct old-binary generation.
+        The caller owns operation/majority confirmation; this is native readback.
+        """
+        phase=self.managed_phase
+        need(self.managed_updates and self.enrolled and not self._managed_failed and
+             self._managed_ticket is not None and type(rollback) is bool and
+             self._managed_ticket==(phase,digest(encode(before))), 'MANAGED_REBIND_INPUT')
+        if rollback:
+            need(role=='R2' and phase=='after-add' and not self._managed_rolled_back,'MANAGED_REBIND_PHASE')
+            changed,target=('R2',),phase
+        elif role == 'R2' and phase == 'after-add':
+            changed,target=('R2',),'after-r2'
+        elif role in (None,'P') and phase == 'after-r2':
+            changed,target=('P',),'after-p'
+        else:
+            need(role is None and phase=='after-add','MANAGED_REBIND_PHASE')
+            changed,target=('R2','P'),'after-p'
+        end=self.f.deadline(timeout)
+        self._managed_ticket=None
+        def check(opening):
+            for r in sf.ROLES:
+                if r in changed:
+                    fresh_mark(before[r],opening[r],binary_update=True)
+                else:
+                    need(same_mark(before[r],opening[r]),'MANAGED_PEER_DRIFT')
+        try:
+            marks,_=self._verified_marks(end,phase=target,check=check)
+            self.f.gate(); left(end)
+        except Exception:
+            self._managed_failed=True
+            raise
+        self.managed_phase,self._managed_epoch=target,marks
+        self._managed_rolled_back |= rollback
+        return decode(encode(marks))
+
     @clean
     def enroll(self,plan,challenge,timeout):
         from simple_fork_baseline import ListenerProof
         need(not self.enrolled and plan==self.baseline.plan and matches(sf.NONCE,challenge) and
-             not plan.portal_restart, 'HOT_PORTAL_COHORT')
+             plan.portal_restart is self.managed_updates, 'HOT_PORTAL_COHORT')
         end=self.f.deadline(timeout); marks,opening=self._verified_marks(end)
         from simple_fork_scenario import PAIRS
         proofs=[]
@@ -1395,14 +1572,22 @@ class Witness:
             evidence=self.f.keep({'kind':'listener','challenge':challenge,'linkId':link_id,'leg':leg,
                                   'listener':marks[listener],'dialer':marks[dialer]},end)
             proofs.append(ListenerProof(link_id,dialer,listener,port,sha,evidence))
-        p=marks['P']; api, reply=rpc_info(p['epoch'][0],API,None,self.f.rt,end)
-        need(type(api) is dict, 'BASELINE_API')
-        _,absence=rpc_info(p['epoch'][0],API,None,self.f.rt,end,absent='rebuild-simple-fork-'+plan.anchor)
+        if self.managed_updates:
+            # Cold enrollment proves owned native listeners and fresh attributed
+            # HTTPS in _verified_marks, not the hot writer's RoutingService gate.
+            native = {'nativeApiSha256':None,'noBalancerReply':None}
+        else:
+            p=marks['P']; api, reply=rpc_info(p['epoch'][0],API,None,self.f.rt,end)
+            need(type(api) is dict, 'BASELINE_API')
+            _,absence=rpc_info(p['epoch'][0],API,None,self.f.rt,end,absent='rebuild-simple-fork-'+plan.anchor)
+            native = {'nativeApiSha256':digest(reply),'noBalancerReply':absence.decode('ascii')}
         self._windows(end,marks,opening)
         evidence=self.f.keep({'kind':'enrollment','challenge':challenge,'roles':self.f.rows,'marks':marks,
-                             'nativeApiSha256':digest(reply),'noBalancerReply':absence.decode('ascii'),'controllerPin':CONTROLLER_PIN,
+                             **native,'controllerPin':CONTROLLER_PIN,
                              'controllerProbe':probe_environment(),'originReadiness':self.f.ready},end)
-        found=self.baseline.enrollment(challenge,tuple(proofs),evidence,dwell_seconds=10,portal_restart=False)
+        found=self.baseline.enrollment(challenge,tuple(proofs),evidence,dwell_seconds=10,portal_restart=self.managed_updates)
+        if self.managed_updates:
+            self._managed_epoch=marks
         self.enrolled=True
         return found
 
@@ -1412,12 +1597,16 @@ class Witness:
         need(self.enrolled and group_id==self.baseline.plan.anchor and dwell_seconds==self.baseline.plan.dwell_seconds,
              'ROUTE_INPUT')
         end=self.f.deadline(timeout); guest(self.f.rows['P'],end)
+        opts={}
+        if self.managed_updates:
+            need(not self._managed_failed and self.wire_phase=='added', 'MANAGED_ROUTE_PHASE')
+            opts={'managed_portal':self._managed_epoch['P']}
         # A read crossing a stock switch can see the new RPC and previous file.
         # Retry those reads briefly, never probe, mutate the override or fake status.
         while True:
             try:
                 gen,st,rpc,obs,switched,probes=route_read(self.f.rt,group_id,dwell_seconds,
-                                          'rebuild-rp-egress-'+group_id[-8:],end)
+                                          'rebuild-rp-egress-'+group_id[-8:],end,**opts)
                 break
             except Refused as exc:
                 if str(exc)!='SIMPLE_FORK_TRAFFIC_OVERRIDE_RACE':
@@ -1465,7 +1654,7 @@ class Witness:
         leaf = None
         try:
             need(all(error is None for _,error in arm.values()),'ORIGIN_ARM_READBACK')
-            with sf.subscriber(XRAY,self.login,end,trace=trace) as socks:
+            with sf.subscriber(SUBSCRIBER_XRAY if self.managed_updates else XRAY,self.login,end,trace=trace) as socks:
                 leaf=sf.https(socks,endpoint,nonce,self.f.trust,end,trace=trace)
         except Exception as exc:
             trace.failed(exc,refusal=(Refused,sf.Refused))
@@ -1535,10 +1724,8 @@ class Witness:
              request.nonce not in self.spent and self.next in sf.ORIGIN_PORTS,'FLOW_INPUT')
         self.spent.add(request.nonce)
         end=self.f.deadline(timeout)
-        if (self.wire_phase,request.phase) in (('baseline','added'),('added','removed')):
-            self.wires=self.read_wires(request.phase,left(end))
-            self.wire_phase=request.phase
-        marks,opening=self._verified_marks(end)
+        joined=self._change_wires(request.phase,end)
+        marks,opening=joined if joined is not None else self._verified_marks(end)
         endpoint=self._destination(request.lane,request.target)
         observed=self._observe_subscriber(request.lane,marks,endpoint,request.nonce,end,opening=opening)
         observed.pop('windows')
@@ -1548,12 +1735,13 @@ class Witness:
 
 
 class Fixture:
-    def __init__(self,rows,gate,retain,rt,trust,certs,end):
+    def __init__(self,rows,gate,retain,rt,trust,certs,end,*,managed_updates=False):
         from simple_fork_scenario import Target
         self.rows,self.gate,self.retain,self.rt,self.trust,self.end=rows,gate,retain,rt,trust,end
         self.targets={lane:Target(name,digest(ssl.PEM_cert_to_DER_cert(certs[lane][0]))) for lane,(name,_) in LANES.items()}
         self.geo_target=self.targets['geo']; self.default_target=self.targets['default']
         self.wires={}; self.ready={}; self.saved=set(); self.bound=False
+        self.managed_updates=managed_updates
 
     def deadline(self,timeout):
         need(type(timeout) in (int,float) and 0<timeout<=scaled(20),'CALLER_DEADLINE')
@@ -1587,7 +1775,7 @@ class Fixture:
         from simple_fork_baseline import Baseline, STOCK_DWELL_SECONDS
         need(not self.bound and type(baseline) is Baseline and baseline.snapshot_verified and type(login) is Login and
              type(tproxy) is TproxyPolicy and callable(read_wires) and
-             baseline.plan.dwell_seconds==STOCK_DWELL_SECONDS and baseline.plan.portal_restart is False and
+             baseline.plan.dwell_seconds==STOCK_DWELL_SECONDS and baseline.plan.portal_restart is self.managed_updates and
              (baseline.plan.geo_target,baseline.plan.default_target)==(self.geo_target,self.default_target), 'BIND_SCOPE')
         self.bound=True
         wires = [[listener,dialer,port,link_id[-8:]] for dialer,listener,port,link_id,_ in baseline.links]
@@ -1597,18 +1785,20 @@ class Fixture:
 
 @contextmanager
 @clean
-def provision(boot_rows,*,gate,retain,controller_source,timeout=350):
+def provision(boot_rows,*,gate,retain,controller_source,timeout=350,managed_updates=False):
     """Caller supplies the original checked serial boot rows and evidence sink.
 
     Use before baseline.prepare *within* the original P callback. Preconfigure
     probe_environment() in the stock child's TEST environment before it starts.
+    The opt-in seed must provide an independent stock subscriber executable at
+    SUBSCRIBER_XRAY; it is never substituted with the serving core's phase pin.
     Provisioning touches only TEST CA/exit name maps and exact /32 origin binds;
     no Xray profile, service, route to the underlay or authentication mutation.
     """
     from fcntl import LOCK_EX,LOCK_NB,flock
     from math import ceil
     need(type(boot_rows) is dict and set(boot_rows)==set(sf.ROLES) and callable(gate) and callable(retain) and
-         type(timeout) in (int,float) and 1<=timeout<=scaled(790),'PROVISION_INPUT')
+         type(timeout) in (int,float) and 1<=timeout<=scaled(790) and type(managed_updates) is bool,'PROVISION_INPUT')
     rows={}
     for role,row in boot_rows.items():
         mac='52:54:00:77:57:%02x'%int(ADDRESSES[role].split('.')[-1])
@@ -1618,6 +1808,13 @@ def provision(boot_rows,*,gate,retain,controller_source,timeout=350):
     need(all(len({row[k] for row in rows.values()})==5 for k in ('boot','dmi')), 'BOOT_INDEPENDENCE')
     end=time.monotonic()+min(timeout,gate()); setup=min(end,time.monotonic()+scaled(30))
     guest(rows['P'],setup); rt=load_controller(controller_source)
+    if managed_updates:
+        with sf.pinned_binary(SUBSCRIBER_XRAY) as client:
+            st=os.fstat(client.fileno())
+            need(_version(st)==_version(os.stat(SUBSCRIBER_XRAY,follow_symlinks=False)) and
+                 st.st_uid==0 and st.st_mode&stat.S_IXUSR and not st.st_mode&0o022 and
+                 not os.path.samefile(SUBSCRIBER_XRAY,XRAY), 'SUBSCRIBER_EXE')
+        left(setup)
     nonce=uuid4().hex
     with ExitStack() as stack:
         lock=stack.enter_context(os.fdopen(os.open(RUN/'fork-traffic.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600),'r+b'))
@@ -1625,12 +1822,13 @@ def provision(boot_rows,*,gate,retain,controller_source,timeout=350):
         temp=Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='fork-cert-',dir=RUN)))
         trust,materials=certificates(temp,setup)
         stack.enter_context(temporary_bytes(CA_BUNDLE,lambda old: old.rstrip(b'\n')+b'\n'+trust.encode('ascii')))
-        f=Fixture(rows,gate,retain,rt,trust,materials,end)
+        f=Fixture(rows,gate,retain,rt,trust,materials,end,managed_updates=managed_updates)
         source=Path(__file__).read_bytes(); subscriber=Path(sf.__file__).read_bytes()
         for role in REMOTE:
             wire=Wire(role,gate); stack.callback(wire.close,nonce); f.wires[role]=wire
             wire.send({'vm_fork_traffic':b64(source),'subscriber_flow':b64(subscriber),
                        'boot':rows[role],'nonce':nonce,'lease':ceil(left(end)),
+                       **({'managed_updates':True} if managed_updates else {}),
                        'materials':materials if role in EXIT_ROLES else None},setup)
         for role,wire in f.wires.items():
             observed=wire.receive(setup)

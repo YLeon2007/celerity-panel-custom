@@ -475,11 +475,18 @@ def subscriber(xray, settings, deadline, *, ss='/usr/bin/ss', trace=None):
 
 
 @contextmanager
-def _subscriber_process(xray,settings,deadline,ss):
-    """Run and reap a pinned stock VLESS/TCP+TLS client; config stays in memfd."""
+def pinned_binary(xray):
+    """The client pin is invariant even when observed guest cores change."""
     with open(xray, 'rb') as binary:
         require(stat.S_ISREG(os.fstat(binary.fileno()).st_mode) and
                 hashlib.file_digest(binary, 'sha256').hexdigest() == XRAY_SHA256, 'XRAY_PIN')
+        yield binary
+
+
+@contextmanager
+def _subscriber_process(xray,settings,deadline,ss):
+    """Run and reap a pinned stock VLESS/TCP+TLS client; config stays in memfd."""
+    with pinned_binary(xray) as binary:
         spent = set()
         last = None
         for attempt in range(1,SOCKS_ATTEMPTS+1):
