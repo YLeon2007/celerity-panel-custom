@@ -49,6 +49,7 @@ const managedState = { node: new ObjectId(R2), status: 'installed', desiredState
 // of the generated host commands is executed by this integration fixture.
 function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, coreProbe }) {
     const contacts = [], reads = [], attempts = [], effects = [], unexpected = [];
+    const portalCold = () => coreProbe?.serial ? coreProbe.cold : coldPortal;
     const allowed = new Set(simple ? [P, R2, A, B] : [P, R2, B]);
     let nextGeneration = 100;
     let controller = { bootId, generation: null, config: null, running: false, enabled: false, release: null };
@@ -93,9 +94,14 @@ function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, co
                 coreProbe.observations.push(nodeId);
                 const digest = coreProbe.lateDrift && coreProbe.observations.length > coreProbe.cores.size * 4 && nodeId === R1
                     ? sha('neighbor drift only during second closing observation') : row.digest;
-                return okay(line([row.version, digest, ['1', nodeId === P && row.digest === coreProbe.nextDigest ? '9' : '2', '3']]));
+                const updated = (nodeId === P || (coreProbe.serial && nodeId === R2)) && row.digest === coreProbe.nextDigest;
+                return okay(line([row.version, digest, ['1', updated ? '9' : '2', '3']]));
             }
-            if (command === '/usr/local/bin/xray version') return okay(`Xray ${nodeId === P && coldPortal ? '26.3.27' : '26.5.9'} (fixture)\n`);
+            if (command === '/usr/local/bin/xray version') {
+                const version = coreProbe?.serial ? coreProbe.cores.get(nodeId).version :
+                    (nodeId === P && coldPortal ? '26.3.27' : '26.5.9');
+                return okay(`Xray ${version} (fixture)\n`);
+            }
             if (command.includes('profile-pins-open')) {
                 const selected = Object.entries(paths).filter(([, path]) => command.endsWith(` ${path}`) || command.endsWith(` ${path} ${paths.bridge}`));
                 assert.ok(selected.length);
@@ -184,7 +190,7 @@ function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, co
                     assert.equal(kind, simple ? 'simple-fork-reserve' : 'relay-reserve');
                     assert.equal(role, scopeRole);
                     assert.ok(['add', 'remove'].includes(direction));
-                    const portalMode = !coldPortal || (action === 'inspect' && value.endsWith(':hot-portal')) ? 'hot-portal' : 'restart-portal';
+                    const portalMode = !portalCold() || (action === 'inspect' && value.endsWith(':hot-portal')) ? 'hot-portal' : 'restart-portal';
                     assert.deepEqual(ids, [ANCHOR, PB, marker.inboundLinkId, marker.outboundLinkId,
                         ...(simple ? [PA, marker.geoOutboundLinkId, A, B, role === 'gateway' ? nodeId : '-'] : []),
                         ...(role === 'portal' && simple ? [portalMode] : []),
@@ -194,7 +200,7 @@ function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, co
                 if (action === 'inspect') {
                     assert.equal(options.stdin, undefined);
                     if (scope !== undefined) checkScope(scope);
-                    return okay(coldPortal && scope?.endsWith(':hot-portal') ? 'FAMILY:restart-portal\n' : 'FAMILY:ok\n');
+                    return okay(portalCold() && scope?.endsWith(':hot-portal') ? 'FAMILY:restart-portal\n' : 'FAMILY:ok\n');
                 }
                 attempts.push(slot(nodeId, profile));
                 const direction = checkScope(scope);
@@ -298,6 +304,9 @@ async function estate(t, { simple, coldPortal, managed, operations, coreProbe })
             ip: `192.0.2.${n}`, machineId: String(n).repeat(32), sshHostKeySha256: String(n).repeat(64), port: 18000 + n,
             xray: { inboundTag: `client-${n}`, apiPort: 19000 + n, security: 'none', transport: 'tcp' } };
     });
+    if (coreProbe?.serial) for (const card of cards.filter(row => [P, R2].includes(String(row._id)))) {
+        card.ssh = { port: 22, username: 'root', password: 'synthetic-only' };
+    }
     if (simple) cards[0].xray.extraInbounds = [{ port: 18100, inboundTag: 'portal-extra', security: 'none' }];
     if (managed) cards.find(row => String(row._id) === R2).ssh = { port: 22, username: 'root' };
     const edge = (linkId, portalNode, bridgeNode, extra) => ({ _id: new ObjectId(linkId), name: `Fixture edge ${linkId}`, active: true,
@@ -360,6 +369,136 @@ const markerIds = marker => Object.fromEntries(Object.entries(marker).map(([key,
 const getAnchor = rows => rows.find(row => String(row._id) === ANCHOR);
 const assertReply = (reply, label, status = 200) => assert.equal(reply.status, status, `${label}: ${JSON.stringify(reply.body)}`);
 const labels = { timeout: 90_000, skip: !process.env.C3_MONGOD && 'requires owned Mongo in a private loopback namespace' };
+
+for (const orphan of [false, true]) {
+    test(`real Mongo + managed Xray update after reserve Add: ${orphan ? 'orphan anchor refuses before dispatch' : 'R2 then P and hot Remove Preview'}`, labels, async t => {
+        const { createNodeBinaryUpdates, createMongoStore } = require('../../services/nodeBinaryUpdates');
+        const { createUpdateNodeLock } = require('../../services/nodeBinaryUpdatesLock');
+        const { makeLocks } = require('../../services/rebuildLocks');
+        const { assertNoPendingRelayAccounts } = require('../../services/rebuildRelayAccountsStore');
+        const { readCoreSnapshotStatus } = require('../../services/rebuildCoreReattestation');
+        const peers = [P, R1, R2, A, B];
+        const old = { version: '26.3.27', digest: sha('old core') };
+        const next = { version: '26.11.9', digest: sha('successor core') };
+        const cores = new Map(peers.map(node => [node, [R2, P].includes(node) ? old : next]));
+        const probe = { serial: true, cold: true, cores, observations: [], rawReads: [], nextDigest: next.digest };
+        const f = await estate(t, { simple: true, coldPortal: true, coreProbe: probe });
+        const { CascadeLink: Link, HyNode: Node } = f.mongo.models;
+        const db = f.mongo.connection.db;
+
+        assertReply(await f.save(R2), 'reserve save');
+        f.host.setMarker(markerIds(getAnchor(await f.rows()).rebuildRelayReserve));
+        const add = await f.preview();
+        assertReply(add, 'Add Preview');
+        assert.equal(add.body.allowed, true);
+        assert.ok(add.body.reserveRestart.nodes.some(n => n.nodeId === P));
+        const addId = randomUUID();
+        assertReply(await f.normalApply(add.body.previewId, addId, add.body.reserveRestart.consentToken), 'Add');
+        assert.equal((await f.status(addId)).body.status, 'succeeded');
+
+        const added = await f.readback();
+        assert.equal(added.rows.length, 6);
+        assert.equal(added.snapshots.length, 1);
+        const [opening] = added.snapshots;
+        assert.deepEqual(opening.nodes.map(([id]) => id), peers);
+        assert.equal(opening.links.length, 6);
+        assert.deepEqual(opening.versions, []); // no version-dependent link options in this fixture
+        assert.equal(opening.coreIdentities, undefined);
+        if (orphan) {
+            // Only the isolated negative fixture can corrupt the link roster.
+            // Keep the anchor reference but remove every physical leg to R2.
+            f.mongo.guarded();
+            const r2 = new ObjectId(R2);
+            assert.equal((await Link.collection.deleteMany({ $or: [{ portalNode: r2 }, { bridgeNode: r2 }] }, write)).deletedCount, 3);
+            assert.deepEqual(getAnchor(await f.rows()), getAnchor(added.rows));
+        }
+
+        const profileEvidence = ({ generation, versions, coreIdentities, ...evidence }) => evidence;
+        const events = [];
+        let afterR2;
+        const service = createNodeBinaryUpdates({
+            store: createMongoStore(() => db.collection('c3_node_binary_updates')),
+            loadRoster: ids => Node.collection.find({ _id: { $in: ids.map(id => new ObjectId(id)) } }, majority).toArray(),
+            resolveRelease: async () => ({ version: next.version }),
+            withNode: createUpdateNodeLock({ Node, Link, locks: makeLocks, enabled: () => true, checkAccounts: assertNoPendingRelayAccounts }),
+            updateNode: async ({ node, verify, arm, operationId }) => {
+                const id = String(node._id);
+                events.push(id);
+                assert.equal(orphan, false, 'a selector is not a physical leg');
+                const [pre] = await f.snapshot();
+                if (id === R2) assert.deepEqual(pre, opening);
+                else {
+                    assert.deepEqual(profileEvidence(pre), profileEvidence(opening));
+                    assert.notEqual(pre.generation, opening.generation);
+                    assert.deepEqual(pre.coreIdentities, [...cores]);
+                    assert.equal(await readCoreSnapshotStatus({ Node, nodeId: R2 }), undefined);
+                    afterR2 = pre.generation;
+                }
+                assert.ok(peers.every(peer => nodeLockVerifier(peer)()));
+                await verify();
+                await arm();
+                assert.deepEqual((await f.locks.findOne({ _id: 'apply' }, majority)).binaryUpdate, { operationId, nodes: peers });
+                const previousCore = cores.get(id);
+                assert.deepEqual(previousCore, old);
+                cores.set(id, next);
+                if (id === P) probe.cold = false;
+                return { status: 'succeeded', currentVersion: next.version, previousCore, currentCore: next };
+            },
+        });
+        probe.active = true;
+        const owner = 'synthetic-updates-owner';
+        const { operationId } = await service.start(owner, { kind: 'xray', nodeIds: [P, R2], canaryId: R2 });
+        const end = performance.now() + 15_000;
+        let settled;
+        while (performance.now() < end) {
+            settled = await service.get(owner, operationId);
+            if (!['queued', 'running'].includes(settled.status)) break;
+            await new Promise(resolve => setTimeout(resolve, 45));
+        }
+        const rows = settled.rows.map(({ nodeId, status, reason }) => [nodeId, status, reason]);
+        assert.equal((await service.current(owner)).operationId, operationId);
+        assert.equal(await f.locks.findOne({ _id: 'apply' }, majority), null);
+        assert.equal(f.host.active.size, 0);
+        assert.deepEqual(f.host.unexpected, []);
+        if (orphan) {
+            assert.equal(settled.status, 'unknown');
+            assert.deepEqual(rows, [[R2, 'unknown', 'LOCK_UNCONFIRMED'], [P, 'stopped', 'AFTER_FAILURE']]);
+            assert.deepEqual(events, []);
+            assert.deepEqual(probe.observations, []);
+            assert.deepEqual(await f.snapshot(), [opening]);
+            return;
+        }
+
+        assert.equal(settled.status, 'succeeded', JSON.stringify(rows));
+        assert.deepEqual(rows, [[R2, 'succeeded', null], [P, 'succeeded', null]]);
+        assert.deepEqual(events, [R2, P]);
+        const closed = await f.readback();
+        assert.equal(closed.snapshots.length, 1);
+        const [current] = closed.snapshots;
+        assert.match(current.generation, /^[a-f0-9]{32}$/);
+        assert.notEqual(current.generation, opening.generation);
+        assert.notEqual(current.generation, afterR2);
+        assert.deepEqual(profileEvidence(current), profileEvidence(opening));
+        assert.deepEqual(current.versions, opening.versions);
+        assert.deepEqual(current.coreIdentities, [...cores]);
+        assert.deepEqual(closed.rows, added.rows);
+        assert.deepEqual(closed.runtime, added.runtime);
+        assert.equal(await readCoreSnapshotStatus({ Node, nodeId: P }), undefined);
+
+        const clear = await f.save(null);
+        assertReply(clear, 'clear reserve draft');
+        assert.equal(clear.body.appliedReserveNodeId, R2);
+        delete f.env.C3_REBUILD_SIMPLE_FORK_PROBES;
+        const attempts = f.host.attempts.slice();
+        const remove = await f.preview();
+        assertReply(remove, 'Remove Preview');
+        assert.equal(remove.body.allowed, true);
+        assert.ok(remove.body.reserveRestart.nodes.every(n => n.nodeId !== P));
+        assert.deepEqual(f.host.attempts, attempts);
+        assert.deepEqual(await f.snapshot(), [current]);
+        assert.deepEqual(f.host.unexpected, []);
+    });
+}
 
 for (const mode of ['success', 'unsupported-core', 'neighbor-digest', 'second-pass-drift', 'profile-bytes', 'missing-snapshot',
     'wrong-node-receipt', 'inventory-cas', 'graph-cas', 'lost-commit']) {

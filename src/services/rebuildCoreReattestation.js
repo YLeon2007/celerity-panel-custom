@@ -69,12 +69,21 @@ async function census(Link, Node, nodeId, session) {
             if (unapplied(row)) continue;
             need(row.rebuildApplied && ['pending', 'deployed', 'online', 'offline'].includes(row.status), CORE_SNAPSHOT_UNSUPPORTED);
             const endpoints = [row.portalNode, row.bridgeNode].map(id);
-            need(endpoints.every(value => hex(value, 24)) && endpoints.some(member => members.has(member)));
+            need(endpoints.every(value => hex(value, 24)));
+            if (!endpoints.some(member => members.has(member))) {
+                // A reserve selector can return the primary anchor before the
+                // physical reserve legs. It must not connect components on its own.
+                need(members.has(id(row.rebuildAppliedRelayReserve?.nodeId)));
+                continue;
+            }
             endpoints.forEach(member => members.add(member));
             applied.set(id(row._id), row);
         }
         need(members.size <= MAX_NODES && incident.size <= MAX_INCIDENT_ROWS && applied.size <= MAX_LINKS, CORE_SNAPSHOT_UNSUPPORTED);
     }
+    // A reserve reference is valid for this census only when the physical
+    // walk also visited the referenced anchor. Keep all such rows in the fence.
+    need([...incident].every(([key, row]) => unapplied(row) || applied.has(key)));
     const ids = [...members].sort();
     const sorted = map => [...map].sort(([left], [right]) => left.localeCompare(right)).map(([, row]) => row);
     const nodes = await Node.collection.find({ _id: { $in: ids.map(value => new ObjectId(value)) } }, opts).sort({ _id: 1 }).toArray();
