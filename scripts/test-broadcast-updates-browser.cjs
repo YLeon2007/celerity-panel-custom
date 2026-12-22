@@ -119,16 +119,13 @@ test('Firefox renders managed updates and F5 resumes without submitting again', 
             assert.equal(fixture.posts.length, 0);
             await browser.click(selector(kindId));
             assert.equal(await browser.evaluate(`${$('Canary')}.value`), '');
-            assert.equal(await browser.evaluate(`${$('Wave')}.value`), '1');
+            assert.equal(await browser.evaluate(`${$('Wave')} === null`), true);
             await browser.evaluate(`(${$('Canary')}.focus(), true)`);
             await browser.send('input.performActions', { context: browser.context, actions: [{ type: 'key', id: 'keys', actions: [
                 { type: 'keyDown', value: '\uE010' }, { type: 'keyUp', value: '\uE010' }, // End: last visible option
             ] }] });
             assert.equal(await browser.evaluate(`${$('Canary')}.value`), nodeIds[2]);
-            if (target) {
-                await browser.fill(selector('Wave'), '2');
-                await browser.fill(selector('Version'), target);
-            }
+            if (target) await browser.fill(selector('Version'), target);
             await browser.evaluate(`(document.addEventListener('click', e => {
                 if (e.target.id === 'broadcastUpdateConfirm') window.fixtureTrusted = e.isTrusted;
             }), true)`);
@@ -140,7 +137,7 @@ test('Firefox renders managed updates and F5 resumes without submitting again', 
                 await browser.evaluate(`(${$(kindId)}.dispatchEvent(new Event('click')), true)`);
             } finally { fixture.releasePost.resolve(); }
             await browser.wait(`${$('Result')}.dataset.operationId === '${operationId}' && ${$('Result')}.querySelector('[data-progress-percent]').innerText === '36%'`);
-            assert.deepEqual(fixture.posts, [{ kind, nodeIds: [nodeIds[0], nodeIds[2]], canaryId: nodeIds[2], waveSize: target ? 2 : 1,
+            assert.deepEqual(fixture.posts, [{ kind, nodeIds: [nodeIds[0], nodeIds[2]], canaryId: nodeIds[2],
                 ...(target && { targetVersion: target }) }]);
             const table = await browser.evaluate(`Array.from(${$('Rows')}.rows, r => Array.from(r.cells, c => c.textContent))`);
             assert.deepEqual(table[0], [hostileNode, '26.3.27', target || '26.11.9', words.status.running, words.emptyValue]);

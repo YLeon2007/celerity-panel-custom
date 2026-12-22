@@ -791,8 +791,6 @@
             <p><%= updateLabel('selectedNodes') %>: <span id="broadcastUpdateSelection"></span></p>
             <label for="broadcastUpdateCanary"><%= updateLabel('canary') %></label>
             <select class="form-input" id="broadcastUpdateCanary" required autofocus></select>
-            <label for="broadcastUpdateWave"><%= updateLabel('wave') %></label>
-            <input class="form-input" id="broadcastUpdateWave" type="number" value="1" min="1" step="1" required>
             <label for="broadcastUpdateVersion"><%= updateLabel('targetVersion') %></label>
             <input class="form-input" id="broadcastUpdateVersion" maxlength="64" placeholder="<%= updateLabel('stable') %>"
                    autocomplete="off" spellcheck="false" aria-describedby="broadcastUpdateVersionHelp">
@@ -1163,6 +1161,6 @@
             connect();
         });
     </script>
-    <script defer src="/js/broadcast-updates.js?v=2309fd9e0baa9635"></script>
+    <script defer src="/js/broadcast-updates.js?v=aa358df0ad64f55d"></script>
 </body>
 </html>

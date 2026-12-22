@@ -1,6 +1,69 @@
 'use strict';
 const test=require('node:test');const assert=require('node:assert/strict');
-const {withNodes,withNode,makeLocks}=require('../rebuildLocks');
+const {withNodes,withNode,withIdleNodes,makeLocks}=require('../rebuildLocks');
+
+test('binary update hands the original node queues back only after acknowledged lock release', async t => {
+    for (const mode of ['confirmed', 'lost delete reply', 'lost absence read']) await t.test(mode, async () => {
+        const {randomUUID}=require('node:crypto');
+        const nodes=['a'.repeat(24),'b'.repeat(24)], operationId=randomUUID();
+        const requirePhase=async (phase, outcome) => {
+            const value=await Promise.race([phase.then(()=>undefined), outcome]);
+            assert.equal(value,undefined,'update must reach this phase before returning');
+        };
+        const {promise:pinned,resolve:notifyPinned}=Promise.withResolvers();
+        const {promise:finish,resolve:finishUpdate}=Promise.withResolvers();
+        const {promise:deleting,resolve:notifyDeleting}=Promise.withResolvers();
+        const {promise:ack,resolve:allowAck}=Promise.withResolvers();
+        let row=null, deletes=0, writes=0;
+        const store={
+            async insertOne(record) { row=structuredClone(record); return {acknowledged:true}; },
+            async findOne(filter) { if (!row && filter.token && mode==='lost absence read') throw Error('modeled read failure'); return row; },
+            async updateMany(filter, update) {
+                assert.equal(filter.token,row.token);
+                row={...row,...update.$set}; return {acknowledged:true,matchedCount:1};
+            },
+            async deleteMany(filter) {
+                deletes++;
+                assert.equal(filter.token,row.token);
+                assert.deepEqual(filter.binaryUpdate,{operationId,nodes});
+                row=null;
+                notifyDeleting();
+                await ack;
+                if (mode==='lost delete reply') throw Error('modeled acknowledgement loss');
+                return {acknowledged:true,deletedCount:1};
+            },
+        };
+        const locks=makeLocks(store);
+        const update=locks.run((verify, retain, pin)=>withIdleNodes(nodes,async()=>{
+            await pin(operationId,nodes);
+            notifyPinned();
+            await finish;
+        }),{binaryUpdate:true,allowStaleUnlock:false});
+        const outcome=update.then(()=>null,e=>e.code);
+        await requirePhase(pinned,outcome);
+        finishUpdate();
+        await requirePhase(deleting,outcome);
+        const writers=nodes.map(node=>withNode(node,async()=>{
+            await locks.assertAgentWriterAllowed(node);
+            writes++;
+        }).then(()=>null,e=>e.code));
+        await new Promise(resolve=>setImmediate(resolve));
+        const beforeAck=writes;
+        allowAck();
+        const [end,...waiting]=await Promise.all([outcome,...writers]);
+        assert.equal(beforeAck,0,'the absence of the row is not the release acknowledgement');
+        assert.equal(deletes,1);
+        if(mode==='confirmed') {
+            assert.equal(end,null);
+            assert.deepEqual(waiting,[null,null]);
+            assert.equal(writes,2);
+        } else {
+            assert.equal(end,'REBUILD_LOCK_RELEASE_UNCONFIRMED');
+            assert.deepEqual(waiting,['REBUILD_AGENT_WRITER_BLOCKED','REBUILD_AGENT_WRITER_BLOCKED']);
+            assert.equal(writes,0);
+        }
+    });
+});
 test('agent mutation queues behind Apply; nested user-only sync does not deadlock', async()=>{
  const events=[];let release,ready;const start=new Promise(r=>ready=r), barrier=new Promise(r=>release=r);
  const applying=withNodes(['b','a','a'],async()=>{events.push('apply');ready();await barrier;});await start;

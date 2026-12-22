@@ -26,7 +26,7 @@
     const selector = get('nodeSelector');
     const buttons = { xray: get('broadcastUpdateXray'), agent: get('broadcastUpdateAgent') };
     const dialog = get('broadcastUpdateDialog'), form = get('broadcastUpdateForm');
-    const canary = get('broadcastUpdateCanary'), wave = get('broadcastUpdateWave'), version = get('broadcastUpdateVersion');
+    const canary = get('broadcastUpdateCanary'), version = get('broadcastUpdateVersion');
     const confirm = get('broadcastUpdateConfirm'), refresh = get('broadcastUpdateRefresh');
     const message = get('broadcastUpdateMessage'), result = get('broadcastUpdateResult'), rows = get('broadcastUpdateRows');
     const meter = result.querySelector('progress'), percent = result.querySelector('[data-progress-percent]');
@@ -186,8 +186,6 @@
         };
         canary.replaceChildren(option('', words.chooseCanary), ...Array.from(nodes, ([id, name]) => option(id, name)));
         canary.value = '';
-        wave.max = String(nodes.size);
-        wave.value = '1';
         version.value = '';
         sync();
         dialog.showModal();
@@ -198,9 +196,9 @@
         if (!dialog.open || !draft || !canStart() || !form.reportValidity()) return;
         const { kind, nodes } = draft;
         const nodeIds = [...nodes.keys()], actual = selected();
-        const canaryId = canary.value, waveSize = Number(wave.value), targetVersion = version.value.trim();
+        const canaryId = canary.value, targetVersion = version.value.trim();
         if (nodeIds.length !== actual.size || !nodeIds.every(id => actual.has(id)) || !nodes.has(canaryId)
-            || !Number.isInteger(waveSize) || waveSize < 1 || waveSize > nodeIds.length || targetVersion.length > 64) return;
+            || targetVersion.length > 64) return;
 
         const previous = marker;
         // Retain only the matching selectors, not form contents or session credentials.
@@ -212,7 +210,7 @@
         sync();
         let reconcile = false;
         try {
-            const res = await request(base, 'POST', { kind, nodeIds, canaryId, waveSize, ...(targetVersion && { targetVersion }) });
+            const res = await request(base, 'POST', { kind, nodeIds, canaryId, ...(targetVersion && { targetVersion }) });
             if (res.status === 202) {
                 const { operation: value } = await res.json();
                 if (!validOperation(value) || value.kind !== kind || value.operationId === previous?.id || !sameRoster(value, nodeIds)) throw Error();

@@ -49,7 +49,7 @@ async function mount({ lang = 'en', storage = new Map(), respond } = {}) {
     assert.ok(html.includes(`/${source}?v=${version}"`), 'template selects exact browser asset');
     assert.match(html, /class="rebuild-progress-meter"/);
     const names = ['broadcastUpdates', 'broadcastUpdateXray', 'broadcastUpdateAgent', 'broadcastUpdateDialog',
-        'broadcastUpdateForm', 'broadcastUpdateCanary', 'broadcastUpdateWave', 'broadcastUpdateVersion',
+        'broadcastUpdateForm', 'broadcastUpdateCanary', 'broadcastUpdateVersion',
         'broadcastUpdateConfirm', 'broadcastUpdateCancel', 'broadcastUpdateTitle', 'broadcastUpdateSelection',
         'broadcastUpdateResult', 'broadcastUpdateRows', 'broadcastUpdateMessage', 'broadcastUpdateRefresh', 'nodeSelector'];
     const dom = Object.fromEntries(names.map(name => [name, new Element()]));
@@ -109,18 +109,12 @@ test('confirmed update sends the selected subset once; a 202 for a different ros
     mounted.broadcastUpdateXray.fire('click');
     assert.equal(mounted.broadcastUpdateCanary.value, '');
     assert.equal(mounted.broadcastUpdateConfirm.disabled, true);
-    assert.equal(mounted.broadcastUpdateWave.value, '1');
-    assert.equal(mounted.broadcastUpdateWave.max, '2');
     assert.deepEqual(mounted.broadcastUpdateCanary.children.map(option => option.value), ['', ...nodeIds.slice(1)]);
     await mounted.broadcastUpdateForm.fire('submit');
     assert.equal(mounted.calls.length, 1);
     mounted.broadcastUpdateCanary.value = nodeIds[2];
     mounted.broadcastUpdateCanary.fire('change');
     assert.equal(mounted.broadcastUpdateConfirm.disabled, false);
-    mounted.broadcastUpdateWave.value = '3';
-    await mounted.broadcastUpdateForm.fire('submit');
-    assert.equal(mounted.calls.length, 1);
-    mounted.broadcastUpdateWave.value = '2';
     const sent = mounted.broadcastUpdateForm.fire('submit');
     void mounted.broadcastUpdateForm.fire('submit');
     assert.equal(mounted.calls.length, 2);
@@ -128,7 +122,7 @@ test('confirmed update sends the selected subset once; a 202 for a different ros
     assert.equal(url, endpoint);
     assert.equal(request.headers['X-CSRF-Token'], csrf);
     assert.equal(request.credentials, 'same-origin');
-    assert.deepEqual(JSON.parse(request.body), { kind: 'xray', nodeIds: nodeIds.slice(1), canaryId: nodeIds[2], waveSize: 2 });
+    assert.deepEqual(JSON.parse(request.body), { kind: 'xray', nodeIds: nodeIds.slice(1), canaryId: nodeIds[2] });
     ack.resolve(reply(dto({ operationId: otherId, rows: [{ nodeId: nodeIds[0] }] }), 202));
     await sent;
     await tick();

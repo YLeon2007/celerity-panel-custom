@@ -21,13 +21,11 @@ const validOperationId = id => typeof id === 'string' && /^[a-f0-9]{8}-[a-f0-9]{
 
 function parseRequest(body) {
     if (!body || Object.getPrototypeOf(body) !== Object.prototype ||
-        Object.keys(body).some(key => !['kind','nodeIds','canaryId','waveSize','targetVersion'].includes(key)) ||
+        Object.keys(body).some(key => !['kind','nodeIds','canaryId','targetVersion'].includes(key)) ||
         !kinds.includes(body.kind) || !Array.isArray(body.nodeIds) || !body.nodeIds.length || body.nodeIds.length > maxNodes ||
         !body.nodeIds.every(isSetupNodeId) || new Set(body.nodeIds).size !== body.nodeIds.length ||
         !isSetupNodeId(body.canaryId) || !body.nodeIds.includes(body.canaryId) ||
-        !Number.isSafeInteger(body.waveSize) || body.waveSize < 1 || body.waveSize > body.nodeIds.length ||
         (Object.hasOwn(body, 'targetVersion') && !versionOfTag(body.targetVersion))) throw fail('INVALID_REQUEST');
-    // Always serial; requested wave size is an upper bound, not a mandate to dispatch simultaneously.
     return { kind: body.kind, ids: [body.canaryId, ...body.nodeIds.filter(id => id !== body.canaryId)],
         targetVersion: versionOfTag(body.targetVersion) };
 }

@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.6.91 · Обновление узлов / Node updates
+
+### RU
+
+- В Broadcast Terminal можно обновлять Xray и cc-agent на выбранных узлах. Сервер сначала проверяет канареечный узел, затем обновляет остальные по одному. При сбое он проверяет откат и останавливает очередь. F5 возвращает прогресс той же операции.
+- После подтверждённого обновления Xray панель сверяет применённые профили. Если их байты не изменились, она обновляет сведения о ядре в снимке; при расхождении показывает причину.
+- Версия cc-agent остаётся 1.6.2.
+
+### EN
+
+- Broadcast Terminal can update Xray and cc-agent on selected nodes. The server verifies the canary before updating the remaining nodes one at a time. On failure, it checks the rollback and stops the queue. Reloading the page restores the same operation.
+- After a verified Xray update, the panel checks the applied profiles. If their bytes match, it refreshes the core identity in the snapshot; otherwise it shows why the snapshot needs review.
+- cc-agent remains at 1.6.2.
+
+### zh-CN
+
+- 广播终端支持在选定节点上更新 Xray 和 cc-agent。服务器先验证灰度节点，再逐个更新其余节点。更新失败时会核对回滚结果并停止队列。刷新页面会恢复同一操作的进度。
+- Xray 更新确认后，面板会核对已应用的配置文件。字节完全一致时才更新快照中的核心身份信息；若不一致，会显示需要核对的原因。
+- cc-agent 仍为 1.6.2。
+
 ## v1.6.90 · Схема изменений в предпросмотре / Topology in removal Preview
 
 ### RU

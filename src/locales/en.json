@@ -1573,10 +1573,9 @@
       "selectedNodes": "Selected nodes",
       "canary": "Canary node (updates first)",
       "chooseCanary": "Choose a canary node",
-      "wave": "Maximum nodes per wave after the canary",
       "stable": "Latest stable release",
       "versionHelp": "Leave blank for the latest stable release.",
-      "confirmNotice": "This can briefly interrupt service. The server checks the canary before starting the remaining waves.",
+      "confirmNotice": "This may briefly interrupt service. After verifying the canary, the server updates the remaining nodes one at a time.",
       "confirm": "Confirm and start update",
       "refresh": "Check update status",
       "checking": "Checking update status…",
@@ -2214,6 +2213,9 @@
         "confirm": "Restart listed profiles and apply"
       },
       "operationErrors": {
+        "REBUILD_CORE_SNAPSHOT_UNSUPPORTED": "The snapshot or Xray build is not supported. The snapshot was not updated.",
+        "REBUILD_CORE_SNAPSHOT_MISMATCH": "The settings, profiles, or chain membership changed. The snapshot was not updated.",
+        "REBUILD_CORE_SNAPSHOT_UNKNOWN": "The snapshot save could not be confirmed. Check it before retrying.",
         "REBUILD_RELAY_RESERVE_PORTAL_CORE_UNSUPPORTED": "The portal's Xray build is unsupported for this reserve change.",
         "REBUILD_RELAY_RESERVE_PORTAL_RESTART_CONFIRMATION_REQUIRED": "The required restarts were not confirmed for this Preview. Run a fresh Preview to review them.",
         "REBUILD_SIMPLE_FORK_PROBE_UNPROVED": "The panel could not verify the required relay paths to both gateways. Check connectivity and run a new Preview.",

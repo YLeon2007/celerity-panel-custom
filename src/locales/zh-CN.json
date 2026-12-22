@@ -1713,10 +1713,9 @@
       "selectedNodes": "已选节点",
       "canary": "灰度节点（第一个更新）",
       "chooseCanary": "请选择一个灰度节点",
-      "wave": "灰度通过后每批最多更新的节点数",
       "stable": "最新稳定版本",
       "versionHelp": "留空则安装最新稳定版本。",
-      "confirmNotice": "更新可能会短暂中断服务。服务器验证灰度节点后才会开始后续批次。",
+      "confirmNotice": "更新可能会短暂中断服务。服务器验证灰度节点后，会逐个更新其余节点。",
       "confirm": "确认并开始更新",
       "refresh": "检查更新状态",
       "checking": "正在检查更新状态…",
@@ -2331,6 +2330,9 @@
         "confirm": "重启所列配置并应用"
       },
       "operationErrors": {
+        "REBUILD_CORE_SNAPSHOT_UNSUPPORTED": "不支持当前快照格式或 Xray 版本。快照未更新。",
+        "REBUILD_CORE_SNAPSHOT_MISMATCH": "设置、配置文件或链路成员已变化。快照未更新。",
+        "REBUILD_CORE_SNAPSHOT_UNKNOWN": "无法确认快照已保存。请先核对状态，再尝试更新。",
         "REBUILD_RELAY_RESERVE_PORTAL_CORE_UNSUPPORTED": "门户当前的 Xray 构建不支持此备用链路变更。",
         "REBUILD_RELAY_RESERVE_PORTAL_RESTART_CONFIRMATION_REQUIRED": "尚未为此次预览确认所需的重启操作。请重新预览并检查重启列表。",
         "REBUILD_SIMPLE_FORK_PROBE_UNPROVED": "面板未能验证经中继到两个网关的必要路径。请检查网络连通性，然后重新预览。",

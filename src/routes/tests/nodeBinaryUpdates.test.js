@@ -11,7 +11,7 @@ const { createNodeBinaryUpdates } = require('../../services/nodeBinaryUpdates');
 const a = 'a'.repeat(24), b = 'b'.repeat(24), c = 'c'.repeat(24);
 const version = '26.11.9';
 const ownerSession = { authenticated: true, adminUsername: 'operator', panelCsrfToken: 'synthetic-token' };
-const payload = { kind: 'xray', nodeIds: [b,a,c], canaryId: a, waveSize: 2 };
+const payload = { kind: 'xray', nodeIds: [b,a,c], canaryId: a };
 
 function storeFixture() {
     const map = new Map();
@@ -83,7 +83,7 @@ test('real HTTP requires operator session and CSRF; same-ID polls are read-only 
     assert.equal((await request('GET', '/current', { sid:null })).status, 401);
     assert.equal((await request('POST','',{ csrf:null,body:payload })).status, 403);
     assert.equal((await request('POST','',{ headers:{'X-API-Key':'synthetic'},body:payload })).status, 401);
-    for (const body of [{ ...payload, url:'https://evil.invalid/' }, { ...payload,targetVersion:'v26.11.9\n' }, { ...payload,nodeIds:[a,a] }]) {
+    for (const body of [{ ...payload, waveSize:2 }, { ...payload, url:'https://evil.invalid/' }, { ...payload,targetVersion:'v26.11.9\n' }, { ...payload,nodeIds:[a,a] }]) {
         assert.equal((await request('POST','',{body})).status,400);
     }
     assert.deepEqual(await store.get('no-such-owner'),null);

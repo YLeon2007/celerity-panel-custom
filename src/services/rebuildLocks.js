@@ -505,17 +505,25 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         // exact component in the same non-expiring singleton before SSH so
         // those writers remain fenced on panel/transport loss.
         const pinBinaryUpdate = async (operationId, nodes) => {
-            const ids = writerRoster(nodes), leases = ids.map(nodeLockVerifier);
+            const ids = writerRoster(nodes), leases = ids.map(id => held.getStore()?.get(id));
+            const owns = ids.map(nodeLockVerifier);
             if (!binaryUpdate || row.allowStaleUnlock || !validGeneration(operationId) ||
-                !leases.every(owns => owns()) || retained) throw error('REBUILD_LOCK_LOST');
+                !owns.every(check => check()) || leases.some(lease => lease.handback) || retained || releaseNodeQueues)
+                throw error('REBUILD_LOCK_LOST');
             await verifyCurrent(lockRead);
+            if (!live || lost || retained || releaseNodeQueues || !owns.every(check => check()) || leases.some(lease => lease.handback))
+                throw error('REBUILD_LOCK_LOST');
+            // End the async lease with its callback, but keep these queues
+            // closed through the exact singleton delete and absence read.
+            const handback = new Promise(resolve => { releaseNodeQueues = resolve; });
+            for (const lease of leases) lease.handback = handback;
             const filter = {_id:rowId, token, allowStaleUnlock:false, binaryUpdate:{$exists:false}};
             const value = { operationId, nodes:ids };
             try {
                 if (!one(await store.updateMany(filter, {$set:{binaryUpdate:value}}, cutoverWrite), 'matchedCount'))
                     throw error('REBUILD_LOCK_LOST');
                 const readback = await store.findOne({_id:rowId, token}, cutoverRead);
-                if (!live || lost || !leases.every(owns => owns()) || readback?._id !== rowId || readback.token !== token ||
+                if (!live || lost || !owns.every(check => check()) || readback?._id !== rowId || readback.token !== token ||
                     readback.allowStaleUnlock !== false || !isDeepStrictEqual(readback.binaryUpdate, value))
                     throw error('REBUILD_LOCK_LOST');
                 binaryPin = value;
