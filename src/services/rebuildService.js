@@ -1707,7 +1707,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     const fresh=await Link.find({_id:{$in:links.map(row=>row._id)}},null,fullLinkRead)
                         .read('primary').session(session).lean();
                     await linkSnapshots.stage({nodes,links:fresh,observed,composition:snapshotInput,
-                        candidates:compose(snapshotInput),session});
+                        candidates:compose(snapshotInput),session,appliedPredecessor:admittedProfileSnapshot});
                 };
                 const linkSnapshotCandidate=linkSnapshots&&scopedMain&&!nodeSelected&&!exactRemoval&&!plan&&
                     !retire&&!req.remove&&!removed.length&&!transit?.blocked&&anchor?.rebuildDesiredEdited===true&&

@@ -241,6 +241,42 @@ test('snapshot store uses primary majority reads and writes inside the owning tr
     assert.equal(reads, 9);
 });
 
+test('only settlement with the exact admitted predecessor replaces changed attested profiles', async () => {
+    const { input, settledLinks } = fixture();
+    const client = {}, session = { client, inTransaction: () => true };
+    const versions = new Map(input.snapshot.versions);
+    const attested = { ...input.snapshot, generation: 'c'.repeat(32), coreIdentities:
+        input.snapshot.nodes.map(([id]) => [id, { version: versions.get(id) ?? '26.5.9', digest: 'b'.repeat(64) }]) };
+    let stored = structuredClone(attested), writes = 0;
+    const store = createLinkScopeSnapshotStore({ Link: { db: { getClient: () => client, collection: () => ({
+        async findOne() { return structuredClone(stored); },
+        async replaceOne(query, next, opts) {
+            writes++;
+            assert.deepEqual(query, { _id: selected });
+            assert.equal(opts.session, session);
+            stored = structuredClone(next);
+            return { acknowledged: true, matchedCount: 1, upsertedCount: 0 };
+        },
+    }) } } });
+    const edited = { ...settledLinks[0], realityFingerprint: 'firefox', rebuildApplyEpoch: 'e'.repeat(32) };
+    edited.rebuildApplied = appliedLink(edited);
+    const next = { nodes: input.nodes, links: [edited, ...settledLinks.slice(1)], composition: input.current,
+        candidates: input.after, session, observed: input.after.map(row => ({
+            nodeId: row.nodeId, profile: row.profile, sha256: sha(row.config),
+        })) };
+    assert.notEqual(next.observed.find(row => key(row) === `${selectedExit}:bridge`).sha256,
+        input.snapshot.profiles.find(row => key(row) === `${selectedExit}:bridge`).sha256);
+    await assert.rejects(store.stage(next), refusal);
+    await assert.rejects(store.stage({ ...next, appliedPredecessor: { ...attested, generation: 'f'.repeat(32) } }), refusal);
+    assert.deepEqual(stored, attested);
+    assert.equal(writes, 0);
+    const successor = await store.stage({ ...next, appliedPredecessor: attested });
+    assert.deepEqual(successor, stored);
+    assert.notEqual(successor.generation, attested.generation);
+    assert.equal(Object.hasOwn(successor, 'coreIdentities'), false);
+    assert.equal(writes, 1);
+});
+
 test('manual and insert-only capture cannot clear a core update refusal for the same generation', async () => {
     const { input, observed, settledLinks } = fixture();
     const { STATUS_COLLECTION, CORE_SNAPSHOT_MISMATCH } = require('../rebuildCoreSnapshotStatus');

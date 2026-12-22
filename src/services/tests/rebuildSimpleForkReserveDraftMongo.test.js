@@ -92,10 +92,13 @@ test('simple fork draft and dedicated reserve save/read/withdraw use native Mong
     const snapshots = createLinkScopeSnapshotStore({ Link });
     const firstCommand = mongo.commands.length;
     assert.equal(await snapshots.read(snapshotInput), null);
-    assert.deepEqual(await transactOnce(Link, Node, session => snapshots.stage({ ...snapshotInput, session, insertOnly:true })), snapshot);
-    assert.deepEqual(await snapshots.read(snapshotInput), snapshot);
+    const captured = await transactOnce(Link, Node, session => snapshots.stage({ ...snapshotInput, session, insertOnly:true }));
+    const { generation, ...evidence } = captured;
+    assert.match(generation, /^[a-f0-9]{32}$/);
+    assert.deepEqual(evidence, snapshot);
+    assert.deepEqual(await snapshots.read(snapshotInput), captured);
     await assert.rejects(transactOnce(Link, Node, session => snapshots.stage({ ...snapshotInput, session, insertOnly:true })), refused);
-    assert.deepEqual(await snapshots.read(snapshotInput), snapshot);
+    assert.deepEqual(await snapshots.read(snapshotInput), captured);
     const captureCommands = mongo.commands.slice(firstCommand);
     assert.equal(captureCommands.filter(c => c.name === 'insert' && c.collection === COLLECTION).length,1);
     assert.equal(captureCommands.filter(c => c.name === 'commitTransaction').length,1);

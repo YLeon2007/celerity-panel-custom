@@ -533,13 +533,17 @@ function createLinkScopeSnapshotStore({ Link }) {
         },
         // The existing settlement owns verification, fencing and commit.
         // observed must be independent host or authorized archive readback.
-        async stage({ nodes, links, observed, composition, candidates, session, insertOnly = false, priorPortLinkId }) {
+        async stage({ nodes, links, observed, composition, candidates, session, insertOnly = false, priorPortLinkId,
+            appliedPredecessor }) {
             try {
                 checkSession(session);
                 const evidence = createAppliedLinkScopeSnapshot({ nodes, links, observed, composition, candidates, priorPortLinkId });
                 const filter = { _id: evidence._id }, read = { session, timeoutMS: TIMEOUT };
                 const previous = await store().findOne(filter, read);
                 need(previous === null || previous && typeof previous === 'object' && !Array.isArray(previous));
+                if (appliedPredecessor !== undefined) {
+                    need(!insertOnly && priorPortLinkId === undefined && previous && equal(previous, appliedPredecessor));
+                }
                 if (db.db) {
                     const reason = await coreSnapshotReasonForScope(db, { ...filter, generation: previous?.generation }, session)
                         .catch(() => CORE_SNAPSHOT_UNKNOWN);
@@ -553,7 +557,10 @@ function createLinkScopeSnapshotStore({ Link }) {
                         checkSession(session);
                         return previous;
                     }
-                    need(!Object.hasOwn(previous, 'coreIdentities'));
+                    // Capture must not discard a core proof. A guarded Apply
+                    // may publish a successor from its exact admitted preimage,
+                    // but changed profiles do not inherit the old attestation.
+                    need(!Object.hasOwn(previous, 'coreIdentities') || appliedPredecessor !== undefined);
                 }
                 const snapshot = { ...evidence, generation: randomBytes(16).toString('hex') };
                 if (insertOnly) {
