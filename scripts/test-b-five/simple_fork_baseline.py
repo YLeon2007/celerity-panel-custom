@@ -175,7 +175,10 @@ class _Book:
                     or method == 'POST' and path in ('/api/nodes', scenario.PREVIEW, scenario.DEPLOY)
                     or method == 'POST' and path == SNAPSHOT and type(body) is dict and set(body) == {'linkId'}
                     and body['linkId'] == getattr(self, 'committed_anchor', None))
-        need(narrow or ordinary, 'WIRE_SCOPE')
+        managed_node = getattr(self, '_managed_agent_wire', None)
+        managed_sync = oid(managed_node) and managed_node in (self.cards.get('P'), self.cards.get('R2')) and body is None and (
+            (method, path) in (('POST', f'/api/nodes/{managed_node}/sync'), ('GET', f'/api/nodes/{managed_node}/status')))
+        need(narrow or ordinary or managed_sync, 'WIRE_SCOPE')
         need((method == 'POST' and path in lookup and matches(TAG, tag)) if tag is not None
              else not (method == 'POST' and path in lookup), 'WIRE_TAG')
         journaled = method == 'POST' and path in (scenario.PREVIEW, scenario.DEPLOY)
@@ -298,6 +301,55 @@ class _Book:
         need(type(read) is dict and read.get('_id') == self.cards[role] and
              (read.get('status') == 'offline' if not start else read.get('agentVersion') == '1.5.1'), 'SETUP_READ_'+role)
         self.note('setup-verified', role=role, nodeId=self.cards[role])
+
+    def sync_managed_agents(self, observe):
+        """Initialize a missing stock agent store before any chain publication."""
+        session = self.session
+        need(not session._unknown and not getattr(session, '_managed_agent_opening_spent', False), 'AGENT_SYNC_SCOPE')
+        session._managed_agent_opening_spent = True
+        for role in ('P', 'R2'):
+            phase = 'managed-agent-'+role.lower()
+            state = observe(role, self.left(scaled(8)))
+            need(state in ('ready', 'absent'), 'AGENT_SYNC_PREIMAGE')
+            self.note(phase+'-'+state)
+            if state == 'ready':
+                continue
+            opening = self.snapshot()
+            node = self.cards[role]
+            need(oid(node) and not opening['links'] and not opening['profileSnapshots'] and
+                 any(card['id'] == node and card['name'] == role and card['kind'] == KINDS[role] and card['active'] is True
+                     for card in opening['cards']), 'AGENT_SYNC_SCOPE')
+            path = '/api/nodes/'+node
+            self._managed_agent_wire = node
+            spent = False
+            try:
+                initial = self._wire(phase+'-status', 'GET', path+'/status')
+                need(type(initial) is dict and initial.get('name') == role, 'AGENT_SYNC_STATUS')
+                spent = True
+                ack = self._wire(phase+'-sync', 'POST', path+'/sync', cap=15)
+                need(type(ack) is dict and ack.get('success') is True and 'error' not in ack, 'AGENT_SYNC_ACK')
+                end = time.monotonic()+self.left(scaled(45))
+                while (left := end-time.monotonic()) > 0:
+                    row = self._wire(phase+'-verify', 'GET', path+'/status', cap=min(5, left/scaled(1)))
+                    need(type(row) is dict and row.get('name') == role, 'AGENT_SYNC_STATUS')
+                    last = row.get('lastSync')
+                    first = initial.get('lastSync')
+                    if (row.get('status') == 'online' and matches(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z', last) and
+                            (first is None or type(first) is str and last > first) and not row.get('lastError')):
+                        current = observe(role, self.left(min(scaled(8),end-time.monotonic())))
+                        need(current in ('absent','ready'), 'AGENT_SYNC_POSTIMAGE')
+                        if current == 'ready' and self.observe(self.left(min(scaled(8),end-time.monotonic()))) == opening:
+                            need(observe(role, self.left(min(scaled(8),end-time.monotonic()))) == 'ready', 'AGENT_SYNC_POSTIMAGE')
+                            self.note(phase+'-synced')
+                            break
+                    time.sleep(min(.25,max(0,end-time.monotonic())))
+                else:
+                    need(False,'AGENT_SYNC_SETTLEMENT')
+            except Exception:
+                session._unknown |= spent
+                raise
+            finally:
+                self._managed_agent_wire = None
 
     def prepare_reserve(self, captured, observe, observe_primary, retain):
         """Observe the unlinked candidate under the applied anchor, then prepare its card."""
@@ -526,7 +578,7 @@ class _Book:
 
 def prepare(session, identify, private_key, readback, *, geo_target, default_target, dwell_seconds=10,
             portal_restart=True, limits=scenario.Limits(), timeout=240, record=lambda _: None,
-            before_setup=None, access_logs=False):
+            before_setup=None, access_logs=False, managed_agent_store=None):
     """Prepare once inside vm_panel.probe(exercise=...). Return Baseline, not a live claim.
 
     identify(challenge, timeout) returns tuple[Identity,...] in ROLES order from
@@ -546,6 +598,7 @@ def prepare(session, identify, private_key, readback, *, geo_target, default_tar
          and type(limits) is scenario.Limits and type(timeout) in (int,float) and 1 <= timeout <= scaled(vm_panel.MAX_PANEL_SECONDS)
          and callable(identify)
          and (before_setup is None or callable(before_setup)) and type(access_logs) is bool
+         and (managed_agent_store is None or portal_restart is True and callable(managed_agent_store))
          and type(private_key) is str and 64 <= len(private_key) <= 16384
          and private_key.startswith('-----BEGIN OPENSSH PRIVATE KEY-----\n') and
          private_key.endswith('-----END OPENSSH PRIVATE KEY-----\n'), 'INPUTS')
@@ -581,6 +634,8 @@ def prepare(session, identify, private_key, readback, *, geo_target, default_tar
                 raise Hold('SIMPLE_FORK_BASELINE_BEFORE_SETUP') from None
         for role in ROLES:
             book.setup(role)
+        if managed_agent_store is not None:
+            book.sync_managed_agents(managed_agent_store)
         outcome = book.deploy(inputs, dwell_seconds, targets, limits, portal_restart)
         session._simple_fork_baseline_ack = outcome
         return outcome

@@ -20,6 +20,36 @@ import vm_guest
 
 
 class Observer(unittest.TestCase):
+    def test_agent_store_distinguishes_missing_ready_and_wrong_roster(self):
+        for role in ('P','R2'):
+            with self.subTest(role=role), tempfile.TemporaryDirectory() as scratch:
+                def mapped(name):
+                    return Path(scratch)/name.lstrip('/')
+                cfg, main, users = map(mapped, ('/etc/cc-agent/config.json', '/usr/local/etc/xray/config.json',
+                                                '/var/lib/cc-agent/users.json'))
+                for p in (cfg,main,users):
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                roster = [{'id':'fixture-user','email':'fixture@example.invalid','flow':''}] if role == 'P' else []
+                cfg.write_bytes(v.encode({'data_dir':str(users.parent),'inbounds':[{'tag':'vless-in','flow':''}]}))
+                main.write_bytes(v.encode({'inbounds':[{'tag':'vless-in','protocol':'vless','settings':{'clients':roster}}]}))
+                owned = os.fstat
+                def stat_as_guest(fd):
+                    st = owned(fd)
+                    return SimpleNamespace(st_uid=0, **{k: getattr(st,k) for k in (
+                        'st_dev','st_ino','st_size','st_mtime_ns','st_ctime_ns','st_nlink','st_mode')})
+                with patch.object(v,'Path',side_effect=mapped), patch.object(v.os,'fstat',side_effect=stat_as_guest):
+                    self.assertEqual(v.managed_agent_store(role),'absent')
+                    users.write_bytes(v.encode({'users':roster}))
+                    users.chmod(0o600)
+                    self.assertEqual(v.managed_agent_store(role),'ready')
+                    users.write_bytes(v.encode({'users':None}))
+                    with self.assertRaisesRegex(v.Refused, 'AGENT_STORE_ROSTER'):
+                        v.managed_agent_store(role)
+                    users.unlink()
+                    users.symlink_to(users.parent/'missing')
+                    with self.assertRaises(OSError):
+                        v.managed_agent_store(role)
+
     def binder(self, managed, cold):
         targets = [scenario.Target(name, 'e'*64) for name, _ in v.LANES.values()]
         plan = scenario.Plan(*('a'*24 for _ in range(6)), *targets, 10, scenario.Limits(), cold)

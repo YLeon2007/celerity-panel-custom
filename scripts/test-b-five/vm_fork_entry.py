@@ -198,7 +198,8 @@ def run(session, context):
         key = provision.read_owned(guest.RUN/'client',0o600,16384).decode('ascii')
         settled = baseline.prepare(session,lambda nonce,timeout: identify(context,nonce,timeout),key,readback,
             geo_target=fixture.geo_target,default_target=fixture.default_target,portal_restart=managed,limits=limits,
-            timeout=min(scaled(350),gate()-scaled(15)),record=record,before_setup=before_setup,access_logs=True)
+            timeout=min(scaled(350),gate()-scaled(15)),record=record,before_setup=before_setup,access_logs=True,
+            **({'managed_agent_store': fixture.agent_store} if managed else {}))
         del key
         need(len(clients) == 1, 'SUBSCRIBER_ROSTER')
         relay_readback = session.bind_observer(ppp.majority_reader,node_id=settled.plan.primary)

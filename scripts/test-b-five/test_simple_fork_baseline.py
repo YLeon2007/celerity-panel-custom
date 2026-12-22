@@ -114,6 +114,59 @@ def primary_sample(identity):
     return dict(role='R1', boot=identity.boot_id, dmi=identity.dmi, mainSha256='b'*64, generationSha256='c'*64)
 
 
+class ManagedAgentOpening(unittest.TestCase):
+    def test_only_missing_store_dispatches_stock_sync_and_finishes_before_deploy(self):
+        book = object.__new__(baseline._Book)
+        book.cards = {'P': '1'*24, 'R2': '2'*24}
+        book.session = SimpleNamespace(_unknown=False)
+        seen = []
+        book.left = lambda cap: cap
+        book.note = lambda phase: seen.append(phase)
+        first = '2026-12-22T10:00:00.000Z'
+        last = '2026-12-22T10:00:01.000Z'
+        def wire(phase, method, path, **kw):
+            seen.append((phase,method,path))
+            return ({'success': True, 'message': 'Синхронизация запущена'} if method == 'POST' else
+                    {'name': 'R2', 'status': 'online', 'lastSync': last if phase.endswith('verify') else first})
+        book._wire = wire
+        samples = iter(('ready','absent','ready','ready'))
+        snapshots = iter([{'cards': [{'id': '2'*24, 'name':'R2', 'kind':'relay', 'active':True}],
+                           'links': [],'locks': 0,'profileSnapshots': []}]*2)
+        book.observe = lambda timeout: next(snapshots)
+        book.snapshot = lambda: next(snapshots)
+        book.sync_managed_agents(lambda role,timeout: next(samples))
+        post = [p for p in seen if isinstance(p,tuple) and p[1]=='POST']
+        self.assertEqual(post,[('managed-agent-r2-sync','POST','/api/nodes/'+'2'*24+'/sync')])
+        self.assertEqual(seen[-1],'managed-agent-r2-synced')
+        self.assertFalse(book.session._unknown)
+        self.assertIsNone(getattr(book,'_managed_agent_wire',None))
+        with self.assertRaisesRegex(baseline.Hold, 'AGENT_SYNC_SCOPE'):
+            book.sync_managed_agents(lambda *_: self.fail('observer replay'))
+
+    def test_sync_ack_loss_fences_following_writes_and_other_role(self):
+        book = object.__new__(baseline._Book)
+        book.cards = {'P':'1'*24, 'R2':'2'*24}
+        book.session = SimpleNamespace(_unknown=False)
+        book.left = lambda seconds: seconds
+        book.note = lambda *_: None
+        book.snapshot = lambda: {'cards':[{'id':'1'*24,'name':'P','kind':'portal','active':True}],
+                                 'links':[],'profileSnapshots':[]}
+        effects = []
+        def request(phase, method, path, **kw):
+            if method == 'POST':
+                effects.append(path)
+                raise OSError('lost response')
+            return {'name':'P','lastSync':None}
+        book._wire = request
+        def observe(role, _):
+            self.assertEqual(role, 'P')
+            return 'absent'
+        with self.assertRaises(OSError):
+            book.sync_managed_agents(observe)
+        self.assertTrue(book.session._unknown)
+        self.assertIsNone(book._managed_agent_wire)
+        self.assertEqual(effects,['/api/nodes/'+'1'*24+'/sync'])
+
 class ReservePreparation(unittest.TestCase):
     def exercise(self, fault=None):
         events, stored, calls = [], [], []

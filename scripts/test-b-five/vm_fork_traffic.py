@@ -419,6 +419,32 @@ def service(unit, end):
     return result
 
 
+def managed_agent_store(role):
+    """Only report whether the expected stock Setup roster was persisted."""
+    need(role in ('P','R2'), 'AGENT_STORE_ROLE')
+    expected = 1 if role == 'P' else 0
+    path = Path('/var/lib/cc-agent/users.json')
+    cfg = decode(readfile(Path('/etc/cc-agent/config.json'), 32 << 10)[0])
+    main = decode(readfile(Path('/usr/local/etc/xray/config.json'), 8 << 20)[0])
+    need(cfg.get('data_dir') == str(path.parent) and cfg.get('inbounds') == [{'tag':'vless-in','flow':''}], 'AGENT_STORE_CONFIG')
+    inbound = [ib for ib in main['inbounds'] if ib.get('tag') == 'vless-in']
+    need(len(inbound) == 1 and inbound[0].get('protocol') == 'vless', 'AGENT_STORE_MAIN')
+    clients = inbound[0]['settings'].get('clients')
+    need(type(clients) is list and len(clients) == expected, 'AGENT_STORE_MAIN')
+    try:
+        raw, meta = readfile(path, 8 << 20)
+    except FileNotFoundError as exc:
+        if exc.filename == str(path) and not path.is_symlink() and not path.exists():
+            return 'absent'
+        raise
+    users = decode(raw).get('users')
+    need(meta.st_uid == 0 and meta.st_nlink == 1 and not meta.st_mode & 0o022 and
+         type(users) is list and len(users) == expected and
+         {(u['email'],u['id'],u.get('flow','')) for u in users} == {(c['email'],c['id'],c.get('flow','')) for c in clients},
+         'AGENT_STORE_ROSTER')
+    return 'ready'
+
+
 # Fixed stock paths and exact compact serialization of blackholeProfile().
 RESERVE_MAIN = Path('/usr/local/etc/xray/config.json')
 RESERVE_BRIDGE = Path('/usr/local/etc/xray-bridge/config.json')
@@ -1117,7 +1143,10 @@ def remote(frame):
                          request.keys() == {'op','ms','wires','tproxy'} | ({'phase'} if managed else set()), 'TPROXY_WIRE')
                     tproxy = TproxyPolicy.from_wire(request.pop('tproxy'))
                 guest(row,end,tproxy=tproxy)
-                if role in ('R1','R2') and op == 'reserve-profile' and request.keys() == {'op','ms','stage'}:
+                if managed and role == 'R2' and opening is None and op == 'agent-store' and request.keys() == {'op','ms'}:
+                    result = {'state': managed_agent_store(role)}
+                    guest(row,end)
+                elif role in ('R1','R2') and op == 'reserve-profile' and request.keys() == {'op','ms','stage'}:
                     stage = request['stage']
                     need(reserve_phase == stage and stage in ('before','after'),
                          'RESERVE_PROFILE_SEQUENCE')
@@ -1772,6 +1801,25 @@ class Fixture:
             self.saved.add(pin)
         self.gate(); left(end)
         return pin
+
+    @clean
+    def agent_store(self, role, timeout):
+        need(self.managed_updates and not self.bound and role in ('P','R2'), 'AGENT_STORE_SCOPE')
+        end = self.deadline(timeout)
+        if role == 'P':
+            guest(self.rows[role],end)
+            state = managed_agent_store(role)
+            guest(self.rows[role],end)
+        else:
+            wire = self.wires[role]
+            wire.send({'op':'agent-store','ms':max(1,int(left(end)*1000))},end)
+            row = wire.receive(end)
+            need(type(row) is dict and row.keys() == {'result'} and type(row['result']) is dict and
+                 row['result'].keys() == {'state'}, 'AGENT_STORE_FRAME')
+            state = row['result']['state']
+        left(end)
+        need(type(state) is str and state in ('ready','absent'), 'AGENT_STORE_FRAME')
+        return state
 
     @clean
     def reserve_profile(self, stage, timeout, *, role='R2'):
