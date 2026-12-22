@@ -19,6 +19,12 @@ import vm_fork_traffic as v
 import vm_guest
 
 
+def modeled_r2_runtime(uid=981, gid=982):
+    return dict(user='xray', group='xray', uid=uid, gid=gid, logsDirectory='xray',
+                logOwner=[uid,gid,0o755], dropInOwner=[0,0,0o644], configDir=[0,gid,0o750],
+                configOwner=[0,gid,0o640], dropInSha256=v.digest(v.XRAY_LOG_DROP_BYTES))
+
+
 class Observer(unittest.TestCase):
     def test_agent_store_distinguishes_missing_ready_and_wrong_roster(self):
         for role in ('P','R2'):
@@ -113,6 +119,7 @@ class Observer(unittest.TestCase):
             self.opening[r] = dict(phase='after-add',exe=[v.phase_pin(r,'after-add'),1,i,1,1,1],
                 epoch=[i,'100'],invocation=f'{i:032x}',profile='b'*64,log=[1,i],offset=10,
                 owners={'61000':['127.0.0.1',i]}, **{'in':[], 'out':[]})
+        self.opening['R2']['r2Runtime'] = modeled_r2_runtime()
         w._managed_epoch=deepcopy(self.opening)
         reader = patch.object(w,'_read_marks',side_effect=lambda *a,**k:deepcopy(self.opening))
         reader.start(); self.addCleanup(reader.stop)
@@ -189,6 +196,25 @@ class Observer(unittest.TestCase):
                     self.assertEqual(rolled['R2']['exe'][1:3],before['R2']['exe'][1:3])
                     self.assertEqual(rolled['P'],self.opening['P'])
                 self.probe.assert_not_called()
+
+    def test_rollback_and_update_refuse_missing_or_changed_runtime_proof(self):
+        for rollback in (True,False):
+            for fault, reason in (('missing','MANAGED_R2_RUNTIME'),('wrong-group','MANAGED_R2_RUNTIME'),
+                                  ('changed-owner','MANAGED_UPDATE_ACCOUNT')):
+                with self.subTest(rollback=rollback, fault=fault):
+                    w = self.native_model()
+                    before = w.managed_marks(1,probe=False)
+                    self.phase('after-add' if rollback else 'after-r2','R2')
+                    row = self.opening['R2']
+                    if fault == 'missing':
+                        del row['r2Runtime']
+                    elif fault == 'wrong-group':
+                        row['r2Runtime']['group'] = 'nogroup'
+                    else:
+                        row['r2Runtime']['configOwner'] = [0,0,0o644]
+                    with self.assertRaisesRegex(v.Refused, reason):
+                        w.rebind_after_updates(before,1,role='R2',rollback=rollback,probe=False)
+                    self.probe.assert_not_called()
 
     def test_rebind_refuses_each_stale_generation_before_subscriber(self):
         for field in ('epoch','start','invocation','exe','owners','offset','profile','peer','pin'):
@@ -294,6 +320,66 @@ class Observer(unittest.TestCase):
 
 
 class NativeObserver(unittest.TestCase):
+    def test_r2_runtime_uses_proc_credentials_and_exact_native_file_policy(self):
+        uid, gid = os.getuid(), os.getgid()
+        if not uid or not gid:
+            self.skipTest('needs an ordinary nonroot test process to read real /proc credentials')
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            drop, log, profile = root/'90-celerity-logs-directory.conf', root/'log/xray/access.log', root/'etc/xray/config.json'
+            log.parent.mkdir(parents=True)
+            log.parent.chmod(0o755)
+            profile.parent.mkdir(parents=True)
+            profile.parent.chmod(0o750)
+            drop.write_bytes(b'# Managed by Celerity Xray setup\n[Service]\nLogsDirectory=xray\n')
+            drop.chmod(0o644)
+            # Real procfs, file bytes and modes. Model the named guest NSS
+            # account, manager properties and root ownership in this nonroot test.
+            owner = SimpleNamespace(pw_uid=uid, pw_gid=gid)
+            group = SimpleNamespace(gr_gid=gid)
+            stack.enter_context(patch.multiple(v, XRAY_LOG_DROP=str(drop), LOG=str(log)))
+            stack.enter_context(patch.object(v.pwd, 'getpwnam', return_value=owner))
+            stack.enter_context(patch.object(v.grp, 'getgrnam', return_value=group))
+            row = dict(User='xray', Group='xray', DynamicUser='no', NeedDaemonReload='no', FragmentPath=v.XRAY_UNIT,
+                       DropInPaths=str(drop), LogsDirectory='xray')
+            def show(argv, end):
+                self.assertEqual(argv[-1], 'xray.service')
+                return SimpleNamespace(stdout=''.join(f'{k}={val}\n' for k,val in row.items()).encode())
+            stack.enter_context(patch.object(v, 'run', side_effect=show))
+            actual_lstat, actual_readfile = Path.lstat, v.readfile
+            def with_owner(st, u, g):
+                return SimpleNamespace(st_mode=st.st_mode, st_nlink=st.st_nlink, st_uid=u, st_gid=g)
+            def lstat(path):
+                st = actual_lstat(path)
+                return with_owner(st,0,gid) if path == profile.parent else st
+            def read(path, cap):
+                data, meta = actual_readfile(path,cap)
+                return data,with_owner(meta,0,0)
+            stack.enter_context(patch.object(v.Path, 'lstat', lstat))
+            stack.enter_context(patch.object(v, 'readfile', side_effect=read))
+            def sample(config_gid=gid, mode=0o640):
+                return v.r2_runtime(os.getpid(),str(profile),SimpleNamespace(st_uid=0,st_gid=config_gid,
+                    st_mode=mode,st_nlink=1),time.monotonic()+2)
+            self.assertEqual(sample(),modeled_r2_runtime(uid,gid))
+            self.assertEqual(sample(0,0o644)['configOwner'],[0,0,0o644])
+            with self.assertRaisesRegex(v.Refused,'R2_XRAY_OWNERS'):
+                sample(0,0o640)
+            for field, wrong in (('Group','nogroup'),('User','root'),('LogsDirectory',''),('NeedDaemonReload','yes'),
+                                 ('DropInPaths',str(drop)+' /run/foreign.conf')):
+                with self.subTest(field=field), patch.dict(row,{field:wrong}), self.assertRaisesRegex(v.Refused,'R2_XRAY_UNIT_ACCOUNT'):
+                    sample()
+            owner.pw_gid = group.gr_gid = gid+1
+            with self.assertRaisesRegex(v.Refused,'R2_XRAY_PROC_ACCOUNT'):
+                sample()
+            owner.pw_gid = group.gr_gid = gid
+            log.parent.chmod(0o777)
+            with self.assertRaisesRegex(v.Refused,'R2_XRAY_OWNERS'):
+                sample()
+            log.parent.chmod(0o755)
+            drop.write_bytes(drop.read_bytes()+b'\n')
+            with self.assertRaisesRegex(v.Refused,'R2_XRAY_LOG_DROP'):
+                sample()
+
     @unittest.skipUnless(os.getenv('C3_OBSERVER_HOST_NET'), 'opt-in exact local ELF pins in private loopback netns')
     def test_native_old_api_and_exact_live_exe_replacement(self):
         end=time.monotonic()+12
@@ -364,11 +450,12 @@ class NativeObserver(unittest.TestCase):
             override,reply=v.rpc_info(older.pid,port,group,rt,end,expected=v.OLD_XRAY_SHA256)
             self.assertIsNone(override)
             self.assertIn(b'Selects:',reply)
-            # Model only systemd's read-only unit reply. Exercise the real
-            # Setup-like detached MAIN process, profile, listeners and log.
+            # Model guest account/directory enrollment and manager state here;
+            # exercise the real detached MAIN process, profile, listeners and log.
             running = dict(MainPID=str(older.pid), InvocationID='a'*32,
                            ActiveState='active', SubState='running')
             with patch.object(v,'service',return_value=running), \
+                 patch.object(v,'r2_runtime',return_value=modeled_r2_runtime()), \
                  patch.object(v,'RESERVE_MAIN',cfg), patch.object(v,'LOG',str(log)), patch.object(v,'API',port):
                 mark = v.snapshot('R2',end,wires=[],phase='baseline')
                 self.assertEqual((mark['phase'],mark['epoch'],mark['exe']),('baseline',opened,old_exe))
@@ -400,6 +487,7 @@ class NativeObserver(unittest.TestCase):
             restored,_=launch()
             running.update(MainPID=str(restored.pid),InvocationID='b'*32)
             with patch.object(v,'service',return_value=running), \
+                 patch.object(v,'r2_runtime',return_value=modeled_r2_runtime()), \
                  patch.object(v,'RESERVE_MAIN',cfg), patch.object(v,'LOG',str(log)), patch.object(v,'API',port):
                 rolled=v.snapshot('R2',end,wires=[],phase='after-add')
                 self.assertEqual(rolled['exe'][0],old_exe[0])

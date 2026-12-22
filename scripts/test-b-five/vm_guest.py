@@ -34,6 +34,7 @@ SOURCE_PREFIX = 'exercise-'
 SETUP_SOURCE = 'exercise-vm_setup_identity.py'
 WIZARD_SOURCE = 'exercise-vm_onboarding_wizard.py'
 MANAGED_SOURCE = 'exercise-vm_fork_managed.py'
+MANAGED_R2_UNIT = 'managed_r2_unit'
 # The boot worker cannot import from the exercise directory before verifying it.
 MANAGED_SOURCES = {SOURCE_PREFIX + name + '.py' for name in (
     'launcher vm_fabric vm_fork_entry simple_fork_baseline simple_fork_scenario subscriber_flow r1_ppp '
@@ -138,6 +139,9 @@ def destinations(role, panel=False, relay=False):
 
 def seed_destinations(role, files):
     targets = destinations(role, panel='panel_payload' in files, relay='relay_debs' in files)
+    if MANAGED_R2_UNIT in files:
+        need(role == 'R2' and set(files) == (targets.keys() - {'unit'}) | {MANAGED_R2_UNIT}, 'SEED_MANAGED_R2_ROSTER')
+        targets[MANAGED_R2_UNIT] = targets.pop('unit')
     sources = sorted(name for name in files if name.startswith(SOURCE_PREFIX))
     if MANAGED_SOURCE in files:
         need(role == 'P' and set(sources) == MANAGED_SOURCES and
@@ -453,6 +457,8 @@ def install(tar, manifest, worker, root=Path('/')):
         link = root/'usr/local/bin'/name
         need(link.parent.resolve() == link.parent, 'SEED_ASSET_LINK_PARENT')
         link.symlink_to(target)
+    if MANAGED_R2_UNIT in metadata:
+        provision_r2_account(root)
     if 'bridge_main' in metadata:
         # The bridge syntax probe uses LogsDirectory before any service start.
         logdir = root/'var/log/xray'
@@ -469,6 +475,24 @@ def install(tar, manifest, worker, root=Path('/')):
 
 def cmd(*args, timeout=20):
     return sp.run(args, env=ENV, stdin=sp.DEVNULL, capture_output=True, check=True, timeout=scaled(timeout)).stdout
+
+
+def provision_r2_account(root):
+    if root == Path('/'):
+        need(os.geteuid() == 0 and Path('/proc/1/comm').read_text().strip() == 'systemd' and
+             os.stat('/').st_dev == os.stat('/dev/vda1').st_rdev, 'SEED_R2_ACCOUNT_GUEST')
+    # Allocate a system account in this guest only. Do not assume a numeric
+    # ID or alter any unit/config permissions here; Setup owns the latter.
+    cmd('/usr/bin/systemd-sysusers', f'--root={root}', '--inline',
+        'u xray - "Xray service" /nonexistent /usr/sbin/nologin')
+    def account(name):
+        rows = [row.split(':') for row in (root/'etc'/name).read_text().splitlines() if row.startswith('xray:')]
+        need(len(rows) == 1, 'SEED_R2_ACCOUNT')
+        return rows[0]
+    user, group = account('passwd'), account('group')
+    need(len(user) == 7 and len(group) == 4 and user[3] == group[2] and
+         all(literal(r'[1-9][0-9]{0,9}', value) for value in user[2:4]) and
+         user[-2:] == ['/nonexistent', '/usr/sbin/nologin'], 'SEED_R2_ACCOUNT')
 
 
 def net():
@@ -727,6 +751,10 @@ class ActivationContext:
             need(MANAGED_SOURCE in self._manifest['files'], 'PANEL_ACTIVATION_MANAGED_EVENT')
             from vm_fork_broadcast import terminal_fields
             public.update(terminal_fields(row))
+        if row.get('kind') == 'managed-progress' or 'r2Runtime' in row:
+            need(MANAGED_SOURCE in self._manifest['files'], 'PANEL_ACTIVATION_MANAGED_EVENT')
+            from vm_fork_managed import r2_runtime_fields
+            public.update(r2_runtime_fields(row))
         if literal(BOOT_ID, row.get('operationId')):
             public['operationId'] = row['operationId']
         self._emit(serial_frame('PANEL_EVENT', {'nonce': self.nonce, 'seq': self._record_count, **public,

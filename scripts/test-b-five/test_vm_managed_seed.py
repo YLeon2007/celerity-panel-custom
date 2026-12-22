@@ -56,6 +56,7 @@ release_root = g.RELEASE_ROOT.relative_to('/')
 subscriber = Path(g.SUBSCRIBER_XRAY_PATH).relative_to('/')
 old = '8255dd939c34cf966cc91517b6324dd3c8d0bcf49ffac8beca049a38c46845ed'
 stock = 'e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d'
+stock_units = p.native.read_candidate_units(Path(p.ARCHIVE))
 roster, host_keys = {}, set()
 for role, seed in seeds.items():
     disk = seed['disk']
@@ -63,6 +64,11 @@ for role, seed in seeds.items():
     assert stat.S_IMODE(disk.stat().st_mode) == 0o400
     root = work/role
     (root/'run').mkdir(parents=True)
+    (root/'etc').mkdir()
+    passwd = 'root:x:0:0:root:/root:/bin/bash\noccupied:x:999:999::/nonexistent:/usr/sbin/nologin\n'
+    group = 'root:x:0:\noccupied:x:999:\n'
+    (root/'etc/passwd').write_text(passwd)
+    (root/'etc/group').write_text(group)
     with tarfile.open(disk, 'r|') as media:
         worker = g.member(media, 'worker.py', 65535).read()
         manifest_raw = g.member(media, 'manifest', 65535).read()
@@ -82,6 +88,20 @@ for role, seed in seeds.items():
     units = root/'etc/systemd/system'
     assert {f.name for f in units.iterdir()} == {seed['slot']+'.service'}
     assert seed['slot'] == ('xray-bridge' if role in ('A','B') else 'xray')
+    unit = (units/(seed['slot']+'.service')).read_bytes()
+    if role == 'R2':
+        assert b'\nUser=xray\nGroup=xray\n' in unit, 'managed R2 must use xray:xray'
+        assert b'\nLogsDirectory=' not in unit, 'stock Setup must install the LogsDirectory drop-in'
+        assert unit == stock_units['xray'].replace(b'User=nobody\n', b'User=xray\nGroup=xray\n').replace(b'LogsDirectory=xray\n', b'')
+        assert 'managed_r2_unit' in files and 'unit' not in files
+        assert not (root/'var/log/xray').exists(), 'stock systemd must create the directory'
+        user, = [line.split(':') for line in (root/'etc/passwd').read_text().splitlines() if line.startswith('xray:')]
+        named_group, = [line.split(':') for line in (root/'etc/group').read_text().splitlines() if line.startswith('xray:')]
+        assert int(user[2]) > 0 and int(user[3]) > 0 and '999' not in user[2:4]
+        assert user[3] == named_group[2] and user[-2:] == ['/nonexistent','/usr/sbin/nologin']
+    else:
+        assert unit == stock_units[seed['slot']] and 'managed_r2_unit' not in files
+        assert (root/'etc/passwd').read_text() == passwd and (root/'etc/group').read_text() == group
     assert (root/'usr/local/etc/xray/config.json').exists() == (role in ('A','B'))
     assert (g.MANAGED_SOURCE in files) == (role == 'P')
     assert (root/release_root).exists() == (role == 'P') == (root/subscriber).exists()
@@ -125,6 +145,19 @@ print(json.dumps(roster))
 
 
 class ManagedSeedTests(unittest.TestCase):
+    def test_managed_r2_member_is_exclusive_to_that_role_and_cannot_shadow_unit(self):
+        key = guest.MANAGED_R2_UNIT
+        r2 = set(guest.destinations('R2'))
+        self.assertEqual(guest.seed_destinations('R2', r2)['unit'], ('/etc/systemd/system/xray.service',0o644))
+        for role in l.ROLES:
+            ordinary = set(guest.destinations(role))
+            for files in (ordinary | {key}, (ordinary - {'unit'}) | {key,'foreign'}):
+                with self.subTest(role=role), self.assertRaisesRegex(RuntimeError, 'SEED_MANAGED_R2_ROSTER'):
+                    guest.seed_destinations(role, files)
+            if role != 'R2':
+                with self.subTest(role=role), self.assertRaisesRegex(RuntimeError, 'SEED_MANAGED_R2_ROSTER'):
+                    guest.seed_destinations(role, (ordinary - {'unit'}) | {key})
+
     def test_marker_cannot_fall_back_to_the_hot_seed(self):
         files = {'panel_worker', 'panel_payload', 'exercise-vm_fork_entry.py', 'exercise-vm_fork_managed.py'}
         with self.assertRaisesRegex(RuntimeError, 'SEED_MANAGED_ROSTER'):
@@ -175,7 +208,11 @@ class ManagedSeedTests(unittest.TestCase):
             host_ns = l.ns(fields=vm.VM_NS)
             argv = vm.sandbox_args(work, output, {'exercise': l.VM_MANAGED_FORK, 'vmHostNamespaces': host_ns, 'boot': l.boot()},
                                    {'archiveSha256': l.digest(archive), 'harness': harness}, accel='tcg')
+            # Test-only mount for running the real account allocator on the
+            # extracted R2 scratch root. The launcher/guest binds are unchanged.
+            sysusers = '/usr/bin/systemd-sysusers'
             result = sp.run([*argv[:argv.index('--')],
+                             '--ro-bind', sysusers, sysusers,
                              '--', vm.PY, '-Bs', '-c', INTAKE,
                              *(json.dumps(obj) for obj in (harness, host_ns, l.digest(archive), list(extra)))],
                             capture_output=True, text=True, timeout=45, env=l.ENV)

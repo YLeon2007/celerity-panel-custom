@@ -10,10 +10,17 @@ from unittest.mock import Mock, patch
 
 import simple_fork_scenario as sf
 from test_vm_fork_broadcast import BASE, CURRENT, IDS, P, R2, fault_rollback, response
+from test_vm_fork_observer import modeled_r2_runtime
 from test_simple_fork_scenario import Lab, pin
 import vm_fork_entry as entry
 import vm_fork_managed as managed
 import vm_panel
+
+
+def modeled_r2_mark(rollback):
+    pid = 321 if rollback else 432
+    return {'R2':{'epoch':[pid,str(pid)], 'invocation':f'{pid:032x}', 'r2Runtime':modeled_r2_runtime(),
+                  'exe':[managed.traffic.phase_pin('R2', 'after-add' if rollback else 'after-p')]}}
 
 
 class PreviewTests(unittest.TestCase):
@@ -114,6 +121,7 @@ class ManagedLab(Lab):
         self.order.append('native-rollback' if rollback else 'native-success')
         if self.failure == 'native-drift' and not rollback:
             raise sf.Hold('modeled native refusal')
+        return modeled_r2_mark(rollback)
 
     def read_agent(self, timeout):
         self.order.append('native-agent')

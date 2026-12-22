@@ -50,6 +50,12 @@ The generated boot oneshot only queues `c3-testb-seed.service` and then exits wi
 
 The `fork-ppp-r1-baseline-main` event joins the confirmed Apply ID, both panel-published R1 MAIN pins (one per reverse leg) and the exact R1 MAIN file SHA-256. Each read is bracketed in Unix nanoseconds on P's clock. The comparison is recorded before it can reject a byte mismatch and before PPP admission.
 
+## Managed fork: R2 service identity
+
+For a separately authorized `--backend vm --exercise managed-fork` run, nominate the final integrated commit/tree, including the dedicated-Xray-account update support and Rebuild snapshot fix. Use the same pinned VM, panel, package and binary donors, dispatch lock and watcher. The pinned guest image supplies `/usr/bin/systemd-sysusers`; only the managed R2 seed allocates the `xray:xray` system account, with no fixed numeric IDs. That seed preserves stock MAIN argv and service policy, sets its user and group to `xray`, and omits inline `LogsDirectory` so stock Setup must install `90-celerity-logs-directory.conf`. The seed does not create `/var/log/xray` or write MAIN.
+
+Setup creates a root-owned `0750` config directory with group `xray` and atomically publishes MAIN as `root:xray` `0640`. Rebuild preserves the file metadata on replacement; the root agent can publish `root:root` `0644` within the same private directory. No fixture ACL, directory relaxation, or permission repair is needed. `vm/activation-progress.jsonl` must carry `r2Runtime` on both `rollback-verified` and `reattested`: the active PID/start and invocation, old/new ELF digest respectively, effective account and `/proc` UID/GID, the stock drop-in digest and ownership, and the log/config owner, group and modes. No raw MAIN, credentials, or logs are exported in these records. Remove is Preview-only in this mode. Default and ordinary `simple-fork` seeds keep their stock service identity and logging policy.
+
 ## Auto Setup SSH identity (VM-only exercise)
 
 After separate authorization, invoke the launcher from the **final candidate checkout** with its exact commit and tree:

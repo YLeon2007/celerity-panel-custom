@@ -121,6 +121,16 @@ def stock_bridge_main(archive):
     return lines[0] + b'\n'
 
 
+def managed_r2_unit(stock):
+    # Keep stock argv, capabilities and service behavior. With no inline
+    # LogsDirectory, the unmodified Setup installs its own recognized drop-in.
+    user, logs = b'\nUser=nobody\n', b'\nLogsDirectory=xray\n'
+    fields = {b'User', b'Group', b'DynamicUser', b'SupplementaryGroups', b'LogsDirectory'}
+    l.need(stock.count(user) == stock.count(logs) == 1 and [line for line in stock.splitlines()
+           if line.split(b'=', 1)[0].strip() in fields] == [b'User=nobody', b'LogsDirectory=xray'], 'VM_R2_UNIT_PREIMAGE')
+    return stock.replace(user, b'\nUser=xray\nGroup=xray\n').replace(logs, b'\n')
+
+
 def relay_debs(output, sources, gate):
     l.need(set(sources) == set(RELAY_PINS), 'RELAY_DEB_ROSTER')
     debs = {}
@@ -266,8 +276,10 @@ def prepare(work, archive, zip_path, tracked, gate, panel=None, relay=None, *, e
                 extra['relay_debs'] = relay
             if guest.slot(role) == 'xray-bridge' and not (identity and role == 'B'):
                 extra['bridge_main'] = bridge_main
+            unit = ({guest.MANAGED_R2_UNIT: managed_r2_unit(stock['xray'])} if managed and role == 'R2' else
+                    {'unit': stock[guest.slot(role)]})
             seeds[role] = put_seed(work/(role+'.seed'), worker, role,
-                                   {**role_assets, 'unit': stock[guest.slot(role)], 'host_key': host_keys[role][0],
+                                   {**role_assets, **unit, 'host_key': host_keys[role][0],
                                     'authorized': client_public+b'\n', **extra,
                                     **({'client': client, 'known_hosts': known} if role == 'P' else {})}, tracked)
     return seeds

@@ -21,9 +21,11 @@ from types import ModuleType, SimpleNamespace
 from vm_timing import embed, scaled
 import calendar
 import concurrent.futures as cf
+import grp
 import ipaddress
 import json
 import os
+import pwd
 import re
 import select
 import shlex
@@ -59,6 +61,9 @@ MANAGED_NEXT = {None: ('baseline',), 'baseline': ('after-add',),
                 'after-add': ('after-r2','after-p'), 'after-r2': ('after-p',),
                 'after-p': ('after-remove',), 'after-remove': ()}
 LOG = '/var/log/xray/access.log'
+XRAY_UNIT = '/etc/systemd/system/xray.service'
+XRAY_LOG_DROP = XRAY_UNIT + '.d/90-celerity-logs-directory.conf'
+XRAY_LOG_DROP_BYTES = b'# Managed by Celerity Xray setup\n[Service]\nLogsDirectory=xray\n'
 API = 61000
 RUN = Path('/run/c3-testb')
 CA_BUNDLE = Path('/etc/ssl/certs/ca-certificates.crt')
@@ -417,6 +422,52 @@ def service(unit, end):
          result['Job'] in ('', '0') and result['NeedDaemonReload'] == 'no' and
          matches(r'0|[1-9][0-9]{0,9}', result['MainPID']), 'UNIT_STATE')
     return result
+
+
+def valid_r2_runtime(row):
+    if type(row) is not dict or row.keys() != {'user','group','uid','gid','logsDirectory','logOwner',
+            'dropInSha256','dropInOwner','configDir','configOwner'}:
+        return False
+    uid, gid = row['uid'], row['gid']
+    return (row['user'] == row['group'] == row['logsDirectory'] == 'xray' and
+            all(type(n) is int and 0 < n < 4294967295 for n in (uid,gid)) and
+            row['dropInSha256'] == digest(XRAY_LOG_DROP_BYTES) and
+            all(type(x) is list and len(x) == 3 and all(type(n) is int for n in x)
+                for x in (row['logOwner'],row['dropInOwner'],row['configDir'],row['configOwner'])) and
+            row['logOwner'] == [uid,gid,0o755] and row['dropInOwner'] == [0,0,0o644] and
+            row['configDir'] == [0,gid,0o750] and
+            row['configOwner'] in ([0,gid,0o640], [0,0,0o644]))
+
+
+def r2_runtime(pid, profile, meta, end):
+    fields = ('User','Group','DynamicUser','NeedDaemonReload','FragmentPath','DropInPaths','LogsDirectory')
+    raw = run(['/usr/bin/systemctl','show','--all',*('-p'+k for k in fields),'--','xray.service'], end).stdout
+    lines = raw.decode('ascii').splitlines()
+    expected = dict(User='xray', Group='xray', DynamicUser='no', NeedDaemonReload='no', FragmentPath=XRAY_UNIT,
+                    DropInPaths=XRAY_LOG_DROP, LogsDirectory='xray')
+    need(len(lines) == len(fields) and dict(line.split('=',1) for line in lines) == expected, 'R2_XRAY_UNIT_ACCOUNT')
+    try:
+        account, group = pwd.getpwnam('xray'), grp.getgrnam('xray')
+    except KeyError:
+        raise Refused('SIMPLE_FORK_TRAFFIC_R2_XRAY_ACCOUNT') from None
+    uid, gid = account.pw_uid, group.gr_gid
+    status = Path(f'/proc/{pid}/status').read_bytes()
+    need(account.pw_gid == gid and uid > 0 and gid > 0, 'R2_XRAY_ACCOUNT')
+    for name,n in ((b'Uid',uid),(b'Gid',gid)):
+        rows = [line.split()[1:] for line in status.splitlines() if line.startswith(name+b':')]
+        need(rows == [[str(n).encode()]*4], 'R2_XRAY_PROC_ACCOUNT')
+    drop, drop_meta = readfile(XRAY_LOG_DROP, 4096)
+    need(drop == XRAY_LOG_DROP_BYTES and drop_meta.st_nlink == 1, 'R2_XRAY_LOG_DROP')
+    config_dir, log_dir = Path(profile).parent.lstat(), Path(LOG).parent.lstat()
+    need(stat.S_ISDIR(config_dir.st_mode) and stat.S_ISDIR(log_dir.st_mode) and meta.st_nlink == 1, 'R2_XRAY_OWNERS')
+    def owner(info):
+        return [info.st_uid,info.st_gid,stat.S_IMODE(info.st_mode)]
+    row = dict(user='xray', group='xray', uid=uid, gid=gid, logsDirectory='xray', logOwner=owner(log_dir),
+               dropInSha256=digest(drop), dropInOwner=owner(drop_meta), configDir=owner(config_dir), configOwner=owner(meta))
+    # Setup publishes root:xray 0640. Rebuild preserves that inode metadata;
+    # the root agent may atomically publish root:root 0644 behind root:xray 0750.
+    need(valid_r2_runtime(row), 'R2_XRAY_OWNERS')
+    return row
 
 
 def managed_agent_store(role):
@@ -779,6 +830,7 @@ def snapshot(role, end, offset=None, login=None, *, wires, phase=None):
     argv = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
     need(argv == [XRAY.encode(), b'run', b'-config', profile.encode(), b''], 'SERVING_ARGV')
     raw, meta = readfile(profile, 4*1024*1024); config = decode(raw)
+    runtime = r2_runtime(pid,profile,meta,end) if role == 'R2' and phase is not None else None
     need(config['log'].get('access') == LOG and config['log'].get('loglevel') != 'none', 'STOCK_ACCESS_UNAVAILABLE')
     inbound,outbound = project_profile(config,role,wires)
     if role == 'R2' and phase == 'baseline':
@@ -817,6 +869,8 @@ def snapshot(role, end, offset=None, login=None, *, wires, phase=None):
             'offset':logmark.offset,'in':inbound,'out':outbound,'owners':owners}
     if phase is not None:
         mark.update(phase=phase,exe=exe)
+    if runtime is not None:
+        mark['r2Runtime'] = runtime
     if offset is not None:
         mark.update(data=b64(data), offset=offset+len(data))
     try:
@@ -827,6 +881,9 @@ def snapshot(role, end, offset=None, login=None, *, wires, phase=None):
                  log.mark().generation==logmark.generation, 'SERVING_EPOCH')
     except (OSError,Refused):
         raise LogProbeHold(role,'unit-epoch') from None
+    if runtime is not None:
+        need(r2_runtime(pid,profile,meta,end) == runtime and proc_epoch(pid) == epoch and service(unit,end) == opening,
+             'R2_XRAY_ACCOUNT_EPOCH')
     return mark
 
 
@@ -1394,6 +1451,7 @@ def check_managed_portal(pid,epoch,unit,mark,pin):
 
 def same_mark(before, after):
     return (all(after[k] == before[k] for k in ('epoch','invocation','exe','owners','profile','log','in','out')) and
+            after.get('r2Runtime') == before.get('r2Runtime') and
             after['offset'] >= before['offset'])
 
 
@@ -1418,6 +1476,7 @@ def fresh_mark(before, after, *, binary_update, rollback=False):
         need(old_ports and {p:r[0] for p,r in old_ports.items()} == {p:r[0] for p,r in ports.items()},
              'MANAGED_UPDATE_LISTENERS')
         need(all(after[k]==before[k] for k in ('profile','in','out')), 'MANAGED_UPDATE_PROFILE')
+        need(after.get('r2Runtime') == before.get('r2Runtime'), 'MANAGED_UPDATE_ACCOUNT')
     else:
         need(after['exe']==before['exe'], 'MANAGED_ADD_EXE')
 
@@ -1503,6 +1562,9 @@ class Witness:
         if self.managed_updates:
             need(opening.keys()==set(sf.ROLES) and all(row['phase']==(phase or self.managed_phase) and
                  row['exe'][0]==phase_pin(r,row['phase']) for r,row in opening.items()), 'MANAGED_PHASE_MARK')
+            r2 = opening['R2']
+            need((r2['epoch'][0] > 1 and valid_r2_runtime(r2.get('r2Runtime'))) or
+                 (r2['phase'] == 'after-remove' and r2['epoch'] == [0,'0'] and 'r2Runtime' not in r2), 'MANAGED_R2_RUNTIME')
             if check is not None:
                 check(opening)
             elif self._managed_epoch is not None:

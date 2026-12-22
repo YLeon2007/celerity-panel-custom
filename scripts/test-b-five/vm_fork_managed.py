@@ -18,6 +18,22 @@ AGENT = Path('/usr/local/bin/cc-agent')
 AGENT_PIN = DONORS['cc-agent-linux-amd64'][1]
 AGENT_VERSIONS = ('1.5.1', broadcast.AGENT_VERSION)
 OLD_XRAY = '26.3.27'
+R2_PROGRESS_PINS = {'rollback-verified': traffic.OLD_XRAY_SHA256, 'reattested': traffic.sf.XRAY_SHA256}
+
+
+def r2_runtime_fields(row):
+    phase = row.get('phase')
+    if row.get('kind') != 'managed-progress' or type(phase) is not str or phase not in R2_PROGRESS_PINS:
+        sf.need('r2Runtime' not in row, 'MANAGED_R2_PROGRESS')
+        return {}
+    value = row.get('r2Runtime')
+    sf.need(type(value) is dict and value.keys() == {'epoch','invocation','xraySha256','runtime'} and
+            value['xraySha256'] == R2_PROGRESS_PINS[phase] and traffic.valid_r2_runtime(value['runtime']) and
+            sf.hexstr(value['invocation'], 32) and value['invocation'] != '0'*32, 'MANAGED_R2_PROGRESS')
+    epoch = value['epoch']
+    sf.need(type(epoch) is list and len(epoch) == 2 and type(epoch[0]) is int and 1 < epoch[0] < 2**31 and
+            traffic.matches(r'[1-9][0-9]{0,19}', epoch[1]), 'MANAGED_R2_PROGRESS')
+    return {'r2Runtime': value}
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,8 +122,14 @@ def _run(panel, plan, witness, faults, open_ppp, record, *, prepare_add, updates
         events.append(row)
         record(row)
 
-    def progress(phase, operation):
-        keep({'kind': 'managed-progress', 'phase': phase, 'operationId': operation})
+    def progress(phase, operation, marks=None):
+        row = {'kind': 'managed-progress', 'phase': phase, 'operationId': operation}
+        if phase in R2_PROGRESS_PINS:
+            r2 = marks['R2']
+            row['r2Runtime'] = dict(epoch=r2['epoch'], invocation=r2['invocation'],
+                                   xraySha256=r2['exe'][0], runtime=r2['r2Runtime'])
+        r2_runtime_fields(row)
+        keep(row)
 
     book = sf._Book(panel, plan, witness, faults, keep, clock)
     book.diagnostic = record
@@ -146,19 +168,19 @@ def _run(panel, plan, witness, faults, open_ppp, record, *, prepare_add, updates
         rolled = read_snapshot(book.left(read))
         book.left()
         sf.need(rolled == opening, 'MANAGED_ROLLBACK_SNAPSHOT')
-        witness.rebind_after_updates(before, book.left(read), role='R2', rollback=True, probe=False)
+        restored = witness.rebind_after_updates(before, book.left(read), role='R2', rollback=True, probe=False)
         before = witness.managed_marks(book.left(read), probe=False)
         book.left()
-        progress('rollback-verified', update_ids['fault'])
+        progress('rollback-verified', update_ids['fault'], restored)
 
         settled_stage('xray')  # Stock ordered roster: R2 canary, then P.
         book.phase(2 * read)
         successor = read_snapshot(book.left(read))
         book.left()
         verify_successor(opening, successor, nodes=nodes)
-        witness.rebind_after_updates(before, book.left(read), probe=False)
+        updated = witness.rebind_after_updates(before, book.left(read), probe=False)
         book.left()
-        progress('reattested', update_ids['xray'])
+        progress('reattested', update_ids['xray'], updated)
 
         book.phase(read)
         old = read_agent(book.left(read))

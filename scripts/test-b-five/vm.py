@@ -853,6 +853,7 @@ def check_reserve_preparation(reserve, case, carriers, progress, errors, roles, 
 
 def check_managed_progress(case, progress):
     from simple_fork_scenario import FAULT_LABELS
+    from vm_fork_managed import r2_runtime_fields
 
     add, preview, updates = (case[k] for k in ('addOperationId','previewOperationId','updates'))
     expected = (
@@ -871,11 +872,21 @@ def check_managed_progress(case, progress):
     rows = [r for r in progress if r.get('kind') in ('managed-progress','managed-terminal') or
             (r.get('kind'), r.get('phase')) in tracked or r.get('phase') in ('remove-apply','remove','removed')]
     l.need(tuple((r.get('kind'),r.get('phase'),r.get('operationId')) for r in rows) == expected, 'VM_MANAGED_PROGRESS')
+    r2 = []
     for row in rows:
         if row['kind'] == 'managed-progress' or row['phase'] == 'remove-preview':
-            payload = {k: row[k] for k in ('kind','phase','operationId')}
+            try:
+                fields = r2_runtime_fields(row)
+            except RuntimeError:
+                raise l.Hold('VM_MANAGED_R2_PROGRESS') from None
+            payload = {k: row[k] for k in ('kind','phase','operationId')} | fields
             l.need(row['sha256'] == hashlib.sha256(json.dumps(payload,sort_keys=True,separators=(',',':')).encode()).hexdigest(),
                    'VM_MANAGED_PROGRESS')
+            if fields:
+                r2.append(fields['r2Runtime'])
+    rolled, updated = r2
+    l.need(rolled['epoch'][0] != updated['epoch'][0] and int(rolled['epoch'][1]) < int(updated['epoch'][1]) and
+           rolled['invocation'] != updated['invocation'] and rolled['runtime'] == updated['runtime'], 'VM_MANAGED_R2_PROGRESS')
 
 
 def check_case(case, ledger, evidence_root, progress, errors, *, roles, managed=False):
@@ -1123,6 +1134,13 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
                         allowed.update(terminal_fields(row))
                     except BroadcastHold:
                         raise l.Hold('VM_ACTIVATION_MANAGED_EVENT') from None
+                if row.get('kind') == 'managed-progress' or 'r2Runtime' in row:
+                    l.need(managed, 'VM_ACTIVATION_MANAGED_EVENT')
+                    from vm_fork_managed import r2_runtime_fields
+                    try:
+                        allowed.update(r2_runtime_fields(row))
+                    except RuntimeError:
+                        raise l.Hold('VM_MANAGED_R2_PROGRESS') from None
                 l.need({'nonce','seq','sha256'} <= row.keys() <= allowed and
                        row['nonce'] == nonce and type(row['seq']) is int and row['seq'] == events <= 384 and
                        all(type(row[k]) is str and re.fullmatch(pattern, row[k]) for k,pattern in

@@ -23,6 +23,7 @@ import vm_guest as guest
 import vm_panel as panel
 import vm_prepare as prep
 from test_simple_fork_scenario import Lab
+from test_vm_fork_managed import modeled_r2_mark
 
 NONCE = '1'*32
 MARKER = 'exercise-vm_fork_managed.py'
@@ -243,7 +244,7 @@ class SerialCaseTests(unittest.TestCase):
             for phase in ('baseline-settled','profile-snapshot-verified'):
                 ctx.record({'phase':phase,'operationId':op(1)})
             witness = SimpleNamespace(enroll=enroll, flow=flow, route=lab.route, managed_marks=lambda *a,**kw: 'marks',
-                                      rebind_after_updates=lambda *a,**kw: None)
+                                      rebind_after_updates=lambda *a,rollback=False,**kw: modeled_r2_mark(rollback))
             inputs = (session, initial_plan, witness, ctx.faults, lab.ppp, ctx.record)
             if not managed:
                 found = scenario._run(*inputs, clock=lab.clock, prepare_add=prepare_add)
@@ -307,8 +308,10 @@ class SerialCaseTests(unittest.TestCase):
                         peer.shutdown(socket.SHUT_WR)
                 pending = pool.submit(child)
                 try:
-                    final = vm.qualify_panel(vms, roles, plan, deadline, activation=(), bridge=bridge)
+                    final = vm.qualify_panel(vms, roles, plan, deadline, activation=(), bridge=bridge, managed=managed)
                 finally:
+                    if not pending.done():
+                        parent.shutdown(socket.SHUT_WR)
                     pending.result(timeout=2)
                 self.assertEqual(final['status'], panel.READY)
                 projected = l.load(work/'activation-receipt.json')['case']
@@ -328,6 +331,26 @@ class SerialCaseTests(unittest.TestCase):
                     self.assertEqual(lab.journals[projected['previewOperationId']], 'preview')
                     self.assertEqual(projected['settled'], {'add':projected['addOperationId']})
                     self.assertEqual(projected['updates'], receipt['updates'])
+                    runtime_rows = {r['phase']:r for r in rows if 'r2Runtime' in r}
+                    self.assertEqual(set(runtime_rows), {'rollback-verified','reattested'})
+                    for phase, rollback in (('rollback-verified', True), ('reattested', False)):
+                        r2 = modeled_r2_mark(rollback)['R2']
+                        self.assertEqual(runtime_rows[phase]['r2Runtime'], dict(epoch=r2['epoch'], invocation=r2['invocation'],
+                            xraySha256=r2['exe'][0], runtime=r2['r2Runtime']))
+                    updated = runtime_rows['reattested']
+                    proof = updated['r2Runtime']
+                    for candidate in (None, proof | {'xraySha256':runtime_rows['rollback-verified']['r2Runtime']['xraySha256']},
+                                      proof | {'runtime':proof['runtime'] | {'uid':0}},
+                                      proof | {'runtime':proof['runtime'] | {'dropInSha256':'0'*64}},
+                                      proof | {'runtime':proof['runtime'] | {'configOwner':[0,0,0o640]}},
+                                      proof | {'invocation':runtime_rows['rollback-verified']['r2Runtime']['invocation']}):
+                        public = {k:updated[k] for k in ('kind','phase','operationId')}
+                        forged = {k:v for k,v in updated.items() if k != 'r2Runtime'}
+                        if candidate is not None:
+                            public['r2Runtime'] = forged['r2Runtime'] = candidate
+                        forged['sha256'] = sha256(canonical(public)).hexdigest()
+                        with self.assertRaisesRegex(l.Hold, 'VM_MANAGED_R2_PROGRESS'):
+                            check(progress=[forged if r is updated else r for r in rows])
                     for case, payload, events, reason in (
                             (projected | {'updates':projected['updates'] | {'fault':op(4)}}, ledger, rows, 'VM_RESERVE_CARD_PREPARATION'),
                             (projected | {'previewOperationId':op(98)}, ledger, rows, 'VM_MANAGED_PROGRESS'),
@@ -345,6 +368,7 @@ class SerialCaseTests(unittest.TestCase):
                     with self.assertRaisesRegex(l.Hold, 'VM_NATIVE_CASE'):
                         check(mode=False)
                 else:
+                    self.assertFalse(any('r2Runtime' in row for row in rows))
                     self.assertEqual([row for row in lab.events if row[0]=='apply'], [('apply',True),('apply',False)])
                     self.assertEqual(projected['schema'], 'c3-test-b-simple-fork/v1')
                     with self.assertRaisesRegex(l.Hold, 'VM_NATIVE_CASE'):
