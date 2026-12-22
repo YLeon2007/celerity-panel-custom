@@ -225,8 +225,10 @@ test('snapshot store uses primary majority reads and writes inside the owning tr
     stored = null;
     await assert.rejects(store.stage({ ...input, links: settledLinks, observed, composition: input.previous }), refusal);
     assert.equal(writes, 0);
-    await store.stage({ ...input, links: settledLinks, observed, composition: input.previous, session });
-    assert.deepEqual(await store.read(input), input.snapshot);
+    const { generation, ...staged } = await store.stage({ ...input, links: settledLinks, observed, composition: input.previous, session });
+    assert.match(generation, /^[a-f0-9]{32}$/);
+    assert.deepEqual(staged, input.snapshot);
+    assert.deepEqual(await store.read(input), { ...input.snapshot, generation });
     assert.equal(writes, 1);
     assert.equal(reads, 4);
 });

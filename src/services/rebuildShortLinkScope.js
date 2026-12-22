@@ -1,10 +1,11 @@
 'use strict';
 
-const { createHash } = require('node:crypto');
+const { createHash, randomBytes } = require('node:crypto');
 const { isDeepStrictEqual: equal } = require('node:util');
 const { mainCardIdentity } = require('./rebuildMainAuthority');
 const { appliedLink } = require('./rebuildAppliedLink');
 const { keyEnvelopeField, linkSnapshot, linkSnapshotBytes } = require('./rebuildLinkSnapshot');
+const { coreSnapshotReasonForScope, CORE_SNAPSHOT_UNKNOWN } = require('./rebuildCoreSnapshotStatus');
 
 const VERSION = 'rebuild-short-link-scope-v2';
 const COLLECTION = 'c3_rebuild_applied_profile_snapshots';
@@ -444,6 +445,34 @@ function planShortLinkScope({ nodes, links, linkId, previous, current, before, a
     }
 }
 
+// Reattestation cannot reconstruct arbitrary desired edits or infer a legacy
+// applied edge. Reserve Save is the one proven projection: its draft marker
+// and owned pending rows are not installed inputs (stock reserve uses it too).
+function coreScopeLinks(snapshot, nodes, links) {
+    need(snapshot?.version === VERSION && snapshot.capturedPredecessor === undefined);
+    const scope = inventory(nodes, links);
+    need(snapshot._id === scope.scopeId && equal(snapshot.nodes, scope.nodePins) && snapshot.links?.length === scope.edges.size);
+    const hints = linkScopeCompositionHints(snapshot);
+    need(equal(compositionHints(hints, scope.cards), { versions: snapshot.versions,
+        bridgeClientIds: snapshot.bridgeClientIds, followRelayStates: snapshot.followRelayStates }));
+    observedProfiles(snapshot.profiles, scope.cards);
+    return [...scope.edges].sort(byId).map(([id, live], index) => {
+        const variants = [live];
+        if (live.rebuildRelayReserve != null || live.rebuildAppliedRelayReserve != null) {
+            const appliedRow = { ...live };
+            if (live.rebuildAppliedRelayReserve != null) appliedRow.rebuildRelayReserve = live.rebuildAppliedRelayReserve;
+            else delete appliedRow.rebuildRelayReserve;
+            variants.push(appliedRow);
+            if (live.rebuildAppliedRelayReserve == null) variants.push({ ...appliedRow, rebuildRelayReserve: null });
+        }
+        const receipt = snapshot.links[index];
+        need(receipt?.length === 6 && equal(receipt.slice(0, 4), applied(live)));
+        const settled = variants.find(row => fingerprint(workingSnapshot(row)) === receipt[4] && equal(options(row), receipt[5]));
+        need(settled);
+        return settled;
+    });
+}
+
 function createLinkScopeSnapshotStore({ Link }) {
     const db = Link.db;
     const store = () => db.collection(COLLECTION);
@@ -461,6 +490,14 @@ function createLinkScopeSnapshotStore({ Link }) {
                     session ? { session, timeoutMS: TIMEOUT } : majority);
             } catch {
                 throw fail();
+            }
+            // An update may have refused precisely because there was no
+            // previous snapshot. Do not allow missing-snapshot capture to
+            // conceal that generation-bound refusal.
+            if (!scope.unpinned.length && db.db) {
+                const reason = await coreSnapshotReasonForScope(db, { _id: scope.scopeId, generation: record?.generation }, session)
+                    .catch(() => CORE_SNAPSHOT_UNKNOWN);
+                if (reason) throw snapshotRefusal(reason);
             }
             // A rejected lookup (or a result other than native Mongo's null)
             // is never evidence of absence. Existing callers keep their shape.
@@ -481,7 +518,8 @@ function createLinkScopeSnapshotStore({ Link }) {
         async stage({ nodes, links, observed, composition, candidates, session, insertOnly = false, priorPortLinkId }) {
             try {
                 checkSession(session);
-                const snapshot = createAppliedLinkScopeSnapshot({ nodes, links, observed, composition, candidates, priorPortLinkId });
+                const snapshot = { ...createAppliedLinkScopeSnapshot({ nodes, links, observed, composition, candidates, priorPortLinkId }),
+                    generation: randomBytes(16).toString('hex') };
                 const filter = { _id: snapshot._id }, read = { session, timeoutMS: TIMEOUT };
                 if (insertOnly) {
                     need(await store().findOne(filter, read) === null);
@@ -505,4 +543,4 @@ function createLinkScopeSnapshotStore({ Link }) {
 module.exports = { createAppliedLinkScopeSnapshot, createLinkScopeSnapshotStore, linkScopeCompositionHints,
     priorLinkScopeComposition, planShortLinkScope, reserveIdentityRefusal, reserveSnapshotRefusalFor, reserveSnapshotMissing,
     snapshotProfileMismatch, snapshotAccountState, snapshotRefusal, snapshotWriteUnknown, isSnapshotWriteUnknown, appliedPortPredecessor,
-    shortLinkScopeReason, predecessorProfileMismatch, COLLECTION, UNPROVED };
+    shortLinkScopeReason, predecessorProfileMismatch, coreScopeLinks, COLLECTION, UNPROVED };

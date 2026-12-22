@@ -19,10 +19,13 @@ const {operationRefusalForError}=require('../services/rebuildKcpAdmission');
 const {operationSshFailureForError,publicOperationErrorCode,operationErrorMessage}=require('../services/rebuildOperationErrors');
 const {reserveSnapshotRefusalFor,reserveSnapshotMissing,snapshotProfileMismatch,snapshotAccountState,
     isSnapshotWriteUnknown,shortLinkScopeReason,predecessorProfileMismatch}=require('../services/rebuildShortLinkScope');
+const { CORE_SNAPSHOT_UNSUPPORTED, CORE_SNAPSHOT_MISMATCH, CORE_SNAPSHOT_UNKNOWN } = require('../services/rebuildCoreSnapshotStatus');
 const snapshotMessages = Object.freeze({
     [reserveSnapshotMissing]: 'network.relayReserve.snapshotRequired',
     [snapshotProfileMismatch]: 'network.relayReserve.snapshotProfileMismatch',
     [snapshotAccountState]: 'network.relayReserve.snapshotAccountState',
+    ...Object.fromEntries([CORE_SNAPSHOT_UNSUPPORTED, CORE_SNAPSHOT_MISMATCH, CORE_SNAPSHOT_UNKNOWN]
+        .map(code => [code, `network.rebuildPreview.operationErrors.${code}`])),
 });
 const {detectLanguage,t}=require('../middleware/i18n');
 const {sessionBinding,resolveSteps,unit}=require('../services/rebuildOperationProgress');

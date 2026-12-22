@@ -1298,6 +1298,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     req.progress?.advance?.('profiles');
                 }
                 requireProof(snapshot);
+                if (Object.hasOwn(snapshot, 'coreIdentities')) await require('./rebuildCoreReattestation')
+                    .verifyPublishedCoreSnapshot(snapshot, snapshotInput.nodes, verifyOwner, Link.db);
                 const hints = linkScopeCompositionHints(snapshot);
                 const owned = checkStockOpening();
                 function checkStockOpening() {
@@ -1715,6 +1717,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     const {linkScopeCompositionHints,priorLinkScopeComposition,planShortLinkScope,shortLinkScopeReason}=require('./rebuildShortLinkScope');
                     const linkId = String(anchor._id);
                     let snapshot=await linkSnapshots.read({nodes,links});
+                    if(snapshot&&Object.hasOwn(snapshot,'coreIdentities'))await require('./rebuildCoreReattestation')
+                        .verifyPublishedCoreSnapshot(snapshot,nodes,verifyLock,Link.db);
                     // Missing sparse evidence only supports the independently
                     // recorded old port. Other edits still use the guarded
                     // live predecessor lane; they cannot seed a snapshot here.

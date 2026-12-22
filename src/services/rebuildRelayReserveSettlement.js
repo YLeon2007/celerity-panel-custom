@@ -43,7 +43,10 @@ async function settleRelayReserve({ Link, Node, plan, snapshot, rows, observed, 
         settled.set(id(row), { row, update, next });
     }
     const expected = rows.filter(row => !removed.includes(row)).map(row => settled.get(id(row))?.next ?? row);
-    const nextSnapshot = plan.successorSnapshot(expected, observed);
+    const nextSnapshot = { ...plan.successorSnapshot(expected, observed), generation: epoch };
+    // The new graph has a different roster. Its normal profile settlement
+    // is not a fresh binary observation of all members of that roster.
+    delete nextSnapshot.coreIdentities;
     const store = Link.db.collection(COLLECTION);
     const oldSelector = { _id: snapshot._id };
     const target = { _id: nextSnapshot._id };

@@ -749,10 +749,16 @@ router.get('/nodes/:id', async (req, res) => {
         const exitOptions = rebuild && renderNode.type === 'xray' && renderNode.cascadeRole === 'portal' && !renderNode.useCustomConfig
             ? [...projectExtraInboundExitOptions(exitPortal, cascadeLinks || []),
                 ...await readRelayExitOptions(exitPortal, cascadeLinks || [])] : undefined;
+        let coreSnapshotReason;
+        if (rebuild && node.type === 'xray' && HyNode.db?.db) {
+            const { readCoreSnapshotStatus, CORE_SNAPSHOT_UNKNOWN } = require('../../services/rebuildCoreSnapshotStatus');
+            coreSnapshotReason = await readCoreSnapshotStatus({ nodeId: String(node._id), Node: HyNode }).catch(() => CORE_SNAPSHOT_UNKNOWN);
+        }
         render(res, 'node-form', {
             title: `${res.locals.t('nodes.editNode')}: ${node.name}`,
             page: 'nodes',
             node: renderNode,
+            coreSnapshotReason,
             setupTabScope,
             portalIdentityEnabled,
             portalIdentityRotationOnly: rebuild && !portalIdentityEnabled && portalIdentity.setupCandidate(exitPortal),
