@@ -437,12 +437,24 @@ test('real Mongo mounted simple fork: consented Add and Remove use four stock tr
         assert.deepEqual(f.host.attempts.slice(attempts), []);
         assert.deepEqual(f.host.effects.slice(effects), []);
         assert.equal(await f.locks.findOne({ _id: 'apply' }, majority), null);
+        if (removing) {
+            const edge = (id, source, target, state = 'retained') => ({ id, source, target, state });
+            assert.deepEqual(preview.body.previewGraph, {
+                version: 1, kind: 'remove-reserve',
+                nodes: [P,R1,R2,A,B].map((id, i) => ({ id, label: `Fixture ${roles.get(id)} ${i+1}`,
+                    state: id === R1 ? 'retained' : 'changed' })),
+                edges: [edge(ANCHOR,P,R1), edge(PA,R1,A), edge(PB,R1,B),
+                    edge(branch.inboundLinkId,P,R2,'reserve-removed'), edge(branch.geoOutboundLinkId,R2,A,'reserve-removed'),
+                    edge(branch.outboundLinkId,R2,B,'reserve-removed')].sort((a, b) => a.id.localeCompare(b.id)),
+            });
+        } else assert.equal(preview.body.previewGraph, undefined);
         const contacted = f.host.contacts.length, appliedFrom = f.mongo.commands.length;
         const operation = randomUUID();
         const applied = await f.normalApply(previewId, operation, reserveRestart.consentToken);
         assertReply(applied, `${direction} with exact consent`);
         expectContacts(contacted);
         assert.equal(applied.body.allowed, true);
+        assert.equal(applied.body.previewGraph, undefined);
         assert.equal(applied.body.previewId, previewId);
         assert.equal(applied.body.operationId, operation);
         assert.deepEqual(await f.status(operation), { status: 200, body: { operationId: operation, status: 'succeeded' } });

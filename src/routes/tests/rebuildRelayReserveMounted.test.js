@@ -927,6 +927,13 @@ test('legacy portal Xray refresh: Preview is read-only and Apply removes just th
     assert.deepEqual(refreshed.body.nodes,matching.body.nodes);
     assert.deepEqual(reserveEstate(f),before);
     assert.deepEqual([f.effects,f.dispatches,f.businessWrites],[[],[],[]]);
+    const edge = (id, source, target, state = 'retained') => ({ id, source, target, state });
+    assert.deepEqual(refreshed.body.previewGraph, {
+        version: 1, kind: 'remove-reserve',
+        nodes: [P,M,R,G,S,T].map((id, i) => ({ id, label: `Fixture ${i}`, state: [P,R,G].includes(id) ? 'changed' : 'retained' })),
+        edges: [edge(INGRESS,P,R,'reserve-removed'), edge(EGRESS,R,G,'reserve-removed'),
+            edge(ANCHOR,P,M), edge(EXIT,M,G), edge(SIBLING,P,S), edge(SIBLING_EXIT,S,T)],
+    });
 
     // A new build with the same version must not consume the old confirmation.
     fault.portalBuildDigest = 'c'.repeat(64);

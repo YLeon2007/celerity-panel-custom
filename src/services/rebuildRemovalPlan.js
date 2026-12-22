@@ -381,7 +381,7 @@ function buildProjection({ Node, Link, row, linkId, inventory, originals, nodes,
     }
 
     return {
-        nodes: projected, fallbacks,
+        nodes: projected, fallbacks, beforeLinks: beforeRows,
         binding: { removed: linkId, cards: nodes.map(cardImage).sort(compare),
             affected: [...impacted].sort(([a], [b]) => a.localeCompare(b)).map(([nodeId, entry]) =>
                 [nodeId, entry.affected.map(({ extra, ids }) => [extra.id, extra.inboundTag, ids])]) },

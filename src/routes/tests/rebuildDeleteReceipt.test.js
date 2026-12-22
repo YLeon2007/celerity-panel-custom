@@ -217,7 +217,7 @@ async function fixture(t, { protectedDrop = false } = {}) {
             if (state.extraExit) await assertExit();
         },
         build: async ids => ({ candidates: ids.flatMap(nodeId => ['main', 'bridge'].map(profile => ({ nodeId, profile, config }))),
-            ...(protectedDrop && { removal: { binding: ['fixture-removal'] } }) }),
+            ...(protectedDrop && { removal: { binding: ['fixture-removal'], beforeLinks: [link] } }) }),
         nodeName: () => state.label,
         read: async (nodeId, profile) => {
             const profileConfig = live.get(`${nodeId}:${profile}`) ?? config;
@@ -424,6 +424,12 @@ for (const lang of ['ru', 'en']) test(`${lang}: mounted coordinator removal cons
     const fresh = await reviewRemoval();
     assert.notEqual(previewReplies[0].previewId, previewReplies[1].previewId);
     assert.notEqual(previewReplies[0].acceptClientChanges, previewReplies[1].acceptClientChanges);
+    assert.deepEqual(previewReplies[1].previewGraph, {
+        version: 1, kind: 'remove-link',
+        nodes: [{ id: portal, label: f.state.label, state: 'changed' }, { id: relay, label: f.state.label, state: 'retained' }]
+            .sort((a, b) => a.id.localeCompare(b.id)),
+        edges: [{ id: linkId, source: portal, target: relay, state: 'removed' }],
+    });
     assert.deepEqual(previewReplies[1].clientChanges[0].inbounds,
         [{ tag: 'fixture-extra', port: 8443, changes: [{ field: 'removed' }] }]);
     ui.get('Apply').onclick({ detail: 1 });

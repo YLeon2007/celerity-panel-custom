@@ -5,6 +5,7 @@ const {linkSnapshotBytes}=require('./rebuildLinkSnapshot');
 const {isIpv6Link}=require('../utils/cascadeTransport');
 const {publishObservers,projectObservation,targetDigest}=require('./rebuildOrdinaryApplyObservation');
 const {addExitImpacts,hasObservedScopedTransit,extraInboundExitDiff}=require('./rebuildPreviewExitImpact');
+const {removalPreviewGraph}=require('./rebuildRemovalPreviewGraph');
 const {hasReverseObservationEmail}=require('./rebuildReverseIdentity');
 const {refuseStaleKcpPreview}=require('./rebuildKcpAdmission');
 const {hasAccountProfile,planAccountApply}=require('./rebuildAccountApply');
@@ -163,6 +164,7 @@ async function reserveSelection(d, req, inventory, explicitAnchor, verify, retir
         if (req.preview) {
             req.progress?.advance?.('finish');
             return { ...result, ...(expectedAdd && { reserveAddNodeId: expectedAdd }),
+                ...(lane.previewGraph && { previewGraph: lane.previewGraph }),
                 ...(lane.reserveRestart ? { reserveRestart: { ...lane.reserveRestart, consentToken } } :
                 consentToken && { portalRestart: { ...lane.portalRestart, consentToken } }) };
         }
@@ -916,6 +918,13 @@ async function runGraph(d, req, retire = false) {
                         if(await verify()!==false)exactScopedPreviews.add(result);
                     }
                 }catch{/* Keep the original refusal. */}
+                const confirmableRemoval=removalMembership&&admissible&&!transitBlocked&&!routingNodes.size;
+                if(exactRemoval&&(result.allowed===true||confirmableRemoval)){
+                    const graph=removalPreviewGraph({kind:'remove-link',nodes,links:removal?.beforeLinks,
+                        removedIds:removed.map(id),nameFor:d.nodeName,
+                        changedIds:report.filter(row=>row.profiles.some(profile=>profile.change!=='unchanged')).map(row=>row.nodeId)});
+                    if(graph)result.previewGraph=graph;
+                }
                 if(result.allowed===true)progress?.advance?.('finish');
                 return result;
             }

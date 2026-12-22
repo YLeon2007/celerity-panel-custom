@@ -676,11 +676,24 @@ test('a duplicate geo edge survives removal, but removing the entire relay/targe
     sibling.portalNode = new ObjectId(ids.relay);
     await assert.rejects(service.previewRetireRelay(ids.relay), { code: 'REBUILD_EXIT_IN_USE' });
     assert.deepEqual(effects, []);
+    const readOnly = unchanged(f, ['connect']);
     const p = await previewRemove();
     assert.equal(p.status, 200, JSON.stringify(p.json));
     assert.equal(p.json.allowed, true);
+    readOnly();
+    const changed = new Set(p.json.nodes.filter(row => row.profiles.some(profile => profile.change !== 'unchanged'))
+        .map(row => row.nodeId));
+    assert.ok(changed.size > 0 && changed.size < f.nodes.length, 'the planned profile changes are not the entire component');
+    const edge = (id, source, target, state = 'retained') => ({ id, source, target, state });
+    assert.deepEqual(p.json.previewGraph, {
+        version: 1, kind: 'remove-link',
+        nodes: f.nodes.map(({ _id, name }) => ({ id: String(_id), label: name, state: changed.has(String(_id)) ? 'changed' : 'retained' })),
+        edges: [edge(linkId, ids.portal, ids.relay), edge(ids.exit, ids.relay, ids.bridge, 'removed'),
+            edge(ids.otherExit, ids.relay, ids.otherBridge), edge(duplicate, ids.relay, ids.bridge)].sort((a, b) => a.id.localeCompare(b.id)),
+    });
     const removed = await send('DELETE', `/links/${ids.exit}`, { expectedPreview: p.json.previewId });
     assert.equal(removed.status, 200, JSON.stringify(removed.json));
+    assert.equal(removed.json.previewGraph, undefined);
     assert.equal(removed.json.deleted, ids.exit);
     assert.ok(!rows.some(r => String(r._id) === ids.exit));
     assert.equal(selectedChannel(), egressTag({ id: duplicate, mode: 'reverse' }));
@@ -690,6 +703,27 @@ test('a duplicate geo edge survives removal, but removing the entire relay/targe
     assert.deepEqual(await send('PUT', `/links/${duplicate}`, { active: false }), veto);
     assert.equal((await tool('manage_cascade', { action: 'update', id: duplicate, data: { active: false } })).code, 'REBUILD_EXIT_IN_USE');
     preservedLastPath();
+});
+
+test('an unrepresentable removal graph leaves the mounted text Preview confirmable', async t => {
+    const f = fixture(t, { transport: true });
+    f.rows.splice(1);
+    const selector = { linkId: ids.exit };
+    const initial = await f.send('POST', '/rebuild/preview', selector);
+    assert.equal(initial.json.allowed, true);
+    assert.equal(initial.json.previewGraph, undefined);
+    assert.equal((await f.send('POST', '/topology/deploy', { ...selector, expectedPreview: initial.json.previewId })).status, 200);
+    const read = () => f.send('POST', '/rebuild/preview', { ...selector, remove: true });
+    const rendered = await read();
+    assert.ok(rendered.json.previewGraph);
+    f.nodes.find(node => String(node._id) === ids.bridge).name = '\u202e<>\n';
+    const preserved = unchanged(f, ['connect']);
+    const textOnly = await read();
+    preserved();
+    assert.deepEqual([textOnly.status, textOnly.json.allowed, textOnly.json.removal], [200, true, true]);
+    assert.deepEqual(textOnly.json.nodes, rendered.json.nodes);
+    assert.equal(Object.hasOwn(textOnly.json, 'previewGraph'), false);
+    assert.match(textOnly.json.previewId, /^[a-f0-9]{128}$/);
 });
 
 test('mounted MCP checks panel CSRF for session Rebuild writes and admits an authenticated API key', async t => {

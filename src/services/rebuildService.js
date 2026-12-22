@@ -3,6 +3,7 @@ const {isDeepStrictEqual}=require('node:util');
 const {isRebuildEnabled,scopedMode,scopedModeIssue}=require('./rebuildMode');
 const {runRebuild,runRetireGraph,retirementScope,componentFor,fingerprintLinks,hasProtectedClientInbound,profilePreview,
     isOrdinaryMembershipConsent,isOrdinaryScopedPreview,isCascadePublicationPreview,exactRemovalRequest,isRelayReservePreview}=require('./rebuildCoordinator');
+const {removalPreviewGraph}=require('./rebuildRemovalPreviewGraph');
 const {cascadePublicationField,configuredForPublication,captureCascadePublication,preflightCascadePublication,
     settleCascadePublication,verifyCascadePublication}=require('./rebuildCascadePublicationSettlement');
 const {ordinaryScopedReasons:scopedReason,portalIdentityRequired,peerIdentityRequired,pythonStdlibMissing,activationNotDispatched,scopeFailureDetail,verifyScopedConnection}=require('./rebuildOrdinaryScopedRefusals');
@@ -1501,9 +1502,14 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 await recheck();
                 const reserveRestart = plan.simple ? { nodes:plan.startup.filter(row=>row.nodeId!==plan.controller.nodeId||lane.portalRestart)
                     .map(({nodeId,profile})=>({nodeId,profile,estimatedSeconds:[5,10],ppp:nodeId===plan.directNodeId})) } : undefined;
+                // The settled opening still contains the owned branch. The
+                // startup roster alone omits untouched primary and sibling nodes.
+                const previewGraph = req.preview && plan.direction==='remove' ? removalPreviewGraph({kind:'remove-reserve',
+                    nodes:opening.snapshotNodes.map(row=>String(row._id)),links:opening.snapshotLinks,removedIds:plan.ownedLinkIds,
+                    changedIds:plan.changedProfiles.map(row=>row.nodeId),nameFor:id=>nodes.find(node=>String(node._id)===id)?.name}) : undefined;
                 return {binding:scopedDigest(linkSnapshotBytes({wire:lane.binding,cores,states:rawStates,reserveRestart,
                     ...(directBinding && { directBinding:relayBindingIdentity(directBinding) })})),
-                    portalRestart:plan.simple?undefined:lane.portalRestart,reserveRestart,
+                    portalRestart:plan.simple?undefined:lane.portalRestart,reserveRestart,previewGraph,
                     nodes:plan.startup.map(step=>{
                         const {before,after}=plan.changedProfileBytes(step.nodeId,step.profile);
                         return {nodeId:step.nodeId,name:plainName(nodes.find(row=>String(row._id)===step.nodeId).name),
