@@ -731,10 +731,10 @@ def snapshot(role, end, offset=None, login=None, *, wires, phase=None):
     expected = phase_pin(role,phase)
     is_exit = role in EXIT_ROLES
     unit = 'xray-bridge.service' if is_exit else 'xray.service'
-    profile = '/usr/local/etc/'+unit.removesuffix('.service')+'/config.json'
+    profile = str(RESERVE_MAIN) if role == 'R2' else '/usr/local/etc/'+unit.removesuffix('.service')+'/config.json'
     opening = service(unit,end)
     if role == 'R2' and opening['ActiveState'] == 'inactive':
-        need(phase is None or phase in ('baseline','after-remove'), 'RESERVE_XRAY_PHASE')
+        need(phase is None or phase == 'after-remove', 'RESERVE_XRAY_PHASE')
         project_profile({'inbounds':[],'outbounds':[]},role,wires)
         exe = binary_identity(None,expected) if phase is not None else None
         need(opening['MainPID'] == '0' and service(unit,end) == opening and offset in (None,0), 'IDLE_UNIT')
@@ -743,7 +743,6 @@ def snapshot(role, end, offset=None, login=None, *, wires, phase=None):
         if phase is not None:
             mark.update(phase=phase,exe=exe)
         return mark if offset is None else dict(mark,data='')
-    need(role != 'R2' or phase != 'baseline', 'RESERVE_XRAY_PHASE')
     pid = int(opening['MainPID']); epoch = proc_epoch(pid)
     need(opening['ActiveState']=='active' and opening['SubState']=='running' and pid > 1 and
          matches(sf.NONCE,opening['InvocationID']) and opening['InvocationID'] != '0'*32, 'RUNNING_UNIT')
@@ -756,6 +755,9 @@ def snapshot(role, end, offset=None, login=None, *, wires, phase=None):
     raw, meta = readfile(profile, 4*1024*1024); config = decode(raw)
     need(config['log'].get('access') == LOG and config['log'].get('loglevel') != 'none', 'STOCK_ACCESS_UNAVAILABLE')
     inbound,outbound = project_profile(config,role,wires)
+    if role == 'R2' and phase == 'baseline':
+        # Stock relay Setup starts MAIN even though no reserve links exist.
+        need(not inbound and not outbound, 'RESERVE_XRAY_PHASE')
     ports = {row[0] for row in inbound}
     if not is_exit:
         ports.add(API)
@@ -1439,7 +1441,7 @@ class Witness:
 
     def _read_marks(self,end,opening=None,*,phase=None):
         # Read native generations for all roles; P is the actual panel worker,
-        # not an SSH proxy on the host. Inactive R2 alone has an empty window.
+        # not an SSH proxy on the host. Only an admitted inactive R2 has an empty window.
         self.f.gate(); guest(self.f.rows['P'],end)
         opts={}
         if self.managed_updates:

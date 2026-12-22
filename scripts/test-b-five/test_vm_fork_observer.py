@@ -185,7 +185,8 @@ class Observer(unittest.TestCase):
         w.wire_phase=w.managed_phase='baseline'
         for row in w._managed_epoch.values():
             row['phase']='baseline'
-        w._managed_epoch['R2'].update(epoch=[0,'0'],invocation='',owners={},log=None,offset=0)
+        w._managed_epoch['R2'].update(epoch=[11,'10'],invocation='1'*32,
+                                      owners={'61000':['127.0.0.1',11]},offset=0)
         w._managed_epoch['P']['owners']['443']=['0.0.0.0',666]
         self.opening['P']['owners']['443']=['0.0.0.0',777]
         self.phase('after-add','P')
@@ -220,14 +221,14 @@ class Observer(unittest.TestCase):
         self.assertEqual([x[-1] for x in seen],[v.OLD_XRAY_SHA256]*3+[v.sf.XRAY_SHA256])
         self.assertIn(b'SIMPLE_FORK_TRAFFIC_XRAY_PHASE',dst.buffer.getvalue())
 
-    def test_inactive_r2_only_before_add_or_after_remove(self):
+    def test_inactive_r2_is_not_a_setup_baseline_or_an_applied_reserve(self):
         idle=dict(MainPID='0',InvocationID='',ActiveState='inactive')
         with patch.object(v,'service',return_value=idle),patch.object(v,'binary_identity',side_effect=lambda p,h:[h,1,2]) as exe:
-            before=v.snapshot('R2',0,wires=[],phase='baseline')
-            self.assertEqual(before['epoch'],[0,'0'])
-            exe.assert_called_once_with(None,v.OLD_XRAY_SHA256)
-            with self.assertRaisesRegex(v.Refused,'RESERVE_XRAY_PHASE'):
-                v.snapshot('R2',0,wires=[],phase='after-add')
+            self.assertEqual(v.snapshot('R2',0,wires=[])['epoch'],[0,'0'])
+            for phase in ('baseline','after-add','after-r2','after-p'):
+                with self.subTest(phase=phase),self.assertRaisesRegex(v.Refused,'RESERVE_XRAY_PHASE'):
+                    v.snapshot('R2',0,wires=[],phase=phase)
+            exe.assert_not_called()
             self.assertEqual(v.snapshot('R2',0,wires=[],phase='after-remove')['exe'][0],v.sf.XRAY_SHA256)
 
 
@@ -302,6 +303,22 @@ class NativeObserver(unittest.TestCase):
             override,reply=v.rpc_info(older.pid,port,group,rt,end,expected=v.OLD_XRAY_SHA256)
             self.assertIsNone(override)
             self.assertIn(b'Selects:',reply)
+            # Model only systemd's read-only unit reply. Exercise the real
+            # Setup-like detached MAIN process, profile, listeners and log.
+            running = dict(MainPID=str(older.pid), InvocationID='a'*32,
+                           ActiveState='active', SubState='running')
+            with patch.object(v,'service',return_value=running), \
+                 patch.object(v,'RESERVE_MAIN',cfg), patch.object(v,'LOG',str(log)), patch.object(v,'API',port):
+                mark = v.snapshot('R2',end,wires=[],phase='baseline')
+                self.assertEqual((mark['phase'],mark['epoch'],mark['exe']),('baseline',opened,old_exe))
+                self.assertEqual((mark['in'],mark['out']),([],[]))
+                self.assertEqual(mark['owners'],v.listeners(older.pid,{port}))
+                current = v.snapshot('R2',end,mark['offset'],wires=[],phase='baseline')
+                self.assertEqual(v.window_mark(mark,current),b'')
+                with self.assertRaisesRegex(v.Refused,'REVERSE_INBOUND'):
+                    v.snapshot('R2',end,wires=[['R2','A',40000,'a'*8]],phase='baseline')
+                with self.assertRaisesRegex(v.Refused,'XRAY_PIN'):
+                    v.snapshot('R2',end,wires=[],phase='after-r2')
             install(new,v.sf.XRAY_SHA256)
             for pin in (v.OLD_XRAY_SHA256,v.sf.XRAY_SHA256):
                 with self.assertRaisesRegex(v.Refused,'XRAY_LIVE_EXE'):
