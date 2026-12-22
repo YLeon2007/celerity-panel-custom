@@ -452,7 +452,7 @@ setImmediate(() => {
             # Exercise the real TAR writer and streaming guest installer, not
             # an independently written copy of the panel ZIP for the consumer.
             import tarfile
-            worker = (h/'vm_guest.py').read_bytes()
+            worker = prep.worker_payload()
             files = {**dict.fromkeys(guest.destinations('P'), b'non-panel-fixture'),
                      'panel_payload': media, 'panel_worker': (h/'vm_panel.py').read_bytes()}
             disk, guest_fs = work/'P.seed', work/'guest'
@@ -487,7 +487,7 @@ guest.PANEL_PAYLOAD = root/'var/lib/c3-testb-panel.zip'
 guest.PANEL_RUNTIME = runtime = Path('/work/runtime')
 # Actual bwrap loopback routes, not the five-guest NIC roster in this test.
 guest.net = lambda: ()
-guest.network_ok = lambda *_: vm.host_routes()
+guest.network_ok = lambda *_, **__: vm.host_routes()
 phases = []
 result = guest.panel_probe('f'*32, 120, manifest, lambda phase: phases.append((phase,time.monotonic_ns())),
                            lambda: False)

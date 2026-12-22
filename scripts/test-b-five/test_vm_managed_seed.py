@@ -158,10 +158,7 @@ class ManagedSeedTests(unittest.TestCase):
             names = (*l.VM_HARNESS, *l.exercise_modules({}, l.VM_MANAGED_FORK))
             for name in names:
                 src = l.HERE/name
-                # Sibling-owned activation/snapshot code is not required by intake.
-                data = (b'raise RuntimeError("seed test must not run exercise sources")\n'
-                        if not src.exists() and name in (l.VM_MANAGED_MODULE, 'vm_fork_snapshot.py') else src.read_bytes())
-                (staged/name).write_bytes(data)
+                (staged/name).write_bytes(src.read_bytes())
             harness = {name: l.digest(staged/name) for name in names}
             l.save(work/'source.json', {'harness': harness})
             archive = work/'candidate.tar'
@@ -176,12 +173,9 @@ class ManagedSeedTests(unittest.TestCase):
                              {work/panel_seed.MANAGED_RELEASE_PINS, *(
                                  work/panel_seed.MANAGED_RELEASE_DIR/Path(name).name for name in release.SEED_MODES)})
             host_ns = l.ns(fields=vm.VM_NS)
-            # Reuse the ordinary fork mount argv, then add the managed extras.
-            # The sibling Controller selects exactly these extras for managed mode.
-            argv = vm.sandbox_args(work, output, {'exercise': l.VM_EXERCISE, 'vmHostNamespaces': host_ns, 'boot': l.boot()},
+            argv = vm.sandbox_args(work, output, {'exercise': l.VM_MANAGED_FORK, 'vmHostNamespaces': host_ns, 'boot': l.boot()},
                                    {'archiveSha256': l.digest(archive), 'harness': harness}, accel='tcg')
             result = sp.run([*argv[:argv.index('--')],
-                             *(arg for path, source in extra.items() for arg in ('--ro-bind', source, path)),
                              '--', vm.PY, '-Bs', '-c', INTAKE,
                              *(json.dumps(obj) for obj in (harness, host_ns, l.digest(archive), list(extra)))],
                             capture_output=True, text=True, timeout=45, env=l.ENV)

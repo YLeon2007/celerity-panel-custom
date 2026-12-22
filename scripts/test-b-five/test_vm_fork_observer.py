@@ -158,6 +158,28 @@ class Observer(unittest.TestCase):
                 with self.assertRaisesRegex(v.Refused,'MANAGED_MARK_INPUT'):
                     w.managed_marks(1)
 
+    def test_update_book_preserves_native_guards_without_pre_preview_https(self):
+        w = self.native_model()
+        before = w.managed_marks(1, probe=False)
+        self.phase('after-add', 'R2')
+        w.rebind_after_updates(before, 1, role='R2', rollback=True, probe=False)
+        before = w.managed_marks(1, probe=False)
+        self.phase('after-p', 'R2', 'P')
+        result = w.rebind_after_updates(before, 1, probe=False)
+        self.assertEqual(w.managed_phase, 'after-p')
+        self.assertNotEqual(result['P']['epoch'], before['P']['epoch'])
+        self.probe.assert_not_called()
+
+    def test_no_https_rebind_still_refuses_live_generation_drift(self):
+        w = self.native_model()
+        before = w.managed_marks(1, probe=False)
+        self.phase('after-p', 'R2', 'P')
+        self.opening['P']['invocation'] = before['P']['invocation']
+        with self.assertRaisesRegex(v.Refused, 'MANAGED_FRESH_EPOCH'):
+            w.rebind_after_updates(before, 1, probe=False)
+        self.assertEqual(w.managed_phase, 'after-add')
+        self.probe.assert_not_called()
+
     def test_confirmed_add_batch_then_hot_remove_does_not_rebind_portal_again(self):
         w=self.native_model()
         w.wire_phase=w.managed_phase='baseline'

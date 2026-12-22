@@ -1453,10 +1453,11 @@ class Witness:
         self.next+=1
         return endpoint
 
-    def _verified_marks(self,end,*,phase=None,check=None):
+    def _verified_marks(self,end,*,phase=None,check=None,probe=True):
         # Bridge units have no loopback API. Verify them by visiting both
         # dedicated exit lanes with the existing, pinned subscriber transport.
         need(not self._managed_failed, 'MANAGED_OBSERVATION_CLOSED')
+        need(type(probe) is bool and (probe or self.managed_updates), 'MANAGED_PROBE_INPUT')
         opts = {'phase':phase} if phase is not None else {}
         opening=self._read_marks(end,**opts)
         if self.managed_updates:
@@ -1466,6 +1467,10 @@ class Witness:
                 check(opening)
             elif self._managed_epoch is not None:
                 need(all(same_mark(self._managed_epoch[r],opening[r]) for r in sf.ROLES), 'MANAGED_EPOCH_DRIFT')
+        if not probe:
+            # The post-Add update book opens a new native log interval but must
+            # not send subscriber traffic before the stock reserve Preview.
+            return opening,opening
         draft=opening
         for role,lane in zip(EXIT_ROLES,LANES):
             endpoint=self._destination(lane,self.f.targets[lane])
@@ -1473,7 +1478,7 @@ class Witness:
             draft={r:{k:v for k,v in row.items() if k!='data'} for r,row in proof['windows'].items()}
         return draft,opening
 
-    def _change_wires(self, phase, end):
+    def _change_wires(self, phase, end, *, probe=True):
         if (self.wire_phase,phase) not in (('baseline','added'),('added','removed')):
             return
         if not self.managed_updates:
@@ -1496,7 +1501,7 @@ class Witness:
                      'MANAGED_HOT_REMOVE')
         try:
             self.wires=self.read_wires(phase,left(end))
-            marks,opening=self._verified_marks(end,phase=target,check=check)
+            marks,opening=self._verified_marks(end,phase=target,check=check,probe=probe)
         except Exception:
             # Some pipes may already have moved to the candidate phase.
             self._managed_failed=True
@@ -1505,20 +1510,20 @@ class Witness:
         return marks,opening
 
     @clean
-    def managed_marks(self,timeout,*,added=False):
+    def managed_marks(self,timeout,*,added=False,probe=True):
         """Capture the native preimage; added=True can join acknowledged Add first."""
         need(self.managed_updates and self.enrolled and not self._managed_failed and
-             self._managed_ticket is None and type(added) is bool,'MANAGED_MARK_INPUT')
+             self._managed_ticket is None and type(added) is bool and type(probe) is bool,'MANAGED_MARK_INPUT')
         end=self.f.deadline(timeout)
-        joined=self._change_wires('added',end) if added else None
+        joined=self._change_wires('added',end,probe=probe) if added else None
         need(self.managed_phase in ('after-add','after-r2'),'MANAGED_MARK_PHASE')
-        marks,_=joined if joined is not None else self._verified_marks(end)
+        marks,_=joined if joined is not None else self._verified_marks(end,probe=probe)
         self.f.gate(); left(end)
         self._managed_ticket=(self.managed_phase,digest(encode(marks)))
         return decode(encode(marks))
 
     @clean
-    def rebind_after_updates(self,before,timeout,*,role=None,rollback=False):
+    def rebind_after_updates(self,before,timeout,*,role=None,rollback=False,probe=True):
         """After a known ACK only: R2, then P, or a fully acknowledged batch.
 
         An explicit R2 rollback still requires a distinct old-binary generation.
@@ -1526,7 +1531,7 @@ class Witness:
         """
         phase=self.managed_phase
         need(self.managed_updates and self.enrolled and not self._managed_failed and
-             self._managed_ticket is not None and type(rollback) is bool and
+             self._managed_ticket is not None and type(rollback) is bool and type(probe) is bool and
              self._managed_ticket==(phase,digest(encode(before))), 'MANAGED_REBIND_INPUT')
         if rollback:
             need(role=='R2' and phase=='after-add' and not self._managed_rolled_back,'MANAGED_REBIND_PHASE')
@@ -1547,7 +1552,7 @@ class Witness:
                 else:
                     need(same_mark(before[r],opening[r]),'MANAGED_PEER_DRIFT')
         try:
-            marks,_=self._verified_marks(end,phase=target,check=check)
+            marks,_=self._verified_marks(end,phase=target,check=check,probe=probe)
             self.f.gate(); left(end)
         except Exception:
             self._managed_failed=True
