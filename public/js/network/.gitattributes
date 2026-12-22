@@ -1,2 +1,3 @@
 # The generated graph bundle embeds upstream GLSL template literals verbatim.
 dist/chunks/graph-*.js whitespace=-blank-at-eol
+dist/preview-graph.js whitespace=-blank-at-eol

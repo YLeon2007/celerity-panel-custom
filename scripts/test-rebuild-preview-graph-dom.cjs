@@ -1,0 +1,160 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+const { test } = require('node:test');
+const vm = require('node:vm');
+const { getLocale, t } = require('../src/middleware/i18n');
+
+const shared = readFileSync(require.resolve('../public/js/rebuild-preview.js'), 'utf8');
+const partial = readFileSync(require.resolve('../views/partials/rebuild-preview.ejs'), 'utf8');
+const flush = () => new Promise(resolve => setImmediate(resolve));
+const deferred = () => Promise.withResolvers();
+const graph = { version: 1, kind: 'remove-link', nodes: [
+    { id: 'portal', label: 'Preview portal', state: 'changed' }, { id: 'gateway', label: 'Preview gateway', state: 'retained' },
+], edges: [{ id: 'selected', source: 'portal', target: 'gateway', state: 'removed' }] };
+const report = { allowed: true, removal: true, previewId: 'a'.repeat(128), nodes: [{ nodeId: 'a'.repeat(24), role: 'portal',
+    profiles: [{ profile: 'main', change: 'replace', protectedChanged: false, sections: ['routing'] }] }] };
+
+function fixture(load) {
+    const parts = new Map();
+    const window = new EventTarget();
+    const lang = 'en';
+    const labels = vm.runInNewContext(partial.match(/^<%([\s\S]*?)%>/)[1] + '\npreviewLabels', {
+        t: key => t(key, lang), lang, locales: getLocale(lang), locals: {},
+    });
+    Object.assign(window, { _networkRebuildPreviewI18n: labels, location: { origin: 'https://fixture.invalid' } });
+    const element = id => {
+        if (!id.startsWith('rebuildPreview')) return null;
+        if (!parts.has(id)) parts.set(id, {
+            hidden: true, isConnected: true, childElementCount: 0,
+            replaceChildren() { this.childElementCount = 0; },
+            showModal() { this.open = true; },
+            close() { this.open = false; queueMicrotask(() => this.onclose()); },
+        });
+        return parts.get(id);
+    };
+    let now = 0;
+    const document = { readyState: 'loading', getElementById: element, addEventListener() {}, querySelector: () => null };
+    // Substitute only the import boundary; the companion Firefox test loads the emitted module unchanged.
+    vm.runInNewContext(shared.replace(/\bimport\(/g, 'load('), { window, document, load, performance: { now: () => now }, URL });
+    const part = suffix => element('rebuildPreview' + suffix);
+    const show = (previewGraph, value = report) => window.C3RebuildPreview.confirmRemove({
+        report: { ...value, previewGraph }, lookupNode: () => ({ label: 'Stock text node' }),
+    });
+    return { show, part, labels, age(ms) { now += ms; }, cancel: () => part('Cancel').onclick(), navigate: () => window.dispatchEvent(new Event('pagehide')) };
+}
+
+const stock = ui => {
+    assert.ok(ui.part('Details').textContent.includes('Stock text node'));
+    assert.equal(ui.part('Apply').textContent, ui.labels.remove);
+    assert.equal(ui.part('Apply').hidden, false);
+};
+
+test('optional graph mounts lazily from Preview, then destroys on close or navigation', async () => {
+    let loads = 0, mounts = 0, destroys = 0;
+    const ui = fixture(async url => {
+        loads++;
+        assert.match(url, /^https:\/\/fixture\.invalid\/js\/network\/dist\/preview-graph\.js\?v=[a-f0-9]{16}$/);
+        return { mount(container, supplied) {
+            mounts++;
+            assert.deepEqual(JSON.parse(JSON.stringify(supplied)), graph);
+            container.childElementCount = 1;
+            return () => { destroys++; };
+        } };
+    });
+    const absent = ui.show();
+    stock(ui);
+    assert.equal(loads, 0);
+    ui.cancel();
+    assert.equal(await absent, null);
+    const first = ui.show(graph);
+    await flush();
+    stock(ui);
+    assert.equal(loads, 1);
+    assert.equal(mounts, 1);
+    assert.equal(ui.part('Graph').hidden, false);
+    ui.cancel();
+    assert.equal(await first, null);
+    assert.equal(destroys, 1);
+    assert.equal(ui.part('Graph').hidden, true);
+    assert.equal(ui.part('Graph').childElementCount, 0);
+    const next = ui.show(graph);
+    await flush();
+    ui.navigate();
+    assert.equal(destroys, 2);
+    assert.equal(ui.part('Graph').hidden, true);
+    ui.cancel();
+    assert.equal(await next, null);
+    assert.equal(destroys, 2);
+});
+
+test('invalid graphs, late imports and partial renderer failure leave the stock confirmation intact', async () => {
+    const module = deferred();
+    let imports = 0, mounts = 0;
+    const ui = fixture(() => { imports++; return module.promise; });
+    const malformed = [null, { ...graph, version: 2 }, { ...graph, kind: 'remove-reserve' },
+        { ...graph, nodes: [graph.nodes[0], graph.nodes[0]] }, { ...graph, edges: [{ ...graph.edges[0], target: 'unknown' }] },
+        { ...graph, nodes: [{ ...graph.nodes[0], label: { html: 'invalid' } }, graph.nodes[1]] }];
+    for (const candidate of malformed) {
+        const pending = ui.show(candidate);
+        stock(ui);
+        assert.equal(ui.part('Graph').hidden, true);
+        ui.cancel();
+        assert.equal(await pending, null);
+    }
+    assert.equal(imports, 0);
+    let pending = ui.show(graph);
+    await flush();
+    ui.cancel();
+    await pending;
+    pending = ui.show();
+    module.resolve({ mount() { mounts++; } });
+    await flush();
+    stock(ui);
+    assert.equal(mounts, 0);
+    assert.equal(ui.part('Graph').hidden, true);
+    ui.cancel();
+    await pending;
+
+    const stalled = deferred();
+    const late = fixture(() => stalled.promise);
+    pending = late.show(graph);
+    late.age(60_000);
+    stalled.resolve({ mount() { mounts++; } });
+    await flush();
+    assert.equal(mounts, 0);
+    stock(late);
+    late.cancel();
+    await pending;
+
+    const broken = fixture(async () => ({ mount(container) { container.childElementCount = 1; throw new Error('renderer fault'); } }));
+    pending = broken.show(graph);
+    await flush();
+    stock(broken);
+    assert.equal(broken.part('Graph').hidden, true);
+    assert.equal(broken.part('Graph').childElementCount, 0);
+    broken.cancel();
+    assert.equal(await pending, null);
+});
+
+test('a rejected import from a dismissed dialog cannot clear a newer graph', async () => {
+    const obsolete = deferred();
+    let attempt = 0;
+    const ui = fixture(() => ++attempt === 1 ? obsolete.promise : Promise.resolve({
+        mount(container) { container.childElementCount = 1; return () => {}; },
+    }));
+    const first = ui.show(graph);
+    await flush();
+    ui.cancel();
+    await first;
+    const second = ui.show(graph);
+    await flush();
+    assert.equal(ui.part('Graph').hidden, false);
+    obsolete.reject(new Error('late asset failure'));
+    await flush();
+    assert.equal(ui.part('Graph').hidden, false);
+    assert.equal(ui.part('Graph').childElementCount, 1);
+    ui.cancel();
+    await second;
+});

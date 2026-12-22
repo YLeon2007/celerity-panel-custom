@@ -2105,6 +2105,16 @@
       "exitOutsideBalancer": "не участвует в балансировке"
     },
     "rebuildPreview": {
+      "previewGraph": {
+        "removeLinkTitle": "Топология после удаления",
+        "removeReserveTitle": "Топология после отключения резерва",
+        "retainedNode": "Сохранённый узел",
+        "changedNode": "Изменённый узел",
+        "removedNode": "Удаляемый узел",
+        "retainedEdge": "Сохранённая связь",
+        "removedEdge": "Удаляемая связь",
+        "reserveRemovedEdge": "Отключаемая резервная связь"
+      },
       "linkRemoval": {
         "fallbackTitle": "Дополнительные инбаунды, которые перейдут на маршрут по умолчанию",
         "fallbackRow": "{node} · {tag}",

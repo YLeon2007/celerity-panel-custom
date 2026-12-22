@@ -2105,6 +2105,16 @@
       "exitOutsideBalancer": "outside balancer"
     },
     "rebuildPreview": {
+      "previewGraph": {
+        "removeLinkTitle": "Topology after removal",
+        "removeReserveTitle": "Topology after reserve withdrawal",
+        "retainedNode": "Retained node",
+        "changedNode": "Changed node",
+        "removedNode": "Removed node",
+        "retainedEdge": "Retained link",
+        "removedEdge": "Removed link",
+        "reserveRemovedEdge": "Withdrawn reserve link"
+      },
       "linkRemoval": {
         "fallbackTitle": "Extra inbounds that will switch to the default route",
         "fallbackRow": "{node} · {tag}",

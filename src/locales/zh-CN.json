@@ -2222,6 +2222,16 @@
       "exitOutsideBalancer": "不参与负载均衡"
     },
     "rebuildPreview": {
+      "previewGraph": {
+        "removeLinkTitle": "移除后的拓扑",
+        "removeReserveTitle": "撤销备用路径后的拓扑",
+        "retainedNode": "保留的节点",
+        "changedNode": "有变更的节点",
+        "removedNode": "移除的节点",
+        "retainedEdge": "保留的链路",
+        "removedEdge": "移除的链路",
+        "reserveRemovedEdge": "撤销的备用链路"
+      },
       "linkRemoval": {
         "fallbackTitle": "以下额外入站将切换到默认路由",
         "fallbackRow": "{node} · {tag}",

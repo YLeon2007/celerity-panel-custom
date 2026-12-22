@@ -310,8 +310,61 @@
         return { details: details.join('\n\n'), warning: warnings.join('\n\n'), protectedChanged };
     }
 
+    function previewGraphFor(report, removing) {
+        const graph = report.previewGraph;
+        if (!exactFields(graph, ['version', 'kind', 'nodes', 'edges']) || graph.version !== 1 ||
+            graph.kind !== (removing ? 'remove-link' : 'remove-reserve') ||
+            !Array.isArray(graph.nodes) || !graph.nodes.length || graph.nodes.length > 128 ||
+            !Array.isArray(graph.edges) || graph.edges.length > 256) return;
+        const validId = id => typeof id === 'string' && id.length > 0 && id.length <= 128 &&
+            !/[^\w.:-]/.test(id);
+        const nodeIds = new Set(), edgeIds = new Set();
+        const nodes = [], edges = [];
+        for (const node of graph.nodes) {
+            if (!exactFields(node, ['id', 'label', 'state']) || !validId(node.id) || nodeIds.has(node.id) ||
+                typeof node.label !== 'string' || node.label.length > 160 ||
+                !['retained', 'changed', 'removed'].includes(node.state)) return;
+            const label = oneLine(node.label);
+            if (!label) return;
+            nodeIds.add(node.id);
+            nodes.push({ id: node.id, label, state: node.state });
+        }
+        for (const edge of graph.edges) {
+            if (!exactFields(edge, ['id', 'source', 'target', 'state']) || !validId(edge.id) || edgeIds.has(edge.id) ||
+                !nodeIds.has(edge.source) || !nodeIds.has(edge.target) ||
+                !['retained', 'removed', 'reserve-removed'].includes(edge.state)) return;
+            edgeIds.add(edge.id);
+            edges.push({ id: edge.id, source: edge.source, target: edge.target, state: edge.state });
+        }
+        return { version: 1, kind: graph.kind, nodes, edges };
+    }
+
+    // Optional display only: never wait for the renderer or consult a map/API for its data.
+    function showPreviewGraph(container, dialog, graph, copy) {
+        if (!container || !graph || !copy) return;
+        let active = true, destroy;
+        const stop = () => {
+            if (!active) return;
+            active = false;
+            window.removeEventListener('pagehide', stop);
+            try { destroy?.(); } catch (_) { /* Stock confirmation must still be usable. */ }
+            destroy = undefined;
+            container.hidden = true;
+            container.replaceChildren();
+        };
+        const deadline = performance.now() + 2000;
+        window.addEventListener('pagehide', stop, { once: true });
+        const url = new URL('/js/network/dist/preview-graph.js?v=9f38e0406a4fff1d', window.location.origin);
+        void import(url.href).then(module => {
+            if (!active || !dialog.open || !container.isConnected || performance.now() > deadline) return;
+            container.hidden = false;
+            destroy = module.mount(container, graph, copy, stop);
+        }).catch(stop);
+        return stop;
+    }
+
     async function showRebuildPreview({ title, warning, details, allowed, applyLabel = '', followupLabel,
-        explicit, lookup, resolution, onCancel, progressWaiting }, labels) {
+        explicit, lookup, resolution, onCancel, progressWaiting, previewGraph }, labels) {
         const dialog = document.getElementById('rebuildPreview');
         // Never replace a pending question with a different Preview.
         if (previewDialogPending || dialog?.open) return false;
@@ -374,7 +427,7 @@
             followup.onclick = null;
         }
         previewDialogPending = true;
-        let cancelled = false, cleanup;
+        let cancelled = false, cleanup, cleanupGraph;
         const markCancelled = () => { cancelled = dialog.open; };
         try {
             const approved = new Promise(resolve => {
@@ -453,11 +506,13 @@
                 if (allowed || followupLabel && followup) cleanup = waiting();
                 if (explicit) cancel.focus?.();
                 get('Body').scrollTop = 0;
+                if (previewGraph) cleanupGraph = showPreviewGraph(get('Graph'), dialog, previewGraph, labels.previewGraph);
             });
             const accepted = await approved;
             if (!accepted && cancelled) onCancel?.();
             return accepted;
         } finally {
+            cleanupGraph?.();
             endWaiting(cleanup);
             if (onCancel) dialog.removeEventListener('cancel', markCancelled);
             dialog.onclose = apply.onclick = cancel.onclick = null;
@@ -1056,13 +1111,14 @@
         const explicit = optIn || !!restart;
         const applyLabel = explicit ? (removing ? removalCopy.review : copy.review) : removing ? labels.remove : labels.apply;
         if (allowed && cancelWarning) text.warning = [text.warning, cancelWarning].filter(Boolean).join('\n\n');
+        const previewGraph = previewGraphFor(report, removing);
         const accepted = await showRebuildPreview({ title, ...text, allowed, applyLabel, explicit,
-            onCancel: allowed ? onCancel : undefined, progressWaiting: true }, labels);
+            onCancel: allowed ? onCancel : undefined, progressWaiting: true, previewGraph }, labels);
         if (!allowed || accepted !== true) return stop(allowed ? labels.cancelled : title);
         if (explicit) {
             const confirmed = await showRebuildPreview({ title: restart ? restartCopy.confirmTitle : removing ? removalCopy.confirmTitle : copy.title,
                 ...text, allowed: true, applyLabel: restart ? restartCopy.confirm : removing ? removalCopy.confirm : copy.apply,
-                explicit: true, progressWaiting: true }, labels);
+                explicit: true, progressWaiting: true, previewGraph }, labels);
             if (!confirmed) return stop(labels.cancelled);
         }
         if (!removing) lookupApprovedNode = lookupNode;
