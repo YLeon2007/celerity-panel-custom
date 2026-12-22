@@ -250,6 +250,10 @@
     "logsDisconnected": "已断开"
   },
   "rebuildL2tp": {
+    "status": {
+      "not_installed": "未安装",
+      "installed": "已安装"
+    },
     "oneWindow": {
       "label": "安装 L2TP",
       "grantAndInstall": "授权并安装 L2TP",

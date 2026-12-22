@@ -298,8 +298,11 @@ if (process.argv.includes('--assets-only')) {
     const step = async (state, stage) => {
         const controller = stage === 'probe' ? action : approve(stage);
         await ff.wait(ready(controller), 6500);
+        const next = state.posts.length;
         await ff.click(controller);
-        await waitServer(() => state.posts.at(-1)?.path === pathFor(stage), `missing ${stage}`);
+        // An acknowledged confirm can already be followed by Install when the click returns.
+        await waitServer(() => state.posts.length > next, `missing ${stage}`);
+        assert.equal(state.posts[next].path, pathFor(stage));
     };
     const phase = async (w, stage, percent) => {
         await ff.wait(`${isOpen(modal)} && ${textIs(field('install-phase'), w.oneWindow[stage])} &&
