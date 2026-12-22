@@ -634,7 +634,8 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
     need(release_environment is None or (exercise_environment is not None and exercise is not None and
          not setup_identity and type(release_environment) is dict and release_environment == {
              'NODE_USE_ENV_PROXY': '1', 'HTTPS_PROXY': 'http://127.0.0.1:18444',
-             'NO_PROXY': '127.0.0.1,localhost,::1', 'NODE_EXTRA_CA_CERTS': '/run/c3-testb-release/ca.pem',
+             'NO_PROXY': '127.0.0.1,localhost,::1,10.77.57.2,10.77.57.3,10.77.57.4,10.77.57.5,10.77.57.6',
+             'NODE_EXTRA_CA_CERTS': '/run/c3-testb-release/ca.pem',
          }), 'PANEL_RELEASE_ENVIRONMENT')
     release_env = dict(release_environment or {})  # freeze before any child starts
     progress('STATE')

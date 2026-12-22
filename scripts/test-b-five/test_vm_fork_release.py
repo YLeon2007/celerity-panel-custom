@@ -23,6 +23,8 @@ import tempfile
 import unittest
 
 import vm_fork_release as release
+from launcher import ROLES
+from vm_panel_seed import DEPS
 
 APP = Path(__file__).resolve().parents[2]
 NODE = Path('/home/leon/.hermes/node/bin/node')
@@ -178,6 +180,58 @@ class StockReleaseTests(unittest.TestCase):
 
     def test_stock_resolver_accepts_both_xray_releases_and_the_agent(self):
         self.assertEqual(self.fetch_probe(CHECK, str(RESOLVER), sha(self.root/'xray-fault.zip')), b'STOCK_RESOLVER_OK\n')
+
+    def test_stock_setup_health_bypasses_release_proxy_for_every_guest(self):
+        # No DNS/external interface. Bind each enrolled address to this test's
+        # private lo and exercise the unchanged Axios-based Setup health reader.
+        for address in ROLES.values():
+            subprocess.run(['/usr/sbin/ip', 'addr', 'add', address+'/32', 'dev', 'lo'],
+                           env=ENV, check=True, capture_output=True, timeout=3)
+            self.addCleanup(subprocess.run, ['/usr/sbin/ip', 'addr', 'del', address+'/32', 'dev', 'lo'],
+                            env=ENV, check=True, capture_output=True, timeout=3)
+        with tempfile.TemporaryDirectory(dir=self.base) as folder:
+            key, cert = Path(folder)/'test.key', Path(folder)/'test.pem'
+            release._run([release.OPENSSL, 'req', '-new', '-x509', '-nodes', '-newkey', 'ec',
+                          '-pkeyopt', 'ec_paramgen_curve:P-256', '-config', '/dev/null', '-days', '1',
+                          '-subj', '/CN=TEST B synthetic agent', '-keyout', key, '-out', cert], Path(folder))
+            script = r'''
+const https = require('node:https');
+const fs = require('node:fs');
+const [app, key, cert, ...ips] = process.argv.slice(1);
+const service = require(app + '/src/services/syncService');
+const pool = require(app + '/src/services/sshPoolService');
+(async () => {
+    const rows = [];
+    for (const ip of ips) {
+        const seen = [];
+        const agent = https.createServer({key: fs.readFileSync(key), cert: fs.readFileSync(cert)}, (req, res) => {
+            seen.push(req.url);
+            res.writeHead(200, {'Content-Type':'application/json', Connection:'close'});
+            res.end(req.url === '/info' ? '{"agent_version":"1.5.1"}' : '{"xray_status":"online"}');
+        });
+        await new Promise((resolve, reject) => agent.once('error', reject).listen(0, ip, resolve));
+        try {
+            const node = {name:'synthetic agent', ip, xray:{agentPort:agent.address().port, agentTls:true, agentToken:'fixture'}};
+            const health = await service.probeXrayHealth(node);
+            rows.push([health.xrayStatus, health.info.agent_version || null, health.lastError, seen.sort()]);
+        } finally {
+            await new Promise(resolve => agent.close(resolve));
+        }
+    }
+    console.log('SETUP_HEALTH ' + JSON.stringify(rows));
+})().catch(() => { process.exitCode = 1; }).finally(() => pool.closeAll());
+'''
+            env = {**ENV, **self.env, 'NODE_PATH': str(DEPS), 'NODE_ENV': 'test',
+                   'PANEL_DOMAIN': 'test.invalid', 'ACME_EMAIL': 'test@test.invalid',
+                   'ENCRYPTION_KEY': 'a'*32, 'SESSION_SECRET': 'b'*32}
+            result = subprocess.run([NODE, '-e', script, APP, key, cert, *ROLES.values()], cwd=folder,
+                                    env=env, capture_output=True, timeout=25)
+            self.assertEqual(result.returncode, 0, 'stock Setup health reader did not complete')
+            rows = [line[len(b'SETUP_HEALTH '):] for line in result.stdout.splitlines()
+                    if line.startswith(b'SETUP_HEALTH ')]
+            self.assertEqual(len(rows), 1, 'missing stock health result')
+            self.assertEqual(json.loads(rows[0]),
+                             [['online', '1.5.1', '', ['/info', '/xray-health']]] * len(ROLES))
 
     def test_stock_fetch_without_fixture_ca_refuses_tls(self):
         script = r'''

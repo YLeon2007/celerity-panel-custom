@@ -364,5 +364,8 @@ def serve(root=FIXTURE_ROOT):
         tls.sni_callback = lambda conn, name, ctx: None if name == API else ssl.ALERT_DESCRIPTION_UNRECOGNIZED_NAME
         stack.enter_context(_Server(TLS_PORT, _Mirror, tls=tls, routes=_routes(files)).running())
         stack.enter_context(_Server(PROXY_PORT, _Connect).running())
+        # Axios also reads HTTPS_PROXY. Keep the real Setup and Sync requests
+        # on the private fabric; only release requests should reach this mirror.
         yield {'NODE_USE_ENV_PROXY':'1', 'HTTPS_PROXY':f'http://{LO}:{PROXY_PORT}',
-               'NO_PROXY':'127.0.0.1,localhost,::1', 'NODE_EXTRA_CA_CERTS':str(root/'ca.pem')}
+               'NO_PROXY':'127.0.0.1,localhost,::1,10.77.57.2,10.77.57.3,10.77.57.4,10.77.57.5,10.77.57.6',
+               'NODE_EXTRA_CA_CERTS':str(root/'ca.pem')}

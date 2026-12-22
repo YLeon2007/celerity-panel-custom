@@ -28,7 +28,8 @@ NONCE = '1'*32
 MARKER = 'exercise-vm_fork_managed.py'
 RELEASE = 'exercise-vm_fork_release.py'
 OVERLAY = {'NODE_USE_ENV_PROXY': '1', 'HTTPS_PROXY': 'http://127.0.0.1:18444',
-           'NO_PROXY': '127.0.0.1,localhost,::1', 'NODE_EXTRA_CA_CERTS': '/run/c3-testb-release/ca.pem'}
+           'NO_PROXY': '127.0.0.1,localhost,::1,10.77.57.2,10.77.57.3,10.77.57.4,10.77.57.5,10.77.57.6',
+           'NODE_EXTRA_CA_CERTS': '/run/c3-testb-release/ca.pem'}
 EXERCISE_ENV = {'CC_AGENT_OFFLINE_KIT_DIR': str(guest.AGENT_KIT_ROOT), 'C3_REBUILD_L2TP_INSTALL_ENABLED': 'true',
                 'C3_REBUILD_SIMPLE_FORK_PROBES':'{"default":{"host":"default.fixture.invalid"},"geo":{"host":"geo.fixture.invalid"}}'}
 MANAGED_LABELS = tuple(k for k in scenario.PPP_LABELS if k not in ('before-remove','after-remove'))
@@ -98,7 +99,8 @@ class MirrorTests(unittest.TestCase):
             'MONGO_URI': managed['panel']['MONGO_URI'], 'HOME': managed['panel']['HOME'], 'TMPDIR': managed['panel']['TMPDIR']})
         self.assertTrue(all(OVERLAY.keys().isdisjoint(managed[name]) for name in ('mongod','redis-server','bootstrap')))
         self.assertEqual({k: os.environ.get(k) for k in OVERLAY}, env_before)
-        for invalid in ({}, OVERLAY | {'NODE_OPTIONS': 'unapproved'}, OVERLAY | {'HTTPS_PROXY': 'http://127.0.0.2:9'}):
+        for invalid in ({}, OVERLAY | {'NODE_OPTIONS': 'unapproved'}, OVERLAY | {'HTTPS_PROXY': 'http://127.0.0.2:9'},
+                        OVERLAY | {'NO_PROXY': '127.0.0.1,localhost,::1'}, OVERLAY | {'NO_PROXY': '*'}):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(RuntimeError, 'PANEL_RELEASE_ENVIRONMENT'):
                 panel.probe(None, {}, NONCE, app=Path('/unused'), exercise=lambda _: None,
                             exercise_environment=EXERCISE_ENV, release_environment=invalid)
