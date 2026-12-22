@@ -473,6 +473,24 @@ function coreScopeLinks(snapshot, nodes, links) {
     });
 }
 
+function snapshotProfileEvidence(snapshot) {
+    const { generation, coreIdentities, ...evidence } = snapshot;
+    if (Object.hasOwn(snapshot, 'generation')) need(hex(generation, 32));
+    if (Object.hasOwn(snapshot, 'coreIdentities')) {
+        need(hex(generation, 32) && Array.isArray(coreIdentities) && Array.isArray(snapshot.nodes) &&
+            coreIdentities.length === snapshot.nodes.length && Array.isArray(snapshot.versions));
+        const versions = new Map(snapshot.versions);
+        need(coreIdentities.every((row, i) => {
+            if (!Array.isArray(row) || row.length !== 2) return false;
+            const [id, core] = row;
+            return hex(id, 24) && id === snapshot.nodes[i]?.[0] && core && Object.getPrototypeOf(core) === Object.prototype &&
+                Object.keys(core).length === 2 && hex(core.digest, 64) && typeof core.version === 'string' &&
+                /^\d{1,4}\.\d{1,4}\.\d{1,4}(?![\s\S])/.test(core.version) && (!versions.has(id) || versions.get(id) === core.version);
+        }));
+    }
+    return evidence;
+}
+
 function createLinkScopeSnapshotStore({ Link }) {
     const db = Link.db;
     const store = () => db.collection(COLLECTION);
@@ -518,11 +536,28 @@ function createLinkScopeSnapshotStore({ Link }) {
         async stage({ nodes, links, observed, composition, candidates, session, insertOnly = false, priorPortLinkId }) {
             try {
                 checkSession(session);
-                const snapshot = { ...createAppliedLinkScopeSnapshot({ nodes, links, observed, composition, candidates, priorPortLinkId }),
-                    generation: randomBytes(16).toString('hex') };
-                const filter = { _id: snapshot._id }, read = { session, timeoutMS: TIMEOUT };
+                const evidence = createAppliedLinkScopeSnapshot({ nodes, links, observed, composition, candidates, priorPortLinkId });
+                const filter = { _id: evidence._id }, read = { session, timeoutMS: TIMEOUT };
+                const previous = await store().findOne(filter, read);
+                need(previous === null || previous && typeof previous === 'object' && !Array.isArray(previous));
+                if (db.db) {
+                    const reason = await coreSnapshotReasonForScope(db, { ...filter, generation: previous?.generation }, session)
+                        .catch(() => CORE_SNAPSHOT_UNKNOWN);
+                    if (reason) throw snapshotRefusal(reason);
+                }
+                if (!insertOnly && previous) {
+                    const oldEvidence = snapshotProfileEvidence(previous);
+                    if (previous.generation && equal(oldEvidence, evidence)) {
+                        // A repeated observation does not supersede an existing core proof.
+                        need(equal(await store().findOne(filter, read), previous));
+                        checkSession(session);
+                        return previous;
+                    }
+                    need(!Object.hasOwn(previous, 'coreIdentities'));
+                }
+                const snapshot = { ...evidence, generation: randomBytes(16).toString('hex') };
                 if (insertOnly) {
-                    need(await store().findOne(filter, read) === null);
+                    need(previous === null);
                     const ack = await store().insertOne(snapshot, read);
                     need(ack.acknowledged === true && ack.insertedId === snapshot._id);
                 } else {
@@ -533,7 +568,8 @@ function createLinkScopeSnapshotStore({ Link }) {
                 need(equal(await store().findOne(filter, read), snapshot));
                 checkSession(session);
                 return snapshot;
-            } catch {
+            } catch (error) {
+                if (reserveSnapshotRefusalFor(error)) throw error;
                 throw fail();
             }
         },
@@ -543,4 +579,4 @@ function createLinkScopeSnapshotStore({ Link }) {
 module.exports = { createAppliedLinkScopeSnapshot, createLinkScopeSnapshotStore, linkScopeCompositionHints,
     priorLinkScopeComposition, planShortLinkScope, reserveIdentityRefusal, reserveSnapshotRefusalFor, reserveSnapshotMissing,
     snapshotProfileMismatch, snapshotAccountState, snapshotRefusal, snapshotWriteUnknown, isSnapshotWriteUnknown, appliedPortPredecessor,
-    shortLinkScopeReason, predecessorProfileMismatch, coreScopeLinks, COLLECTION, UNPROVED };
+    shortLinkScopeReason, predecessorProfileMismatch, coreScopeLinks, snapshotProfileEvidence, COLLECTION, UNPROVED };

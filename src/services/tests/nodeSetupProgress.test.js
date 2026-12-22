@@ -271,6 +271,7 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
             if (spec.endsWith('/utils/helpers')) return { invalidateNodesCache: async () => mark('cache') };
             if (leaf === 'cascadeLinkModel') return links;
             if (leaf === 'executeNodeSetup') return load('src/routes/panel/executeNodeSetup.js');
+            if (leaf === 'nodeBinaryUpdates') return { mountNodeBinaryUpdates(target) { assert.equal(target, router); } };
             // Load the real Classic writer; unused Rebuild dependencies must
             // not pull an application logger/config into this fixture.
             if (['nodeSetup', 'xrayNodeAutoSetup', 'nodeSetupIdentity', 'rebuildRelayRoleGuard'].includes(leaf)) {

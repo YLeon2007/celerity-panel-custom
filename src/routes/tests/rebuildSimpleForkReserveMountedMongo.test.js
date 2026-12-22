@@ -474,9 +474,19 @@ for (const mode of ['success', 'unsupported-core', 'neighbor-digest', 'second-pa
             }
         }
         if (['success', 'unsupported-core', 'lost-commit'].includes(mode)) {
-            const readCount = f.host.contacts.length;
-            const page = await f.send(`/panel/nodes/${P}`);
-            assert.equal(page.status, 200, `stock node card: ${String(page.body).slice(0, 200)}`);
+            const readCount = f.host.contacts.length, from = f.mongo.commands.length;
+            const oldFlag = process.env.C3_REBUILD_ENABLED;
+            let page;
+            try {
+                process.env.C3_REBUILD_ENABLED = 'true';
+                page = await f.send(`/panel/nodes/${P}`);
+            } finally {
+                if (oldFlag === undefined) delete process.env.C3_REBUILD_ENABLED;
+                else process.env.C3_REBUILD_ENABLED = oldFlag;
+            }
+            assert.equal(page.status, 200, 'stock node card');
+            assert.ok(f.mongo.commands.slice(from).some(row =>
+                row.name === 'find' && row.collection === 'c3_rebuild_core_snapshot_status' && row.readConcern?.level === 'majority'));
             assert.equal(f.host.contacts.length, readCount, 'card status is DB-only');
             const reason = mode === 'lost-commit' ? CORE_SNAPSHOT_UNKNOWN : CORE_SNAPSHOT_UNSUPPORTED;
             const message = translate(`network.rebuildPreview.operationErrors.${reason}`, 'en');

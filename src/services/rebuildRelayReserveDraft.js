@@ -11,7 +11,7 @@ const { componentFor } = require('./rebuildCoordinator');
 const { mainCardIdentity } = require('./rebuildMainAuthority');
 const { appliedLink } = require('./rebuildAppliedLink');
 const { createAppliedLinkScopeSnapshot, createLinkScopeSnapshotStore, linkScopeCompositionHints,
-    reserveSnapshotRefusalFor, reserveSnapshotMissing, snapshotAccountState, snapshotRefusal } = require('./rebuildShortLinkScope');
+    reserveSnapshotRefusalFor, reserveSnapshotMissing, snapshotAccountState, snapshotRefusal, snapshotProfileEvidence } = require('./rebuildShortLinkScope');
 const { proveDetachedReserveStock, reserveSnapshotPins, isSimpleForkDirectState } = require('./rebuildRelayReserveScope');
 const { linkSnapshotBytes } = require('./rebuildLinkSnapshot');
 const { sanitizeSubscriptionLabel } = require('../utils/cascadePublish');
@@ -244,7 +244,7 @@ async function proveStockSnapshot(Link, store, chain, session) {
         }
         return { nodeId: row.nodeId, profile: row.profile, sha256: row.installBaseMainSha256 ?? row.sha256 };
     });
-    const { relayReserveSourcePins, ...base } = snapshot;
+    const { relayReserveSourcePins, ...base } = snapshotProfileEvidence(snapshot);
     const retainedSourcePins = reserveSnapshotPins(snapshot, links, chain.portalId, [chain.linkId]);
     const current = rows => createAppliedLinkScopeSnapshot({ nodes, links: rows, observed, composition, retainedSourcePins });
     const expected = { ...base, profiles: observed };

@@ -7,7 +7,7 @@ const { mongo: { BSON } } = require('mongoose');
 const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
 const { appliedLink } = require('../rebuildAppliedLink');
 const { createAppliedLinkScopeSnapshot, createLinkScopeSnapshotStore, priorLinkScopeComposition, planShortLinkScope,
-    linkScopeCompositionHints } = require('../rebuildShortLinkScope');
+    linkScopeCompositionHints, COLLECTION } = require('../rebuildShortLinkScope');
 
 const id = n => n.toString(16).padStart(24, '0');
 const uuid = n => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
@@ -230,5 +230,41 @@ test('snapshot store uses primary majority reads and writes inside the owning tr
     assert.deepEqual(staged, input.snapshot);
     assert.deepEqual(await store.read(input), { ...input.snapshot, generation });
     assert.equal(writes, 1);
-    assert.equal(reads, 4);
+    const args = { ...input, links: settledLinks, observed, composition: input.previous, session };
+    assert.deepEqual(await store.stage(args), { ...input.snapshot, generation });
+    assert.equal(writes, 1, 'an unchanged capture must not change the snapshot generation');
+    const versions = new Map(input.snapshot.versions);
+    stored.coreIdentities = input.snapshot.nodes.map(([id]) => [id, { version: versions.get(id) ?? '26.5.9', digest: 'b'.repeat(64) }]);
+    const attested = structuredClone(stored);
+    assert.deepEqual(await store.stage(args), attested);
+    assert.equal(writes, 1, 'an unchanged capture must preserve the reattested core identities');
+    assert.equal(reads, 9);
+});
+
+test('manual and insert-only capture cannot clear a core update refusal for the same generation', async () => {
+    const { input, observed, settledLinks } = fixture();
+    const { STATUS_COLLECTION, CORE_SNAPSHOT_MISMATCH } = require('../rebuildCoreSnapshotStatus');
+    const client = {}, session = { client, inTransaction: () => true };
+    const generation = 'c'.repeat(32);
+    let before = generation;
+    let stored = { ...input.snapshot, generation };
+    let writes = 0;
+    const store = createLinkScopeSnapshotStore({ Link: { db: { db: {}, getClient: () => client, collection(name) {
+        if (name === STATUS_COLLECTION) return { async findOne(query, options) {
+            assert.deepEqual(query, { _id: selected });
+            assert.equal(options.session, session);
+            return { _id: selected, nodeId: input.snapshot.nodes[0][0], before, attempt: 'd'.repeat(32), reason: CORE_SNAPSHOT_MISMATCH };
+        } };
+        assert.equal(name, COLLECTION);
+        return { async findOne() { return stored && structuredClone(stored); },
+            async insertOne() { writes++; }, async replaceOne() { writes++; } };
+    } } } });
+    const args = { ...input, links: settledLinks, observed, composition: input.previous, session };
+    await assert.rejects(store.stage(args), { code: CORE_SNAPSHOT_MISMATCH });
+    assert.deepEqual(stored, { ...input.snapshot, generation });
+    stored = null;
+    before = null;
+    await assert.rejects(store.stage({ ...args, insertOnly: true }), { code: CORE_SNAPSHOT_MISMATCH });
+    assert.equal(stored, null);
+    assert.equal(writes, 0);
 });

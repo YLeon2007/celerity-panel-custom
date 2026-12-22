@@ -1722,7 +1722,13 @@ for (const entrance of ['pinned extra', 'unpinned extra', 'ordinary']) test(`mou
         const observed = await post;
         assert.deepEqual([observed.status,observed.body],[prepared.status,prepared.body]);
         assert.equal(heldReads,1);
-        assert.deepEqual(store.current[COLLECTION].get(scopeId),unobservedRow);
+        const { generation: originalGeneration, ...originalProfiles } = unobservedRow;
+        const captured = store.current[COLLECTION].get(scopeId);
+        const { generation, ...capturedProfiles } = captured;
+        assert.match(originalGeneration, /^[a-f0-9]{32}$/);
+        assert.match(generation, /^[a-f0-9]{32}$/);
+        assert.notEqual(generation,originalGeneration,"an observed-absent snapshot must receive a new generation");
+        assert.deepEqual(capturedProfiles,originalProfiles);
         const finished = await wait('succeeded');
         assert.equal(finished.percent,100);
         assert.deepEqual(finished.events.filter(row=>row.result==='started').map(row=>row.step),
@@ -1743,7 +1749,7 @@ for (const entrance of ['pinned extra', 'unpinned extra', 'ordinary']) test(`mou
             assert.deepEqual(off.body,{error:{code:'REBUILD_SHORT_LINK_SCOPE_UNPROVED'}});
             assert.deepEqual([on.status,on.body],[off.status,off.body]);
             assert.equal(journal.rows.has(offId),false);
-            assert.deepEqual(store.current[COLLECTION].get(scopeId),unobservedRow);
+            assert.deepEqual(store.current[COLLECTION].get(scopeId),captured);
             const unknown = await app.poll(unconfirmedId);
             assert.equal(unknown.status,200);
             assert.equal(unknown.body.status,'unknown');

@@ -71,12 +71,12 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false, certMtime }
             }
             if (query.$or?.some(term => term.cutover?.$exists === true)) {
                 assert.deepEqual(query, { _id: 'apply', $or: [
-                    { cutover: { $exists: true } }, { membershipOperation: { $exists: true } },
+                    { cutover: { $exists: true } }, { membershipOperation: { $exists: true } }, { binaryUpdate: { $exists: true } },
                 ] });
                 assert.equal(options.readPreference, 'primary');
                 assert.equal(options.readConcern.level, 'majority');
-                assert.deepEqual(options.projection, { _id: 0, cutoverNodes: 1, membershipNodes: 1 });
-                const found = retained ?? (row?.cutover || row?.membershipOperation ? row : null);
+                assert.deepEqual(options.projection, { _id: 0, cutoverNodes: 1, membershipNodes: 1, binaryUpdate: 1 });
+                const found = retained ?? (row?.cutover || row?.membershipOperation || Object.hasOwn(row ?? {}, "binaryUpdate") ? row : null);
                 if (found) blockedRead.resolve();
                 return found;
             }

@@ -639,7 +639,9 @@ test('reserve Add Preview captures the missing stock baseline while its pending 
         const options = log ? { headers:{'x-rebuild-operation-id':id,'x-rebuild-operation-journal':'1'} } : {};
         allowed(await f.preview(ANCHOR,options));
         assert.deepEqual(f.store.current[COLLECTION].get(SIBLING),other);
-        assert.deepEqual(f.getSnapshot(ANCHOR), snapshot);
+        const { generation, ...captured } = f.getSnapshot(ANCHOR);
+        assert.match(generation, /^[a-f0-9]{32}$/);
+        assert.deepEqual(captured, snapshot);
         assert.deepEqual(reserveEstate(f), { ...before, snapshots: reserveEstate(f).snapshots });
         assert.equal(f.store.commits.length, 1);
         assert.deepEqual([f.effects,f.dispatches,f.publications],[[],[],[]]);
@@ -681,7 +683,10 @@ test('reserve Save captures only exact absence and then commits the original dra
         assert.equal(saved.body.reserveNodeId,R);
         assert.equal(saved.body.appliedReserveNodeId,null);
         assert.equal(f.store.commits.length,2);
-        assert.deepEqual(f.getSnapshot(),stock);
+        const captured = f.getSnapshot();
+        const { generation, ...profiles } = captured;
+        assert.match(generation, /^[a-f0-9]{32}$/);
+        assert.deepEqual(profiles,stock);
         const rows = [...f.store.current.links.values()].map(plainCopy);
         const branch = rows.filter(row => String(row.rebuildRelayReserveFor) === ANCHOR);
         assert.deepEqual(branch.map(row => [String(row.portalNode),String(row.bridgeNode),row.status,row.rebuildApplied]),
@@ -703,7 +708,7 @@ test('reserve Save captures only exact absence and then commits the original dra
         f.contacts.length = 0;
         const again = await reserveDraftRequest(f);
         assert.deepEqual(again,saved);
-        assert.deepEqual(f.getSnapshot(),stock);
+        assert.deepEqual(f.getSnapshot(),captured);
         assert.deepEqual(f.contacts,[]);
     });
 });
