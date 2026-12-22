@@ -129,6 +129,37 @@ class Observer(unittest.TestCase):
         with self.assertRaisesRegex(v.Refused,'MANAGED_REBIND_INPUT'):
             w.rebind_after_updates(before,1,role='P')
 
+    def test_rollback_admits_reused_inode_with_fresh_ctime_and_pinned_contents(self):
+        for delta, expected in (('ctime',None),('none','MANAGED_UPDATE_EXE'),
+                                ('pin','MANAGED_PHASE_MARK'),('profile','MANAGED_UPDATE_PROFILE'),
+                                ('address','MANAGED_UPDATE_LISTENERS')):
+            with self.subTest(delta=delta):
+                w=self.native_model()
+                before=w.managed_marks(1,probe=False)
+                self.phase('after-add','R2')
+                row=self.opening['R2']
+                row['exe']=before['R2']['exe'][:]
+                if delta=='ctime':
+                    row['exe'][5]+=1
+                elif delta=='pin':
+                    row['exe'][0]=v.sf.XRAY_SHA256
+                elif delta in ('profile','address'):
+                    row['exe'][5]+=1
+                    if delta=='profile':
+                        row['profile']='d'*64
+                    else:
+                        row['owners']['61000'][0]='127.0.0.2'
+                def join():
+                    return w.rebind_after_updates(before,1,role='R2',rollback=True,probe=False)
+                if expected:
+                    with self.assertRaisesRegex(v.Refused,expected):
+                        join()
+                else:
+                    rolled=join()
+                    self.assertEqual(rolled['R2']['exe'][1:3],before['R2']['exe'][1:3])
+                    self.assertEqual(rolled['P'],self.opening['P'])
+                self.probe.assert_not_called()
+
     def test_rebind_refuses_each_stale_generation_before_subscriber(self):
         for field in ('epoch','start','invocation','exe','owners','offset','profile','peer','pin'):
             with self.subTest(field=field):
@@ -151,7 +182,7 @@ class Observer(unittest.TestCase):
                     row[field]=before['R2']['offset']-1
                 else:
                     row[field]=previous['R2'][field]
-                with self.assertRaisesRegex(v.Refused,'MANAGED_(?:FRESH_EPOCH|UPDATE_SCOPE|PEER_DRIFT|PHASE_MARK)'):
+                with self.assertRaisesRegex(v.Refused,'MANAGED_(?:FRESH_EPOCH|UPDATE_EXE|UPDATE_PROFILE|PEER_DRIFT|PHASE_MARK)'):
                     w.rebind_after_updates(before,1,role='R2')
                 self.assertEqual(self.probe.call_count,2)
                 self.assertEqual(w.managed_phase,'after-add')
@@ -319,14 +350,28 @@ class NativeObserver(unittest.TestCase):
                     v.snapshot('R2',end,wires=[['R2','A',40000,'a'*8]],phase='baseline')
                 with self.assertRaisesRegex(v.Refused,'XRAY_PIN'):
                     v.snapshot('R2',end,wires=[],phase='after-r2')
+            backup=canonical.with_suffix('.previous')
+            shutil.copy2(canonical,backup)
             install(new,v.sf.XRAY_SHA256)
             for pin in (v.OLD_XRAY_SHA256,v.sf.XRAY_SHA256):
                 with self.assertRaisesRegex(v.Refused,'XRAY_LIVE_EXE'):
                     v.binary(older.pid,pin)
             stop()
-            successor,_=launch()
+            successor,stop_successor=launch()
             self.assertNotEqual(v.proc_epoch(successor.pid)[0],opened[0])
             self.assertGreater(int(v.proc_epoch(successor.pid)[1]),int(opened[1]))
             self.assertNotEqual(v.binary_identity(successor.pid,v.phase_pin('P','after-p'))[1:3],old_exe[1:3])
             with v.sf.pinned_binary(canonical) as fd:
                 self.assertEqual(os.fstat(fd.fileno()).st_ino,canonical.stat().st_ino)
+            restore=canonical.with_suffix('.restore')
+            shutil.copy2(backup,restore)
+            restore.replace(canonical)
+            stop_successor()
+            restored,_=launch()
+            running.update(MainPID=str(restored.pid),InvocationID='b'*32)
+            with patch.object(v,'service',return_value=running), \
+                 patch.object(v,'RESERVE_MAIN',cfg), patch.object(v,'LOG',str(log)), patch.object(v,'API',port):
+                rolled=v.snapshot('R2',end,wires=[],phase='after-add')
+                self.assertEqual(rolled['exe'][0],old_exe[0])
+                self.assertEqual(rolled['exe'][3:5],old_exe[3:5])
+                v.fresh_mark(mark,rolled,binary_update=True,rollback=True)

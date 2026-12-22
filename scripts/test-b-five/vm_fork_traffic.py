@@ -1368,7 +1368,7 @@ def same_mark(before, after):
             after['offset'] >= before['offset'])
 
 
-def fresh_mark(before, after, *, binary_update):
+def fresh_mark(before, after, *, binary_update, rollback=False):
     old_pid, old_start = before['epoch']
     pid, start = after['epoch']
     old_ports, ports = before['owners'], after['owners']
@@ -1377,9 +1377,18 @@ def fresh_mark(before, after, *, binary_update):
          not {row[1] for row in old_ports.values()} & {row[1] for row in ports.values()} and
          (after['log'] != before['log'] or after['offset'] >= before['offset']), 'MANAGED_FRESH_EPOCH')
     if binary_update:
-        need(after['exe'][1:3] != before['exe'][1:3] and old_ports and
-             {p:r[0] for p,r in old_ports.items()} == {p:r[0] for p,r in ports.items()} and
-             all(after[k]==before[k] for k in ('profile','in','out')), 'MANAGED_UPDATE_SCOPE')
+        old_exe, exe = before['exe'], after['exe']
+        replaced = exe[1:3] != old_exe[1:3]
+        # The original process is gone before the host allocates its restore
+        # file. ext4 may recycle its inode; the old pin and a fresh ctime
+        # distinguish that file generation, with the process checks above.
+        if rollback:
+            need(exe[0] == old_exe[0], 'MANAGED_UPDATE_EXE')
+            replaced |= exe[3:5] == old_exe[3:5] and exe[5] > old_exe[5]
+        need(replaced, 'MANAGED_UPDATE_EXE')
+        need(old_ports and {p:r[0] for p,r in old_ports.items()} == {p:r[0] for p,r in ports.items()},
+             'MANAGED_UPDATE_LISTENERS')
+        need(all(after[k]==before[k] for k in ('profile','in','out')), 'MANAGED_UPDATE_PROFILE')
     else:
         need(after['exe']==before['exe'], 'MANAGED_ADD_EXE')
 
@@ -1550,7 +1559,7 @@ class Witness:
         def check(opening):
             for r in sf.ROLES:
                 if r in changed:
-                    fresh_mark(before[r],opening[r],binary_update=True)
+                    fresh_mark(before[r],opening[r],binary_update=True,rollback=rollback)
                 else:
                     need(same_mark(before[r],opening[r]),'MANAGED_PEER_DRIFT')
         try:
