@@ -147,6 +147,56 @@ test('Chains clears a released press with no click; foreign cancellation cannot 
     assert.equal(ui.store.state.selection, null);
 });
 
+for (const type of ['pointerup', 'pointermove']) {
+    test(`Chains releases a mouse chord on ${type} after the primary button is up`, async t => {
+        const ui = mount(t);
+        await ui.refresh(pressTopology('initial'));
+        const el = ui.one(pressPill);
+        ui.window.document.elementFromPoint = () => el;
+        pointer(ui, el, 'pointerdown', 1, { buttons: 1 });
+        await ui.refresh(pressTopology('chord'));
+        assert.equal(ui.one(pressPill), el);
+        const released = type === 'pointerup' ? { button: 2, buttons: 0 } : { button: -1, buttons: 2 };
+        pointer(ui, el, type, 2, released);
+        assert.equal(ui.one(pressPill), el, 'foreign pointer cannot end this press');
+        pointer(ui, el, type, 1, released);
+        assert.equal(el.isConnected, false, 'same pointer must flush without a click');
+        assert.match(ui.one(pressPill).getAttribute('aria-label'), /chord/);
+        assert.equal(ui.store.state.selection, null);
+    });
+}
+
+test('Chains bounds the total deferral even when no gesture-end event arrives', async t => {
+    const ui = mount(t);
+    await ui.refresh(pressTopology('initial'));
+    const el = ui.one(pressPill);
+    pointer(ui, el, 'pointerdown', 1, { buttons: 1 });
+    ui.advance(3000);
+    await ui.refresh(pressTopology('late'));
+    await ui.refresh(pressTopology('latest'));
+    ui.advance(1999);
+    assert.equal(ui.one(pressPill), el, 'deferral is still active just before the deadline');
+    ui.advance(1);
+    assert.equal(el.isConnected, false, 'unreleased press must flush at its original deadline');
+    assert.match(ui.one(pressPill).getAttribute('aria-label'), /latest/);
+    assert.equal(ui.store.state.selection, null);
+});
+
+test('Chains clears an old watchdog on cancellation before another press', async t => {
+    const ui = mount(t);
+    await ui.refresh(pressTopology('initial'));
+    const el = ui.one(pressPill);
+    pointer(ui, el, 'pointerdown', 1, { buttons: 1 });
+    ui.advance(3000);
+    pointer(ui, el, 'pointercancel');
+    pointer(ui, el, 'pointerdown', 1, { buttons: 1 });
+    await ui.refresh(pressTopology('latest'));
+    ui.advance(2000);
+    assert.equal(ui.one(pressPill), el, 'old deadline did not cancel the new press');
+    ui.advance(3000);
+    assert.equal(el.isConnected, false, 'new deadline flushed independently');
+});
+
 test('severity classifies projected mKCP, explicit failures and bounded reverse evidence', () => {
     for (const mode of ['forward', 'reverse']) {
         const pending = kcp(mode, false), deployed = kcp(mode, true), error = kcp(mode, true, { status: 'error' });

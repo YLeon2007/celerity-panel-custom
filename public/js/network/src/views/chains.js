@@ -19,6 +19,8 @@ const AUTO_EXPAND_LANES = 6;
 const MAX_CARDS_PER_LANE = 200;
 /** Above this many animated connectors the flow animation is switched off. */
 const MAX_ANIMATED = 80;
+/** Upper bound on redraw deferral, even if the gesture never ends. */
+const MAX_PRESS_MS = 5000;
 
 export function mount(el, { store, toolbar, clientConnections }) {
     el.className = 'nmc';
@@ -35,6 +37,7 @@ export function mount(el, { store, toolbar, clientConnections }) {
     let press = null;
     let redrawPending = false;
     let releaseTimer;
+    let pressTimer;
     let destroyed = false;
     const pressListeners = new AbortController();
     const controls = new WeakMap();
@@ -43,6 +46,7 @@ export function mount(el, { store, toolbar, clientConnections }) {
     // just through pointerup. Do not capture the pointer or synthesize a click.
     function clearPress() {
         clearTimeout(releaseTimer);
+        clearTimeout(pressTimer);
         press = null;
     }
 
@@ -83,10 +87,15 @@ export function mount(el, { store, toolbar, clientConnections }) {
         if (!target) { if (press) flushPress(); return; }
         clearPress();
         press = { control, target, pointerId: event.pointerId, released: false, removed: !targetExists(target) };
+        pressTimer = setTimeout(flushPress, MAX_PRESS_MS);
     }, true);
     listen(window, 'pointerup', event => {
-        if (!press || press.pointerId !== event.pointerId || event.button !== 0) return;
-        if (!press.control.contains(document.elementFromPoint(event.clientX, event.clientY))) { flushPress(); return; }
+        if (!press || press.pointerId !== event.pointerId) return;
+        // With multiple mouse buttons, pointerup identifies the last release.
+        // A non-primary release cannot produce the primary click we wait for.
+        if (event.button !== 0 || !press.control.contains(document.elementFromPoint(event.clientX, event.clientY))) {
+            flushPress(); return;
+        }
         press.released = true;
         // Some gestures do not produce click; mobile compatibility click may
         // also arrive later. The click listener normally flushes in the next task.
@@ -102,10 +111,15 @@ export function mount(el, { store, toolbar, clientConnections }) {
         if (press && !press.released && press.pointerId === event.pointerId &&
             press.control.contains(event.target) && !press.control.contains(event.relatedTarget)) flushPress();
     }, true);
-    listen(el, 'pointermove', event => {
+    listen(window, 'pointermove', event => {
+        if (!press || press.released || press.pointerId !== event.pointerId) return;
+        // The left button can be up before the final pointerup of a chord.
+        if (event.pointerType === 'mouse') {
+            if (!(event.buttons & 1)) flushPress();
+            return;
+        }
         // Touch and pen can implicitly capture the pointer and hide pointerout.
-        if (press && !press.released && press.pointerId === event.pointerId && event.pointerType !== 'mouse' &&
-            !press.control.contains(document.elementFromPoint(event.clientX, event.clientY))) flushPress();
+        if (!press.control.contains(document.elementFromPoint(event.clientX, event.clientY))) flushPress();
     }, true);
     listen(el, 'focusout', event => {
         if (press?.control.contains(event.target) && !press.control.contains(event.relatedTarget)) flushPress();
