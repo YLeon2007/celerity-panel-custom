@@ -5,6 +5,7 @@ Exit 0 + one bound JSON line is the only acknowledged terminal result.
 """
 import contextlib
 import fcntl
+import grp
 import hashlib
 import hmac
 import http.client
@@ -227,10 +228,15 @@ class Host:
         need(code == 0 and set(PROPERTIES) - OPTIONAL_EMPTY <= info.keys() and info['LoadState'] == 'loaded')
         for key in OPTIONAL_EMPTY:
             info.setdefault(key,'')
-        # Stock units can omit an explicit Group; support only the exact
-        # known users. Unknown hooks or propagated stops are never rehearsed.
-        allowed_user = ('','root') if name == AGENT else ('nobody',)
-        need(info['Type'] in ('simple','exec') and info['User'] in allowed_user and info['Group'] in ('', 'root' if name == AGENT else 'nogroup'))
+        # Stock units can omit Group. Allow the dedicated xray account only
+        # on MAIN, without mixing its group with the stock nobody identity.
+        user, group = info['User'], info['Group']
+        if name == AGENT:
+            identity_ok = user in ('','root') and group in ('','root')
+        else:
+            identity_ok = ((user == 'nobody' and group in ('','nogroup')) or
+                           (name == MAIN and user == 'xray' and group in ('','xray')))
+        need(info['Type'] in ('simple','exec') and identity_ok)
         need(info['DynamicUser'] == info['PrivateNetwork'] == 'no' and info['NeedDaemonReload'] == 'no' and
              info['WorkingDirectory'] in ('','/') and not any(info[k] for k in DISALLOWED))
         expected = [BINS[name]] if name == AGENT else [BINS[name], 'run', '-config', CONFIGS[name]]
@@ -396,13 +402,16 @@ class Host:
             for name in (MAIN,BRIDGE):
                 if units[name] is None:
                     continue
-                # Same loaded argv/config path and service uid. Open the
-                # candidate before dropping uid; the private stage is 0700.
-                owner = pwd.getpwnam(units[name]['stable'][0]['User'])
+                # Use the loaded service identity and config path. Open the
+                # candidate before dropping privileges; the private stage is 0700.
+                props = units[name]['stable'][0]
+                owner = pwd.getpwnam(props['User'])
+                group = props['Group']
+                gid = grp.getgrnam(group).gr_gid if group else owner.pw_gid
                 with open(path,'rb') as candidate:
                     fd = candidate.fileno()
                     code, _ = system([f'/proc/self/fd/{fd}','run','-test','-config',CONFIGS[name]],timeout=10,stock_xray_assets=True,
-                                     pass_fds=(fd,),user=owner.pw_uid,group=owner.pw_gid,extra_groups=())
+                                     pass_fds=(fd,),user=owner.pw_uid,group=gid,extra_groups=())
                 need(code == 0,'CANDIDATE_REJECTED')
         return found
 

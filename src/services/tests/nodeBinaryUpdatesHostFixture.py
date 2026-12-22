@@ -1,12 +1,17 @@
-"""Subprocess fixture for the production transaction. Only manager/proc and
-physical uid observations are modeled. Native file replacement/readback is real."""
+"""Subprocess fixture for the production transaction and Xray validation.
+Manager/proc observations, NSS and the candidate subprocess are modeled.
+Native file replacement/readback is real."""
 import contextlib
+import grp
 import io
 import json
 import os
 from pathlib import Path
+import pwd
 import sys
 import tempfile
+from types import SimpleNamespace
+from unittest.mock import patch
 import zipfile
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
@@ -132,13 +137,112 @@ def agent_baseline():
             raise AssertionError('agent startup could overwrite unverified MAIN: '+change)
 
 
+def unit_identities():
+    host = native.Host({'kind':'xray','action':'probe'})
+    # Exact managed drop-in shared by xraySetupRuntime and Rebuild.
+    drop = '/etc/systemd/system/xray.service.d/90-celerity-logs-directory.conf'
+    logs = b'# Managed by Celerity Xray setup\n[Service]\nLogsDirectory=xray\n'
+
+    def inspect(name, user, group):
+        argv = [native.BINS[name]]
+        if name != native.AGENT:
+            argv += ['run','-config',native.CONFIGS[name]]
+        fragment = f'/etc/systemd/system/{name}'
+        files = {fragment:(f'[Service]\nUser={user}\nGroup={group}\nExecStart={" ".join(argv)}\n'.encode(),(1,))}
+        if name == native.MAIN:
+            files[drop] = (logs,(2,))
+        props = dict.fromkeys(native.PROPERTIES,'')
+        props.update(Id=name, LoadState='loaded', ActiveState='active', SubState='running',
+                     FragmentPath=fragment, DropInPaths=drop if name == native.MAIN else '',
+                     ExecStart=f'{{ path={argv[0]} ; argv[]={" ".join(argv)} ; ignore_errors=no ; }}',
+                     User=user, Group=group, Type='simple', NeedDaemonReload='no', DynamicUser='no', PrivateNetwork='no')
+
+        def system(args):
+            assert args[:2] == ['/usr/bin/systemctl','show'] and args[-1] == name
+            return 0, ''.join(f'{key}={value}\n' for key,value in props.items()).encode()
+
+        def read_file(path, cap):
+            data, generation = files[path]
+            return data, generation, (0o644,0,0,0)
+
+        with patch.object(native,'system',system), patch.object(native,'read_file',read_file):
+            return host.unit(name)
+
+    allowed = {
+        native.MAIN: (('xray',''), ('xray','xray'), ('nobody',''), ('nobody','nogroup')),
+        native.BRIDGE: (('nobody',''), ('nobody','nogroup')),
+        native.AGENT: (('',''), ('','root'), ('root',''), ('root','root')),
+    }
+    for name,pairs in allowed.items():
+        for user,group in pairs:
+            try:
+                info, fragments, _ = inspect(name,user,group)
+            except native.Refusal as exc:
+                raise AssertionError(f'{name} User={user!r} Group={group!r}: {exc.reason}') from exc
+            assert (info['User'],info['Group']) == (user,group)
+            if name == native.MAIN:
+                assert fragments[1:] == [(drop,native.sha(logs),(2,))]
+
+    refused = {
+        native.MAIN: (('xray','nogroup'), ('xray','root'), ('nobody','xray'), ('root',''), ('','xray'), ('1001','xray')),
+        native.BRIDGE: (('xray',''), ('xray','xray'), ('nobody','xray'), ('root','')),
+        native.AGENT: (('xray',''), ('xray','xray'), ('nobody','nogroup'), ('root','xray'), ('','nogroup')),
+    }
+    for name,pairs in refused.items():
+        for user,group in pairs:
+            try:
+                inspect(name,user,group)
+            except native.Refusal as exc:
+                assert exc.reason == 'UNSUPPORTED_LAYOUT'
+            else:
+                raise AssertionError(f'{name} admitted User={user!r} Group={group!r}')
+
+
+def candidate_credentials(directory):
+    host = native.Host({'kind':'xray','action':'apply'})
+    path = Path(directory)/'candidate'
+    path.write_bytes(NEW)
+    accounts = {'xray':SimpleNamespace(pw_uid=901,pw_gid=902),
+                'nobody':SimpleNamespace(pw_uid=65534,pw_gid=904)}
+    groups = {'xray':SimpleNamespace(gr_gid=903),'nogroup':SimpleNamespace(gr_gid=65534)}
+    calls = []
+
+    def system(argv, **options):
+        if argv == [path,'version']:
+            return 0, b'Xray 26.11.9 (fixture)\n'
+        fd, = options.pop('pass_fds')
+        assert os.pread(fd,len(NEW),0) == NEW
+        assert argv[:-1] == [f'/proc/self/fd/{fd}','run','-test','-config']
+        assert options.pop('extra_groups') == ()
+        calls.append((argv[-1],options.pop('user'),options.pop('group')))
+        assert options == {'timeout':10,'stock_xray_assets':True}
+        return 0, b''
+
+    with patch.object(native,'system',system), patch.object(pwd,'getpwnam',accounts.__getitem__), \
+         patch.object(grp,'getgrnam',groups.__getitem__):
+        for main_group,bridge_group,main_gid,bridge_gid in (('xray','nogroup',903,65534), ('','',902,904)):
+            # Use the credential fields from a modeled snapshot so this test
+            # exercises candidate() independently of unit() admission.
+            units = {native.MAIN:{'stable':({'User':'xray','Group':main_group},)},
+                     native.BRIDGE:{'stable':({'User':'nobody','Group':bridge_group},)}}
+            calls.clear()
+            assert host.candidate(path,units,'26.11.9') == '26.11.9'
+            expected = [(native.CONFIGS[native.MAIN],901,main_gid), (native.CONFIGS[native.BRIDGE],65534,bridge_gid)]
+            assert calls == expected, f'wrong candidate credentials: {calls!r} != {expected!r}'
+
+
 if __name__=='__main__':
     name = sys.argv[1]
     if name == 'agent-baseline':
         agent_baseline()
         sys.exit(0)
+    if name == 'unit-identities':
+        unit_identities()
+        sys.exit(0)
     with tempfile.TemporaryDirectory(prefix='.bu-host-',dir=WORKTREE) as directory:
-        if name == 'wire':
+        if name == 'candidate-credentials':
+            candidate_credentials(directory)
+        elif name == 'wire':
             req, payload = native.receive(sys.stdin.buffer)
             print(json.dumps(execute(name,directory,payload,req),separators=(',',':')))
         else:

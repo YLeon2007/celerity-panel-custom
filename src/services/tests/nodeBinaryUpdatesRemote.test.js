@@ -65,6 +65,14 @@ test('agent restart requires persisted user tuples to match MAIN and an owned lo
     execFileSync('/usr/bin/python3',['-I','-B',nativeFixture,'agent-baseline'],{env,timeout:5000});
 });
 
+test('native unit admission accepts the managed MAIN Xray account without widening bridge or agent pairs', () => {
+    execFileSync('/usr/bin/python3',['-I','-B',nativeFixture,'unit-identities'],{env,timeout:5000});
+});
+
+test('native Xray candidate validation delegates the loaded UID and effective GID for each profile', () => {
+    execFileSync('/usr/bin/python3',['-I','-B',nativeFixture,'candidate-credentials'],{env,timeout:5000});
+});
+
 test('native transaction uses real executable/backup replacement and confirms rollback, not timeout replay', () => {
     const results = Object.fromEntries(['success','rollback','timeout','reject','drift','same','rollback-unknown'].map(scenario =>
         [scenario,JSON.parse(execFileSync('/usr/bin/python3',['-I','-B',nativeFixture,scenario],{env,timeout:5000}))]));
