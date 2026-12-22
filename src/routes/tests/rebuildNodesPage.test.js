@@ -116,7 +116,16 @@ for (const rebuild of [false, true]) {
         assert.ok(tagId(page.body, 'addLinkForm'));
         assert.equal(/<option value="kcp">/.test(page.body), rebuild);
         assert.equal(/name="kcpMtu"[^>]*min="576" max="1460"/.test(page.body), rebuild);
-        assert.doesNotMatch(page.body, /\/js\/network\/dist\/|\/css\/network-map\.css/);
+        const styleTemplateIds = [...page.body.matchAll(/<[^>]+\sid\s*=\s*(?:"rebuildPreviewGraphStyles"|'rebuildPreviewGraphStyles'|rebuildPreviewGraphStyles(?=[\s>]))/g)];
+        assert.equal(styleTemplateIds.length, rebuild ? 1 : 0, 'only the Rebuild fallback has one preview stylesheet template');
+        let classicHtml = page.body;
+        if (rebuild) {
+            const template = /<template id="rebuildPreviewGraphStyles">([\s\S]*?)<\/template>/.exec(page.body);
+            assert.ok(template, 'the preview stylesheet must be in an inert template');
+            assert.equal(template[1].trim(), `<link rel="stylesheet" href="/css/network-map.css?v=${assetRevision('css/network-map.css')}">`);
+            classicHtml = page.body.slice(0, template.index) + page.body.slice(template.index + template[0].length);
+        }
+        assert.doesNotMatch(classicHtml, /\/js\/network\/dist\/|\/css\/network-map\.css/);
         if (!rebuild) return;
 
         const service = { locks: { run: callback => callback() } };

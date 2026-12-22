@@ -272,6 +272,7 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
             if (leaf === 'cascadeLinkModel') return links;
             if (leaf === 'executeNodeSetup') return load('src/routes/panel/executeNodeSetup.js');
             if (leaf === 'nodeBinaryUpdates') return { mountNodeBinaryUpdates(target) { assert.equal(target, router); } };
+            if (leaf === 'rebuildCoreSnapshotRecheck') return { mountCoreSnapshotRecheck(target) { assert.equal(target, router); } };
             // Load the real Classic writer; unused Rebuild dependencies must
             // not pull an application logger/config into this fixture.
             if (['nodeSetup', 'xrayNodeAutoSetup', 'nodeSetupIdentity', 'rebuildRelayRoleGuard'].includes(leaf)) {
