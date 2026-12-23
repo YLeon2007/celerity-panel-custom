@@ -383,7 +383,7 @@
         };
         try {
             const deadline = performance.now() + 2000;
-            const url = new URL('/js/network/dist/preview-graph.js?v=73ca3653c52131d5', window.location.origin);
+            const url = new URL('/js/network/dist/preview-graph.js?v=10de1268eadc4d29', window.location.origin);
             window.addEventListener('pagehide', stop, { once: true });
             const styles = loadPreviewGraphStyles();
             void Promise.all([import(url.href), styles]).then(([module]) => {
@@ -914,6 +914,10 @@
         return confirmPreview({ ...options, removing: true }, onStop, 'delete');
     }
 
+    function noteRemovalPreviewRefusal(linkId, message) {
+        if (publicId(linkId)) window.C3DeleteWindow?.previewRefused?.(linkId, message);
+    }
+
     const pathCodes = ['REBUILD_PATH_GROUP_INVALID', 'REBUILD_PATH_CONTROLLER_UNAVAILABLE', 'REBUILD_PATH_CONTROLLER_FAILED',
         'REBUILD_PATHS_UNAVAILABLE', 'REBUILD_IPV4_TCP_UNAVAILABLE', 'REBUILD_PATH_PROBE_UNAVAILABLE'];
     const validFamily = value => value === 4 || value === 6;
@@ -1017,7 +1021,11 @@
         const removalRefused = removing && (Object.hasOwn(report ?? {}, 'error') || Object.hasOwn(report ?? {}, 'removalRefusal'));
         const refusal = removalRefused && describeRemovalFailure(200, report, lookupNode);
         if (!validReportShape(report)) {
-            if (removalRefused) await showRefusal(refusal?.message || labels.unavailable, refusal?.title);
+            if (removalRefused) {
+                const message = refusal?.message || labels.unavailable;
+                await showRefusal(message, refusal?.title);
+                noteRemovalPreviewRefusal(linkId, message);
+            }
             return stop(removalRefused ? labels.refused : labels.unavailable);
         }
         const guidance = report.previewGuidance;
@@ -1146,6 +1154,7 @@
         const previewGraph = previewGraphFor(report, removing);
         const accepted = await showRebuildPreview({ title, ...text, allowed, applyLabel, explicit,
             onCancel: allowed ? onCancel : undefined, progressWaiting: true, previewGraph }, labels);
+        if (removing && !readOnly && !allowed) noteRemovalPreviewRefusal(linkId, text.warning || title);
         if (!allowed || accepted !== true) return stop(allowed ? labels.cancelled : title);
         if (explicit) {
             const confirmed = await showRebuildPreview({ title: restart ? restartCopy.confirmTitle : removing ? removalCopy.confirmTitle : copy.title,
@@ -1589,9 +1598,10 @@
             if (status !== 200 || !report || Object.hasOwn(report, 'error')) {
                 const refusal = describeRemovalFailure(status, report, lookupNode);
                 await showRefusal(refusal?.message || copy.refused, refusal?.title || copy.title);
+                if (refusal?.message) noteRemovalPreviewRefusal(linkId, refusal.message);
                 return result;
             }
-            const approval = await confirmRemove({ report, lookupNode });
+            const approval = await confirmRemove({ report, lookupNode, linkId });
             if (!approval) return result;
             const { expectedPreview } = approval;
             if (window._networkCsrfToken !== csrf) {

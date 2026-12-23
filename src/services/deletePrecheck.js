@@ -13,7 +13,8 @@ const inFlight = require('./rebuildInFlight');
 const collections = { node: 'hynodes', link: 'cascadelinks', user: 'hyusers',
     state: 'relayl2tpstates', account: 'l2tpusers', group: 'cascaderoutegroups' };
 const roleNames = new Set(['standalone', 'portal', 'bridge', 'relay']);
-const nodeFields = 'name cascadeRole role type useCustomConfig';
+const nodeFields = 'name cascadeRole role type useCustomConfig flag';
+const countryFlag = /^\p{RGI_Emoji_Flag_Sequence}(?![\s\S])/v;
 const linkFields = 'name portalNode bridgeNode source target rebuildApplied.listener rebuildRelayReserve.nodeId rebuildAppliedRelayReserve.nodeId active rebuildDelete lifecycle';
 const compare = (a, b) => (a > b) - (a < b);
 const validId = value => typeof value === 'string' && /^[a-f0-9]{24}(?![\s\S])/i.test(value);
@@ -240,7 +241,8 @@ async function inventory({ read, env, kind, id, noteGraph }) {
         const rawRole = row.cascadeRole ?? row.role;
         const role = roleNames.has(rawRole) ? rawRole : 'unknown';
         cards.set(id, label(row.name, id));
-        result.hosts.push({ id, label: cards.get(id), role, disposition: 'not-verified' });
+        result.hosts.push({ id, label: cards.get(id), role, disposition: 'not-verified',
+            ...(typeof row.flag === 'string' && countryFlag.test(row.flag) && { flag: row.flag }) });
         requireProof(row._id instanceof ObjectId && (row.cascadeRole == null || row.role == null || row.cascadeRole === row.role));
     }
     let graph, complete = true;

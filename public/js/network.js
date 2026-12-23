@@ -397,6 +397,7 @@
                     : preview.describePreviewFailure?.(response.status, report?.error) || preview.describeApplyFailure?.(response.status, report?.error);
                 if (failure) {
                     await preview.showRefusal(failure.message, failure.title);
+                    if (payload.remove === true) window.C3DeleteWindow?.previewRefused?.(payload.linkId, failure.message);
                     throw new RebuildApplyStopped();
                 }
                 const neighbor = neighborRefusal(response.status, report?.error);

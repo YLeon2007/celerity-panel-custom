@@ -118,7 +118,8 @@ function fixture(lang = 'en', { realGraph = false, importGraph } = {}) {
         },
     });
     const action = name => part('Actions').children.find(el => el.dataset.deleteAction === name);
-    return { open: options => window.C3DeleteWindow.open(options), part, dialog, copy, requests, graphs, destroyed,
+    return { open: options => window.C3DeleteWindow.open(options),
+        previewRefused: (...args) => window.C3DeleteWindow.previewRefused?.(...args), part, dialog, copy, requests, graphs, destroyed,
         trigger, document, action, showStock: () => { stockModal = { open: true }; }, hideStock: () => { stockModal = null; },
         cancel: () => dialog.dispatchEvent(new Event('cancel', { cancelable: true })),
         read: async (index, body, status) => { requests[index].reply(body, status); await tick(); },
@@ -145,6 +146,43 @@ test('one dialog replaces stale data, aborts its old GET, and restores focus wit
     assert.deepEqual(ui.requests.map(({ method, url }) => [method, url]), [
         ['GET', `/panel/delete-precheck/node/${node}`], ['GET', `/panel/delete-precheck/node/${peer}`],
     ]);
+});
+
+test('a displayed stock Preview refusal rereads once after dismissal without sending another Preview', async () => {
+    const ui = fixture('ru');
+    const done = Promise.withResolvers();
+    const reason = 'На сервере нельзя проверить профиль';
+    const calls = [];
+    ui.open({ kind: 'node', id: node, chainStep: id => { calls.push(id); ui.showStock(); return done.promise; } });
+    await ui.read(0, ordered);
+    ui.action('chain').click();
+    ui.previewRefused(second, 'unrelated');
+    ui.previewRefused(first, reason);
+    assert.equal(ui.requests.length, 1);
+    ui.hideStock();
+    done.resolve();
+    await tick();
+    assert.equal(ui.requests.length, 2);
+    assert.equal(ui.requests[1].url, `/panel/delete-precheck/node/${node}`);
+    await ui.read(1, ordered);
+    assert.equal(ui.part('Status').textContent, reason);
+    assert.equal(ui.action('chain'), undefined);
+    assert.deepEqual(calls, [first]);
+});
+
+test('known exit refusal paints the exact link and names its owner, without repeating unverified on every card', async () => {
+    const ui = fixture('ru', { realGraph: true });
+    const result = report('link', first, { hosts: hosts.map(host => ({ ...host, flag: '🇱🇻' })), links,
+        blockers: ['exit-in-use'], exitRefusals: [{ linkId: first, portalNames: ['Ingress owner'] }],
+        actions: { standard: false, unreachable: false, retire: false, chain: false } });
+    ui.open({ kind: 'link', id: first, proceed: () => assert.fail('known exit refusal') });
+    await ui.read(0, result);
+    assert.equal(ui.action('standard'), undefined);
+    assert.match(ui.part('Status').textContent, /Ingress owner/);
+    assert.equal(ui.graphs[0].edges.find(edge => edge.id === first).state, 'blocking');
+    assert.equal(ui.graphs[0].nodes.find(row => row.id === node).flag, '🇱🇻');
+    assert.match(ui.part('Graph').textContent, /Hop 1/);
+    assert.equal(ui.part('Body').textContent.split(ui.copy.dispositions['not-verified']).length, 2);
 });
 
 test('unavailable, truncated, and blocked reports have distinct human copy and no action', async () => {
@@ -314,7 +352,9 @@ test('advisory graph selects only the requested node or link and is disposed on 
     assert.equal(ui.graphs[0].edges.some(e => e.state === 'removed'), false);
     assert.equal(marks('rebuild-graph-node-cross').length, 1);
     assert.equal(marks('rebuild-graph-node-cross')[0].textContent, '×');
-    assert.equal(marks('rebuild-graph-cross').length, 0);
+    assert.equal(marks('rebuild-graph-cross').length, 1);
+    assert.equal(marks('rebuild-graph-cross')[0].textContent, '!');
+    assert.deepEqual(Array.from(ui.graphs[0].edges.filter(e => e.state === 'blocking'), e => e.id), [first]);
     ui.cancel();
     assert.equal(ui.destroyed.length, 1);
     ui.open({ kind: 'link', id: second });

@@ -10,7 +10,7 @@ cytoscape.use(cytoscapeDagre);
 const nodeStates = { retained: ['retainedNode', '#94a3b8'], changed: ['changedNode', '#facc15'],
     removed: ['removedNode', '#f87171'] };
 const edgeStates = { retained: ['retainedEdge', '#94a3b8'], removed: ['removedEdge', '#f87171', '×'],
-    'reserve-removed': ['reserveRemovedEdge', '#f9a8d4', '×'] };
+    'reserve-removed': ['reserveRemovedEdge', '#f9a8d4', '×'], blocking: ['blockingEdge', '#fbbf24', '!'] };
 const PADDING = 16;
 
 export function mount(container, graph, copy, onFailure) {
@@ -34,7 +34,8 @@ export function mount(container, graph, copy, onFailure) {
             const icon = h(`span.rebuild-graph-icon.${kind}.${state}`, {
                 style: { color }, 'aria-hidden': 'true',
             }, nodeRemoval && kind === 'node' && state === 'removed' ? '×' : mark);
-            legend.append(h('li', null, icon, copy[key]));
+            const listed = state === 'blocking' ? rows.filter(row => row.state === state).map(row => row.label).join(', ') : '';
+            legend.append(h('li', null, icon, listed ? `${copy[key]}: ${listed}` : copy[key]));
         }
     }
     const visuals = new Map();

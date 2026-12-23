@@ -9,7 +9,7 @@
     const title = part('Title'), subject = part('Target'), status = part('Status'), body = part('Body');
     const details = part('Details'), codes = part('Codes'), graphArea = part('Graph'), graphFallback = part('GraphFallback');
     const actions = part('Actions'), close = part('Close');
-    const graphUrl = '/js/network/dist/preview-graph.js?v=73ca3653c52131d5';
+    const graphUrl = '/js/network/dist/preview-graph.js?v=10de1268eadc4d29';
     const MAX_ROWS = 128, MAX_BYTES = 256 * 1024, READ_MS = 7500;
     const kinds = ['node', 'link'];
     const roles = ['portal', 'relay', 'bridge', 'standalone', 'cdn'];
@@ -22,6 +22,8 @@
     const operationIdOk = id => typeof id === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\s\S])/.test(id);
     const tokenOk = value => typeof value === 'string' && value.length > 0 && value.length <= 96 && !/[^\w.:-]/.test(value);
     const labelOk = value => typeof value === 'string' && value.length <= 256;
+    const flagOk = value => value === undefined || typeof value === 'string' &&
+        /^\p{RGI_Emoji_Flag_Sequence}(?![\s\S])/v.test(value);
     const isObject = value => !!value && typeof value === 'object' && !Array.isArray(value);
     const rows = (value, predicate) => Array.isArray(value) && value.length <= MAX_ROWS && value.every(predicate);
     const unique = values => new Set(values).size === values.length;
@@ -31,14 +33,16 @@
 
     function validReport(value, kind, id) {
         if (!isObject(value) || value.version !== 1 || Object.hasOwn(value, 'error')) return false;
-        const { target, coverage, dependencies, blockers, hosts, links, chain, clientImpact, actions: allowed, operation } = value;
+        const { target, coverage, dependencies, blockers, hosts, links, chain, clientImpact, actions: allowed, operation, exitRefusals } = value;
         return isObject(target) && target.kind === kind && target.id === id && labelOk(target.label) &&
             ['present', 'absent'].includes(target.presence) && ['complete', 'partial'].includes(coverage) &&
             rows(dependencies, row => isObject(row) && tokenOk(row.kind) && tokenOk(row.id) && labelOk(row.label)) &&
             rows(blockers, tokenOk) && rows(hosts, row => isObject(row) && idOk(row.id) && labelOk(row.label) &&
-                tokenOk(row.role) && dispositions.includes(row.disposition)) && unique(hosts.map(row => row.id)) &&
+                tokenOk(row.role) && flagOk(row.flag) && dispositions.includes(row.disposition)) && unique(hosts.map(row => row.id)) &&
             rows(links, row => isObject(row) && idOk(row.id) && idOk(row.source) && idOk(row.target) &&
                 labelOk(row.label)) && unique(links.map(row => row.id)) &&
+            (exitRefusals === undefined || rows(exitRefusals, row => isObject(row) &&
+                links.some(link => link.id === row.linkId) && rows(row.portalNames, labelOk))) &&
             isObject(chain) && ['ordered', 'ambiguous', 'none'].includes(chain.state) &&
             rows(chain.steps, idOk) && unique(chain.steps) && ((chain.state === 'ordered') === (chain.steps.length > 0)) &&
             (coverage === 'partial' || chain.steps.every(step => links.some(link => link.id === step))) &&
@@ -132,7 +136,7 @@
         graphArea.replaceChildren();
     }
 
-    function showGraph(state, report, links) {
+    function showGraph(state, report, links, blockingLinks) {
         const { kind, id, label } = report.target;
         // This is only the reported topology and the selected target, not a prediction of the result.
         if (kind === 'link' && !links.some(link => link.id === id)) return;
@@ -143,13 +147,14 @@
             const host = hostById.get(nodeId);
             const selected = kind === 'node' && nodeId === id;
             nodes.set(nodeId, { id: nodeId, label: display(selected ? label : host?.label, nodeId),
-                role: roles.includes(host?.role) ? host.role : 'unknown', flag: '',
+                role: roles.includes(host?.role) ? host.role : 'unknown', flag: host?.flag || '',
                 status: 'unknown', state: selected ? 'removed' : 'retained' });
         }
         if (kind === 'node') addNode(id);
-        const edges = links.map(({ id: linkId, source, target }) => {
+        const edges = links.map(({ id: linkId, source, target, label }) => {
             addNode(source); addNode(target);
-            return { id: linkId, source, target, state: kind === 'link' && linkId === id ? 'removed' : 'retained' };
+            return { id: linkId, source, target, label: display(label, linkId), state: blockingLinks.has(linkId) ? 'blocking'
+                : kind === 'link' && linkId === id ? 'removed' : 'retained' };
         });
         if (nodes.size > MAX_ROWS) return;
         const payload = { version: 1, kind: kind === 'node' ? 'remove-node' : 'remove-link', nodes: [...nodes.values()], edges };
@@ -207,10 +212,11 @@
 
     function originalActions(state, report) {
         if (report.actions.standard && typeof state.proceed === 'function') {
-            button(state, 'standard', state.kind === 'node' ? copy.standardNode : copy.standardLink, () => handoff(state.proceed));
+            button(state, 'standard', state.kind === 'node' ? copy.standardNode : copy.standardLink,
+                () => handoff(state.proceed, state.kind === 'link' ? state.id : undefined));
         }
         if (report.actions.unreachable && typeof state.unreachable === 'function') {
-            button(state, 'unreachable', copy.unreachable, () => handoff(state.unreachable));
+            button(state, 'unreachable', copy.unreachable, () => handoff(state.unreachable, state.id));
         }
         if (state.kind === 'node' && report.actions.retire && typeof state.proceed === 'function') {
             button(state, 'retire', copy.retire, () => handoff(state.proceed));
@@ -237,19 +243,27 @@
         list(body, copy.dependencies, report.dependencies
             .map(row => `${display(row.label, row.id)} · ${knownCopy(copy.dependencyKinds, row.kind, copy.dependencyUnknown)}`));
         list(body, copy.links, report.links.map(link => display(link.label, link.id)));
-        list(body, copy.hosts, report.hosts.map(host => `${display(host.label, host.id)} · ${roleCopy(host.role)} — ${copy.dispositions[host.disposition]}`));
+        list(body, copy.hosts, report.hosts.map(host => [display(host.label, host.id), roleCopy(host.role),
+            host.disposition !== 'not-verified' && copy.dispositions[host.disposition]].filter(Boolean).join(' · ')));
+        if (report.hosts.some(host => host.disposition === 'not-verified')) body.append(text('p', copy.dispositions['not-verified']));
         body.append(text('h3', copy.clientImpact));
         const { kind, assigned } = report.clientImpact;
         const impact = kind === 'assignments' ? copy.impactAssignments : kind === 'traffic' ? copy.impactTraffic : copy.impactUnknown;
         body.append(text('p', impact));
         if (kind === 'assignments' && assigned !== undefined) body.append(text('p', fmt(copy.impactCount, { count: assigned })));
+        const linkLabels = new Map(report.links.map(link => [link.id, display(link.label, link.id)]));
+        const refused = (report.exitRefusals || []).map(row => fmt(row.portalNames.length ? copy.exitPortal : copy.reasons['exit-in-use'],
+            { link: linkLabels.get(row.linkId), portals: row.portalNames.join(', ') }));
         if (report.blockers.length) {
-            list(body, copy.blockers, [...new Set(report.blockers.map(code =>
-                knownCopy(copy.reasons, code, copy.reasonUnknown)))]);
+            list(body, copy.blockers, [...refused, ...new Set(report.blockers.filter(code => code !== 'exit-in-use' || !refused.length)
+                .map(code => knownCopy(copy.reasons, code, copy.reasonUnknown)))]);
             codes.append(...report.blockers.map(code => text('li', code)));
             details.hidden = false;
         }
         const activity = report.blockers.find(code => blockedDuringRead.includes(code));
+        if (state.refusal && (activity || report.coverage !== 'complete' || target.presence !== 'present')) {
+            body.append(text('p', state.refusal));
+        }
         if (activity) {
             setStatus(knownCopy(copy.reasons, activity, copy.blocked), true);
             if (report.operation) appendOperationStatus(report.operation.id, report.operation.status);
@@ -259,20 +273,27 @@
         if (report.coverage !== 'complete') { setStatus(copy.truncated, true); return; }
         if (report.target.presence !== 'present') { setStatus(copy.unavailable, true); return; }
         const steps = chainSteps(report);
+        const first = steps[0];
+        const blockingLinks = new Set(report.exitRefusals?.map(row => row.linkId));
+        const prerequisite = first && (state.kind === 'node' || first.id !== state.id) ? first : undefined;
+        if (prerequisite) blockingLinks.add(prerequisite.id);
+        if (state.refusedLink) blockingLinks.add(state.refusedLink);
         if (steps.length) {
             body.append(text('p', copy.chainOrdered));
             list(body, copy.chainTitle, steps.map(step => display(step.label, step.id)), 'ol');
-            if (typeof state.chainStep === 'function') {
-                const step = steps[0];
-                button(state, 'chain', fmt(copy.chainPreview, { link: display(step.label, step.id) }), () => handoff(() => state.chainStep(step.id)));
+            if (!state.refusal && typeof state.chainStep === 'function') {
+                button(state, 'chain', fmt(copy.chainPreview, { link: display(first.label, first.id) }),
+                    () => handoff(() => state.chainStep(first.id), first.id));
             }
         } else {
             if (report.chain.state !== 'none') body.append(text('p', copy.chainAmbiguous));
-            originalActions(state, report);
+            if (!state.refusal) originalActions(state, report);
         }
         const actionable = actions.childElementCount > 0;
-        setStatus(actionable ? copy.ready : copy.blocked, !actionable);
-        showGraph(state, report, report.links);
+        const lead = state.refusal || (actionable && prerequisite ? fmt(copy.firstLink, { link: linkLabels.get(prerequisite.id) })
+            : actionable ? copy.ready : refused[0] || copy.blocked);
+        setStatus(lead, !actionable || !!prerequisite);
+        showGraph(state, report, report.links, blockingLinks);
     }
 
     function restoreFocus(state) {
@@ -289,11 +310,24 @@
         if (restore) restoreFocus(state);
     }
 
-    function handoff(callback) {
+    let pendingPreview;
+    function handoff(callback, linkId) {
+        const state = active;
         dismiss();
         // The selected stock entry point owns every confirmation and any mutation.
         // The advisory never treats a return value or a lost reply as proof.
-        void Promise.resolve(callback()).catch(() => {});
+        const pending = linkId && { state, linkId };
+        pendingPreview = pending;
+        const settled = () => {
+            if (pendingPreview !== pending || !pending) return;
+            pendingPreview = undefined;
+            if (!pending.message || active || document.querySelector('dialog[open]')) return;
+            active = { ...state, refusal: pending.message, refusedLink: linkId };
+            dialog.showModal();
+            void load(active);
+        };
+        try { void Promise.resolve(callback()).then(settled, settled); }
+        catch { settled(); }
     }
 
     async function load(state) {
@@ -315,12 +349,13 @@
         // A close queued by a previous opening must not dismiss a newer one.
         if (active && !dialog.open) dismiss();
     });
-    window.addEventListener('pagehide', () => dismiss(false));
+    window.addEventListener('pagehide', () => { pendingPreview = undefined; dismiss(false); });
 
     window.C3DeleteWindow = Object.freeze({ open(options = {}) {
         const { kind, id, proceed, unreachable, chainStep } = options || {};
         if (!kinds.includes(kind) || !idOk(id)) return false;
         if (!dialog.open && document.querySelector('dialog[open]')) return false;
+        pendingPreview = undefined;
         const trigger = active?.trigger && dialog.open ? active.trigger : document.activeElement;
         active?.request?.abort();
         active = { kind, id, proceed, unreachable, chainStep, trigger, phase: 'loading' };
@@ -330,5 +365,9 @@
         }
         void load(active);
         return true;
+    }, previewRefused(linkId, message) {
+        if (pendingPreview && pendingPreview.linkId === linkId && typeof message === 'string' && message.trim() && message.length <= 4096) {
+            pendingPreview.message = message;
+        }
     } });
 })();

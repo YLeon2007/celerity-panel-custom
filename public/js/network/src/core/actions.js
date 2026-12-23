@@ -211,16 +211,18 @@ export function createActions(store) {
                     try { client.assertSession(); store.setLinkSshRefusal?.(linkId, node); } catch { /* Session changed. */ }
                 }
             }
-            const info = err instanceof RebuildRequestError && (removing
+            const explanation = err instanceof RebuildRequestError && (removing
                 ? dialog.describeRemovalFailure?.(err.status, err.body, lookupNode)
-                : dialog.describePreviewFailure?.(err.status, err.body?.error))
-                || refusalInfo(err);
+                : dialog.describePreviewFailure?.(err.status, err.body?.error));
+            const info = explanation || refusalInfo(err);
             await refuse(info.message || t('map.rebuild.previewUnavailable'), info.title);
+            if (removing && explanation?.message) window.C3DeleteWindow?.previewRefused?.(linkId, explanation.message);
             return false;
         }
         if (!validReport(report)) {
             const info = removing && dialog.describeRemovalFailure?.(200, report, lookupNode);
             await refuse(info?.message || t('map.rebuild.previewUnavailable'), info?.title);
+            if (info?.message) window.C3DeleteWindow?.previewRefused?.(linkId, info.message);
             return false;
         }
         // Use only the token from this report. Client changes need their own
@@ -244,7 +246,7 @@ export function createActions(store) {
         try {
             const shownReport = allowed || optIn ? report : { ...report, allowed: false };
             if (removing || optIn || restart) {
-                const result = removing ? await dialog.confirmRemove({ report: shownReport, lookupNode })
+                const result = removing ? await dialog.confirmRemove({ report: shownReport, lookupNode, linkId })
                     : await dialog.confirmDeploy({ report: shownReport, removing, lookupNode, linkId, requireReserveRestart });
                 approved = result?.expectedPreview ?? null;
                 consent = result?.acceptClientChanges;

@@ -4,8 +4,7 @@ const deleteCopy = Object.fromEntries([
     'dependencies', 'dependencyUnknown', 'hosts', 'links', 'blockers', 'details', 'unnamed', 'unknownRole',
     'clientImpact', 'impactUnknown', 'impactAssignments', 'impactTraffic', 'impactCount',
     'standardNode', 'standardLink', 'unreachable', 'retire', 'chainTitle', 'chainOrdered', 'chainAmbiguous',
-    'chainPreview', 'chainVerified', 'chainFinished', 'chainFinishedAbsent', 'chainCheckOriginal', 'chainChecking',
-    'chainRefreshing', 'chainUnknown', 'chainChanged', 'chainRelated', 'chainOperationStatus', 'chainRefused',
+    'chainPreview', 'chainOperationStatus', 'firstLink', 'exitPortal', 'graphBlockingLink',
     'reasonUnknown', 'graphNodeTitle', 'graphLinkTitle', 'graphSelectedNode', 'graphSelectedLink',
     'graphOtherNode', 'graphOtherLink', 'graphUnavailable',
 ].map(key => [key, t('deleteWindow.' + key)]));
@@ -20,10 +19,12 @@ deleteCopy.graph = {
     retainedEdge: deleteCopy.graphOtherLink,
     removedNode: deleteCopy.graphSelectedNode,
     removedEdge: deleteCopy.graphSelectedLink,
+    blockingEdge: deleteCopy.graphBlockingLink,
     roles: Object.fromEntries(['portal', 'relay', 'bridge', 'standalone', 'cdn'].map(key => [key, t('network.map.role.' + key)])),
     statuses: { unknown: t('network.map.status.unknown') },
 };
 deleteCopy.graph.roles.unknown = deleteCopy.unknownRole;
+deleteCopy.graph.roles.relay = t('deleteWindow.relayRole');
 %>
 <style>
     #deleteWindow:not([open]), #deleteWindow [hidden] { display: none !important; }
@@ -90,8 +91,10 @@ deleteCopy.graph.roles.unknown = deleteCopy.unknownRole;
         font: 700 26px/1 sans-serif; }
     #deleteWindowGraph path.nm-conn { fill: none; stroke: #94a3b8; stroke-width: 2; stroke-dasharray: none; }
     #deleteWindowGraph path.nm-conn.preview-removed { stroke: #f87171; stroke-width: 3; }
+    #deleteWindowGraph path.nm-conn.preview-blocking { stroke: #fbbf24; stroke-width: 3; stroke-dasharray: 6 3; }
     #deleteWindowGraph .rebuild-graph-cross { fill: #f87171; stroke: var(--nm-stage); stroke-width: 5;
         paint-order: stroke; font: 700 24px sans-serif; dominant-baseline: central; text-anchor: middle; }
+    #deleteWindowGraph .rebuild-graph-cross.blocking { fill: #fbbf24; }
     #deleteWindowGraph .rebuild-graph-legend { display: flex; flex-wrap: wrap; gap: .35rem 1rem; margin: .5rem 0 0;
         padding: 0; list-style: none; font-size: .875rem; }
     #deleteWindowGraph .rebuild-graph-legend li { display: flex; align-items: center; gap: .4rem; }
@@ -106,11 +109,11 @@ deleteCopy.graph.roles.unknown = deleteCopy.unknownRole;
 <dialog id="deleteWindow" aria-labelledby="deleteWindowTitle" aria-describedby="deleteWindowStatus">
     <h2 id="deleteWindowTitle"></h2>
     <div id="deleteWindowScroll">
-        <p id="deleteWindowTarget" hidden></p>
         <p id="deleteWindowStatus" role="status" aria-live="polite"></p>
-        <div id="deleteWindowBody"></div>
         <div id="deleteWindowGraph" hidden></div>
         <p id="deleteWindowGraphFallback" hidden><%= deleteCopy.graphUnavailable %></p>
+        <p id="deleteWindowTarget" hidden></p>
+        <div id="deleteWindowBody"></div>
         <details id="deleteWindowDetails" hidden>
             <summary><%= deleteCopy.details %></summary>
             <ul id="deleteWindowCodes"></ul>
@@ -122,4 +125,4 @@ deleteCopy.graph.roles.unknown = deleteCopy.unknownRole;
     </footer>
 </dialog>
 <script type="application/json" id="deleteWindowCopy"><%- JSON.stringify(deleteCopy).replace(/</g, '\\u003c') %></script>
-<script src="/js/delete-window.js?v=62c5d2a81f38dc04" defer></script>
+<script src="/js/delete-window.js?v=befe83176ca1e046" defer></script>
