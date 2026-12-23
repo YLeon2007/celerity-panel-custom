@@ -68,7 +68,7 @@ async function createApp(){
       nodes:f.data.HyNode,groups:[],linksCount:f.data.CascadeLink.length,ipProtocolCount:{},
       panelDomain:'panel.test.invalid',csrfToken:'synthetic-fixture-csrf',loadBalancingEnabled:false,t,
     });
-    const layout=await ejs.renderFile(path.join(root,'views/layout.ejs'),{lang:locale,title:'Any-order local synthetic fixture',page:'nodes',content:html,t});
+    const layout=await ejs.renderFile(path.join(root,'views/layout.ejs'),{lang:locale,title:'Any-order local synthetic fixture',page:'nodes',content:html,t,classicNodesCss:true});
     res.type('html').send(layout);
   }catch(e){next(e);}});
   app.use((e,req,res,next)=>{console.error('App fixture route error',e);res.status(500).json({error:{code:'FIXTURE_ERROR',message:e.message}});});

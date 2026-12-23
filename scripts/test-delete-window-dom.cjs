@@ -218,6 +218,33 @@ test('known exit refusal paints the exact link and names its owner, without repe
     assert.equal(ui.part('Body').textContent.split(ui.copy.dispositions['not-verified']).length, 2);
 });
 
+test('the localized deletion lead names both records and separates blocking dependencies from the full link list', async () => {
+    for (const [lang, label, firstLabel, lead, dependencies, allLinks] of [
+        ['ru', 'Северный выход', 'Релей → выход', 'Чтобы удалить «Северный выход», сначала удалите связь «Релей → выход».',
+            'Мешает удалению', 'Все связи по данным панели'],
+        ['en', 'North exit', 'Relay to exit', 'To delete “North exit”, first remove the link “Relay to exit”.',
+            'What blocks deletion', 'All links recorded by the panel'],
+        ['zh-CN', '北方出口', '中继到出口', '要删除「北方出口」，请先移除链路「中继到出口」。',
+            '阻碍删除的项目', '面板记录的所有链路'],
+    ]) {
+        const ui = fixture(lang);
+        ui.open({ kind: 'node', id: node, chainStep: () => assert.fail('display only') });
+        await ui.read(0, { ...ordered, target: { ...ordered.target, label },
+            dependencies: [{ kind: 'incident-link', id: first, label: firstLabel }],
+            links: [{ ...links[0], label: firstLabel }, links[1]] });
+        assert.equal(ui.part('Status').textContent, lead, lang);
+        assert.deepEqual(ui.part('Body').children.filter(row => row.tagName === 'h3').slice(0, 2).map(heading => heading.textContent),
+            [dependencies, allLinks], lang);
+        if (lang === 'ru') {
+            assert.equal(ui.copy.graph.roles.relay, 'Релей');
+            assert.match(ui.copy.reasons['retire-required'], /выводом релея из эксплуатации/);
+        } else {
+            assert.doesNotMatch(JSON.stringify(ui.copy), /\bRebuild\b/i);
+        }
+        ui.cancel();
+    }
+});
+
 test('unavailable, truncated, and blocked reports have distinct human copy and no action', async () => {
     const ui = fixture('zh-CN');
     const options = { kind: 'node', id: node, proceed: () => assert.fail('must not hand off'), unreachable: () => assert.fail('must not hand off') };

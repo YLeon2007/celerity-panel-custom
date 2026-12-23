@@ -23,6 +23,7 @@ const preview = '/api/cascade/rebuild/preview';
 const previewId = id => (id === tail ? 'a' : 'b').repeat(128);
 const precheck = (kind, id) => `/panel/delete-precheck/${kind}/${id}`;
 const removeLink = id => `/api/cascade/links/${id}`;
+const retirePreview = `/panel/rebuild/relays/${relay}/retire/preview`;
 const journal = id => `/api/cascade/rebuild/operations/${id}/journal`;
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const digest = bytes => createHash('sha256').update(bytes).digest('hex').slice(0, 16);
@@ -76,7 +77,7 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
     const wire = [], errors = [], geometry = [], assets = new Set(), operations = [], journalReads = [];
     const previewOperations = new Set();
     const removed = new Set();
-    let visibleLocale = 'ru', availability = 'complete', mode = 'passive', exit;
+    let visibleLocale = 'ru', availability = 'complete', mode = 'passive', exit, retirementReads = 0;
     const server = createServer(async (req, res) => {
         const { pathname, searchParams } = new URL(req.url, 'http://fixture.invalid');
         const send = (body, status = 200, mime = 'application/json') => {
@@ -104,6 +105,14 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
                 return send({ allowed: true, removal: true, previewId: previewId(linkId), nodes: [{ nodeId: relay, role: 'relay',
                     profiles: [{ profile: 'main', change: 'replace', protectedChanged: false, sections: ['routing'] }] }] });
             }
+            if (req.method === 'POST' && pathname === retirePreview) {
+                assert.equal(mode, 'retirement-refused');
+                assert.equal(req.headers['x-csrf-token'], token);
+                let raw = '';
+                for await (const chunk of req) raw += chunk;
+                assert.deepEqual(JSON.parse(raw), {});
+                return send({ error: { code: 'REBUILD_NEIGHBOR_UNAVAILABLE' } }, 409);
+            }
             if (req.method === 'DELETE' && pathname === removeLink(tail)) {
                 let raw = '';
                 for await (const chunk of req) raw += chunk;
@@ -126,6 +135,12 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
             if (pathname.startsWith('/panel/delete-precheck/')) {
                 const [, , , kind, id] = pathname.split('/');
                 if (availability === 'unavailable') return send({ error: { code: 'precheck-unavailable' } }, 503);
+                if (mode === 'retirement-refused' && kind === 'node' && id === relay) {
+                    const value = inventory(visibleLocale, kind, id);
+                    const label = ++retirementReads === 1 ? names.ru[1] : `${names.ru[1]} — обновлено`;
+                    return send({ ...value, target: { ...value.target, label }, dependencies: [], links: [],
+                        blockers: ['retire-required'], actions: { standard: false, unreachable: false, retire: true, chain: false } });
+                }
                 if (mode === 'journal-only' && removed.has(tail) && id === head) {
                     return send({ ...inventory(visibleLocale, 'link', head, false, removed), blockers: ['operation-unknown'],
                         actions: { standard: false, unreachable: false, retire: false, chain: false },
@@ -204,7 +219,9 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
             assert.equal(view.blocking, 'rgb(251, 191, 36)');
             assert.ok(view.legend.includes(copy.graphBlockingLink) && view.legend.includes(names[lang][4]));
             assert.equal(view.graphAboveLists, true);
-            assert.equal(view.lead, kind === 'link' && lang === 'zh-CN' ? copy.ready : copy.firstLink.replace('{link}', names[lang][4]));
+            const selected = names[lang][kind === 'node' ? 2 : 3];
+            assert.equal(view.lead, kind === 'link' && lang === 'zh-CN' ? copy.ready
+                : copy.firstLink.replace('{target}', selected).replace('{link}', names[lang][4]));
             assert.ok(view.dialog[0] >= 0 && view.dialog[1] <= view.width && view.footer <= view.dialog[2]);
             geometry.push({ file, ...view });
             if (captures) {
@@ -336,6 +353,27 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
         assert.deepEqual(wire.slice(negative), [...firstWire, ['GET', precheck('link', head)]]);
         assert.equal(operations.length, 2);
         assert.notEqual(operations[0], operations[1]);
+
+        mode = 'retirement-refused';
+        const beforeRetire = wire.length;
+        const retireNode = `#nodesTable [data-retire-node="${relay}"]`;
+        const retire = q('#relay-retire-dialog'), retireAction = '[data-delete-action="retire"]';
+        await page('ru', false);
+        await browser.click(retireNode);
+        await browser.wait(`${modal}.open && !!${q(retireAction)}`);
+        await browser.click(retireAction);
+        await browser.wait(`${retire}.open && ${q('[data-retire-status]')}.textContent === ${wrap(t('nodes.retireRelay.neighborUnavailable', 'ru'))}`);
+        assert.equal(await browser.evaluate(`!${modal}.open && ${q('[data-retire-confirm]')}.hidden`), true);
+        const retirementWire = [['GET', precheck('node', relay)], ['POST', retirePreview]];
+        assert.deepEqual(wire.slice(beforeRetire), retirementWire);
+        await browser.click('[data-retire-close]');
+        await browser.wait(`!${retire}.open`);
+        await paint();
+        assert.equal(await browser.evaluate(`${modal}.open`), false);
+        assert.deepEqual(wire.slice(beforeRetire), retirementWire);
+        await browser.click(retireNode);
+        await browser.wait(`${modal}.open && ${q('#deleteWindowTarget')}.textContent === ${wrap(`${names.ru[1]} — обновлено`)}`);
+        assert.deepEqual(wire.slice(beforeRetire), [...retirementWire, ['GET', precheck('node', relay)]]);
         assert.deepEqual(errors, []); assert.equal(assets.size, published.size);
         const external = browser.events.filter(e => e.method === 'network.beforeRequestSent')
             .map(e => e.params.request.url).filter(url => /^https?:/.test(url) && !url.startsWith(origin + '/'));

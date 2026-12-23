@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const test = require('node:test');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -39,10 +40,18 @@ test('read-only delete precheck is mounted before settings and key-auth side eff
 });
 
 test('entrypoint keeps the frozen Classic renderer untouched', () => {
-    const crypto = require('node:crypto');
-    assert.equal(crypto.createHash('sha256').update(read('public/js/network.min.js')).digest('hex'),
+    assert.equal(createHash('sha256').update(read('public/js/network.min.js')).digest('hex'),
         '6c884281f57bbccebabbfea1c1243b6e67cb112afb914aa52db75e81b601b15c');
 });
+
+for (const name of ['delete-window', 'rebuild-preview']) {
+    test(`${name} pins the exact shipped script revision`, () => {
+        const partial = read(`views/partials/${name}.ejs`);
+        const revision = createHash('sha256').update(fs.readFileSync(path.join(root, `public/js/${name}.js`))).digest('hex').slice(0, 16);
+        const urls = [...partial.matchAll(new RegExp(`src="/js/${name}\\.js\\?v=([^"]+)"`, 'g'))];
+        assert.deepEqual(urls.map(match => match[1]), [revision]);
+    });
+}
 
 test('node list opens the advisory before native confirmation and will not repeat an unacknowledged DELETE', async () => {
     const panelToken = 'a'.repeat(43), id = 'b'.repeat(24), other = 'c'.repeat(24);

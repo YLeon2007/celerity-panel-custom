@@ -296,7 +296,9 @@
             if (!state.refusal) originalActions(state, report);
         }
         const actionable = actions.childElementCount > 0;
-        const lead = state.refusal || (actionable && prerequisite ? fmt(copy.firstLink, { link: linkLabels.get(prerequisite.id) })
+        const lead = state.refusal || (actionable && prerequisite ? fmt(copy.firstLink, {
+            target: display(target.label, target.id), link: linkLabels.get(prerequisite.id),
+        })
             : actionable ? copy.ready : refused[0] || copy.blocked);
         setStatus(lead, !actionable || !!prerequisite);
         showGraph(state, report, report.links, blockingLinks);
