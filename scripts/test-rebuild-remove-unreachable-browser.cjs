@@ -236,7 +236,9 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
     try {
         await once(server, 'listening');
         await browser.start(scratch);
+        let pageLang = 'en';
         const open = async ({ map = false, lang = 'en', classic = false, enabled = true, edit = false } = {}) => {
+            pageLang = lang;
             // Each scenario simulates a new operator tab. Within a scenario
             // retain the real pending ID, including on stale-card reentry.
             await browser.evaluate(`location.origin === 'http://127.0.0.1:${server.address().port}' && (sessionStorage.clear(), true)`);
@@ -287,7 +289,9 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
             await browser.wait(`!!document.querySelector(${JSON.stringify(mapInspectorTitle)}) &&
                 !!document.querySelector(${JSON.stringify(`${mapEdge}.sel`)})`);
             if (expectUnreachable) {
-                await browser.wait(`!!document.querySelector(${JSON.stringify(`${mapLink}[data-remove-unreachable-link="${linkId}"]`)})`);
+                assert.equal(await browser.evaluate(`!!document.querySelector(${JSON.stringify(mapLink)})`), false,
+                    'the inspector exposes unreachable removal through the deletion window');
+                await markOrdinaryRemove();
             }
         };
         const postPreview = ['POST', `${base}/preview`, {}];
@@ -300,8 +304,10 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
             await openAdvisory(trigger, action);
             await browser.click(choice(action));
         };
-        // The dedicated action in the map inspector goes directly to stock.
-        const clickUnreachable = map => map ? browser.click(mapLink) : handoff(cardLink, 'unreachable');
+        const clickUnreachable = async map => {
+            if (map) await markOrdinaryRemove();
+            await handoff(map ? ordinaryRemove : cardLink, 'unreachable');
+        };
         const waitForResult = text => browser.wait(`${visibleDialog} && ${warning}.includes(${JSON.stringify(text)})`);
         const followupVisible = `!!document.querySelector('${followup}:not([hidden])')`;
         const finish = async () => {
@@ -316,7 +322,7 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
                 const inspector = document.querySelector(${JSON.stringify(mapInspectorTitle)})?.closest('.nm-insp');
                 if (!inspector) return false;
                 const btn = Array.from(inspector.querySelectorAll('.nm-link-actions button'))
-                    .find(b => b.textContent === ${JSON.stringify(t('network.map.linkActions.remove', 'en'))});
+                    .find(b => b.textContent === ${JSON.stringify(t('network.map.linkActions.remove', pageLang))});
                 if (!btn) return false;
                 btn.id = 'fixture-ordinary-remove'; return true;
             })()`);
@@ -372,7 +378,7 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
 
         reset('one-side', { holdConfirm: true, applyNodeId: target });
         await open({ map: true, lang: 'ru' }); await openMapEdge();
-        await browser.click(mapLink); await waitForResult(oneSideWarning);
+        await clickUnreachable(true); await waitForResult(oneSideWarning);
         await browser.click(apply);
         for (let i = 0; i < 30 && !releaseConfirm; i++) await new Promise(resolve => setTimeout(resolve, 50));
         assert.ok(releaseConfirm, 'panel settlement was requested');
@@ -564,7 +570,7 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
 
         reset('panel-only');
         await open({ map: true, lang: 'zh-CN' }); await verifyAsset('network/dist/index.js'); await openMapEdge();
-        await browser.click(mapLink); await browser.wait(visibleDialog);
+        await clickUnreachable(true); await browser.wait(visibleDialog);
         assert.equal(await browser.evaluate(warning), words('zh-CN').panelOnlyWarning);
         assert.equal(await browser.evaluate(`document.querySelector('${apply}').textContent`), words('zh-CN').confirmPanelOnly);
         await browser.click(apply); await waitForResult(words('zh-CN').panelOnlyDeleted);
@@ -639,7 +645,7 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
             dependencies: [{ kind: 'route-group', id: target, message: hiddenDependencyMessage }] };
         delete blocked.token;
         reset('one-side', { preview: { status: 200, data: blocked } });
-        await open({ map: true }); await openMapEdge(); await browser.click(mapLink); await waitForResult(words('en').refused);
+        await open({ map: true }); await openMapEdge(); await clickUnreachable(true); await waitForResult(words('en').refused);
         assert.equal(await browser.evaluate(warning), `${words('en').refused} ${words('en').reasons.REBUILD_UNREACHABLE_IN_USE}`);
         assert.equal(await browser.evaluate(`document.querySelector('${apply}').hidden`), true);
         assert.ok(await browser.evaluate(`${details}.includes('Route group · ${target}') && !${details}.includes(${JSON.stringify(hiddenDependencyMessage)})`));

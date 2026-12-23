@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const { test, after } = require('node:test');
 const { randomUUID } = require('node:crypto');
+process.env.C3_REBUILD_ENABLED = 'true';
 const inFlight = require('../../services/rebuildInFlight');
 const { makeLocks } = require('../../services/rebuildLocks');
 const { createRebuildService } = require('../../services/rebuildService');
