@@ -48,7 +48,7 @@ const managedState = { node: new ObjectId(R2), status: 'installed', desiredState
 // Model only the SSH executor. Production transport factories, stale
 // guards, byte codecs and controller handoffs stay in the request path. None
 // of the generated host commands is executed by this integration fixture.
-function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, coreProbe, ordinary, busy, installOnly }) {
+function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, coreProbe, ordinary, busy, installOnly, legacy }) {
     const contacts = [], reads = [], attempts = [], effects = [], unexpected = [], authorityReads = [];
     const portalCold = () => coreProbe?.serial ? coreProbe.cold : coldPortal;
     const allowed = new Set(ordinary ? [P, B] : busy ? cards.map(row => String(row._id)) : simple ? [P, R2, A, B] : [P, R2, B]);
@@ -64,6 +64,7 @@ function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, co
     const active = new Set();
     const opened = new WeakMap();
     const plain = new WeakMap();
+    const directAttestation = new WeakMap();
     let allowOwnPreviewTransport = false;
     const deny = label => { unexpected.push(label); assert.fail(label); };
     t.mock.method(NodeSSH.prototype, 'connect', async function () {
@@ -71,11 +72,15 @@ function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, co
         plain.set(this, await connect.call(this, false));
     });
     if (ordinary || installOnly) t.mock.method(NodeSSH.prototype, 'exec', function (command, options) {
+        if (installOnly && allowOwnPreviewTransport && directAttestation.has(this))
+            return directAttestation.get(this)(command, options);
         return plain.has(this) ? plain.get(this)(command, options) : deny('unexpected ordinary SSH exec');
     });
     t.mock.method(NodeSSH.prototype, 'disconnect', function () { active.delete(opened.get(this)); });
     let fault, revision = 1;
     const direct = [], proof = () => sha(`settled ${revision}`);
+    const currentReceipt = () => ({ authority: sha('owned runtime'), receipt: proof(), generation: `1:3:${revision}`,
+        ...(legacy && { completion: sha(`settled ${revision + 1}`) }) });
     async function connect(useDirect) {
         const nodeId = String(this.node._id);
         contacts.push(nodeId);
@@ -199,7 +204,23 @@ function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, co
                         assert.equal(pending, undefined);
                         authorityReads.push(nodeId);
                         if (installOnly) return { code: 70, stdout: '', stderr: 'ROLLBACK_DRIFT\n' };
-                        return okay(line({ authority: sha('owned runtime'), receipt: proof(), generation: `1:3:${revision}` }));
+                        if (request.settledRuntimeReadback) direct.push('readback-runtime');
+                        if (legacy && request.settledLegacy !== true) return { code: 70, stdout: '', stderr: 'DIRECT_PREREQUISITE\n' };
+                        return okay(line(currentReceipt()));
+                    }
+                    if (action === 'complete-ordinary-scoped-runtime') {
+                        assert.equal(request.nodeId, R2);
+                        assert.equal((await locks.findOne({ _id: 'apply' }, majority)).allowStaleUnlock, false);
+                        assert.equal(legacy, true);
+                        assert.equal(pending, undefined);
+                        assert.equal(staged.size, 0);
+                        assert.deepEqual(request.opening, currentReceipt());
+                        direct.push(action);
+                        if (fault === 'complete-lost-before') return { code: undefined, stdout: '', stderr: '' };
+                        legacy = false;
+                        revision++;
+                        if (fault === 'complete-lost-after') return { code: undefined, stdout: '', stderr: '' };
+                        return okay(line(currentReceipt()));
                     }
                     direct.push(action);
                     if (action === 'check-apply-network' || action === 'prepare-apply-network') {
@@ -270,6 +291,10 @@ function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, co
                 assert.equal(after, sha(options.stdin));
                 assert.equal(await handoff(), true);
                 assert.equal((await locks.findOne({ _id: 'apply' }, majority)).allowStaleUnlock, false);
+                if (fault === 'refuse-remove-before-direct' && direction === 'remove' && nodeId === B) {
+                    assert.equal(legacy, false, 'the metadata completion preceded the ordinary effect');
+                    return { code: 70, stdout: 'STEP:stage\n', stderr: '' };
+                }
                 effects.push([direction, slot(nodeId, profile)]);
                 const newGeneration = `1:2:${++nextGeneration}`;
                 runtime.set(slot(nodeId, profile), { bytes: Buffer.from(options.stdin), generation: newGeneration });
@@ -308,9 +333,13 @@ function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, co
     t.mock.method(NodeSSH.prototype, 'connectApplyOnce', function () { return connect.call(this, false); });
     t.mock.method(NodeSSH.prototype, 'connectDirectOnce', async function () {
         const exec = await connect.call(this, true);
+        directAttestation.set(this, exec);
         return exec;
     });
     return { contacts, reads, attempts, effects, unexpected, authorityReads, active, direct, setFault(value) { fault = value; }, setMarker(value) { marker = value; },
+        // Only for compensation coverage: model an already-applied predecessor
+        // whose physical receipt still needs the two runtime keys.
+        modelLegacyRuntime() { assert.equal(legacy, false); legacy = true; revision++; },
         enableOwnPreviewTransport() { allowOwnPreviewTransport = true; },
         controller: () => structuredClone(controller) };
 }
@@ -390,7 +419,7 @@ async function mount(t, models, env, service, operations) {
     };
 }
 
-async function estate(t, { simple, coldPortal, managed, operations, coreProbe, ordinary, busy, installOnly }) {
+async function estate(t, { simple, coldPortal, managed, operations, coreProbe, ordinary, busy, installOnly, legacy }) {
     assert.deepEqual(Object.keys(require('node:os').networkInterfaces()), ['lo']);
     const mongo = fixture();
     t.after(() => mongo.stop());
@@ -481,7 +510,7 @@ async function estate(t, { simple, coldPortal, managed, operations, coreProbe, o
             composition: { ...composition, nodes: installed }, observed: pins.filter(row => row.nodeId !== R2),
             candidates: candidates.filter(row => row.nodeId !== R2) }), write);
     }
-    const host = hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, coreProbe, ordinary, busy, installOnly });
+    const host = hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, coreProbe, ordinary, busy, installOnly, legacy });
     const publications = [];
     if (!ordinary) {
         t.mock.method(require('../../services/cascadeService'), '_invalidateTopologyCache', () => publications.push('topology'));
@@ -1718,8 +1747,8 @@ test('real Mongo mounted busy R2 Install-only profiles advise first Apply before
     assert.deepEqual(f.host.unexpected, []);
 });
 
-test('real Mongo mounted busy DIRECT R2 adopts prepared profiles, merges on Add and splits on Remove', labels, async t => {
-    const f = await estate(t, { simple: true, coldPortal: true, managed: true, busy: true });
+for (const legacy of [false, true]) test(`real Mongo mounted busy DIRECT R2 adopts ${legacy ? 'legacy' : 'complete'} receipt, merges on Add and splits on Remove`, labels, async t => {
+    const f = await estate(t, { simple: true, coldPortal: true, managed: true, busy: true, legacy });
     const opening = await f.readback();
     const ownRows = rows => rows.filter(row => [OP_R2, R2_OB, R2_OG].includes(String(row._id)));
     const snapshotStore = f.mongo.connection.db.collection(COLLECTION);
@@ -1769,11 +1798,14 @@ test('real Mongo mounted busy DIRECT R2 adopts prepared profiles, merges on Add 
         assert.deepEqual(await f.readback(), stale);
         assert.deepEqual(f.host.effects, effects);
         assert.equal((await snapshotStore.replaceOne({ _id: bad._id }, predecessor, write)).modifiedCount, 1);
-        const preview = add ? await f.send('/rebuild/preview', { method: 'POST', body: {
+        const readPreview = () => add ? f.send('/rebuild/preview', { method: 'POST', body: {
             intent: 'reserve-add-preview', linkId: ANCHOR, reserveNodeId: R2,
-        } }) : await f.preview();
+        } }) : f.preview();
+        const rollbackLegacy = legacy && !add;
+        if (rollbackLegacy) f.host.modelLegacyRuntime();
+        const preview = await readPreview();
         assert.equal(preview.status, 200, `${direction}: ${preview.body.error?.code}`);
-        const report = preview.body;
+        let report = preview.body;
         assert.equal(report.allowed, true);
         assert.equal(report.reserveAddNodeId, add ? R2 : undefined);
         assert.deepEqual(report.reserveDnsStrategy, { nodeId: R2, from: add ? 'IPIfNonMatch' : 'IPOnDemand',
@@ -1783,9 +1815,63 @@ test('real Mongo mounted busy DIRECT R2 adopts prepared profiles, merges on Add 
         const refused = await f.normalApply(report.previewId, randomUUID());
         assert.equal(refused.body.applyOutcome, 'not-dispatched');
         assert.deepEqual(await f.readback(), before);
+        assert.equal(f.host.direct.includes('complete-ordinary-scoped-runtime'), legacy && !add);
+        if (legacy && add) {
+            const directStart = f.host.direct.length;
+            const operation = randomUUID();
+            f.host.setFault('complete-lost-before');
+            const stopped = await f.normalApply(report.previewId, operation, report.reserveRestart.consentToken);
+            assertReply(stopped, 'no exact completed runtime readback', 409);
+            assert.equal(stopped.body.applyOutcome, 'not-dispatched');
+            assert.deepEqual(f.host.direct.slice(directStart).filter(item => item !== 'check-apply-network'),
+                ['complete-ordinary-scoped-runtime', 'readback-runtime']);
+            assert.deepEqual(await f.readback(), before);
+            assert.deepEqual(f.host.effects, []);
+            assert.equal(await f.locks.findOne({ _id: 'apply' }, majority), null);
+            // A fresh explicit operation, not a replay of the failed dispatch.
+            const next = await readPreview();
+            assertReply(next, 'new legacy Add Preview');
+            report = next.body;
+            f.host.setFault('complete-lost-after');
+        }
+        if (rollbackLegacy) {
+            const directStart = f.host.direct.length;
+            const effectStart = f.host.effects.length;
+            f.host.setFault('refuse-remove-before-direct');
+            const rolled = await f.normalApply(report.previewId, randomUUID(), report.reserveRestart.consentToken);
+            assertReply(rolled, 'compensation after metadata completion', 409);
+            assert.equal(rolled.body.applyOutcome, 'rolled-back');
+            assert.deepEqual(f.host.direct.slice(directStart).filter(item => item !== 'check-apply-network'),
+                ['complete-ordinary-scoped-runtime', 'readback-runtime']);
+            assert.deepEqual(f.host.effects.slice(effectStart), [
+                ['remove', slot(P, 'main')], ['remove', slot(A, 'bridge')],
+                ['add', slot(A, 'bridge')], ['add', slot(P, 'main')],
+            ]);
+            const { runtime, ...state } = await f.readback();
+            const { runtime: oldRuntime, ...oldState } = before;
+            assert.deepEqual(state, oldState);
+            for (const [key, image] of oldRuntime) {
+                if ([slot(P, 'main'), slot(A, 'bridge')].includes(key)) {
+                    assert.deepEqual(runtime.get(key).bytes, image.bytes);
+                    assert.notEqual(runtime.get(key).generation, image.generation);
+                } else assert.deepEqual(runtime.get(key), image);
+            }
+            assert.equal(await f.locks.findOne({ _id: 'apply' }, majority), null);
+            f.host.setFault(undefined);
+            const next = await readPreview();
+            assertReply(next, 'explicit Remove Preview after compensated attempt');
+            report = next.body;
+        }
+        const directStart = f.host.direct.length;
+        const effectStart = f.host.effects.length;
         const begin = f.mongo.commands.length;
         const applied = await f.normalApply(report.previewId, randomUUID(), report.reserveRestart.consentToken);
         assert.equal(applied.status, 200, `${direction}: ${applied.body.error?.code}`);
+        const nonReads = f.host.direct.slice(directStart).filter(item => item !== 'check-apply-network');
+        assert.deepEqual(nonReads, [...(legacy && add ? ['complete-ordinary-scoped-runtime', 'readback-runtime'] : []),
+            'stage:main', 'stage:bridge', 'prepare-apply-network', 'verify-apply-network', 'publish-apply-profiles',
+            'restart-apply-network', 'finalize-apply-profiles']);
+        f.host.setFault(undefined);
         const after = await f.readback();
         const commits = f.mongo.commands.slice(begin).filter(row => row.name === 'commitTransaction');
         assert.equal(commits.length, 1);
@@ -1797,8 +1883,8 @@ test('real Mongo mounted busy DIRECT R2 adopts prepared profiles, merges on Add 
         for (const nodeId of [OP, OB, OG, R1]) for (const profile of ['main', 'bridge']) {
             assert.deepEqual(after.runtime.get(slot(nodeId, profile)), opening.runtime.get(slot(nodeId, profile)));
         }
-        assert.deepEqual(f.host.effects.filter(([dir]) => dir === direction).map(([, target]) => target),
-            [...(add ? order : [...order].reverse()), 'controller']);
+        assert.deepEqual(f.host.effects.slice(effectStart), [...(add ? order : [...order].reverse()), 'controller']
+            .map(target => [direction, target]));
         if (add) {
             assert.equal(after.snapshots.length, 1);
             assert.equal(after.snapshots[0].nodes.length, 8);
@@ -1807,11 +1893,18 @@ test('real Mongo mounted busy DIRECT R2 adopts prepared profiles, merges on Add 
             assert.deepEqual(Object.keys(after.snapshots[0].simpleForkProbeTargets).sort(), [A, B].sort());
             assert.equal(JSON.parse(Buffer.from(after.runtime.get(slot(R2, 'main')).bytes)).routing.domainStrategy, 'IPOnDemand');
             const ownPreview = await f.send('/rebuild/preview', { method: 'POST', body: { linkId: R2_OB } });
-            assert.equal(ownPreview.body.error?.code, 'REBUILD_BUSY_RESERVE_LINK');
-            assert.equal(ownPreview.body.error?.reserveAction?.anchorId, ANCHOR);
+            assertReply(ownPreview, 'own-link edit while busy', 409);
+            assert.equal(ownPreview.body.error?.code, 'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+            assert.equal(ownPreview.body.error?.reserveAction, undefined);
+            assert.equal(ownPreview.body.previewId, undefined);
+            assert.deepEqual(await f.readback(), after);
         } else {
             assert.equal(after.snapshots.length, 2);
-            assert.deepEqual(after.snapshots.find(row => row._id === OP_R2), opening.snapshots.find(row => row._id === OP_R2));
+            const { generation, ...restored } = after.snapshots.find(row => row._id === OP_R2);
+            const { generation: previous, ...original } = ownSnapshot;
+            assert.match(generation, /^[a-f0-9]{32}$/);
+            assert.notEqual(generation, previous);
+            assert.deepEqual(restored, original);
             assert.deepEqual(after.runtime.get(slot(R2, 'main')).bytes, opening.runtime.get(slot(R2, 'main')).bytes);
             assert.equal(after.rows.length, opening.rows.length);
             assert.equal(getAnchor(after.rows).rebuildAppliedRelayReserve, null);

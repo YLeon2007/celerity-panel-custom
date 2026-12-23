@@ -98,13 +98,18 @@ test('busy DIRECT snapshots merge and split in the same real transaction as rese
     const seed = (nodes, links, followRelayStates) => transactOnce(Link, Node, session => store.stage({ nodes, links, session,
         insertOnly: true, observed: stock.detachedObserved.filter(p => nodes.some(n => text(n._id) === p.nodeId)),
         candidates: stock.detached.filter(p => nodes.some(n => text(n._id) === p.nodeId)), composition: { followRelayStates } }));
-    assert.deepEqual(await seed(stock.portalNodes, stock.portal, []), stock.primary);
-    assert.deepEqual(await seed(stock.ownNodes, stock.own, [directState]), stock.secondary);
+    const originalPrimary = await seed(stock.portalNodes, stock.portal, []);
+    const originalSecondary = await seed(stock.ownNodes, stock.own, [directState]);
+    for (const [stored, expected] of [[originalPrimary, stock.primary], [originalSecondary, stock.secondary]]) {
+        const { generation, ...profileEvidence } = stored;
+        assert.match(generation, /^[a-f0-9]{32}$/);
+        assert.deepEqual(profileEvidence, expected);
+    }
     const settle = async (plan, snapshot, observed, extra) => settleRelayReserve({ Link, Node, plan, snapshot,
         rows: await readRows(), observed, verify() {}, readScope: readRows, ...extra });
     const initialRows = await readRows(), initialSnaps = await readSnaps();
-    const add = stock.plan('add', stock.primary, stock.secondary);
-    const selectedAdd = () => settle(add, stock.primary, stock.attachedObserved);
+    const add = stock.plan('add', originalPrimary, originalSecondary);
+    const selectedAdd = () => settle(add, originalPrimary, stock.attachedObserved);
     // A third record at the canonical new key may not be adopted or overwritten.
     await snapshots.insertOne({ _id: RI, alien: 'fixture' }, write);
     await assert.rejects(selectedAdd, codes.refused);
@@ -115,14 +120,14 @@ test('busy DIRECT snapshots merge and split in the same real transaction as rese
     await snapshots.updateOne({ _id: OWN }, { $set: { 'followRelayStates.0.secretRevision': new BSON.Double(1) } }, write);
     await assert.rejects(selectedAdd, codes.refused);
     assert.deepEqual(await readRows(), initialRows);
-    await snapshots.replaceOne({ _id: OWN }, stock.secondary, write);
+    await snapshots.replaceOne({ _id: OWN }, originalSecondary, write);
     assert.deepEqual(await readSnaps(), initialSnaps);
     const drift = stock.attachedObserved.map(pin => key(pin) === `${R2}:main` ? { ...pin, sha256: 'f'.repeat(64) } : pin);
-    await assert.rejects(settle(add, stock.primary, drift), codes.mismatch);
+    await assert.rejects(settle(add, originalPrimary, drift), codes.mismatch);
     assert.deepEqual(await readRows(), initialRows);
     assert.deepEqual(await readSnaps(), initialSnaps);
     let checks = 0;
-    await assert.rejects(settle(add, stock.primary, stock.attachedObserved, { async readScope(session) {
+    await assert.rejects(settle(add, originalPrimary, stock.attachedObserved, { async readScope(session) {
         if (++checks === 2) {
             assert.equal(session.inTransaction(), true);
             const change = await snapshots.updateOne({ _id: RI }, { $set: { fixtureDrift: true } }, { session });
@@ -134,7 +139,7 @@ test('busy DIRECT snapshots merge and split in the same real transaction as rese
     assert.deepEqual(await readRows(), initialRows);
     assert.deepEqual(await readSnaps(), initialSnaps);
     const opened = mongo.commands.length;
-    await assert.rejects(settle(add, stock.primary, stock.attachedObserved, { async checkBeforeCommit() {
+    await assert.rejects(settle(add, originalPrimary, stock.attachedObserved, { async checkBeforeCommit() {
         // Reads on another session cannot see uncommitted reserve/link writes.
         assert.deepEqual(await readRows(), initialRows);
         assert.deepEqual(await readSnaps(), initialSnaps);
@@ -182,7 +187,11 @@ test('busy DIRECT snapshots merge and split in the same real transaction as rese
     const final = await readSnaps();
     assert.equal(final.length, 2);
     assert.equal(await snapshots.findOne({ _id: RI }, read), null);
-    assert.deepEqual(await snapshotRead(stock.ownNodes, [finalRows.find(row => text(row._id) === OWN)]), stock.secondary);
+    const ownAfterRemove = await snapshotRead(stock.ownNodes, [finalRows.find(row => text(row._id) === OWN)]);
+    const { generation: ownGeneration, ...ownEvidence } = ownAfterRemove;
+    assert.match(ownGeneration, /^[a-f0-9]{32}$/);
+    assert.notEqual(ownGeneration, originalSecondary.generation);
+    assert.deepEqual(ownEvidence, stock.secondary);
     assert.deepEqual(await snapshotRead(stock.portalNodes, finalRows.filter(row => text(row._id) !== OWN)), final.find(s => s._id === PA));
     assert.ok(finalRows.every(row => !owned.includes(text(row._id))));
 
@@ -192,7 +201,7 @@ test('busy DIRECT snapshots merge and split in the same real transaction as rese
     const portal = final.find(p => p._id === PA);
     await Link.collection.updateOne({ _id: new ObjectId(PA) }, { $set: { rebuildRelayReserve: marker } }, write);
     await Link.collection.insertMany(stock.rawOwned, write);
-    await settle(stock.plan('add', portal, stock.secondary), portal, stock.attachedObserved);
+    await settle(stock.plan('add', portal, ownAfterRemove), portal, stock.attachedObserved);
     const ownApplyEpoch = 'a'.repeat(32);
     const ownMain = stock.attachedObserved.find(pin => key(pin) === `${R2}:main`).sha256;
     const currentShared = await transactOnce(Link, Node, async session => {
@@ -216,7 +225,9 @@ test('busy DIRECT snapshots merge and split in the same real transaction as rese
     assert.notEqual(splitOwn.rebuildApplyEpoch, ownApplyEpoch);
     assert.equal(splitOwn.rebuildAppliedMainSha256, stock.secondary.links[0][2]);
     assert.deepEqual({ ...splitOwn, rebuildApplyEpoch: ownApplyEpoch, rebuildAppliedMainSha256: ownMain }, refreshedOwn);
-    assert.notDeepEqual(await snapshotRead(stock.ownNodes, [splitOwn]), stock.secondary);
+    const { generation: splitGeneration, ...splitEvidence } = await snapshotRead(stock.ownNodes, [splitOwn]);
+    assert.match(splitGeneration, /^[a-f0-9]{32}$/);
+    assert.notDeepEqual(splitEvidence, stock.secondary);
     assert.equal((await readSnaps()).length, 2);
 });
 

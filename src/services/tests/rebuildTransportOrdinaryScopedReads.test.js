@@ -200,6 +200,43 @@ test('scoped DIRECT uses the original connection and accepts only an exact diges
     assert.equal(f.opens(), 1);
 });
 
+test('legacy DIRECT completion sends once and needs exact fresh readback on the original transport', async t => {
+    const previous = { authority: pin, receipt: 'e'.repeat(64), generation: '1:2:3', completion: 'f'.repeat(64) };
+    const completed = { authority: pin, receipt: previous.completion, generation: '1:4:5' };
+    for (const fault of ['none', 'lost-before', 'lost-after', 'wrong-successor', 'host-io']) await t.test(fault, async t => {
+        let current = previous;
+        const calls = [];
+        const { transport, opens } = fixture(async (_, options, verify) => {
+            await verify();
+            const text = Buffer.from(options.stdin).toString();
+            if (text.includes('complete-ordinary-scoped-runtime')) {
+                calls.push('write');
+                assert.ok(text.includes(JSON.stringify(previous)));
+                if (fault === 'host-io') return { code: 70, stdout: '', stderr: 'DIRECT_SCOPED_RUNTIME_IO\n' };
+                if (fault === 'lost-before') throw new Error('fixture channel closed before replacement');
+                current = fault === 'wrong-successor' ? { ...completed, receipt: 'a'.repeat(64) } : completed;
+                if (fault !== 'none') throw new Error('fixture channel closed after replacement');
+                return reply(`${JSON.stringify(current)}\n`);
+            }
+            assert.ok(text.includes('observe-ordinary-scoped-authority'));
+            calls.push(text.includes('settledRuntimeReadback') ? 'readback' : 'read');
+            return reply(`${JSON.stringify(current)}\n`);
+        }, true);
+        t.after(() => transport.close());
+        await transport.attest();
+        assert.equal(await transport.readOrdinaryScopedDirectAuthority(true), pin);
+        if (fault === 'none' || fault === 'lost-after') {
+            assert.equal(await transport.completeOrdinaryScopedRuntime(pin), true);
+            assert.equal(await transport.completeOrdinaryScopedRuntime(pin), false);
+        } else {
+            await assert.rejects(() => transport.completeOrdinaryScopedRuntime(pin));
+            await assert.rejects(() => transport.completeOrdinaryScopedRuntime(pin));
+        }
+        assert.deepEqual(calls, ['read', 'write', ...(fault === 'host-io' ? [] : ['readback'])]);
+        assert.equal(opens(), 1);
+    });
+});
+
 test('scoped path forwards binary input on the attested executor under the stdin gate', async t => {
     const proof = Buffer.alloc(134, 0xff);
     let calls = 0;
