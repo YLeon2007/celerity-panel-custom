@@ -70,6 +70,7 @@ previewLabels.portalRestart = Object.fromEntries(['warning', 'confirmTitle', 'co
     .map(key => [key, t('network.rebuildPreview.portalRestart.' + key)]));
 previewLabels.reserveRestart = Object.fromEntries(['warning', 'row', 'ppp', 'confirmTitle', 'confirm']
     .map(key => [key, t('network.rebuildPreview.reserveRestart.' + key)]));
+previewLabels.reserveDnsStrategy = t('network.rebuildPreview.reserveDnsStrategy');
 previewLabels.kcpErrors = Object.fromEntries(['rebuildKcpVersionTooOld', 'rebuildKcpVersionUnknown', 'rebuildKcpL2tpListenerUnsupported', 'rebuildKcpUdpPortConflict']
     .map(key => [key, t('network.' + key)]));
 for (const key of ['noPortalExit', 'unknownPortalExit']) previewLabels[key] = t('network.rebuildPreview.' + key);
@@ -127,7 +128,7 @@ if (locals.canEditRelayReserve) {
         'loading', 'noChains', 'unavailable', 'none', 'appliedChoice', 'pending', 'anchor',
         'saved', 'saveRefused', 'saveUnconfirmed', 'refreshUnavailable',
         'prepareWarning', 'prepareRequired', 'prepareCancelled', 'preparing', 'prepareRefused', 'prepareUnconfirmed',
-        'prepared', 'preparedRefreshRequired',
+        'prepared', 'preparedRefreshRequired', 'firstApplyRequired', 'firstApplyDraft', 'openOwnLinkPreview',
     ].map(key => [key, t('network.relayReserve.' + key)]));
 }
 %>

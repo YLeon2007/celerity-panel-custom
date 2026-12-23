@@ -1907,6 +1907,9 @@
       "saveUnconfirmed": "Could not verify the draft save. Close and reopen to check the current choice.",
       "prepare": "Prepare R2",
       "prepareRequired": "R2 has no BRIDGE profile. Prepare the node first.",
+      "firstApplyRequired": "No chain has been applied on R2 since L2TP was installed. Click Apply for its own link, then add the reserve.",
+      "firstApplyDraft": "First clear the unapplied reserve selection and save it. The panel will not change the draft automatically.",
+      "openOwnLinkPreview": "Preview R2’s own link",
       "prepareWarning": "The panel will create an empty BRIDGE profile on R2 without starting it. MAIN may restart. Client inbounds will not change. The reserve will not be connected yet.",
       "prepareCancelled": "Preparation canceled. No draft was saved.",
       "preparing": "Preparing R2…",
@@ -2300,6 +2303,7 @@
         "confirm": "Restart MAIN and apply",
         "unsupportedCore": "The installed Xray {version} build on portal #{nodeId} is unsupported for this reserve change. The supported builds are Xray 26.3.27 and 26.11.9, verified by SHA-256."
       },
+      "reserveDnsStrategy": "Xray’s DNS strategy on {node} will change from {from} to {to}. This affects R2’s own chain and L2TP.",
       "reserveRestart": {
         "warning": "Applying this reserve change will restart the following Xray profiles. Existing connections on these nodes may be interrupted.",
         "row": "{node} · {profile}: estimated interruption {from}–{to} seconds.",
@@ -2326,6 +2330,7 @@
         "REBUILD_RELAY_RESERVE_FAMILY_ADDRESS_REQUIRED": "Set an address of the required IP family on both ends of the reserve relay link.",
         "REBUILD_RELAY_RESERVE_L2TP_GRANT_PRESENT": "Using R2 with L2TP or its own chain as a reserve will be supported in the next version.",
         "REBUILD_RELAY_RESERVE_R2_NOT_IDLE": "Using R2 with L2TP or its own chain as a reserve will be supported in the next version.",
+        "REBUILD_RELAY_RESERVE_BUSY_IPV4_ONLY": "Reserve links for R2 with L2TP currently support IPv4 only. Select IPv4 in the wizard.",
         "REBUILD_RELAY_RESERVE_BRIDGE_MISSING": "R2 has no BRIDGE profile. Only an unused relay can be prepared. If the draft is already saved, clear the reserve selection and save that change first.",
         "REBUILD_IPV6_PROBE_UNAVAILABLE": "Could not complete the IPv6 connectivity check.",
         "REBUILD_EXTRA_INBOUND_EXIT_INVALID": "An extra inbound exit is unavailable. Apply a new link before selecting it, or choose another direct portal-to-bridge link or the inherited route.",
@@ -2539,6 +2544,7 @@
         "REBUILD_ORDINARY_SCOPED_INSPECTION": "No dedicated route verification result was available."
       },
       "scopedNoChanges": "The node profiles already match the desired configuration, including the dedicated multi-relay channel. Confirming will not rewrite profiles, restart services, or update applied link records.",
+
       "previewGuidance": {
         "noChangesTitle": "No changes",
         "noChangesDetail": "The node profiles and routes already match the requested configuration. Nothing needs to be applied.",

@@ -23,6 +23,7 @@ const refusal = { code: 'REBUILD_SIMPLE_FORK_PROFILE_UNPROVED' };
 const probeRefusal = { code: 'REBUILD_SIMPLE_FORK_PROBE_UNPROVED' };
 const bytes = cfg => JSON.stringify(cfg);
 const get = (rows, nodeId, profile = 'main') => rows.find(row => row.nodeId === nodeId && row.profile === profile).config;
+const sha = value => createHash('sha256').update(value).digest('hex');
 const absentController = { bootId: '12345678-1234-4321-abcd-123456789abc', generation: null,
     config: null, running: false, enabled: false, release: null };
 
@@ -47,6 +48,176 @@ function fixture() {
         [B]: { host: 'probe-b.fixture.invalid', address: '198.51.100.43' },
     } };
 }
+
+const [OWN_PORTAL, OWN_DEFAULT, OWN_GEO, OWN_IN, OWN_OUT, OWN_GEO_OUT] = [6, 7, 8, 20, 21, 22].map(id);
+const pair = (rows, nodeId) => Object.fromEntries(['main', 'bridge'].map(profile =>
+    [profile, Buffer.from(bytes(get(rows, nodeId, profile)))]));
+function readback(images, nodeId = R2) {
+    const observed = Object.entries(images).map(([profile, data], i) => ({ nodeId, profile, bytes: Buffer.from(data),
+        generation: ['1', String(10 + i), '100'] }));
+    const pins = observed.map(({ bytes, generation, ...slot }) => ({ ...slot, sha256: sha(bytes), generation: [...generation] }));
+    return { pins, observed };
+}
+
+function busyFixture({ forkIp = true, ownIp = false, managed = true, ownV6 = false, reserveV6 = false, nodeId = R2 } = {}) {
+    const input = fixture();
+    const relay = input.stock.nodes.find(node => node._id === R2);
+    relay._id = nodeId;
+    input.stock.controlPlaneAddresses = ['panel.fixture.invalid', '192.0.2.7'];
+    input.probeTargets[B].address = '198.51.100.43';
+    const primaryGeo = input.stock.links.find(row => row._id === PA);
+    if (!forkIp) delete primaryGeo.geoRouting.geoip;
+    for (const row of input.reserveLinks) {
+        if (row.bridgeNode === R2) row.bridgeNode = nodeId;
+        if (row.portalNode === R2) row.portalNode = nodeId;
+        if (row._id === RA) row.geoRouting = structuredClone(primaryGeo.geoRouting);
+    }
+    if (reserveV6) {
+        relay.ipv6 = '2001:db8::3';
+        primaryGeo.ipVersion = input.reserveLinks.find(row => row._id === RA).ipVersion = 6;
+        input.stock.nodes.find(row => row._id === R1).ipv6 = '2001:db8::2';
+    }
+    if (ownV6) relay.ipv6 = '2001:db8::3';
+    const card = (_id, cascadeRole, n) => ({ _id, cascadeRole, type: 'xray', active: true, ip: `127.0.0.${n}`,
+        port: 18000 + n, xray: { inboundTag: `client-${n}`, apiPort: 19000 + n, security: 'none' } });
+    const link = (_id, portalNode, bridgeNode, extra) => ({ ...input.stock.links.find(row => row._id === ANCHOR),
+        _id, portalNode, bridgeNode, tunnelPort: 17000 + Number.parseInt(_id, 16),
+        tunnelUuid: `129a0000-0000-4000-8000-${_id.slice(-12)}`, ...extra });
+    const stock = { nodes: [card(OWN_PORTAL, 'portal', 6), relay, card(OWN_DEFAULT, 'bridge', 7), card(OWN_GEO, 'bridge', 8)],
+        links: [link(OWN_IN, OWN_PORTAL, nodeId), link(OWN_OUT, nodeId, OWN_DEFAULT, ownV6 ? { ipVersion: 6 } : {}),
+            link(OWN_GEO_OUT, nodeId, OWN_GEO, { geoRouting: { enabled: true, domains: ['full:own.fixture.invalid'],
+                ...(ownIp && { geoip: ['198.51.100.44/32'] }) } })],
+        followRelayStates: managed ? [{ node: nodeId, status: 'installed', desiredState: 'installed', routingMode: 'follow-relay',
+            routingVersion: 1, secretRevision: 1, tproxyPort: 12456 }] : [],
+        controlPlaneAddresses: input.stock.controlPlaneAddresses };
+    const detached = pair(composeRebuildProfiles(stock), nodeId);
+    input.busyReserve = { stock, detached, direction: 'add', ...readback(detached, nodeId) };
+    return input;
+}
+
+test('busy R2 overlays only IPv4 fork artifacts, keeps its PPP egress, and proves the exact inverse', () => {
+    for (const [forkIp, ownIp] of [[false, false], [true, false], [false, true], [true, true]]) {
+        const input = busyFixture({ forkIp, ownIp });
+        const add = composeSimpleForkReserveProfiles(input);
+        const { busyReserve, ...idle } = input;
+        const vacant = composeSimpleForkReserveProfiles(idle);
+        assert.deepEqual(add.changes, vacant.changes);
+        assert.deepEqual(add.probes, vacant.probes);
+        assert.deepEqual(add.controllerConfigs, vacant.controllerConfigs);
+        for (const side of ['previousProfiles', 'profiles']) {
+            assert.deepEqual(add[side].filter(row => row.nodeId !== R2), vacant[side].filter(row => row.nodeId !== R2));
+        }
+        assert.deepEqual(pair(add.previousProfiles, R2), busyReserve.detached);
+        const before = get(add.previousProfiles, R2), after = get(add.profiles, R2);
+        assert.equal(after.routing.domainStrategy, forkIp || ownIp ? 'IPOnDemand' : 'IPIfNonMatch');
+        assert.equal(before.routing.domainStrategy, ownIp ? 'IPOnDemand' : 'IPIfNonMatch');
+        const classify = after.routing.rules.slice(before.routing.rules.length);
+        assert.deepEqual(classify.map(row => row.inboundTag), classify.map(() => [inTag(RESERVE)]));
+        assert.deepEqual(classify.map(row => row.outboundTag), [...Array(forkIp ? 2 : 1).fill(outTag(RA)), outTag(RB)]);
+        assert.deepEqual(after.inbounds.slice(before.inbounds.length).map(row => row.listen), ['0.0.0.0', '0.0.0.0']);
+        const ppp = config => config.routing.rules.filter(row => row.inboundTag.includes('relay-l2tp-' + R2) ||
+            row.inboundTag.includes('rebuild-relay-ingress'));
+        assert.ok(ppp(before).some(row => row.ip?.includes('geoip:private') && row.outboundTag === 'rebuild-l2tp-block'));
+        assert.equal(ppp(before).find(row => row.ruleTag === 'rebuild-policy-default').outboundTag, outTag(OWN_OUT));
+        assert.deepEqual(ppp(after), ppp(before));
+        const retained = { ...after, inbounds: after.inbounds.slice(0, -2), outbounds: after.outbounds.slice(0, -1),
+            routing: { ...after.routing, domainStrategy: before.routing.domainStrategy, rules: after.routing.rules.slice(0, before.routing.rules.length) } };
+        assert.equal(bytes(retained), bytes(before));
+        assert.ok(pair(add.profiles, R2).bridge.equals(busyReserve.detached.bridge));
+        const remove = composeSimpleForkReserveProfiles({ ...input, busyReserve: { ...busyReserve, direction: 'remove',
+            ...readback(pair(add.profiles, R2)) } });
+        assert.deepEqual(remove, add);
+    }
+});
+
+test('busy R2 refuses stale, foreign, ambiguous or noncanonical detached and attached evidence', () => {
+    for (const [label, mutate] of Object.entries({
+        missingPin: ({ busyReserve }) => { busyReserve.pins.pop(); },
+        duplicateReadback: ({ busyReserve }) => { busyReserve.observed[1] = busyReserve.observed[0]; },
+        foreignIdentity: ({ busyReserve }) => { busyReserve.observed[0].nodeId = R1; },
+        wrongPin: ({ busyReserve }) => { busyReserve.pins[0].sha256 = '0'.repeat(64); },
+        staleGeneration: ({ busyReserve }) => { busyReserve.observed[0].generation[1] = '11'; },
+        noncanonicalBridge: ({ busyReserve }) => {
+            const altered = { ...busyReserve.detached, bridge: Buffer.concat([busyReserve.detached.bridge, Buffer.from('\n')]) };
+            Object.assign(busyReserve, { detached: altered, ...readback(altered) });
+        },
+        repinnedForeignMain: ({ busyReserve }) => {
+            const main = JSON.parse(busyReserve.detached.main);
+            main.routing.rules.find(row => row.ruleTag === 'rebuild-policy-default').outboundTag = 'block';
+            const altered = { ...busyReserve.detached, main: Buffer.from(bytes(main)) };
+            Object.assign(busyReserve, { detached: altered, ...readback(altered) });
+        },
+        detachedInsteadOfAttached: ({ busyReserve }) => { busyReserve.direction = 'remove'; },
+    })) {
+        const input = busyFixture();
+        mutate(input);
+        assert.throws(() => composeSimpleForkReserveProfiles(input), refusal, label);
+    }
+    const input = busyFixture();
+    const add = composeSimpleForkReserveProfiles(input);
+    const attached = pair(add.profiles, R2);
+    const main = JSON.parse(attached.main);
+    main.routing.rules.at(-1).inboundTag.push('rebuild-relay-ingress');
+    input.busyReserve.direction = 'remove';
+    Object.assign(input.busyReserve, readback({ ...attached, main: Buffer.from(bytes(main)) }));
+    assert.throws(() => composeSimpleForkReserveProfiles(input), refusal, 'repinned attached ingress scope');
+});
+
+test('busy R2 refuses reused listener ports, link suffixes, overlapping graphs and IPv6 without rewriting them', () => {
+    for (const [label, mutate] of Object.entries({
+        ownListener: input => { input.reserveLinks.find(row => row._id === RA).tunnelPort = 17021; },
+        pppListener: input => { input.reserveLinks.find(row => row._id === RA).tunnelPort = 12456; },
+        ownReservation: input => { input.busyReserve.stock.occupiedPortsByNode = { [R2]: [17014] }; },
+        suffix: input => { input.reserveLinks.find(row => row._id === RA)._id = `a${OWN_OUT.slice(1)}`; },
+        overlap: input => {
+            input.busyReserve.stock.nodes = input.busyReserve.stock.nodes.map(row => row._id === OWN_DEFAULT
+                ? input.stock.nodes.find(node => node._id === A) : row);
+            input.busyReserve.stock.links.find(row => row._id === OWN_OUT).bridgeNode = A;
+        },
+        cardDrift: input => {
+            input.busyReserve.stock.nodes = input.busyReserve.stock.nodes.map(row => row._id === R2 ? { ...row, port: 17055 } : row);
+        },
+    })) {
+        const input = busyFixture();
+        mutate(input);
+        assert.throws(() => composeSimpleForkReserveProfiles(input), refusal, label);
+    }
+    const input = busyFixture({ reserveV6: true });
+    const { busyReserve, ...idle } = input;
+    const vacant = composeSimpleForkReserveProfiles(idle);
+    assert.equal(get(vacant.profiles, R2).inbounds.find(row => row.port === 17014).listen, '2001:db8::3');
+    assert.throws(() => composeSimpleForkReserveProfiles(input), refusal, 'busy reserve fixed IPv6');
+    assert.throws(() => composeSimpleForkReserveProfiles(busyFixture({ ownV6: true })), refusal, 'retained managed fixed IPv6');
+    assert.throws(() => composeSimpleForkReserveProfiles(busyFixture({ managed: false })), refusal, 'no stock busy unmanaged writer');
+    assert.equal(input.reserveLinks.find(row => row._id === RA).ipVersion, 6);
+});
+
+test('stock DIRECT receiver settles busy IPv4 pairs and exact inverses without writing VPN state', { timeout: 30000 }, t => {
+    const fixtureNode = 'c'.repeat(24);
+    for (const [forkIp, ownIp] of [[false, false], [true, false], [false, true]]) {
+        const input = busyFixture({ forkIp, ownIp, nodeId: fixtureNode });
+        const result = composeSimpleForkReserveProfiles(input);
+        const strings = rows => Object.fromEntries(Object.entries(pair(rows, fixtureNode)).map(([key, data]) => [key, data.toString()]));
+        const detached = strings(result.previousProfiles), exact = strings(result.profiles);
+        const changed = mutate => {
+            const main = JSON.parse(exact.main);
+            mutate(main);
+            return { ...exact, main: bytes(main) };
+        };
+        const simple = changed(main => { main.inbounds = main.inbounds.filter(row => !row.tag.startsWith('relay-l2tp-')); });
+        const foreign = changed(main => {
+            main.routing.rules.find(row => row.ruleTag === 'rebuild-policy-default').ruleTag = 'fixture-wrong-own-default';
+        });
+        const host = spawnSync('/usr/bin/python3', ['-B', join(__dirname, 'rebuildSimpleForkDirectHost.py')], {
+            cwd: tmpdir(), env: { PATH: '/usr/bin:/usr/sbin', LC_ALL: 'C', TMPDIR: tmpdir() },
+            timeout: 12000, encoding: 'utf8', input: bytes({ detached, exact, simple, foreign, ordinary: exact }),
+        });
+        assert.ifError(host.error);
+        assert.equal(host.status, 0, host.stderr);
+        assert.match(host.stdout, /^DIRECT: exact managed fork and ordinary inverses accepted/);
+        t.diagnostic(`${forkIp}/${ownIp}: stock DIRECT dispatch/readback with modeled manager, Xray API and sockets`);
+    }
+});
 
 test('stock scope binds Add and Remove to four changed slots while excluding R1', () => {
     const { stock, reserveLinks, probeTargets } = fixture();
@@ -271,9 +442,12 @@ test('retains the live-shaped PPP ingress and prepared wire descriptors', () => 
 });
 
 // Explicit opt-in: C3_FORK_STOCK_XRAY=/absolute/path/to/pinned/xray node --test <this file>
-test('the installed controller selects one stock override after any of the three primary connections fails',
+for (const [name, makeInput] of [
+    ['the installed controller selects one stock override after any of the three primary connections fails', fixture],
+    ['the same native failover and return works through busy R2 MAIN', () => busyFixture({ ownIp: true })],
+]) test(name,
     { skip: !process.env.C3_FORK_STOCK_XRAY }, t => {
-        const input = fixture();
+        const input = makeInput();
         input.stock.links.find(link => link._id === ANCHOR).returnDelaySec = 3;
         const { profiles, previousProfiles, controllerConfigs, probes } = composeSimpleForkReserveProfiles(input);
         const plan = planPathController(absentController, controllerConfigs.get(P));

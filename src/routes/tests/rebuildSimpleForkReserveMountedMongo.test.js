@@ -27,6 +27,7 @@ const { rebuildApplyMachineGuard } = require('../../services/tests/helpers/rebui
 
 const id = n => n.toString(16).padStart(24, '0');
 const [P, R1, R2, A, B, ANCHOR, PA, PB] = [1, 2, 3, 4, 5, 10, 11, 12].map(id);
+const [OP, OB, OG, OP_R2, R2_OB, R2_OG] = [6, 7, 8, 20, 21, 22].map(id);
 const roles = new Map([[P, 'portal'], [R1, 'relay'], [R2, 'relay'], [A, 'bridge'], [B, 'bridge']]);
 const paths = { main: '/usr/local/etc/xray/config.json', bridge: '/usr/local/etc/xray-bridge/config.json' };
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -47,10 +48,10 @@ const managedState = { node: new ObjectId(R2), status: 'installed', desiredState
 // Model only the SSH executor. Production transport factories, stale
 // guards, byte codecs and controller handoffs stay in the request path. None
 // of the generated host commands is executed by this integration fixture.
-function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, coreProbe, ordinary }) {
-    const contacts = [], reads = [], attempts = [], effects = [], unexpected = [];
+function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, coreProbe, ordinary, busy, installOnly }) {
+    const contacts = [], reads = [], attempts = [], effects = [], unexpected = [], authorityReads = [];
     const portalCold = () => coreProbe?.serial ? coreProbe.cold : coldPortal;
-    const allowed = new Set(ordinary ? [P, B] : simple ? [P, R2, A, B] : [P, R2, B]);
+    const allowed = new Set(ordinary ? [P, B] : busy ? cards.map(row => String(row._id)) : simple ? [P, R2, A, B] : [P, R2, B]);
     let nextGeneration = 100;
     let controller = { bootId, generation: null, config: null, running: false, enabled: false, release: null };
     let marker;
@@ -63,13 +64,14 @@ function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, co
     const active = new Set();
     const opened = new WeakMap();
     const plain = new WeakMap();
+    let allowOwnPreviewTransport = false;
     const deny = label => { unexpected.push(label); assert.fail(label); };
     t.mock.method(NodeSSH.prototype, 'connect', async function () {
-        if (!ordinary) return deny('ordinary SSH connector');
+        if (!ordinary && !(allowOwnPreviewTransport && [OP, OB, OG].includes(String(this.node._id)))) return deny('ordinary SSH connector');
         plain.set(this, await connect.call(this, false));
     });
-    if (ordinary) t.mock.method(NodeSSH.prototype, 'exec', function (command, options) {
-        return plain.get(this)(command, options);
+    if (ordinary || installOnly) t.mock.method(NodeSSH.prototype, 'exec', function (command, options) {
+        return plain.has(this) ? plain.get(this)(command, options) : deny('unexpected ordinary SSH exec');
     });
     t.mock.method(NodeSSH.prototype, 'disconnect', function () { active.delete(opened.get(this)); });
     let fault, revision = 1;
@@ -119,6 +121,12 @@ function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, co
                 const version = ordinary || coreProbe?.serial ? coreProbe.cores.get(nodeId).version :
                     (nodeId === P && coldPortal ? '26.3.27' : '26.5.9');
                 return okay(`Xray ${version} (fixture)\n`);
+            }
+            if (useDirect || ordinary || allowOwnPreviewTransport) {
+                for (const [profile, path] of Object.entries(paths)) {
+                    if (command === `if test -f ${path}; then cat ${path}; elif test ! -e ${path}; then printf 'C3_CLASSIC_PROFILE_ABSENT'; else exit 1; fi`)
+                        return okay(state(nodeId, profile).bytes.toString());
+                }
             }
             if (command.includes('profile-pins-open')) {
                 const selected = Object.entries(paths).filter(([, path]) => command.endsWith(` ${path}`) || command.endsWith(` ${path} ${paths.bridge}`));
@@ -189,11 +197,16 @@ function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, co
                     if (action === 'observe-ordinary-scoped-authority') {
                         assert.equal(request.nodeId, R2);
                         assert.equal(pending, undefined);
+                        authorityReads.push(nodeId);
+                        if (installOnly) return { code: 70, stdout: '', stderr: 'ROLLBACK_DRIFT\n' };
                         return okay(line({ authority: sha('owned runtime'), receipt: proof(), generation: `1:3:${revision}` }));
                     }
                     direct.push(action);
                     if (action === 'check-apply-network' || action === 'prepare-apply-network') {
                         assert.equal(pending, undefined);
+                        if (fault === 'network-reattest' && action === 'check-apply-network') {
+                            return { code: 70, stdout: '', stderr: 'DIRECT_RUNTIME_REATTEST_REQUIRED\n' };
+                        }
                         if (fault === 'network-refused' && action === 'check-apply-network') {
                             return { code: 70, stdout: '', stderr: 'DIRECT_RUNTIME_UNPROVED\n' };
                         }
@@ -293,8 +306,12 @@ function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, co
         }, { verifyConnection: verify, verifyAttestationConnection: verify, async dispose() { active.delete(connection); } });
     }
     t.mock.method(NodeSSH.prototype, 'connectApplyOnce', function () { return connect.call(this, false); });
-    t.mock.method(NodeSSH.prototype, 'connectDirectOnce', function () { return connect.call(this, true); });
-    return { contacts, reads, attempts, effects, unexpected, active, direct, setFault(value) { fault = value; }, setMarker(value) { marker = value; },
+    t.mock.method(NodeSSH.prototype, 'connectDirectOnce', async function () {
+        const exec = await connect.call(this, true);
+        return exec;
+    });
+    return { contacts, reads, attempts, effects, unexpected, authorityReads, active, direct, setFault(value) { fault = value; }, setMarker(value) { marker = value; },
+        enableOwnPreviewTransport() { allowOwnPreviewTransport = true; },
         controller: () => structuredClone(controller) };
 }
 
@@ -373,14 +390,15 @@ async function mount(t, models, env, service, operations) {
     };
 }
 
-async function estate(t, { simple, coldPortal, managed, operations, coreProbe, ordinary }) {
+async function estate(t, { simple, coldPortal, managed, operations, coreProbe, ordinary, busy, installOnly }) {
     assert.deepEqual(Object.keys(require('node:os').networkInterfaces()), ['lo']);
     const mongo = fixture();
     t.after(() => mongo.stop());
     await mongo.start();
     const { CascadeLink: Link, HyNode: Node, RelayL2tpState: State, L2tpUser } = mongo.models;
     const db = mongo.connection.db;
-    const cards = [...roles].filter(([nodeId]) => ordinary ? [P, B].includes(nodeId) : simple || nodeId !== A).map(([nodeId, cascadeRole]) => {
+    const cards = [...roles, ...(busy ? [[OP, 'portal'], [OB, 'bridge'], [OG, 'bridge']] : [])]
+        .filter(([nodeId]) => ordinary ? [P, B].includes(nodeId) : simple || nodeId !== A).map(([nodeId, cascadeRole]) => {
         const n = Number.parseInt(nodeId, 16);
         return { _id: new ObjectId(nodeId), name: `Fixture ${cascadeRole} ${n}`, cascadeRole, type: 'xray', active: true,
             ip: `192.0.2.${n}`, machineId: String(n).repeat(32), sshHostKeySha256: String(n).repeat(64), port: 18000 + n,
@@ -396,37 +414,74 @@ async function estate(t, { simple, coldPortal, managed, operations, coreProbe, o
         tunnelPort: 17000 + Number.parseInt(linkId, 16), tunnelProtocol: 'vless', tunnelSecurity: 'none', tunnelEncryption: 'none',
         tunnelTransport: 'tcp', priority: 10, tunnelUuid: `129a0000-0000-4000-8000-${linkId.slice(-12)}`, ...extra });
     const stock = ordinary ? [edge(ANCHOR, P, B)] : [edge(ANCHOR, P, R1), edge(PB, R1, B), ...(simple ? [edge(PA, R1, A, {
-        geoRouting: { enabled: true, domains: [`full:${probeTargets.geo.host}`], ...(!managed && { geoip: ['198.51.100.42/32'] }) },
+        geoRouting: { enabled: true, domains: [`full:${probeTargets.geo.host}`], ...((!managed || busy) && { geoip: ['198.51.100.42/32'] }) },
     })] : [])];
+    const own = busy ? [edge(OP_R2, OP, R2), edge(R2_OB, R2, OB), edge(R2_OG, R2, OG, {
+        geoRouting: { enabled: true, domains: ['full:own.fixture.invalid'] },
+    })] : [];
     const env = { NODE_ENV: 'production', C3_REBUILD_ENABLED: 'true', C3_REBUILD_RELAY_RESERVE: '1',
         ENCRYPTION_KEY: 'x'.repeat(32), ...(simple && { C3_REBUILD_SIMPLE_FORK_PROBES: JSON.stringify(probeTargets) }) };
     if (coreProbe && !ordinary) env.C3_CORE_CARD_FIXTURE = true;
     if (coreProbe?.recheck) env.C3_CORE_RECHECK_FIXTURE = true;
     if (coreProbe?.contention) env.C3_CORE_RECHECK_CONTENTION_FIXTURE = true;
-    const composition = { nodes: cards, links: stock, controlPlaneAddresses: cards.map(row => row.ip) };
+    const forkCards = cards.filter(row => roles.has(String(row._id)));
+    const ownCards = cards.filter(row => [OP, R2, OB, OG].includes(String(row._id)));
+    const composition = { nodes: forkCards, links: stock, controlPlaneAddresses: forkCards.map(row => row.ip) };
+    const ownComposition = { nodes: ownCards, links: own, followRelayStates: [managedState],
+        controlPlaneAddresses: ownCards.map(row => row.ip) };
     const candidates = composeRebuildProfiles(composition);
     if (managed) {
         const relay = cards.find(row => String(row._id) === R2);
         env.C3_REBUILD_L2TP_INSTALL_ENABLED = 'true';
         env.C3_REBUILD_L2TP_RELAYS_JSON = JSON.stringify([{ nodeId: R2, host: relay.ip, port: 22, username: 'root',
             machineId: relay.machineId, sshHostKeySha256: relay.sshHostKeySha256 }]);
-        const owned = composeRebuildProfiles({ ...composition, followRelayStates: [managedState] });
+        const owned = composeRebuildProfiles(busy ? ownComposition : { ...composition, followRelayStates: [managedState] });
         for (const row of candidates) if (row.nodeId === R2) row.config = owned.find(x => x.nodeId === R2 && x.profile === row.profile).config;
+        if (busy) candidates.push(...owned.filter(row => row.nodeId !== R2));
         await State.collection.insertOne({ ...managedState }, write);
     }
     const runtime = new Map(candidates.map(({ nodeId, profile, config }) => [slot(nodeId, profile),
         { bytes: Buffer.from(JSON.stringify(config)), generation: '1:2:3' }]));
+    let installBaseMainSha256;
+    if (installOnly) {
+        assert.ok(busy && managed);
+        const base = composeRebuildProfiles({ ...ownComposition, followRelayStates: [] });
+        const main = JSON.stringify(base.find(row => row.nodeId === R2 && row.profile === 'main').config);
+        const bridge = JSON.stringify(base.find(row => row.nodeId === R2 && row.profile === 'bridge').config);
+        installBaseMainSha256 = sha(main);
+        const { composeRebuildRelayPair } = require('../../services/rebuildRelayInstallSteps');
+        const { compileRebuildGraph } = require('../../modules/relay-l2tp/domain/rebuildTopologyCompiler');
+        const installed = composeRebuildRelayPair({ main, bridge }, { nodeId: R2, tproxyPort: managedState.tproxyPort,
+            carryDomain: compileRebuildGraph(ownComposition).byNodeId.get(R2).carryDomain,
+            controlPlaneAddresses: ownComposition.controlPlaneAddresses.slice().sort(),
+            mainSha256: installBaseMainSha256, bridgeSha256: sha(bridge) });
+        assert.equal(installed.bridge, undefined);
+        assert.equal(installed.main, `${runtime.get(slot(R2, 'main')).bytes}\n`);
+        assert.equal(bridge, runtime.get(slot(R2, 'bridge')).bytes.toString());
+        runtime.get(slot(R2, 'main')).bytes = Buffer.from(installed.main);
+    }
     const pins = candidates.map(({ nodeId, profile }) => ({ nodeId, profile, sha256: sha(runtime.get(slot(nodeId, profile)).bytes) }));
-    const installed = cards.filter(row => String(row._id) !== R2);
-    const edges = stock.map(row => ({ ...row, rebuildApplied: { ...appliedLink(row), listener: row.portalNode },
-        rebuildApplyEpoch: 'a'.repeat(32), rebuildAppliedMainSha256: runtime.has(slot(String(row.portalNode), 'main')) &&
-            sha(runtime.get(slot(String(row.portalNode), 'main')).bytes) }));
+    const installed = forkCards.filter(row => String(row._id) !== R2);
+    const edges = [...stock, ...own].map(row => ({ ...row, rebuildApplied: { ...appliedLink(row), listener: row.portalNode },
+        rebuildApplyEpoch: 'a'.repeat(32), rebuildAppliedMainSha256: (String(row.portalNode) === R2 && installBaseMainSha256) ||
+            runtime.has(slot(String(row.portalNode), 'main')) && sha(runtime.get(slot(String(row.portalNode), 'main')).bytes) }));
     await Node.collection.insertMany(cards, write);
     await Link.collection.insertMany(edges, write);
     const snapshots = db.collection(COLLECTION), locks = db.collection(REBUILD_LOCK_COLLECTION);
-    if (!ordinary) await snapshots.insertOne(createAppliedLinkScopeSnapshot({ nodes: installed, links: edges, composition: { ...composition, nodes: installed },
-        observed: pins.filter(row => row.nodeId !== R2), candidates: candidates.filter(row => row.nodeId !== R2) }), write);
-    const host = hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, coreProbe, ordinary });
+    const store = require('../../services/rebuildShortLinkScope').createLinkScopeSnapshotStore({ Link });
+    const seed = (group, rows, hints) => require('../../services/rebuildRelayInstallTransaction').transactOnce(Link, Node,
+        session => store.stage({ session, insertOnly: true, nodes: group, links: rows, composition: hints,
+            observed: pins.filter(row => group.some(card => String(card._id) === row.nodeId)),
+            candidates: candidates.filter(row => group.some(card => String(card._id) === row.nodeId)) }));
+    if (busy) {
+        await seed(installed, edges.slice(0, stock.length), { ...composition, nodes: installed });
+        await seed(ownCards, edges.slice(stock.length), ownComposition);
+    } else if (!ordinary) {
+        await snapshots.insertOne(createAppliedLinkScopeSnapshot({ nodes: installed, links: edges,
+            composition: { ...composition, nodes: installed }, observed: pins.filter(row => row.nodeId !== R2),
+            candidates: candidates.filter(row => row.nodeId !== R2) }), write);
+    }
+    const host = hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, coreProbe, ordinary, busy, installOnly });
     const publications = [];
     if (!ordinary) {
         t.mock.method(require('../../services/cascadeService'), '_invalidateTopologyCache', () => publications.push('topology'));
@@ -1569,4 +1624,200 @@ test('real Mongo mounted managed R2 retains the original Apply owner after an un
     assert.deepEqual(after.snapshots, original.snapshots);
     assert.deepEqual(after.states, original.states);
     assert.deepEqual(after.publications, []);
+});
+
+test('real Mongo mounted busy R2 Install-only profiles advise first Apply before Add', labels, async t => {
+    const f = await estate(t, { simple: true, coldPortal: true, managed: true, busy: true, installOnly: true });
+    const request = (intent, extra) => f.send('/rebuild/preview', { method: 'POST', body: {
+        intent, linkId: ANCHOR, reserveNodeId: R2, ...extra,
+    } });
+    const expected = { error: { code: 'REBUILD_RELAY_RESERVE_FIRST_APPLY_REQUIRED',
+        message: 'No chain has been applied on R2 since L2TP was installed. Click Apply for its own link, then add the reserve.',
+        previewGuidance: { kind: 'reserve-first-apply', anchorLinkId: ANCHOR, reserveNodeId: R2, linkId: R2_OB } } };
+    const begin = () => f.mongo.commands.length;
+    const noBusinessWrites = start => assert.deepEqual(f.mongo.commands.slice(start).filter(row =>
+        ['insert','update','findAndModify','delete','commitTransaction'].includes(row.name) &&
+        row.collection !== REBUILD_LOCK_COLLECTION).map(row => [row.name,row.collection]), []);
+    const noAdvice = ({ status, body }) => {
+        assert.equal(status, 409);
+        assert.notEqual(body.error?.code, expected.error.code);
+        assert.equal(body.error?.previewGuidance, undefined);
+        assert.equal(body.previewId, undefined);
+    };
+    const opening = await f.readback();
+    const ownSnapshot = opening.snapshots.find(row => row._id === OP_R2);
+    assert.ok(ownSnapshot.profiles.find(pin => pin.nodeId === R2 && pin.profile === 'main').installBaseMainSha256);
+    const proposed = begin();
+    const observation = await request('reserve-add-observation');
+    assert.equal(observation.status, 409);
+    assert.deepEqual(observation.body, expected);
+    noBusinessWrites(proposed);
+    assert.deepEqual(await f.readback(), opening);
+    const forged = await request('reserve-add-observation', { previewGuidance: expected.error.previewGuidance });
+    assert.deepEqual([forged.status, forged.body.error.code, forged.body.error.previewGuidance], [400, 'REBUILD_INVALID_REQUEST', undefined]);
+    const ownSelector = { intent: 'reserve-first-apply-preview', linkId: R2_OB, nodeId: R2 };
+    const followup = body => f.send('/rebuild/preview', { method: 'POST', body });
+    const beforeFollowup = begin();
+    const wrongSource = await followup({ ...ownSelector, nodeId: OP });
+    assert.deepEqual([wrongSource.status, wrongSource.body.error.code], [409, 'REBUILD_LINK_CHANGED']);
+    const forgedConfirm = await f.send('/topology/deploy', { method: 'POST', body: { ...ownSelector, expectedPreview: 'a'.repeat(128) } });
+    assert.deepEqual([forgedConfirm.status, forgedConfirm.body.error.code], [400, 'REBUILD_INVALID_REQUEST']);
+    noBusinessWrites(beforeFollowup);
+    assertReply(await f.save(R2), 'busy Add draft');
+    const saved = await f.readback();
+    const persisted = begin();
+    const preview = await request('reserve-add-preview');
+    assert.equal(preview.status, 409);
+    assert.deepEqual(preview.body, expected);
+    assert.deepEqual(await f.preview(), preview);
+    assert.deepEqual(f.host.authorityReads, []);
+    noAdvice(await request('reserve-add-preview', { reserveNodeId: R1 }));
+    noAdvice(await followup(ownSelector)); // Same stock component guard: do not clear the saved draft.
+    noBusinessWrites(persisted);
+    assert.deepEqual(await f.readback(), saved);
+    const store = f.mongo.connection.db.collection(COLLECTION);
+    const markerOnly = structuredClone(ownSnapshot);
+    markerOnly.profiles.find(pin => pin.nodeId === R2 && pin.profile === 'main').installBaseMainSha256 = 'f'.repeat(64);
+    assert.equal((await store.replaceOne({ _id: OP_R2 }, markerOnly, write)).modifiedCount, 1);
+    const forgedMarker = begin();
+    noAdvice(await request('reserve-add-preview'));
+    noBusinessWrites(forgedMarker);
+    assert.equal((await store.replaceOne({ _id: OP_R2 }, ownSnapshot, write)).modifiedCount, 1);
+    for (const profile of ['main', 'bridge']) {
+        const key = slot(R2, profile), prior = f.runtime.get(key);
+        f.runtime.set(key, { bytes: Buffer.concat([prior.bytes, Buffer.from(' ')]), generation: '1:2:4' });
+        const stale = begin();
+        noAdvice(await request('reserve-add-preview'));
+        noBusinessWrites(stale);
+        f.runtime.set(key, prior);
+    }
+    assert.deepEqual(f.host.authorityReads, [R2, R2, R2]);
+    assert.deepEqual(await f.readback(), saved);
+    assert.deepEqual(f.host.direct, []);
+    assert.deepEqual(f.host.effects, []);
+    assert.deepEqual(f.host.unexpected, []);
+    assert.deepEqual(await f.locks.find({}, majority).toArray(), []);
+    assertReply(await f.save(null), 'clear unapplied reserve draft explicitly');
+    const cleared = await f.readback();
+    const beforeOwnPreview = begin();
+    f.host.enableOwnPreviewTransport();
+    const ownLink = await followup(ownSelector);
+    assert.deepEqual(f.host.unexpected, []);
+    assertReply(ownLink, 'guarded stock own link Preview');
+    assert.equal(ownLink.body.allowed, true, JSON.stringify({ transitRefusal: ownLink.body.transitRefusal,
+        noChanges: ownLink.body.noChanges, previewGuidance: ownLink.body.previewGuidance }));
+    assert.match(ownLink.body.previewId, /^[a-f0-9]{128}$/);
+    assert.deepEqual(f.host.direct, ['check-apply-network']);
+    assert.deepEqual(await followup({ linkId: R2_OB }), ownLink, 'the handoff uses the ordinary confirmation report and ID');
+    f.host.setFault('network-reattest');
+    noAdvice(await followup(ownSelector));
+    assert.deepEqual(f.host.direct, Array(3).fill('check-apply-network'));
+    noBusinessWrites(beforeOwnPreview);
+    assert.deepEqual(await f.readback(), cleared);
+    assert.deepEqual(f.host.effects, []);
+    assert.deepEqual(f.host.unexpected, []);
+});
+
+test('real Mongo mounted busy DIRECT R2 adopts prepared profiles, merges on Add and splits on Remove', labels, async t => {
+    const f = await estate(t, { simple: true, coldPortal: true, managed: true, busy: true });
+    const opening = await f.readback();
+    const ownRows = rows => rows.filter(row => [OP_R2, R2_OB, R2_OG].includes(String(row._id)));
+    const snapshotStore = f.mongo.connection.db.collection(COLLECTION);
+    const observe = () => f.send('/rebuild/preview', { method: 'POST', body: {
+        intent: 'reserve-add-observation', linkId: ANCHOR, reserveNodeId: R2,
+    } });
+    const choices = await f.send(`/rebuild/relay-reserve/${R1}`);
+    assert.equal(choices.status, 200, choices.body.error?.code);
+    assert.deepEqual(choices.body.chains.find(row => row.linkId === ANCHOR)?.options.map(row => row.nodeId), [R2]);
+    const ownSnapshot = opening.snapshots.find(row => row._id === OP_R2);
+    assert.equal((await snapshotStore.deleteOne({ _id: OP_R2 }, write)).deletedCount, 1);
+    const absent = await f.readback();
+    assert.equal((await observe()).body.error?.code, 'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+    assert.equal((await f.save(R2)).body.error?.code, 'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+    assert.deepEqual(await f.readback(), absent);
+    assert.deepEqual(f.host.effects, []);
+    await snapshotStore.insertOne(ownSnapshot, write);
+    const ready = await observe();
+    assert.equal(ready.status, 200, ready.body.error?.code);
+    assert.deepEqual(ready.body, { allowed: true, reserveNodeId: R2 });
+    assert.ok(f.host.authorityReads.length >= 2 && f.host.authorityReads.every(node => node === R2));
+    assert.deepEqual(await f.readback(), opening);
+    assert.deepEqual(f.host.effects, []);
+    const save = await f.save(R2);
+    assert.equal(save.status, 200, save.body.error?.code);
+    f.host.setMarker(markerIds(getAnchor(await f.rows()).rebuildRelayReserve));
+    const stablePpp = image => JSON.parse(Buffer.from(image.bytes)).routing.rules.filter(row =>
+        row.inboundTag?.some(tag => tag === `relay-l2tp-${R2}` || tag === 'rebuild-relay-ingress'));
+    const ppp = stablePpp(opening.runtime.get(slot(R2, 'main')));
+    assert.equal(ppp.find(row => row.ruleTag === 'rebuild-policy-default')?.outboundTag, `rebuild-rp-egress-${R2_OB.slice(-8)}`);
+    const order = [slot(R2, 'main'), slot(B, 'bridge'), slot(A, 'bridge'), slot(P, 'main')];
+    for (const direction of ['add', 'remove']) {
+        const add = direction === 'add';
+        if (!add) {
+            assertReply(await f.save(null), 'busy Remove draft');
+            delete f.env.C3_REBUILD_SIMPLE_FORK_PROBES;
+        }
+        // Each operation proves its own current predecessor; neither simply
+        // accepts the presence of a snapshot at the canonical collection key.
+        const predecessor = (await f.snapshot()).find(row => row._id === (add ? OP_R2 : ANCHOR));
+        const bad = structuredClone(predecessor);
+        bad.nodes[0][1] = 'f'.repeat(64);
+        assert.equal((await snapshotStore.replaceOne({ _id: bad._id }, bad, write)).modifiedCount, 1);
+        const stale = await f.readback();
+        const effects = f.host.effects.slice();
+        assert.equal((await f.preview()).body.error?.code, 'REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+        assert.deepEqual(await f.readback(), stale);
+        assert.deepEqual(f.host.effects, effects);
+        assert.equal((await snapshotStore.replaceOne({ _id: bad._id }, predecessor, write)).modifiedCount, 1);
+        const preview = add ? await f.send('/rebuild/preview', { method: 'POST', body: {
+            intent: 'reserve-add-preview', linkId: ANCHOR, reserveNodeId: R2,
+        } }) : await f.preview();
+        assert.equal(preview.status, 200, `${direction}: ${preview.body.error?.code}`);
+        const report = preview.body;
+        assert.equal(report.allowed, true);
+        assert.equal(report.reserveAddNodeId, add ? R2 : undefined);
+        assert.deepEqual(report.reserveDnsStrategy, { nodeId: R2, from: add ? 'IPIfNonMatch' : 'IPOnDemand',
+            to: add ? 'IPOnDemand' : 'IPIfNonMatch' });
+        assert.equal(report.reserveRestart.nodes.find(row => row.nodeId === R2)?.ppp, true);
+        const before = await f.readback();
+        const refused = await f.normalApply(report.previewId, randomUUID());
+        assert.equal(refused.body.applyOutcome, 'not-dispatched');
+        assert.deepEqual(await f.readback(), before);
+        const begin = f.mongo.commands.length;
+        const applied = await f.normalApply(report.previewId, randomUUID(), report.reserveRestart.consentToken);
+        assert.equal(applied.status, 200, `${direction}: ${applied.body.error?.code}`);
+        const after = await f.readback();
+        const commits = f.mongo.commands.slice(begin).filter(row => row.name === 'commitTransaction');
+        assert.equal(commits.length, 1);
+        assert.equal(commits[0].writeConcern.w, 'majority');
+        assert.deepEqual(ownRows(after.rows), ownRows(opening.rows));
+        assert.deepEqual(after.states, opening.states);
+        assert.deepEqual(stablePpp(after.runtime.get(slot(R2, 'main'))), ppp);
+        assert.deepEqual(after.runtime.get(slot(R2, 'bridge')).bytes, opening.runtime.get(slot(R2, 'bridge')).bytes);
+        for (const nodeId of [OP, OB, OG, R1]) for (const profile of ['main', 'bridge']) {
+            assert.deepEqual(after.runtime.get(slot(nodeId, profile)), opening.runtime.get(slot(nodeId, profile)));
+        }
+        assert.deepEqual(f.host.effects.filter(([dir]) => dir === direction).map(([, target]) => target),
+            [...(add ? order : [...order].reverse()), 'controller']);
+        if (add) {
+            assert.equal(after.snapshots.length, 1);
+            assert.equal(after.snapshots[0].nodes.length, 8);
+            assert.equal(after.snapshots[0].links.length, 9);
+            assert.ok(after.snapshots[0].simpleForkDirect);
+            assert.deepEqual(Object.keys(after.snapshots[0].simpleForkProbeTargets).sort(), [A, B].sort());
+            assert.equal(JSON.parse(Buffer.from(after.runtime.get(slot(R2, 'main')).bytes)).routing.domainStrategy, 'IPOnDemand');
+            const ownPreview = await f.send('/rebuild/preview', { method: 'POST', body: { linkId: R2_OB } });
+            assert.equal(ownPreview.body.error?.code, 'REBUILD_BUSY_RESERVE_LINK');
+            assert.equal(ownPreview.body.error?.reserveAction?.anchorId, ANCHOR);
+        } else {
+            assert.equal(after.snapshots.length, 2);
+            assert.deepEqual(after.snapshots.find(row => row._id === OP_R2), opening.snapshots.find(row => row._id === OP_R2));
+            assert.deepEqual(after.runtime.get(slot(R2, 'main')).bytes, opening.runtime.get(slot(R2, 'main')).bytes);
+            assert.equal(after.rows.length, opening.rows.length);
+            assert.equal(getAnchor(after.rows).rebuildAppliedRelayReserve, null);
+            assert.equal(after.controller.config, null);
+        }
+        assert.equal(await f.locks.findOne({ _id: 'apply' }, majority), null);
+    }
+    assert.deepEqual(f.host.unexpected, []);
 });

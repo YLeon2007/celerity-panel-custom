@@ -158,7 +158,8 @@ async function reserveSelection(d, req, inventory, explicitAnchor, verify, retir
         }
         const tail = createHmac('sha256', previewKey).update(linkSnapshotBytes({ linkId: req.linkId, binding: lane.binding })).digest('hex');
         const previewId = reservePreviewTag(req.linkId, tail) + tail;
-        const result = { allowed: true, nodes: lane.nodes, previewId };
+        const result = { allowed: true, nodes: lane.nodes, previewId,
+            ...(lane.reserveDnsStrategy && { reserveDnsStrategy: lane.reserveDnsStrategy }) };
         const consentToken = lane.reserveRestart ? reserveRestartToken(previewId, lane.reserveRestart.nodes) :
             lane.portalRestart && portalRestartToken(previewId, lane.portalRestart);
         if (req.preview) {
@@ -329,7 +330,15 @@ async function runGraph(d, req, retire = false) {
     const incidentNodeId=req.incidentNodeId;
     if(incidentNodeId!==undefined&&(req.preview!==true||retire||req.remove||nodeSelected||!req.linkId))
         throw fail('REBUILD_INVALID_REQUEST');
+    const ownLinkNodeId=req.ownLinkNodeId;
+    if(ownLinkNodeId!==undefined&&(req.preview!==true||retire||req.remove||nodeSelected||!req.linkId))
+        throw fail('REBUILD_INVALID_REQUEST');
     const checkIncident = rows => {
+        if(ownLinkNodeId!==undefined){
+            const own=rows.find(row=>id(row)===req.linkId);
+            if(!own||id(own.portalNode)!==ownLinkNodeId||!own.rebuildApplied||own.rebuildDesiredEdited===true||
+                !require('./rebuildRelayReserveDraft').isStockReserveEdge(own))throw fail('REBUILD_LINK_CHANGED');
+        }
         if(incidentNodeId===undefined)return;
         const link=uniqueIncidentLink(rows,incidentNodeId);
         if(!link||id(link)!==req.linkId)throw fail('REBUILD_LINK_CHANGED');
@@ -856,7 +865,8 @@ async function runGraph(d, req, retire = false) {
                 return rows;
             }
             async function checkSnapshot(scopedRead=false,session){
-                if(!exactRemoval&&!scopedRead&&!nodeSelected&&incidentNodeId===undefined&&!kcpVersions?.length&&!clientAccepted)return;
+                if(!exactRemoval&&!scopedRead&&!nodeSelected&&incidentNodeId===undefined&&ownLinkNodeId===undefined&&
+                    !kcpVersions?.length&&!clientAccepted)return;
                 const rows=await checkGraphSnapshot(session);
                 if(publicationChanged)await cascadePublication.recheck(session,rows.filter(row=>row.active!==false&&!row.rebuildDelete));
                 if(kcpVersions?.length)await d.checkKcpAdmission();

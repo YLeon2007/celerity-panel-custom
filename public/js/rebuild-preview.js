@@ -1131,6 +1131,14 @@
             const warning = restart ? restart.warning || restartCopy.warning.replace('{node}', () => node) : labels.unavailable;
             text.warning = [warning, text.warning].filter(Boolean).join('\n\n');
         }
+        const dns = report.reserveDnsStrategy;
+        if (dns && typeof labels.reserveDnsStrategy === 'string' && publicId(dns.nodeId) &&
+            ['IPIfNonMatch', 'IPOnDemand'].includes(dns.from) && ['IPIfNonMatch', 'IPOnDemand'].includes(dns.to) && dns.from !== dns.to) {
+            const node = oneLine(lookupNode(dns.nodeId)?.label) || `#${dns.nodeId}`;
+            const warning = labels.reserveDnsStrategy.replace(/\{(node|from|to)\}/g,
+                (_, key) => ({ node, from: dns.from, to: dns.to })[key]);
+            text.warning = [text.warning, warning].filter(Boolean).join('\n\n');
+        }
         if (allowed && !isPreviewId(previewId)) {
             return stop(labels.unavailable);
         }
@@ -2297,6 +2305,16 @@
     let openChainRelayReserve;
     const chainReserveSaves = new WeakSet();
     const reserveBridgeMissing = 'REBUILD_RELAY_RESERVE_BRIDGE_MISSING';
+    function reserveFirstApplyLink(status, data, anchorLinkId, reserveNodeId) {
+        const { error } = data ?? {};
+        const hint = error?.previewGuidance;
+        if (status !== 409 || !exactFields(data, ['error']) || !exactFields(error, ['code', 'message', 'previewGuidance']) ||
+            error.code !== 'REBUILD_RELAY_RESERVE_FIRST_APPLY_REQUIRED' ||
+            !exactFields(hint, ['kind', 'anchorLinkId', 'reserveNodeId', 'linkId']) || hint.kind !== 'reserve-first-apply' ||
+            hint.anchorLinkId !== anchorLinkId || hint.reserveNodeId !== reserveNodeId ||
+            !publicId(hint.linkId) || hint.linkId === anchorLinkId) return;
+        return hint.linkId;
+    }
     function idleRelayPreparation(report, nodeId) {
         const preparation = report?.idleRelayPreparation;
         if (!exactFields(preparation, ['nodeId', 'mainRestart']) || preparation.nodeId !== nodeId || preparation.mainRestart !== true ||
@@ -2454,6 +2472,21 @@
                 });
             }
 
+            async function offerFirstApply(row, nodeId, ownLinkId, sameChoice) {
+                setStatus(copy.firstApplyRequired);
+                const selected = await showRebuildPreview({ title: labels.operationErrorTitle, warning: copy.firstApplyRequired,
+                    details: row.chain.reserveNodeId === nodeId ? copy.firstApplyDraft : '',
+                    allowed: false, followupLabel: copy.openOwnLinkPreview }, labels);
+                if (!selected) return;
+                if (!sameSession()) return setStatus(labels.clientChanges.sessionChanged);
+                if (!sameChoice()) return;
+                // Use the ordinary link Preview/confirmation. No Save, deploy
+                // or unlock is sent by the advisory action itself.
+                await runCardApply(row.preview, { linkId: ownLinkId, ownLinkNodeId: nodeId, dialog, setStatus,
+                    lookupNode: id => ({ label: id === nodeId ? row.chain.options.get(nodeId) : undefined }),
+                    refresh: (message = labels.clientChanges.applied) => { void refreshRemovedLink(ownLinkId); setStatus(message); } });
+            }
+
             async function prepareSelected(row, nodeId) {
                 const { linkId } = row.chain;
                 const sameChoice = () => current() && sameSession() && !removingUnreachable && !previewDialogPending &&
@@ -2467,6 +2500,8 @@
                 }, csrf, ready));
                 if (!sameChoice() || csrfRejected(proposal.status, proposal.data)) return setStatus(labels.clientChanges.sessionChanged);
                 if (ready(proposal)) return 'ready';
+                const ownLinkId = reserveFirstApplyLink(proposal.status, proposal.data, linkId, nodeId);
+                if (ownLinkId) return await offerFirstApply(row, nodeId, ownLinkId, sameChoice);
                 if (proposal.status !== 409 || proposal.data?.error?.code !== reserveBridgeMissing) return setStatus(refused(proposal));
 
                 const selected = await withModalProgress(dialog, () => requestPreview({ nodeId }, csrf));
@@ -2564,9 +2599,10 @@
                 await duringAction(() => reservePreview(row));
             }
             async function reservePreview(row, expectedAddNodeId) {
-                const { linkId, geoGatewayId } = row.chain;
-                return runCardApply(row.preview, {
-                    linkId, setStatus, dialog, expectedAddNodeId, requireReserveRestart: Boolean(geoGatewayId),
+                const { linkId, geoGatewayId, reserveNodeId, appliedReserveNodeId } = row.chain;
+                const advisoryReserveId = appliedReserveNodeId === null ? reserveNodeId : null;
+                const ownLinkId = await runCardApply(row.preview, {
+                    linkId, setStatus, dialog, expectedAddNodeId, advisoryReserveId, requireReserveRestart: Boolean(geoGatewayId),
                     lookupNode: id => ({ label: id === relayId ? opener.dataset.nodeName : id === row.chain.gatewayId ? row.chain.gatewayName
                         : id === geoGatewayId ? row.chain.geoGatewayName : row.chain.options.get(id) }),
                     refresh: async (message = row.form.dataset.applied) => {
@@ -2579,6 +2615,9 @@
                         } catch (_) { if (current()) { readable = false; setStatus(`${message} ${copy.refreshUnavailable}`); } }
                     },
                 });
+                if (publicId(ownLinkId)) await offerFirstApply(row, advisoryReserveId, ownLinkId, () => current() && sameSession() &&
+                    !removingUnreachable && !previewDialogPending && row.chain.linkId === linkId &&
+                    row.chain.appliedReserveNodeId === null && row.chain.reserveNodeId === advisoryReserveId && choice(row) === advisoryReserveId);
             }
 
             try {
@@ -2658,9 +2697,12 @@
             try {
                 if (!panelToken(csrf)) return setStatus(copy.sessionChanged);
                 const expectedAdd = reserve?.expectedAddNodeId;
-                const previewSelector = expectedAdd ? { intent: 'reserve-add-preview', linkId, reserveNodeId: expectedAdd } : selector;
+                const previewSelector = expectedAdd ? { intent: 'reserve-add-preview', linkId, reserveNodeId: expectedAdd } :
+                    reserve?.ownLinkNodeId ? { intent: 'reserve-first-apply-preview', linkId, nodeId: reserve.ownLinkNodeId } : selector;
                 const { status, data: report } = await withModalProgress(reserve?.dialog, () => requestPreview(previewSelector, csrf));
                 if (!sameSession() || csrfRejected(status, report)) return setStatus(copy.sessionChanged);
+                const ownLinkId = reserve?.advisoryReserveId && reserveFirstApplyLink(status, report, linkId, reserve.advisoryReserveId);
+                if (ownLinkId) return ownLinkId;
                 if (expectedAdd && status === 200 && report?.reserveAddNodeId !== expectedAdd) {
                     return await showRefusal(labels.relayReserve.preparedRefreshRequired, labels.operationErrorTitle);
                 }

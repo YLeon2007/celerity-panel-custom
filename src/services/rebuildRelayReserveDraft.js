@@ -148,8 +148,25 @@ function absentState(row) {
 
 const reserveUse = (row, nodeId) => incident(row, nodeId) || id(row[desiredField]?.nodeId) === nodeId
     || id(row[appliedField]?.nodeId) === nodeId;
+const busyComponent = (store, nodeId, remaining = store.links) => {
+    if (!remaining.some(row => live(row) && incident(row, nodeId))) return;
+    const ids = componentFor(remaining, [nodeId]);
+    return { ids, links: forkInventory(remaining, ids), nodes: store.nodes.filter(row => ids.includes(id(row._id))) };
+};
 
-function available(store, card, owned, allowDirect = false) {
+function requireBusyDirectIpv4(rows, nodeId, owned, branchFamilies, states) {
+    if (branchFamilies.includes(6) && rows.some(row => live(row) && incident(row, nodeId) &&
+        !owned.has(id(row._id))) && states.some(row => same(row.node, nodeId) && isSimpleForkDirectState(row))) {
+        throw fail('REBUILD_RELAY_RESERVE_BUSY_IPV4_ONLY');
+    }
+}
+
+function requireDraftFamily(store, chain, selection, nodeId) {
+    requireBusyDirectIpv4(store.links, nodeId, new Set(selection.owned.map(row => id(row._id))),
+        [chain.anchor, chain.exit, chain.geoExit].map(row => row?.ipVersion ?? 4), store.states);
+}
+
+function available(store, card, owned, chain) {
     const nodeId = id(card._id);
     if (!managed(card, 'relay') || typeof card.ip !== 'string' || !card.ip || card.ip.trim() !== card.ip
         || !emptyList(card.xray?.extraInbounds) || !emptyList(card.rebuildExtraInboundRelayExitPins)) return false;
@@ -158,10 +175,19 @@ function available(store, card, owned, allowDirect = false) {
     if (!identity.machineId || !identity.sshHostKeySha256) return false;
     if (store.nodes.some(other => other !== card && ((typeof other.ip === 'string' && other.ip.toLowerCase() === card.ip.toLowerCase())
         || (other.machineId ?? other.ssh?.machineId) === identity.machineId))) return false;
-    if (store.links.some(row => !owned.includes(row) && reserveUse(row, nodeId))) return false;
     const states = store.states.filter(row => same(row.node, nodeId));
-    return states.length <= 1 && states.every(row => absentState(row) ||
-        allowDirect && isSimpleForkDirectState(row) && row.rebuildMachineId === identity.machineId);
+    const direct = states.length === 1 && isSimpleForkDirectState(states[0]) && states[0].rebuildMachineId === identity.machineId;
+    if (states.length > 1 || !states.every(row => absentState(row) || chain?.geoExit && direct)) return false;
+    const remaining = store.links.filter(row => !owned.includes(row));
+    if (!remaining.some(row => reserveUse(row, nodeId))) return true;
+    if (!chain?.geoExit || !direct) return false;
+    const busy = busyComponent(store, nodeId, remaining);
+    if (!busy || remaining.some(row => reserveUse(row, nodeId) && !busy.links.includes(row))) return false;
+    const { ids, links: own } = busy;
+    return !ids.some(id => [chain.portalId, chain.relayId, chain.gatewayId, chain.geoGatewayId].includes(id)) &&
+        own.length > 0 && own.some(row => same(row.portalNode, nodeId) && row.geoRouting?.enabled !== true) &&
+        own.every(row => stockEdge(row, false, row.geoRouting?.enabled === true) && confirmedStatuses.has(row.status) &&
+            row.rebuildDesiredEdited !== true && row[desiredField] == null && row[appliedField] == null && row[ownerField] === undefined);
 }
 
 // Candidate only: no reserve markers or links are written by the chain draft.
@@ -178,8 +204,8 @@ async function requireAvailableReserveRelay(models, { nodeId, portalId, gatewayI
 function choices(store, chain, { desired, applied, owned }) {
     if (applied && !desired) return [];
     return store.nodes.filter(card => ![chain.portalId, chain.relayId, chain.gatewayId, chain.geoGatewayId].includes(id(card._id))
-        && (desired ? id(card._id) === desired.nodeId && available(store, card, owned.concat(chain.anchor), !!chain.geoExit)
-            : available(store, card, [], !!chain.geoExit)))
+        && (desired ? id(card._id) === desired.nodeId && available(store, card, owned.concat(chain.anchor), chain)
+            : available(store, card, [], chain)))
         .sort(byId).map(card => ({ nodeId: id(card._id), name: sanitizeSubscriptionLabel(card.name) }));
 }
 
@@ -308,15 +334,17 @@ function proveDesiredBranch(store, chain, desired) {
     const allowSimpleFork = Boolean(chain.geoExit);
     if (allowSimpleFork) {
         // Exact census also refuses applied or deleting links omitted by the
-        // live graph. The fork has no sibling/sidecar admission lane.
-        need(ids.length === 5);
+        // live graph. Additional rows must belong to the disjoint DIRECT side.
         const relevant = forkInventory(links, ids);
-        need(relevant.length === 6 && relevant.every(live));
+        need(relevant.every(live));
     }
     const graph = compileRebuildGraph({ nodes: store.nodes, links, affectedNodeIds: ids, refuseAmbiguousDefault: true, allowSimpleFork });
     const plan = planRelayReserveTopology(graph, { allowSimpleFork }).get(chain.linkId);
     need(plan && id(plan.primaryExit.link._id) === id(chain.exit._id));
-    if (allowSimpleFork) need(plan.primaryGeoExit?.id === id(chain.geoExit._id));
+    if (allowSimpleFork) {
+        need(plan.primaryGeoExit?.id === id(chain.geoExit._id) && ids.length === 4 + (plan.own?.nodeIds.length ?? 1) &&
+            forkInventory(links, ids).length === 6 + (plan.own?.edges.length ?? 0));
+    }
 }
 
 function proposedBranch(Link, store, chain, nodeId) {
@@ -339,6 +367,7 @@ async function proposeRelayReserveDraft(models, linkId, nodeId, links) {
     need(chain);
     const state = readOwned(store, chain);
     need(!state.desired && !state.applied);
+    requireDraftFamily(store, chain, state, nodeId);
     if (!choices(store, chain, state).some(option => option.nodeId === nodeId)) {
         const card = store.cards.get(nodeId);
         if (managed(card, 'relay') && ![chain.relayId, chain.portalId, chain.gatewayId, chain.geoGatewayId].includes(nodeId) &&
@@ -381,11 +410,12 @@ async function saveRelayReserveDraft({ service, Link, Node, State, allowSimpleFo
             const chain = primary(opening, anchor, allowSimpleFork);
             need(chain);
             const state = readOwned(opening, chain);
+            requireDraftFamily(opening, chain, state, nodeId);
             need(choices(opening, chain, state).some(option => option.nodeId === nodeId));
             if (!state.desired) {
                 try { await proveStockSnapshot(Link, opening, chain); }
                 catch (error) {
-                    if (reserveSnapshotRefusalFor(error)?.code !== reserveSnapshotMissing) throw error;
+                    if (reserveSnapshotRefusalFor(error)?.code !== reserveSnapshotMissing || busyComponent(opening, nodeId)) throw error;
                     const stock = stockSnapshotInput(opening, chain);
                     const scope = new Set([...stock.nodes.map(row => id(row._id)), nodeId]);
                     const evidence = store => forkInventory(store.links, [...scope]).sort(byId)
@@ -399,7 +429,7 @@ async function saveRelayReserveDraft({ service, Link, Node, State, allowSimpleFo
                         const fresh = await inventory(models, { session, privateLinks: true });
                         const card = fresh.cards.get(nodeId);
                         need(equal(evidence(fresh), admitted) && equal(stateEvidence(fresh), beforeStates) && card &&
-                            available(fresh, card, [], !!chain.geoExit) && equal(mainCardIdentity(card), reservePin) &&
+                            available(fresh, card, [], chain) && equal(mainCardIdentity(card), reservePin) &&
                             card.ip === reserve.ip && card.ipv6 === reserve.ipv6 && equal(card.ssh, reserve.ssh), 'REBUILD_LINK_CHANGED');
                     } }, persistDraft);
                 }
@@ -419,9 +449,14 @@ async function saveRelayReserveDraft({ service, Link, Node, State, allowSimpleFo
                 need(chain);
                 const state = readOwned(store, chain);
                 if (nodeId !== null) {
+                    requireDraftFamily(store, chain, state, nodeId);
                     need(choices(store, chain, state).some(option => option.nodeId === nodeId));
                     if (state.desired) return readback(store, linkId, allowSimpleFork);
                     await proveStockSnapshot(Link, store, chain, session);
+                    const own = busyComponent(store, nodeId);
+                    // Save does not manufacture either predecessor. Prepare
+                    // and Add prove the complete live profiles under the fence.
+                    if (own) need(await createLinkScopeSnapshotStore({ Link }).read({ ...own, session }));
                 } else if (!state.desired) {
                     return readback(store, linkId, allowSimpleFork);
                 }
@@ -462,4 +497,4 @@ async function saveRelayReserveDraft({ service, Link, Node, State, allowSimpleFo
     });
 }
 
-module.exports = { readRelayReserveDraft, saveRelayReserveDraft, proposeRelayReserveDraft, requireAvailableReserveRelay, isStockReserveEdge: stockEdge };
+module.exports = { readRelayReserveDraft, saveRelayReserveDraft, proposeRelayReserveDraft, requireAvailableReserveRelay, requireBusyDirectIpv4, isStockReserveEdge: stockEdge };

@@ -14,10 +14,10 @@ const digest = value => createHash('sha256').update(value).digest('hex');
 const key = ({ nodeId, profile }) => `${nodeId}:${profile}`;
 const knownControllerRefusals = new Set(['stale', 'restored', 'invalid']);
 
-async function readReserveProfilePins(transports, roles, { needsIdlePins = false, preview = false } = {}) {
+async function readReserveProfilePins(transports, roles, { needsIdlePins = false, preview = false, complete = false } = {}) {
     const result = [];
     for (const [nodeId, role] of roles) {
-        const profiles = role === 'reserve' ? ['main', 'bridge'] : [role === 'portal' ? 'main' : 'bridge'];
+        const profiles = role === 'reserve' || complete ? ['main', 'bridge'] : [role === 'portal' ? 'main' : 'bridge'];
         const pins = await observeSelectedProfilePins(transports.get(nodeId), profiles).catch(error => {
             if (needsIdlePins && role === 'reserve' && error.code === 'REBUILD_MAIN_AUTHORITY_UNPROVED') {
                 if (error.detail === 'STEP:profile-pins-bridge-missing') {
@@ -71,7 +71,7 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
     };
     const attest = async () => {
         await verify();
-        const fresh = await readReserveProfilePins(transports, roles);
+        const fresh = await readReserveProfilePins(transports, roles, { complete: !!plan.snapshotTransition });
         need(fresh.length === expected.size);
         for (const pin of fresh) {
             need(equal(pin, expected.get(key(pin))), 'REBUILD_PREVIEW_CHANGED');
