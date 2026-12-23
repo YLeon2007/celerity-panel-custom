@@ -89,13 +89,12 @@ async function settleRelayReserve({ Link, Node, plan, snapshot, rows, observed, 
         }
     }
     const expected = rows.filter(row => !removed.includes(row)).map(row => settled.get(id(row))?.next ?? row);
-    const nextSnapshot = { ...plan.successorSnapshot(expected, observed), generation: epoch };
-    // The new graph has a different roster. Its normal profile settlement
-    // is not a fresh binary observation of all members of that roster.
-    delete nextSnapshot.coreIdentities;
+    // Busy Add/Remove have different source pins and a different partition
+    // from the single-snapshot transition. Do not build that unused image.
     const [oldRecords, newRecords] = busy ? busySnapshotImages(plan, snapshot, rows, expected, observed)
-        : [[snapshot], [nextSnapshot]];
-    if (busy) for (const record of newRecords) {
+        : [[snapshot], [{ ...plan.successorSnapshot(expected, observed) }]];
+    for (const record of newRecords) {
+        // This is not a fresh binary observation of every member of the new graph.
         record.generation = epoch;
         delete record.coreIdentities;
     }

@@ -9,7 +9,7 @@ const { composeRebuildProfiles, ingressTag, egressTag, REBUILD_POLICY_RULE_PREFI
 const { keyEnvelopeField, linkSnapshot, linkSnapshotBytes } = require('./rebuildLinkSnapshot');
 const { mainCardIdentity } = require('./rebuildMainAuthority');
 const { withoutNodeTelemetry } = require('./rebuildMainPublicationEvidence');
-const { createAppliedLinkScopeSnapshot, UNPROVED } = require('./rebuildShortLinkScope');
+const { createAppliedLinkScopeSnapshot, snapshotProfileEvidence, UNPROVED } = require('./rebuildShortLinkScope');
 const { hasPinnedPrimaryPath } = require('./rebuildRelayReserveTopology');
 const { controllerConfigs, familyTag } = require('./rebuildPathProfiles');
 const { groupReceipt } = require('./rebuildPathCutover');
@@ -412,8 +412,10 @@ function firstApplyRefusalFor(error, req) {
 
 function proveBusyPredecessors({ snapshot, additionalPredecessor, portalStock, ownStock, portalLinks, ownLinks,
     portalProfiles, ownProfiles, linkId }) {
-    need(snapshot && additionalPredecessor && [snapshot, additionalPredecessor].every(row =>
-        Object.keys(row).length === snapshotFields.length && snapshotFields.every(key => Object.hasOwn(row, key))));
+    need(snapshot && additionalPredecessor && [snapshot, additionalPredecessor].every(row => {
+        const evidence = snapshotProfileEvidence(row);
+        return Object.keys(evidence).length === snapshotFields.length && snapshotFields.every(key => Object.hasOwn(evidence, key));
+    }));
     const portalMatch = links => exactRecord(snapshot, portalStock, links, portalProfiles);
     need(portalMatch(portalLinks) || portalMatch(portalLinks.map(row => rowId(row) === linkId ? { ...row, [desiredField]: null } : row)));
     need(exactRecord(additionalPredecessor, ownStock, ownLinks, ownProfiles));
@@ -530,7 +532,8 @@ function planSimpleForkScope(input, shape) {
                 ownLinks: busy.links, portalProfiles: before.filter(row => busy.portalNodes.some(node => rowId(node) === row.nodeId)),
                 ownProfiles: ownDetached, linkId });
         } else {
-            need(Object.keys(snapshot).length === snapshotFields.length + 2 && snapshotFields.every(key => Object.hasOwn(snapshot, key)));
+            const evidence = snapshotProfileEvidence(snapshot);
+            need(Object.keys(evidence).length === snapshotFields.length + 2 && snapshotFields.every(key => Object.hasOwn(evidence, key)));
             need(equal(inverse, { nodeId: reserveRelayId, statePin, detached: detachedPins, attached: direct.pins }));
             need(exactRecord(snapshot, sharedStock, snapshotLinks, before,
                 retained(snapshotLinks, sha(oldIndex.get(`${reserveRelayId}:main`)))));
