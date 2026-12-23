@@ -50,20 +50,47 @@ class Firefox {
   async click(selector) {
     const q=JSON.stringify(selector);
     await this.evaluate(`(()=>{const e=document.querySelector(${q});if(!e)throw Error('Missing '+${q});e.scrollIntoView({block:'center',behavior:'instant'});return true;})()`);
-    let p;
-    // Wait for modal transitions, scroll and async warning layout to stabilize;
-    // a native pointer must hit the intended control, not its old coordinates.
-    for(let i=0;i<30;i++){
-      await sleep(80);
-      p=await this.evaluate(`(()=>{const e=document.querySelector(${q}),r=e.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2,t=document.elementFromPoint(x,y);return {x,y,disabled:e.disabled,width:r.width,height:r.height,hit:!!t&&(t===e||e.contains(t)),hitElement:t?{tag:t.tagName,id:t.id,className:typeof t.className==='string'?t.className:''}:null};})()`);
-      if(p.hit&&!p.disabled&&p.width&&p.height)break;
+    const sample = async point => {
+      const r = await this.send('script.evaluate', {
+        expression:`(()=>{
+          const e=document.querySelector(${q});
+          if(!e)return [null,JSON.stringify({missing:true})];
+          const r=e.getBoundingClientRect();
+          const [x,y]=${JSON.stringify(point)}??[Math.round(r.x+r.width/2),Math.round(r.y+r.height/2)];
+          const t=document.elementFromPoint(x,y);
+          return [e,JSON.stringify({x,y,rect:[r.x,r.y,r.width,r.height],disabled:!!e.disabled,
+            hit:!!t&&(t===e||e.contains(t)),hitElement:t?{tag:t.tagName,id:t.id,className:typeof t.className==='string'?t.className:''}:null})];
+        })()`, target:{context:this.context}, awaitPromise:false, serializationOptions:{maxObjectDepth:1,maxDomDepth:0},
+      });
+      if(r.type!=='success')throw Error(JSON.stringify(r));
+      const [node,value]=r.result.value;
+      return {...JSON.parse(value.value),id:node.sharedId};
+    };
+    const usable=p=>p?.id&&p.hit&&!p.disabled&&p.rect[2]>0&&p.rect[3]>0;
+    const same=(a,b)=>a.id===b.id&&a.rect.every((v,i)=>v===b.rect[i]);
+    let previous, p, stable=0;
+    // Require repeated samples of the same node, not just an unobstructed center.
+    for(let i=0;i<60;i++){
+      await sleep(40);
+      p=await sample(null);
+      if(!usable(p)){previous=undefined;stable=0;continue;}
+      stable=previous&&same(previous,p)?stable+1:1;
+      previous=p;
+      if(stable<3)continue;
+      await this.mouse([this.move(p.x,p.y)]);
+      const atPointer=await sample([p.x,p.y]);
+      // Hover can trigger more layout. Check the exact integer viewport point
+      // the pointer reached, and send no button action if anything changed.
+      if(!usable(atPointer)||!same(p,atPointer)){
+        p=atPointer;previous=undefined;stable=0;continue;
+      }
+      return this.mouse([{type:'pointerDown',button:0},{type:'pointerUp',button:0}]);
     }
-    if(p.disabled||!p.width||!p.height||!p.hit)throw Error('Button unavailable '+selector+JSON.stringify(p));
-    return this.pointer(p.x,p.y);
+    throw Error('Button unavailable '+selector+JSON.stringify(p));
   }
-  async pointer(x,y) { return this.send('input.performActions',{context:this.context,actions:[{type:'pointer',id:'mouse',parameters:{pointerType:'mouse'},actions:[
-    {type:'pointerMove',x:Math.round(x),y:Math.round(y),duration:30,origin:'viewport'},
-    {type:'pointerDown',button:0},{type:'pointerUp',button:0}]}]}); }
+  move(x,y) { return {type:'pointerMove',x:Math.round(x),y:Math.round(y),duration:30,origin:'viewport'}; }
+  async mouse(actions) { return this.send('input.performActions',{context:this.context,actions:[{type:'pointer',id:'mouse',parameters:{pointerType:'mouse'},actions}]}); }
+  async pointer(x,y) { return this.mouse([this.move(x,y),{type:'pointerDown',button:0},{type:'pointerUp',button:0}]); }
   async fill(selector,value) { return this.evaluate(`(()=>{const e=document.querySelector(${JSON.stringify(selector)});e.value=${JSON.stringify(value)};e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));return e.value;})()`); }
   async wait(expression, ms=15000) { const start=Date.now();while(Date.now()-start<ms){if(await this.evaluate(expression))return;await sleep(100);}throw Error('Browser wait timeout '+expression); }
   async close() {
