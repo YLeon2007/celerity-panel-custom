@@ -1,5 +1,6 @@
 """Exercise shipping Install / Apply receipts with modeled native I/O."""
 import copy
+import errno
 import json
 import os
 from pathlib import Path
@@ -209,6 +210,50 @@ class LegacyAuthority(Fixture):
                 self.assertEqual(closing['receipt'], opening['completion'])
                 self.assertNotEqual(closing['generation'], opening['generation'])
                 self.assertEqual([key for key in before if before[key] != after[key]], [str(self.physical(path).relative_to(self.root))])
+
+    def test_stock_legacy_completion_reports_io_error_reading_published_receipt(self):
+        self.settled_stock()
+        h = self.h
+        opening = self.preview()
+        before, units = self.image(), copy.deepcopy(self.units)
+        path = h['manifest_path'](self.token)
+        observe, stock_read = h['observe_ordinary_scoped_authority'], h['read']
+        failed = []
+
+        def read(p, *args, **kwargs):
+            if p == path:
+                failed.append(p)
+                raise OSError(errno.EIO, 'modeled manifest read failure')
+            return stock_read(p, *args, **kwargs)
+
+        def observing(request, lock_fd=None):
+            if request.get('settledLegacy'):
+                return observe(request, lock_fd)
+            h['read'] = read
+            try:
+                return observe(request, lock_fd)
+            finally:
+                h['read'] = stock_read
+
+        h['observe_ordinary_scoped_authority'] = observing
+        try:
+            reply = self.call('complete-ordinary-scoped-runtime', opening=opening)
+        finally:
+            h['observe_ordinary_scoped_authority'] = observe
+        self.assertEqual(failed, [path])
+        # A real metadata replacement did succeed. Observing its successor
+        # does not erase the host's reported I/O error for this Apply.
+        rc, wire, err = self.call(h['SCOPED_AUTHORITY_READ'], settledRuntimeReadback=True)
+        self.assertEqual((rc, err), (0, ''))
+        closing = json.loads(wire)
+        self.assertEqual(closing['authority'], opening['authority'])
+        self.assertEqual(closing['receipt'], opening['completion'])
+        self.assertNotEqual(closing['generation'], opening['generation'])
+        after = self.image()
+        self.assertEqual(before.keys(), after.keys())
+        self.assertEqual([p for p in before if before[p] != after[p]], [str(self.physical(path).relative_to(self.root))])
+        self.assertEqual(self.units, units)
+        self.assertEqual(reply, (70, '', 'DIRECT_SCOPED_RUNTIME_IO\n'))
 
 
 if __name__ == '__main__':

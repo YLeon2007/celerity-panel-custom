@@ -9678,9 +9678,16 @@ def dispatch(request: dict[str, Any]):
              all(type(opening[k]) is str and re.fullmatch(r'[a-f0-9]{64}', opening[k]) for k in ('authority', 'receipt', 'completion')) and
              type(opening['generation']) is str and re.fullmatch(r'(?:0|[1-9][0-9]{0,24})(?::(?:0|[1-9][0-9]{0,24})){2}', opening['generation']),
              'CANDIDATE_INVALID')
-        with directory(SYSTEM) as fd:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return complete_scoped_runtime({k: v for k, v in request.items() if k != 'opening'}, fd, opening)
+        try:
+            with directory(SYSTEM) as fd:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return complete_scoped_runtime({k: v for k, v in request.items() if k != 'opening'}, fd, opening)
+        except BlockingIOError:
+            raise
+        except OSError as error:
+            # A positive successor read cannot clear a reported host I/O
+            # fault, including one during the final observation after rename.
+            raise ScopedRuntimeIO from error
     if action in ACCOUNT_MAP_ACTIONS:
         return account_map_wire(request)
     cleanup = request.get('foreignCleanup')
