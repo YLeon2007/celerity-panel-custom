@@ -260,7 +260,9 @@ async function inventory({ read, env, kind, id, noteGraph }) {
             // the unreachable snapshot also takes inactive and applied
             // references into account. This bounded inventory is a superset,
             // not just the anchor pair and not stock host-side admission.
-            stock = await scan({ linkId: id, nodeIds: [...graph.nodes].sort(compare) });
+            const observation = await scan.inspectDeletePrecheck({ linkId: id, nodeIds: [...graph.nodes].sort(compare) });
+            stock = observation.dependencies;
+            if (observation.partial) incomplete();
         }
         for (const row of stock) addDependency(row);
     } catch { incomplete(); }

@@ -339,6 +339,35 @@ test('mounted delete precheck on native MongoDB', { skip: !parent, timeout: 40_0
         assert.ok(!result.dependencies.some(row => row.id === `${foreignLock._id}`));
     });
 
+    await t.test('late route read error preserves the known link blocker but marks the mounted inventory partial', async st => {
+        let hits = 0;
+        const { use, db, node, link } = await fixture(st, rebuild, native => ({ collection(name) {
+            const collection = native.collection(name);
+            if (name !== 'hynodes') return collection;
+            return { find(filter, options) {
+                if (options.projection?.active === 1 && options.projection.cascadeRole === 1) {
+                    hits++;
+                    throw new Error(marker);
+                }
+                return collection.find(filter, options);
+            } };
+        } }));
+        const upper = node('Upper relay', 'relay'), lower = node('Lower relay', 'relay'), bridge = node('Exit', 'bridge');
+        const applied = row => ({ ...row, priority: 100, status: 'offline', mode: 'reverse',
+            rebuildApplied: { mode: 'reverse', protocol: 'vless', listener: row.portalNode, port: 20443, uuid: String(row._id) } });
+        const head = applied(link('Entry link', upper, lower)), tail = applied(link('Exit link', lower, bridge));
+        await db.collection('hynodes').insertMany([upper, lower, bridge]);
+        await db.collection('cascadelinks').insertMany([head, tail]);
+        await db.collection('relayl2tpstates').insertOne({ _id: new ObjectId(), node: upper._id,
+            status: 'installing', desiredState: 'installed', routingMode: 'follow-relay', routingVersion: 1 });
+        const result = await use('link', tail._id);
+        assert.equal(hits, 1);
+        assert.ok(result.dependencies.some(row => row.kind === 'dependent-link' && row.id === String(head._id)));
+        assert.equal(result.coverage, 'partial');
+        assert.deepEqual(result.actions, blocked);
+        assert.ok(result.blockers.includes('inventory-incomplete'));
+    });
+
     await t.test('node advisory keeps the full displayed path but offers only a proven incident tail', async st => {
         const { use, db, node, link } = await fixture(st, rebuild);
         const portal = node('Ingress', 'portal'), relay = node('First relay', 'relay'),

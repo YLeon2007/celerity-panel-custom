@@ -94,7 +94,7 @@ function harness(seed = {}, env = {}) {
                 assert.equal(reads++, 0, 'never overlap operations on the caller session');
                 try {
                     await Promise.resolve();
-                    if (fault.name === name) {
+                    if (fault.name === name && (!fault.when || fault.when(options))) {
                         if (fault.error) throw fault.error;
                         yield* fault.reply;
                         return;
@@ -182,6 +182,21 @@ test('transitional state blocks for either physical end or a selected applied ro
     assert.deepEqual(await assessment([applied(selected), transit, preferred], upstream).scan(scoped), [blocker('dependent-link', ingress)]);
     assert.deepEqual(await assessment([applied(selected), transit], upstream).scan(scoped), [blocker('dependent-link', ingress), state]);
     assert.deepEqual(await assessment([applied(selected)], [{ ...relayState, status: 'not_installed' }]).scan(scoped), []);
+});
+
+test('a late route read failure preserves stock refusal bytes and marks only advisory coverage partial', async () => {
+    const transit = applied(row(ingress, secondRelay, relay), 200);
+    const f = assessment([applied(selected), transit], [{ ...relayState, node: secondRelay, status: 'installing' }]);
+    f.fault.name = refs.Node;
+    let hits = 0;
+    f.fault.when = ({ projection }) => { if (projection.active !== 1) return false; hits++; return true; };
+    f.fault.error = new Error(secret);
+    const dependencies = [blocker('dependent-link', ingress)];
+    assert.equal(JSON.stringify(await f.scan(scoped)), JSON.stringify(dependencies));
+    assert.equal(JSON.stringify(await f.scan.inspectLinkRemoval(scoped)), JSON.stringify({ dependencies, warnings: [] }));
+    assert.equal(hits, 2);
+    assert.deepEqual(await f.scan.inspectDeletePrecheck(scoped), { dependencies, partial: true });
+    assert.equal(hits, 3);
 });
 
 test('an unfinished referenced operation adds relay-state plus the original operation blocker; terminal history does neither', async () => {

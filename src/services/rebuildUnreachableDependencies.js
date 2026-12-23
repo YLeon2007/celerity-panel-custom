@@ -273,7 +273,8 @@ const modelNames = {
  * Mongo snapshot transactions alone do not prevent dependency insert phantoms.
  */
 function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = process.env, ...models }) {
-    async function scan({ linkId, nodeIds, session, nodeDelete, withWarnings = false }) {
+    async function scan({ linkId, nodeIds, session, nodeDelete, withWarnings = false, withCoverage = false }) {
+        let partial = false;
         const connection = Link?.db;
         requireProof(connection?.db && [Node, State, L2tpUser].every(model => model?.db === connection));
         function collection(model) {
@@ -595,6 +596,7 @@ function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = proc
                     // An independent dependency already vetoes removal; do
                     // not replace its explanation with an advisory read error.
                     if (!blockers.size) throw error;
+                    partial = true;
                 }
             } else if (selected.unapplied && withWarnings && !blockers.size) {
                 const sources = candidates.filter(relay => relay.owner === selected.from);
@@ -608,6 +610,7 @@ function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = proc
             }
         }
         const dependencies = [...blockers.values()].sort((a, b) => compare(a.kind, b.kind) || compare(a.id, b.id));
+        if (withCoverage) return { dependencies, partial };
         return withWarnings ? { dependencies, warnings: warnings.sort((a, b) => compare(a.nodeId, b.nodeId)) } : dependencies;
     }
 
@@ -616,6 +619,10 @@ function createUnreachableDependencies({ Link, Node, State, L2tpUser, env = proc
         catch { throw fail(UNAVAILABLE); }
     }
     getDependencies.getDependencies = getDependencies;
+    getDependencies.inspectDeletePrecheck = async args => {
+        try { return await scan({ linkId: args.linkId, nodeIds: args.nodeIds, nodeDelete: false, withCoverage: true }); }
+        catch { throw fail(UNAVAILABLE); }
+    };
     getDependencies.inspectLinkRemoval = async args => {
         try { return await scan({ linkId: args.linkId, nodeIds: args.nodeIds, session: args.session, nodeDelete: false, withWarnings: true }); }
         catch { throw fail(UNAVAILABLE); }
