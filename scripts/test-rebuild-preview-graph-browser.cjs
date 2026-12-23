@@ -102,13 +102,19 @@ test('native Preview renders only the returned graph; fallbacks and cancel send 
             }
             if (pathname === '/panel/nodes') {
                 const lang = searchParams.get('lang');
+                const useModernMap = !searchParams.has('classic');
                 const html = await ejs.renderFile(join(pageRoot, 'views/nodes.ejs'), {
-                    lang, t: key => t(key, lang), locales: getLocale(lang), useModernMap: !searchParams.has('classic'),
+                    lang, t: key => t(key, lang), locales: getLocale(lang), useModernMap,
                     nodesMapQuery: searchParams.get('map'), c3Rebuild: true, c3RelayReserve: true, csrfToken: csrf,
                     nodes, groups: [], linksCount: topology.edges.length, ipProtocolCount: {}, loadBalancingEnabled: false,
                 });
+                // Reuse the real layout's local CSS without adding its chrome or CDN requests to this fixture.
+                const layout = await ejs.renderFile(join(pageRoot, 'views/layout.ejs'), {
+                    lang, title: '', page: 'nodes', t: key => key, content: '', classicNodesCss: !useModernMap,
+                });
+                const styles = layout.match(/<link rel="stylesheet" href="\/css\/[^">]+">/g) || [];
                 res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:");
-                return send(`<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/css/style.min.css">${html}`, 200, 'text/html; charset=utf-8');
+                return send(`<!doctype html><meta charset="utf-8">${styles.join('')}${html}`, 200, 'text/html; charset=utf-8');
             }
             if (pathname === '/api/cascade/topology') { topologyReads++; return send(topology); }
             if (pathname === reserveRead) return send({ chains: [{ linkId, gatewayId: gateway, gatewayName: 'Шлюз',

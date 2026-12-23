@@ -276,6 +276,7 @@ router.get('/nodes', async (req, res) => {
 
         const variant = mapVariant(req.query.map);
         const nodesMapQuery = variant ? `map=${variant}` : req.query.view === 'network' ? 'view=network' : '';
+        const useModernMap = res.locals.c3Rebuild === true && variant !== 'classic';
         render(res, 'nodes', {
             title: res.locals.locales.nodes.title,
             page: 'nodes',
@@ -287,7 +288,8 @@ router.get('/nodes', async (req, res) => {
             panelDomain: config.PANEL_DOMAIN || '',
             buildNodeUiMeta,
             realityGuardView: realityGuardView(guardEnabled, rawNodes),
-            useModernMap: res.locals.c3Rebuild === true && variant !== 'classic',
+            useModernMap,
+            classicNodesCss: !useModernMap,
             nodesMapQuery,
         });
     } catch (error) {
