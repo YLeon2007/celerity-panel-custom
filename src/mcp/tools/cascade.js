@@ -163,6 +163,9 @@ async function manageRebuildCascade(args, translate = key => t(key, 'en')) {
     if (!['create', 'update', 'delete', 'preview_remove'].includes(args?.action)
         || (args.action !== 'create' && !args.id)) throw rebuildStrictDisabled();
     const outcome = {};
+    const flight = ['delete', 'create', 'update'].includes(args.action)
+        ? require('../../services/rebuildInFlight').begin('mcp-cascade') : undefined;
+    let uncertain = false;
     try {
         // Validate original keys before parsing, including rejected dotted aliases.
         if (args.data !== undefined) inputExit(args.data);
@@ -178,11 +181,13 @@ async function manageRebuildCascade(args, translate = key => t(key, 'en')) {
         if (!expectedPreview) return { error: 'REBUILD_PREVIEW_REQUIRED', code: 'REBUILD_PREVIEW_REQUIRED', status: 428,
             message: 'Run preview_remove for this link ID, review the report, then pass its previewId as expectedPreview to delete.' };
         const input = { linkId, remove: true, preview: false, expectedPreview };
+        uncertain = true;
         const result = await service.execute(input);
         if (!deletionApplied(result, input)) {
             const code = 'REBUILD_DELETE_OUTCOME_UNKNOWN';
             return { error: code, code, status: 409 };
         }
+        uncertain = false;
         return { ...result, success: true, executionMode: 'rebuild', deleted: linkId };
     } catch (error) {
         const defaultExitRefusal = formatDefaultExitRefusal(error, translate);
@@ -191,10 +196,11 @@ async function manageRebuildCascade(args, translate = key => t(key, 'en')) {
             : typeof error?.code === 'string' && /^(?:REBUILD_[A-Z0-9_]+|INVALID_KCP_LINK_SETTINGS)(?![\s\S])/.test(error.code)
                 ? error.code : 'REBUILD_FAILED';
         const preview = previewForError(error);
+        if(preview||code==='REBUILD_BUSY'||code==='REBUILD_LINK_NOT_FOUND')uncertain=false;
         return { error: code, code, status: ['REBUILD_INVALID_REQUEST', PORTAL_EXIT_INVALID, INVALID_KCP_LINK_SETTINGS].includes(code)
             ? 400 : code === 'REBUILD_LINK_NOT_FOUND' ? 404 : code === 'REBUILD_PREVIEW_REQUIRED' ? 428 : 409,
         ...exitRefusalForError(error), ...(outcome.linkId && { desiredSaved: true, linkId: outcome.linkId }), ...(preview && { preview }) };
-    }
+    } finally { flight?.finish(uncertain); }
 }
 
 async function manageCascade(args, emit, translate) {

@@ -44,7 +44,7 @@ function observedRoute(kind, action, classify) {
             };
             try {
                 if (kind === 'l2tp-cancel') journal.plan(['snapshot', 'finish']);
-                const result = await action(req, res, next, acknowledge);
+                const result = await action(req, res, next, acknowledge, observer);
                 try { disposition ??= classify?.(req, res, body); } catch { /* Unknown. */ }
                 if (disposition === 'succeeded') journal.advance('finish');
                 return result;

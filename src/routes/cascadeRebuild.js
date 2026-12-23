@@ -6,6 +6,7 @@ const {createRebuildService}=require('../services/rebuildService');
 const {removalRefusalForError}=require('../services/rebuildRemovalPlan');
 const {deletionApplied}=require('../services/rebuildDeletionReceipt');
 const {noDispatchHandedBack}=require('../services/rebuildLocks');
+const inFlight=require('../services/rebuildInFlight');
 const {componentFor,previewForError,deleteRefusedBeforeDispatch,liveScopedTransitionUnavailable,guardedTransitRefusal,
     isOrdinaryScopedPreview,defaultExitRefusedBeforeDispatch,incidentLinkHintForError,exactScopedPreview}=require('../services/rebuildCoordinator');
 const {formatDefaultExitRefusal}=require('../modules/relay-l2tp/domain/rebuildDefaultExit');
@@ -29,7 +30,7 @@ const snapshotMessages = Object.freeze({
 });
 const {detectLanguage,t}=require('../middleware/i18n');
 const {sessionBinding,resolveSteps,unit}=require('../services/rebuildOperationProgress');
-const {createRebuildOperationStore}=require('../services/rebuildOperationStore');
+const {createRebuildOperationStore,journalReceiptTtl}=require('../services/rebuildOperationStore');
 const {publishObservers}=require('../services/rebuildOrdinaryApplyObservation');
 const {randomUUID}=require('node:crypto');
 const {listenerCollisionCode,listenerCollisionForError}=require('../modules/relay-l2tp/domain/rebuildListenerCollision');
@@ -75,7 +76,7 @@ const {observePanelOperation}=require('../services/panelOperationObserver');
 const applyId=id=>typeof id==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\s\S])$/.test(id);
 const applySession=req=>!req.apiKey&&req.session?.authenticated===true&&typeof req.sessionID==='string'&&!!req.sessionID
     &&typeof req.session.adminUsername==='string'&&!!req.session.adminUsername&&originMatchesHost(req)&&[undefined,'same-origin'].includes(req.get('Sec-Fetch-Site'));
-const applyStatusLimit=512, applyStatusTtl=15*60*1000;
+const applyStatusLimit=512, applyStatusTtl=inFlight.localReceiptTtl;
 const objectId=id=>typeof id==='string'&&/^[a-f\d]{24}(?![\s\S])/i.test(id);
 const signedPreview=value=>typeof value==='string'&&/^[a-f0-9]{128}(?![\s\S])/.test(value);
 const legacyPreview=value=>typeof value==='string'&&/^[a-f0-9]{64}(?![\s\S])/.test(value);
@@ -386,7 +387,10 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     // An opt-in observer only. Its storage is not consulted for business admission.
     try{
         const binding=journalBinding(req);
-        if(binding)outcome.progress=operations.track(id,binding,kind);
+        if(binding){
+            outcome.progress=operations.track(id,binding,kind);
+            if(kind==='delete'&&outcome.progress)outcome.flight?.identify(req,id,'journal',binding,outcome.progress);
+        }
     }catch{/* Journal failure does not change the original route. */}
  };
  const observe=(req,outcome,kind,firstStep)=>{
@@ -402,8 +406,9 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     }
     if(outcome.progress)void outcome.progress.finish(status,transitRefusal,outcome.applyRow?.ordinaryObservation).catch(()=>{});
  };
- const wrap=fn=>async(req,res)=>{
+ const wrap=(fn,kind)=>async(req,res)=>{
     const outcome={};
+    if(kind)outcome.flight=inFlight.begin(kind);
     try{res.json(await fn(req,outcome));}catch(e){
         const rawCode=errorField(e,'code');
         const code=rawCode===INVALID_KCP_LINK_SETTINGS?rawCode:typeof rawCode==='string'&&rawCode!=='REBUILD_RETIRE_NEIGHBOR_REFUSED'&&/^(?:REBUILD_|L2TP_FOLLOW_RELAY_)[A-Z0-9_]+(?![\s\S])/.test(rawCode)?rawCode:'REBUILD_FAILED';
@@ -478,6 +483,17 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         const deleteRefused=deleteOperation&&(outcome.applyStarted ? outcome.removalRefusal||deleteRefusedBeforeDispatch(e,outcome.deleteInput)
             : code==='REBUILD_INVALID_REQUEST'||code==='REBUILD_PREVIEW_REQUIRED');
         if(deleteRefused)deleteOperation.row.status='not-dispatched';
+        if(kind==='delete')outcome.uncertain=outcome.applyStarted&&!deleteRefused&&
+            !outcome.removalRefusal&&!deleteRefusedBeforeDispatch(e,outcome.deleteInput)&&code!=='REBUILD_BUSY';
+        if(kind==='apply')outcome.uncertain=outcome.applyStarted&&!outcome.rolledBack&&
+            !outcome.noDispatchConfirmed&&outcome.applyRow?.status!=='not-dispatched'&&code!=='REBUILD_BUSY'&&
+            !preview&&refusal?.outcome!=='not-dispatched';
+        if(kind==='unreachable-confirm')outcome.uncertain=outcome.applyStarted&&[
+            'REBUILD_LOCK_RELEASE_UNCONFIRMED','REBUILD_LOCK_LOST','REBUILD_UNREACHABLE_APPLY_UNKNOWN',
+            'REBUILD_UNREACHABLE_SETTLEMENT_UNKNOWN','REBUILD_UNREACHABLE_COMMITTED_CLEANUP_FAILED',
+            'REBUILD_UNREACHABLE_HOST_OUTCOME_UNKNOWN','REBUILD_UNREACHABLE_OBSERVER_CLOSE_UNCONFIRMED',
+            'REBUILD_UNREACHABLE_HOST_CLOSE_UNCONFIRMED','REBUILD_FAILED',
+        ].includes(code);
         const disposition=outcome.rolledBack?'rolled-back':outcome.preview||prerequisite||restartRefusal||outcome.applyRow?.status==='not-dispatched'||outcome.noDispatchConfirmed===true||deleteRefused?'refused':'unknown';
         const transitRefusal=outcome.activationRefusal??projectNativeTransitRefusal(preview?.transitRefusal)
             ??projectOperationTransitRefusal(scopedUnknownRefusalForError(e),disposition);
@@ -495,6 +511,8 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     }finally{
         if(outcome.applyRow)outcome.applyRow.expires=Date.now()+applyStatusTtl;
         if(outcome.deleteOperation)outcome.deleteOperation.row.expires=Date.now()+applyStatusTtl;
+        const journalStatus=kind==='delete'||kind==='unreachable-confirm';
+        outcome.flight?.finish(outcome.uncertain===true,journalStatus&&inFlight.ownsJournal(outcome.progress)?journalReceiptTtl:applyStatusTtl);
     }
  };
  const run=async(req,preview=false,remove=false,allowNode=false,allowConsent=false,outcome)=>{
@@ -635,11 +653,18 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
          const principal={actor:req.session.adminUsername,sessionId:req.sessionID};
          const progress=observe(req,outcome,confirm?'unreachable-confirm':'unreachable-preview');
          if(!confirm)outcome.preview=true;
+         if(confirm){
+             if(progress){
+                 try{outcome.flight?.identify(req,req.get('X-Rebuild-Operation-Id'),'journal',journalBinding(req),progress);}
+                 catch{/* Observation never changes dispatch. */}
+             }
+             outcome.applyStarted=true;
+         }
          const id=req.params.id.toLowerCase();
          const result=confirm?await service.confirmUnreachableLink(id,{...principal,...body},progress)
              :await service.previewUnreachableLink(id,principal,progress);
          return done(outcome,result,confirm||result.mode==='ordinary'||result.token?'succeeded':'refused');
-     }));
+     },action==='confirm'?'unreachable-confirm':undefined));
  router.post('/rebuild/release-cutover',lockNoStore,requireScope('nodes:write'),(req,res,next)=>{
     if(req.apiKey)return res.sendStatus(403);
     return requirePanelCsrf(req,res,next);
@@ -709,7 +734,13 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
             return res.json({operationId:id,kind:'apply',completed:0,total:0,percent:0,events:[],...journal.value,...durable.value,
                 recovery:'ordinary-membership'});
         }
-        if(journal.value)return res.json(journal.value);
+        if(journal.value){
+            if(['delete','unreachable-confirm','l2tp-retire'].includes(journal.value.kind)&&
+                (journal.value.status==='succeeded'||journal.value.status==='failed'&&journal.value.error==='refused')){
+                inFlight.confirmed(journal.value.kind,id,req,{journal:true});
+            }
+            return res.json(journal.value);
+        }
         return [journal,durable,main].some(read=>read.status==='rejected')?res.sendStatus(503):res.sendStatus(404);
     }catch{return res.sendStatus(503);}
  });
@@ -743,9 +774,11 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     };
     report('resolve-prepare');
     resolveStatuses.set(id,row);
+    const flight=inFlight.begin('apply-resolution');
     // The request is finished before the recovery starts. The status row has
     // no effect authority. The retained owner and native receipts decide that.
     setImmediate(async()=>{
+      try{
         let result;
         try{
             const observation=live(apply)?apply.ordinaryObservation:
@@ -780,6 +813,8 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         }catch{result={operationId:id,status:'unknown',applyOutcome:'unknown',reason:'resolve:entry'};}
         row.reply={...envelope,...result};
         row.expires=Date.now()+applyStatusTtl;
+        if(['succeeded','not-dispatched','rolled-back'].includes(result?.status))inFlight.confirmed('apply',id,req);
+      }finally{flight?.finish();}
     });
     return res.status(202).json(accepted);
  });
@@ -800,7 +835,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     const result = await timed(outcome, () => progress
         ? service.prepareAppliedProfileSnapshot(body.linkId, progress) : service.prepareAppliedProfileSnapshot(body.linkId));
     return done(outcome, result, result?.status === 'prepared' ? 'succeeded' : 'unknown');
- }));
+ },'profile-snapshot'));
  router.post('/rebuild/preview',...write,wrap(async(req,outcome)=>{
     outcome.preview=true;
     const body=req.body;
@@ -849,6 +884,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
             throw fail('REBUILD_APPLY_STATUS_FULL');
         }
         applyStatuses.set(id,outcome.applyRow={sessionId:req.sessionID,actor:req.session.adminUsername,status:'unknown',expires:Infinity});
+        outcome.flight?.identify(req,id,'apply');
     }
     watch(req,outcome,'apply',id);
     if(p==='/topology/deploy'&&req.body&&Object.hasOwn(req.body,'nodeId')&&Object.hasOwn(req.body,'acceptClientChanges')&&
@@ -870,16 +906,16 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
             {failure:result.failure,...(fencePredicate&&{fencePredicate}),...(pathsUnavailable&&{reason:result.reason})});
     }
     const reply={executionMode:'rebuild',status:'succeeded',...result};
+    const applied=reply.executionMode==='rebuild'&&reply.status==='succeeded'&&reply.allowed===true
+        &&typeof reply.previewId==='string'&&reply.previewId===req.body?.expectedPreview&&!Object.hasOwn(reply,'error');
+    outcome.uncertain=!applied;
     if(outcome.applyRow){
-        if(reply.executionMode==='rebuild'&&reply.status==='succeeded'&&reply.allowed===true
-            &&typeof reply.previewId==='string'&&reply.previewId===req.body?.expectedPreview&&!Object.hasOwn(reply,'error')){
-            outcome.applyRow.status='succeeded';
-        }
+        if(applied)outcome.applyRow.status='succeeded';
         reply.operationId=id;
     }
     record(outcome,outcome.applyRow?.status==='succeeded'?'succeeded':'unknown');
     return reply;
- }));
+ },'apply'));
  router.delete('/links/:id',...write,wrap(async(req,outcome)=>{
     outcome.removal=true;
     const id=req.get?.('X-Rebuild-Operation-Id');
@@ -916,7 +952,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     }
     record(outcome,'succeeded');
     return reply;
- }));
+ },'delete'));
  const save=editing=>async(req,outcome)=>{
     observe(req,outcome,'link-draft','draft-save');
     const reply=await saveRebuildDraft({service,Link,Node,linkId:editing?req.params.id:undefined,body:req.body??{},preview:true},outcome);

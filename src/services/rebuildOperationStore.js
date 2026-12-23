@@ -6,6 +6,7 @@ const { projectOperationTransitRefusal } = require('./rebuildOrdinaryScopedRefus
 const { projectObservation } = require('./rebuildOrdinaryApplyObservation');
 const { projectTiming } = require('./rebuildOperationTiming');
 const { projectSetupLog } = require('./setupOperationLog');
+const { markJournal } = require('./rebuildInFlight');
 
 const history = 50;
 const ttlMs = 30 * 24 * 60 * 60 * 1000;
@@ -55,6 +56,7 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
                         revision: 0, updatedAt: at, expiresAt: expiry(at) }],
                     writeConcern: write.writeConcern }, opts);
                 if (ack?.ok === 1 && ack.n === 1 && !ack.writeConcernError && !ack.writeConcernErrors?.length && !ack.writeErrors?.length) {
+                    markJournal(observerHandle);
                     if (!finished) heartbeat = setInterval(progress.heartbeat, staleMs / 4).unref();
                     return collection;
                 }
@@ -73,12 +75,13 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
                 }
             }, now, { timed: kind === 'apply' || kind === 'preview', monotonicNow, firstStep, setup: !!setupTarget.nodeId });
             const { heartbeat: _heartbeat, finish, ...observer } = progress;
-            return { ...observer, finish(disposition, transitRefusal, observation) {
+            const observerHandle = { ...observer, finish(disposition, transitRefusal, observation) {
                 if (!finished && kind === 'apply' && disposition === 'unknown') ordinaryObservation = projectObservation(observation);
                 finished = true;
                 clearInterval(heartbeat);
                 return finish(disposition, transitRefusal);
             } };
+            return observerHandle;
         },
         // Private provenance for a read-only observation. Never project it in the public journal.
         async getOrdinaryObservation(id, binding) {
@@ -140,4 +143,4 @@ function defaultConnection() {
     return { db, collection: db.collection(model.collection.name) };
 }
 
-module.exports = { createRebuildOperationStore };
+module.exports = { createRebuildOperationStore, journalReceiptTtl: ttlMs };

@@ -6,6 +6,7 @@ const { isRebuildEnabled } = require('./rebuildMode');
 const { plainName } = require('./rebuildExit');
 const { createUnreachableDependencies } = require('./rebuildUnreachableDependencies');
 const { PIN_FIELD } = require('./rebuildExtraInboundExitStore');
+const inFlight = require('./rebuildInFlight');
 
 // Native reads of the shipped collections: do not instantiate writable models,
 // initialize collections/indexes, load Settings, or resolve a host transport.
@@ -71,7 +72,8 @@ function reader(db) {
     const model = name => ({ db: connection, collection: { name: collections[name] } });
     const scan = env => createUnreachableDependencies({ Link: model('link'), Node: model('node'),
         State: model('state'), L2tpUser: model('account'), env });
-    return { rows, scan, assignments: id => db.collection(collections.user).countDocuments({ nodes: refs([id]) },
+    return { rows, scan, findOne: (name, filter, projection) => db.collection(name).findOne(filter, { ...options(), projection }),
+        assignments: id => db.collection(collections.user).countDocuments({ nodes: refs([id]) },
         { ...options(), limit: assignmentLimit + 1 }) };
 }
 
@@ -178,9 +180,8 @@ async function extraInbounds(read, kind, id, incident) {
     });
 }
 
-async function inspectDeletePrecheck({ db, env, kind, id }) {
+async function inventory({ read, env, kind, id }) {
     const actions = { standard: false, unreachable: false, retire: false, chain: false };
-    const read = reader(db);
     const [target] = await read.rows(collections[kind], kind === 'node' ? nodeFields : linkFields, { _id: refs([id]) }, 1);
     const result = { version: 1, target: { kind, id, label: label(target?.name, id), presence: target ? 'present' : 'absent' },
         coverage: 'partial', dependencies: [], blockers: [], hosts: [], links: [], chain: emptyChain(),
@@ -321,6 +322,48 @@ async function inspectDeletePrecheck({ db, env, kind, id }) {
         if (kind === 'node' && actions.standard) result.hosts.find(host => host.id === id).disposition = 'panel-only';
     }
     return result;
+}
+
+
+function block(result, code) {
+    if (!result.blockers.includes(code)) result.blockers.unshift(code);
+    if (code === 'inventory-incomplete' || code === 'inventory-changed') result.coverage = 'partial';
+    for (const key of Object.keys(result.actions)) result.actions[key] = false;
+    for (const host of result.hosts) if (host.disposition === 'panel-only') host.disposition = 'not-verified';
+}
+
+async function inspectDeletePrecheck({ db, env, kind, id, owner, reply }) {
+    const read = reader(db);
+    const lock = async () => await read.findOne('c3_rebuild_locks', {}, { _id: 1 }) !== null;
+    const before = inFlight.snapshot(owner);
+    const firstLock = await lock().catch(() => undefined);
+    const result = await inventory({ read, env, kind, id });
+    const middle = inFlight.snapshot(owner);
+    const own = middle.own;
+    let operation;
+    if (own?.status === 'apply') operation = { id: own.id, status: own.status };
+    if (own?.status === 'journal' && own.binding && inFlight.ownsJournal(own.observer)) {
+        try {
+            const row = await read.findOne('rebuild_operations', { _id: own.id, binding: own.binding, kind: own.kind },
+                { expiresAt: 1, status: 1 });
+            if (row?.expiresAt instanceof Date && row.expiresAt > new Date() && ['running', 'unknown'].includes(row.status)) {
+                operation = { id: own.id, status: own.status };
+            }
+        } catch { /* A status link is optional, and must be known to exist. */ }
+    }
+    const lastLock = await lock().catch(() => undefined);
+    const after = inFlight.snapshot(owner);
+    if (firstLock === undefined || lastLock === undefined || [before, middle, after].some(row => row.code === 'inventory-incomplete')) {
+        block(result, 'inventory-incomplete');
+    } else if (after.code || lastLock) {
+        block(result, after.code ?? 'operation-running');
+        if (operation && middle.generation === after.generation && after.own?.id === operation.id) result.operation = operation;
+    } else if (before.code || middle.code || firstLock || before.generation !== after.generation) {
+        block(result, 'inventory-changed');
+    }
+    // Write the advisory response in this turn of the event loop, without a
+    // promise hop between the last generation sample and serialization.
+    return reply ? reply(result) : result;
 }
 
 module.exports = { validId, inspectDeletePrecheck };

@@ -2023,6 +2023,9 @@
     "reasons": {
       "target-absent": "面板中没有与目标匹配的记录。",
       "inventory-incomplete": "面板未能完成记录检查。",
+      "inventory-changed": "数据已变化，请重新打开窗口检查。",
+      "operation-running": "另一项操作正在进行。",
+      "operation-unknown": "上一项操作的结果仍未知。",
       "bare-delete-dependencies": "已记录的依赖项阻止直接删除节点。请先检查这些依赖项。",
       "retire-required": "请使用中继退役流程，而不是直接删除。",
       "retire-preview-unavailable": "原有退役预览不支持此中继配置。",

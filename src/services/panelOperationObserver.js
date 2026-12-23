@@ -39,4 +39,5 @@ function observePanelOperation(req, kind, { firstStep, operations = store, bindi
     } catch { /* Journal availability is advisory. */ }
 }
 
-module.exports = { operationId, panelOperationSession, setupReadSession, readSetupCardJournal, nodeSetupTabScope, observePanelOperation };
+module.exports = { operationId, panelOperationSession, setupReadSession, readSetupCardJournal, nodeSetupTabScope, observePanelOperation,
+    panelJournalBinding: req => panelOperationSession(req) ? defaultBinding(req) : undefined };

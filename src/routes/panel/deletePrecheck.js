@@ -31,10 +31,11 @@ function mount(app, {
             return error(res, 400, 'invalid-target');
         }
         try {
-            const result = await inspectDeletePrecheck({ db: getDb(), env, kind, id: id.toLowerCase() });
             // Do not give private inventory a cache validator or let a stale
             // 304 be mistaken for a fresh observation of row absence.
-            return res.type('application/json').end(JSON.stringify(result));
+            return await inspectDeletePrecheck({ db: getDb(), env, kind, id: id.toLowerCase(),
+                owner: { sessionId: req.sessionID, actor: req.session.adminUsername },
+                reply: result => res.type('application/json').end(JSON.stringify(result)) });
         } catch {
             // If the exact target read itself failed, neither presence value
             // is defensible. There is no inventory DTO for this failure.

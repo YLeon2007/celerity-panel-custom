@@ -9,6 +9,8 @@ const { exitRefusalForError } = require('../../services/rebuildExit');
 const { neighborRefusalForError } = require('../../services/rebuildNeighborRefusal');
 const { ACCOUNT_EXIT_ASSIGNED } = require('../../services/rebuildAccountExitGuard');
 const { accountExitAssignedResponse } = require('./rebuildAccountExitRefusal');
+const inFlight = require('../../services/rebuildInFlight');
+const { journalReceiptTtl } = require('../../services/rebuildOperationStore');
 
 const retirePath = /^\/rebuild\/relays\/[^/]+\/retire\/(?:preview|confirm)$/;
 const invalid = 'REBUILD_RETIRE_INVALID_REQUEST';
@@ -155,9 +157,20 @@ function mountRetire(router, { requireSessionId, checkCsrf, requireCompletedOnbo
         if (!valid) return rejectRetire(res);
         next();
     }, limiter, requireCompletedOnboarding(res => respondError(res, 503, unavailable)),
-    observedRoute('l2tp-retire', (req, res, _next, complete) => {
+    observedRoute('l2tp-retire', async (req, res, _next, complete, journal) => {
         const nodeId = req.path.split('/')[3];
-        return isConfirm(req.path) ? confirm(req, res, nodeId, complete) : sendPreview(req, res, nodeId, false, complete);
+        if (!isConfirm(req.path)) return sendPreview(req, res, nodeId, false, complete);
+        const flight = inFlight.begin('l2tp-retire');
+        let disposition;
+        try {
+            try {
+                if (journal) flight?.identify(req, req.get('X-Rebuild-Operation-Id'), 'journal',
+                    require('../../services/panelOperationObserver').panelJournalBinding(req), journal);
+            } catch { /* Status is optional. */ }
+            return await confirm(req, res, nodeId, status => { disposition = status; complete(status); });
+        } finally {
+            flight?.finish(!disposition && res.statusCode === 503, inFlight.ownsJournal(journal) ? journalReceiptTtl : undefined);
+        }
     }));
     router.all(retirePath, (_req, res) => respondError(res.set('Allow', 'POST'), 405, 'METHOD_NOT_ALLOWED'));
     router.all(retirePath, (_err, _req, res, _next) => respondError(res, 503, unconfirmed));

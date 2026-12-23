@@ -1858,6 +1858,9 @@
     "reasons": {
       "target-absent": "No panel record matched the target.",
       "inventory-incomplete": "The panel could not complete the inventory check.",
+      "inventory-changed": "The data changed. Open this window again to recheck.",
+      "operation-running": "Another operation is in progress.",
+      "operation-unknown": "The previous operation's outcome is still unknown.",
       "bare-delete-dependencies": "Recorded dependencies prevent direct node deletion. Review them before removing the node.",
       "retire-required": "Use relay retirement instead of direct deletion.",
       "retire-preview-unavailable": "The existing retirement Preview does not support this relay configuration.",

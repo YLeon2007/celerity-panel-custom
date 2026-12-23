@@ -8,6 +8,7 @@ const { logTerminalCheck, terminalCheck: check, terminalCheckSync: checkSync } =
 const { legacyOwner, proveLegacyOwner } = require('./rebuildLegacyMembershipJournal');
 const { proveMainCutoverOwner, proveUnchangedCutoverBusiness } = require('./rebuildMainCutoverOwnerHistory');
 const { transactOnce } = require('./rebuildRelayInstallTransaction');
+const inFlight = require('./rebuildInFlight');
 const error = code => Object.assign(new Error(code), {code});
 const installOwners = new WeakMap();
 const installOwner = retain => installOwners.get(retain);
@@ -179,11 +180,12 @@ const releasingHealth=new Set(), healthPublication=Symbol('link-health publicati
 const pathReaders = new Set();
 let writerAdmissions = 0;
 async function afterPathReaders(fn) {
+    const flight = inFlight.begin('singleton-writer');
     writerAdmissions++;
     try {
         if (pathReaders.size) await Promise.allSettled(pathReaders);
         return await fn();
-    } finally { writerAdmissions--; }
+    } finally { writerAdmissions--; flight?.finish(); }
 }
 // Bind internal observers to the existing writer generation; never acquire,
 // transfer or export its token for an observation.
@@ -875,7 +877,10 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
             if (!ownsNode() || (row !== null && (!Array.isArray(nodes) || writerRoster(nodes).includes(nodeKey(nodeId))))) throw blocked();
         } catch { throw blocked(); }
     }
-    return {run:(fn,options)=>afterPathReaders(()=>run(fn,options)),runLinkHealth:fn=>run(fn,undefined,healthPublication),
+    return {run:(fn,options)=>afterPathReaders(()=>run(fn,options)),runLinkHealth:async fn=>{
+        const flight=inFlight.begin('link-health');
+        try{return await run(fn,undefined,healthPublication);}finally{flight?.finish();}
+    },
         runRestore:fn=>afterPathReaders(()=>runRestore(fn)),withIdlePathSource,status,unlock,releaseCutover,readInstallRecovery,assertAgentWriterAllowed,
         withMainCutoverRecovery,withMembershipRecovery,membershipActive:id=>activeMembership.has(id)};
 }

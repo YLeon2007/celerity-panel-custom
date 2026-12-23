@@ -15,6 +15,7 @@
     const roles = ['portal', 'relay', 'bridge', 'standalone', 'cdn'];
     const dispositions = ['panel-only', 'not-verified', 'settings-change'];
     const actionKeys = ['standard', 'unreachable', 'retire', 'chain'];
+    const blockedDuringRead = ['operation-running', 'operation-unknown', 'inventory-changed'];
     const retained = new Map();
     let active, graphOff, graphVersion = 0, actionVersion = 0;
 
@@ -31,7 +32,7 @@
 
     function validReport(value, kind, id) {
         if (!isObject(value) || value.version !== 1 || Object.hasOwn(value, 'error')) return false;
-        const { target, coverage, dependencies, blockers, hosts, links, chain, clientImpact, actions: allowed } = value;
+        const { target, coverage, dependencies, blockers, hosts, links, chain, clientImpact, actions: allowed, operation } = value;
         return isObject(target) && target.kind === kind && target.id === id && labelOk(target.label) &&
             ['present', 'absent'].includes(target.presence) && ['complete', 'partial'].includes(coverage) &&
             rows(dependencies, row => isObject(row) && tokenOk(row.kind) && tokenOk(row.id) && labelOk(row.label)) &&
@@ -44,7 +45,10 @@
             (coverage === 'partial' || chain.steps.every(step => links.some(link => link.id === step))) &&
             isObject(clientImpact) && ['unknown', 'assignments', 'traffic'].includes(clientImpact.kind) &&
             (clientImpact.assigned === undefined || Number.isSafeInteger(clientImpact.assigned) && clientImpact.assigned >= 0) &&
-            isObject(allowed) && actionKeys.every(key => typeof allowed[key] === 'boolean');
+            isObject(allowed) && actionKeys.every(key => typeof allowed[key] === 'boolean') &&
+            (!blockers.some(code => blockedDuringRead.includes(code)) || actionKeys.every(key => !allowed[key])) &&
+            (operation === undefined || isObject(operation) && operationIdOk(operation.id) &&
+                ['apply', 'journal'].includes(operation.status) && blockers.some(code => blockedDuringRead.includes(code)));
     }
 
     function confirmedAbsent(report) {
@@ -206,10 +210,10 @@
         }
     }
 
-    function appendOperationStatus(operationId) {
+    function appendOperationStatus(operationId, lookup = 'journal') {
         if (!operationIdOk(operationId)) return;
         const link = text('a', fmt(copy.chainOperationStatus, { id: operationId }));
-        link.href = `/api/cascade/rebuild/operations/${operationId}/journal`;
+        link.href = `/api/cascade/rebuild/operations/${operationId}${lookup === 'apply' ? '' : '/journal'}`;
         link.target = '_blank';
         link.rel = 'noopener noreferrer';
         body.append(link);
@@ -279,6 +283,12 @@
         if (state.phase === 'chain-finished') {
             setStatus(confirmedAbsent(report) ? copy.chainFinishedAbsent : copy.chainFinished);
             if (!confirmedAbsent(report)) button(state, 'refresh', copy.chainCheckOriginal, () => reviewChain(state, true));
+            return;
+        }
+        const activity = report.blockers.find(code => blockedDuringRead.includes(code));
+        if (activity) {
+            setStatus(knownCopy(copy.reasons, activity, copy.blocked), true);
+            if (report.operation) appendOperationStatus(report.operation.id, report.operation.status);
             return;
         }
         if (confirmedAbsent(report)) { setStatus(copy.absent); return; }

@@ -256,11 +256,23 @@ async function assertRelayNodeWritable(nodeId, code = WRITE_BLOCKED, bareDelete 
 }
 
 async function deleteStockNode(nodeId) {
+    const flight = require('./rebuildInFlight').begin('node-delete');
+    let uncertain = false;
+    try {
+        return await deleteStockNodeOriginal(nodeId, () => { uncertain = true; });
+    } catch (error) {
+        flight?.finish(uncertain);
+        throw error;
+    } finally { flight?.finish(); }
+}
+
+async function deleteStockNodeOriginal(nodeId, started) {
     const Node = require('../models/hyNodeModel');
     const User = require('../models/hyUserModel');
     let acknowledged, node, handback;
     try {
         node = await withNodeWrite(nodeId, async (options, current, verify) => {
+            started();
             const deleted = await Node.findByIdAndDelete(options.session ? current._id : nodeId, options);
             if (options.session && !deleted) throw new StockNodeDeleteRefusal('REBUILD_NODE_DELETE_UNAVAILABLE');
             if (deleted) {
