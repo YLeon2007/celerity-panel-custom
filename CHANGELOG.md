@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.6.94 · Проверка перед удалением / Delete precheck
+
+### RU
+
+- Перед удалением узла или связи панель показывает записанные зависимости, ограничения и сведения о назначениях клиентов. Схема отмечает выбранный объект крестом. Если панель не смогла проверить список целиком, она прямо об этом сообщает.
+- Для цепочки панель предлагает порядок просмотра. Каждый шаг открывает штатный предварительный просмотр и требует отдельного подтверждения. Если результат предыдущего шага не подтверждён, панель не предлагает следующий.
+- Стили списка узлов и классической карты загружаются до отрисовки страницы, чтобы кнопки не смещались при открытии.
+
+### EN
+
+- Before a node or link is deleted, the panel shows recorded dependencies, restrictions, and client assignments. A cross marks the selected item on the graph. The panel says when it cannot verify the full list.
+- For a chain, the panel suggests a review order. Each step opens its existing Preview and requires separate confirmation. If the preceding result is unconfirmed, the next step is not offered.
+- Node list and Classic map styles load before the page is rendered to prevent buttons from shifting on open.
+
+### zh-CN
+
+- 删除节点或链路前，面板会显示已记录的依赖、限制和客户端分配信息。拓扑图用叉号标记选中的对象。如果无法核对完整列表，面板会明确提示。
+- 对于链路组成的路径，面板会给出预览顺序。每一步都会打开原有的预览，并且需要单独确认。上一步结果未确认时，不会提供下一步。
+- 节点列表和经典地图的样式在页面渲染前加载，避免打开页面时按钮移位。
+
 ## v1.6.93 · Установка L2TP в одном окне / L2TP installation in one dialog
 
 ### RU
