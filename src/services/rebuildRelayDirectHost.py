@@ -5544,6 +5544,23 @@ def scoped_preimage_metadata(request, pin):
     return {'sha256': pin['sha256'], 'generation': pin['generation'], 'metadata': first[3]}
 
 
+def scoped_settled_runtime(backup, observed):
+    bad = 'ROLLBACK_DRIFT'
+    runtime = backup['runtime']
+    epoch, units, processes, *_ = observed
+    need(('boot' in runtime) == ('pids' in runtime), bad)
+    recorded_boot = runtime['boot'] if 'boot' in runtime else installed_boot(backup)
+    need(epoch['boot'] == recorded_boot and epoch['invocations'][1:] == runtime['invocations'][1:], bad)
+    if 'pids' in runtime:
+        need(epoch['pids'][1:] == runtime['pids'][1:], bad)
+        return runtime
+    # A stock Install predates PID and boot pins. Preserve every non-MAIN
+    # invocation, and prove the live MAIN loaded the exact published file.
+    x = units[X]
+    main_loaded_after_file(x, processes[x['MainPID']], backup['currentApply']['files']['main'][1])
+    return {**runtime, 'boot': epoch['boot'], 'pids': epoch['pids']}
+
+
 def observe_ordinary_scoped_authority(request):
     bad = 'ROLLBACK_DRIFT'
     fields = {'action', 'machineId', 'backupId', 'nodeId', 'network'}
@@ -5573,7 +5590,7 @@ def observe_ordinary_scoped_authority(request):
         path, manifest, backup, _ = owned_installation(request)
         need(path == expected_path and generation is not None and manifest == entry(encode(backup)), bad)
         recovery_scan(os.path.dirname(path), lambda name: name != 'manifest.json', private=True)
-        applied, runtime = backup['currentApply'], backup['runtime']
+        applied = backup['currentApply']
         need(set(applied) == {'nodeId', 'files', 'bridgeActive', 'bridgeUnit', 'tcp'}
              and set(applied['files']) == {'main', 'bridge'} and type(applied['bridgeActive']) is bool
              and applied['nodeId'] == request['nodeId'] and 'bridge' not in backup['after']
@@ -5581,10 +5598,10 @@ def observe_ordinary_scoped_authority(request):
         records = reattest_files(backup)
         kind = network_kind(records['net'], request['network'], False, token, backup['after']['nft']['data'])
         need(kind != 'requires', bad)
-        epoch, units, processes, connections, policy, listeners = reattest_sample(request, backup)
+        observed = reattest_sample(request, backup)
+        epoch, units, processes, connections, policy, listeners = observed
         x = units[X]
-        need(epoch['boot'] == runtime['boot'] and epoch['invocations'][1:] == runtime['invocations'][1:]
-             and epoch['pids'][1:] == runtime['pids'][1:], bad)
+        runtime = scoped_settled_runtime(backup, observed)
         bridge = unit(B)
         need(apply_bridge_state(bridge, applied['bridgeActive']) == applied['bridgeUnit'], bad)
         bridge_tcp = apply_tcp_pin(sock_rows(), bridge)
