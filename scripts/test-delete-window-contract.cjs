@@ -9,6 +9,21 @@ const ejs = require('ejs');
 const root = path.resolve(__dirname, '..');
 const read = name => fs.readFileSync(path.join(root, name), 'utf8');
 
+test('frozen Classic renders no advisory and uses the unwrapped stock delete', async () => {
+    const { t, getLocale } = require('../src/middleware/i18n');
+    const render = (useModernMap, c3Rebuild) => ejs.renderFile(path.join(root, 'views/nodes.ejs'), {
+        lang: 'en', t: key => t(key, 'en'), locales: getLocale('en'), nodes: [], groups: [], linksCount: 0,
+        ipProtocolCount: {}, loadBalancingEnabled: false, csrfToken: 'a'.repeat(43),
+        useModernMap, c3Rebuild, nodesMapQuery: useModernMap ? 'modern' : 'classic',
+    });
+    const classic = await render(false, false);
+    assert.doesNotMatch(classic, /id="deleteWindow"|\/js\/delete-window\.js|window\._cascadeDelete\s*=/);
+    assert.match(classic, /\/js\/network\.min\.js\?v=6c884281f57bbcce/);
+    assert.match(classic, /method: 'DELETE',\s+credentials: 'include'/);
+    assert.match(await render(false, true), /id="deleteWindow"/);
+    assert.match(await render(true, false), /id="deleteWindow"/);
+});
+
 test('shipped node list and editor mount a common delete precheck rather than a writer', () => {
     for (const file of ['views/nodes.ejs', 'views/node-form.ejs']) {
         assert.match(read(file), /include\(['"]partials\/delete-window['"]/, file);
@@ -31,7 +46,7 @@ test('entrypoint keeps the frozen Classic renderer untouched', () => {
 
 test('node list opens the advisory before native confirmation and will not repeat an unacknowledged DELETE', async () => {
     const panelToken = 'a'.repeat(43), id = 'b'.repeat(24), other = 'c'.repeat(24);
-    const source = read('views/nodes.ejs').match(/const pendingNodeDeletes = new Set\(\);[\s\S]*?\n\}(?=\n\n)/)[0];
+    const source = read('views/nodes.ejs').match(/const pendingNodeDeletes = new Set\(\);[\s\S]*?\n\}(?=\n<% \} else \{ %>)/)[0];
     const requests = [], openings = [], toasts = [];
     let confirm = false, confirms = 0, reloads = 0;
     const entry = runInNewContext(ejs.render(source, { panelToken, canRebuildLinks: false }) + '\ndeleteNode', {

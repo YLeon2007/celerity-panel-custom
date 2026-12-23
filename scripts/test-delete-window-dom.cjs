@@ -18,9 +18,8 @@ const report = (kind, id, overrides = {}) => ({
 });
 const node = '000000000000000000000001', peer = '000000000000000000000002';
 const first = '000000000000000000000003', second = '000000000000000000000004';
-const third = '000000000000000000000005', other = '000000000000000000000006', unrelated = '000000000000000000000007';
+const third = '000000000000000000000005', other = '000000000000000000000006';
 const op = '91000000-2345-4abc-8967-000000000001';
-const nextOp = '91000000-2345-4abc-8967-000000000002';
 const receiptFor = (linkId, operationId = op) => ({ kind: 'delete', linkId, operationId, status: 'succeeded' });
 const links = [
     { id: first, source: node, target: other, label: 'Hop 1' },
@@ -206,160 +205,99 @@ test('ordinary, unreachable, and retirement callbacks require their own explicit
     assert.equal(ui.requests.length, 4);
 });
 
-test('each chain button waits for a bound receipt, a separate absence proof and a fresh original report', async () => {
+test('chain hands off only its first step and never resumes or reads until a fresh explicit opening', async () => {
     const ui = fixture();
-    const calls = [], receipt = Promise.withResolvers();
-    ui.open({ kind: 'node', id: node, proceed: () => assert.fail('chain must not invoke node delete'), chainStep(id) {
-        calls.push(id);
-        return calls.length === 1 ? receipt.promise : receiptFor(id, nextOp);
-    } });
-    await ui.read(0, ordered);
-    const old = ui.action('chain');
-    assert.ok(old.textContent.includes('Hop 1'));
-    assert.deepEqual(calls, []);
-    old.click();
-    old.click();
+    const pending = Promise.withResolvers(), calls = [];
+    const options = { kind: 'link', id: second, proceed: () => assert.fail('out-of-order target'),
+        unreachable: () => assert.fail('chain must not skip to fallback'),
+        chainStep: id => { calls.push(id); return pending.promise; } };
+    ui.open(options);
+    await ui.read(0, report('link', second, { ...ordered, target: report('link', second).target,
+        actions: { ...ordered.actions, standard: true, unreachable: true } }));
+    assert.deepEqual(ui.part('Actions').children.map(row => row.dataset.deleteAction), ['chain']);
+    const firstButton = ui.action('chain');
+    firstButton.click();
+    firstButton.click();
     assert.deepEqual(calls, [first]);
     assert.equal(ui.dialog.open, false);
+    pending.resolve(receiptFor(first));
+    await tick();
     assert.equal(ui.requests.length, 1);
-    receipt.resolve(receiptFor(first));
-    await tick();
-    assert.equal(ui.requests[1].url, `/panel/delete-precheck/link/${first}`);
-    await ui.read(1, absent(first));
-    assert.deepEqual(calls, [first]);
-    assert.equal(ui.action('chain'), undefined);
-    assert.equal(ui.requests[2]?.url, `/panel/delete-precheck/node/${node}`);
-    await ui.read(2, report('node', node, { links: [{ ...links[1], label: 'Fresh hop 2' }], hosts,
-        chain: { state: 'ordered', steps: [second] }, actions: ordered.actions }));
-    const next = ui.action('chain');
-    assert.notEqual(next, old);
-    assert.ok(next.textContent.includes('Fresh hop 2'));
-    old.click();
-    assert.deepEqual(calls, [first]);
-    next.click();
-    await tick();
-    assert.equal(ui.requests[3].url, `/panel/delete-precheck/link/${second}`);
-    await ui.read(3, absent(second));
-    assert.deepEqual(calls, [first, second]);
-    assert.equal(ui.action('chain'), undefined);
-    assert.equal(ui.action('standard'), undefined);
-    assert.equal(ui.requests[4]?.url, `/panel/delete-precheck/node/${node}`);
-    await ui.read(4, report('node', node));
-    assert.ok(ui.action('refresh'));
-    ui.action('refresh').click();
-    assert.equal(ui.requests[5].url, `/panel/delete-precheck/node/${node}`);
-    await ui.read(5, report('node', node));
+    assert.equal(ui.dialog.open, false);
+    ui.open(options);
+    await ui.read(1, report('link', second, { links: [{ ...links[1], label: 'Fresh hop' }] }));
     assert.ok(ui.action('standard'));
-    assert.deepEqual(calls, [first, second]);
+    assert.equal(ui.action('chain'), undefined);
+    assert.deepEqual(calls, [first]);
 });
 
-test('unknown, mismatched and unconfirmed chain outcomes freeze the original target without replay', async () => {
-    for (const [stock, readback, expectedReads] of [
-        [{ ...receiptFor(first), status: 'unknown' }, null, 1],
-        [receiptFor(second), null, 1],
-        [{ ...receiptFor(first), kind: 'apply' }, null, 1],
-        [{ kind: 'delete', linkId: first, status: 'succeeded' }, null, 1],
-        [receiptFor(first, 'not-a-uuid'), null, 1],
-        [receiptFor(first, `${op}\n`), null, 1],
-        [{ ...receiptFor(first), error: { code: 'unknown' } }, null, 1],
-        [receiptFor(first), report('link', first), 2],
-        [receiptFor(first), absent(second), 2],
-        [receiptFor(first), { ...absent(first), blockers: ['inventory-incomplete'] }, 2],
+test('stock success, refusal and unconfirmed outcomes never trigger a second handoff or an advisory read', async () => {
+    for (const [stock, fail] of [
+        [receiptFor(first), false],
+        [{ ...receiptFor(first), status: 'unknown' }, false],
+        [{ kind: 'delete', linkId: first, status: 'refused' }, false],
+        [receiptFor(second), false],
+        [undefined, true],
     ]) {
         const ui = fixture();
-        let calls = 0;
-        const chainStep = () => { calls++; if (!readback) ui.showStock(); return stock; };
-        ui.open({ kind: 'node', id: node, chainStep });
+        const calls = [];
+        const opts = { kind: 'node', id: node, chainStep: id => {
+            calls.push(id);
+            ui.showStock();
+            return fail ? Promise.reject(Error('lost stock reply')) : Promise.resolve(stock);
+        } };
+        ui.open(opts);
         await ui.read(0, ordered);
         ui.action('chain').click();
         await tick();
-        if (readback) await ui.read(1, readback);
-        else assert.equal(ui.dialog.open, false, 'must not cover the original stock status');
+        assert.equal(ui.dialog.open, false);
+        assert.equal(ui.open(opts), false, 'do not cover the original stock status');
+        assert.equal(ui.requests.length, 1);
         ui.hideStock();
-        ui.open({ kind: 'node', id: node, chainStep });
-        assert.equal(ui.part('Target').textContent, ordered.target.label);
-        assert.equal(ui.part('Status').textContent, ui.copy.chainUnknown);
+        ui.open(opts);
+        await ui.read(1, { ...ordered, blockers: ['operation-unknown'],
+            actions: { standard: false, unreachable: false, retire: false, chain: false },
+            operation: { id: op, status: 'journal' } });
+        assert.equal(ui.part('Status').textContent, ui.copy.reasons['operation-unknown']);
         assert.equal(ui.part('Actions').children.length, 0);
-        assert.equal(ui.requests.length, expectedReads);
         const statusLink = ui.part('Body').children.find(row => row.tagName === 'a');
-        if (stock.linkId === first && stock.kind === 'delete' && stock.operationId === op) {
-            assert.equal(statusLink?.href, `/api/cascade/rebuild/operations/${op}/journal`);
-            assert.ok(statusLink.textContent.includes(op));
-        } else assert.equal(statusLink, undefined);
-        ui.cancel();
-        ui.open({ kind: 'link', id: second, chainStep });
-        assert.equal(ui.action('chain'), undefined, 'do not reopen another step from the frozen plan');
-        assert.equal(ui.requests.length, expectedReads);
-        ui.cancel();
-        ui.open({ kind: 'node', id: other, proceed: () => calls++ });
-        assert.equal(ui.action('standard'), undefined, 'an endpoint cannot bypass the frozen plan even if the row disappears');
-        assert.equal(ui.requests.length, expectedReads);
-        ui.cancel();
-        ui.open({ kind: 'node', id: unrelated, proceed: () => calls++ });
-        await ui.read(expectedReads, report('node', unrelated));
-        assert.ok(ui.action('standard'), 'the unrelated target remains available');
-        assert.equal(calls, 1);
-    }
-});
-
-test('a selected link removed first requires a separate original refresh and fresh evidence for the exact remaining link', async () => {
-    const ui = fixture();
-    const calls = [];
-    const initial = report('link', first, { links, hosts, chain: ordered.chain, actions: ordered.actions });
-    ui.open({ kind: 'link', id: first, chainStep: id => { calls.push(id); return receiptFor(id, calls.length === 1 ? op : nextOp); } });
-    await ui.read(0, initial);
-    ui.action('chain').click();
-    await tick();
-    await ui.read(1, absent(first));
-    assert.equal(ui.action('chain'), undefined);
-    await ui.read(2, absent(first));
-    assert.equal(ui.action('chain'), undefined);
-    await ui.read(3, report('link', second, { links: [links[1]], hosts }));
-    assert.equal(ui.part('Target').textContent, initial.target.label);
-    assert.match(ui.action('chain').textContent, /Hop 2/);
-    assert.deepEqual(calls, [first]);
-    ui.action('chain').click();
-    await tick();
-    await ui.read(4, absent(second));
-    await ui.read(5, absent(first));
-    assert.equal(ui.part('Status').textContent, ui.copy.chainFinishedAbsent);
-    assert.equal(ui.part('Actions').children.length, 0);
-    assert.deepEqual(ui.requests.map(({ method, url }) => [method, url]), [first, first, first, second, second, first]
-        .map(id => ['GET', `/panel/delete-precheck/link/${id}`]));
-    assert.deepEqual(calls, [first, second]);
-});
-
-test('rechecks reject a missing original node and a widened, reordered, missing or reattached remaining plan', async () => {
-    const next = { ...links[1], id: third, source: other, target: node, label: 'Hop 3' };
-    const before = { ...ordered, links: [...links, next], chain: { state: 'ordered', steps: [first, second, third] } };
-    const candidates = [
-        { ...absent(node), target: { ...absent(node).target, kind: 'node' } },
-        { ...before, coverage: 'partial' },
-        { ...before, links: [links[1], next], chain: { state: 'ordered', steps: [third, second] } },
-        { ...before, links: [links[1], next, { ...links[0], id: other }], chain: { state: 'ordered', steps: [second, third, other] } },
-        { ...before, links: [{ ...links[1], source: other }, next], chain: { state: 'ordered', steps: [second, third] } },
-        report('node', node, { links: [links[1]] }),
-    ];
-    for (const fresh of candidates) {
-        const ui = fixture();
-        const calls = [];
-        const options = { kind: 'node', id: node, chainStep: id => { calls.push(id); return receiptFor(id); } };
-        ui.open(options);
-        await ui.read(0, before);
-        ui.action('chain').click();
-        await tick();
-        await ui.read(1, absent(first));
-        assert.equal(ui.requests[2].url, `/panel/delete-precheck/node/${node}`);
-        await ui.read(2, fresh);
-        assert.equal(ui.part('Status').textContent, ui.copy.chainChanged);
-        assert.equal(ui.part('Actions').children.length, 0);
-        ui.cancel();
-        ui.open(options);
-        assert.equal(ui.part('Status').textContent, ui.copy.chainChanged);
-        assert.equal(ui.action('chain'), undefined);
-        assert.equal(ui.requests.length, 3);
+        assert.equal(statusLink.href, `/api/cascade/rebuild/operations/${op}/journal`);
         assert.deepEqual(calls, [first]);
     }
+});
+
+test('explicit reopening obeys the new server order and cannot show old steps while reading', async () => {
+    const ui = fixture();
+    const calls = [];
+    const opts = { kind: 'node', id: node, chainStep: id => calls.push(id), proceed: () => calls.push(node) };
+    const thirdLink = { id: third, source: other, target: node, label: 'New server choice' };
+    ui.open(opts);
+    await ui.read(0, ordered);
+    const old = ui.action('chain');
+    old.click();
+    ui.open(opts);
+    assert.equal(ui.action('chain'), undefined);
+    assert.equal(ui.action('standard'), undefined);
+    await ui.read(1, { ...ordered, links: [thirdLink, ...links], chain: { state: 'ordered', steps: [third, second, first] } });
+    assert.match(ui.action('chain').textContent, /New server choice/);
+    old.click();
+    assert.deepEqual(calls, [first]);
+    ui.action('chain').click();
+    assert.deepEqual(calls, [first, third]);
+    ui.open(opts);
+    await ui.read(2, { ...ordered, coverage: 'partial' });
+    assert.equal(ui.action('chain'), undefined);
+    assert.equal(ui.action('standard'), undefined);
+    assert.ok(ui.requests.every(row => row.method === 'GET' && row.url === `/panel/delete-precheck/node/${node}`));
+});
+
+test('an absent target reports row absence without treating it as the original settlement', async () => {
+    const ui = fixture();
+    ui.open({ kind: 'link', id: first, proceed: () => assert.fail('absent row cannot be deleted') });
+    await ui.read(0, absent(first));
+    assert.equal(ui.part('Status').textContent, ui.copy.absent);
+    assert.equal(ui.part('Actions').children.length, 0);
+    assert.equal(ui.requests.length, 1);
 });
 
 test('advisory graph selects only the requested node or link and is disposed on close', async () => {
@@ -408,34 +346,17 @@ test('a late graph import rejection cannot clear a reopened target', async () =>
     assert.equal(ui.part('GraphFallback').hidden, true);
 });
 
-test('a stock refusal does not request absence or expose a subsequent Preview', async () => {
+test('closing the advisory drops its pending read without replacing the stock modal', async () => {
     const ui = fixture();
-    const calls = [];
-    ui.open({ kind: 'node', id: node, chainStep: id => {
-        calls.push(id);
-        return { kind: 'delete', linkId: id, status: 'refused' };
-    } });
-    await ui.read(0, ordered);
-    ui.action('chain').click();
-    await tick();
-    assert.deepEqual(calls, [first]);
-    assert.equal(ui.requests.length, 1);
-    assert.equal(ui.part('Status').textContent, ui.copy.chainRefused);
-    assert.equal(ui.part('Actions').children.length, 0);
-});
-
-test('closing during independent readback freezes the original target and discards a late absence', async () => {
-    const ui = fixture();
-    ui.open({ kind: 'node', id: node, chainStep: receiptFor });
-    await ui.read(0, ordered);
-    ui.action('chain').click();
-    await tick();
-    assert.equal(ui.part('Status').textContent, ui.copy.chainChecking);
+    const opts = { kind: 'node', id: node, chainStep: () => { ui.showStock(); } };
+    ui.open(opts);
     ui.cancel();
-    assert.ok(ui.requests[1].signal.aborted);
-    await ui.read(1, absent(first));
-    ui.open({ kind: 'node', id: node });
-    assert.equal(ui.part('Status').textContent, ui.copy.chainUnknown);
-    assert.equal(ui.action('chain'), undefined);
+    assert.equal(ui.requests[0].signal.aborted, true);
+    await ui.read(0, ordered);
+    assert.equal(ui.dialog.open, false);
+    ui.open(opts);
+    await ui.read(1, ordered);
+    ui.action('chain').click();
+    assert.equal(ui.open(opts), false);
     assert.equal(ui.requests.length, 2);
 });

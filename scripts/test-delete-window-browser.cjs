@@ -73,7 +73,7 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
     const wire = [], errors = [], geometry = [], assets = new Set(), operations = [], journalReads = [];
     const previewOperations = new Set();
     const removed = new Set();
-    let visibleLocale = 'ru', availability = 'complete', mode = 'passive', planGate, exit;
+    let visibleLocale = 'ru', availability = 'complete', mode = 'passive', exit;
     const server = createServer(async (req, res) => {
         const { pathname, searchParams } = new URL(req.url, 'http://fixture.invalid');
         const send = (body, status = 200, mime = 'application/json') => {
@@ -92,7 +92,7 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
                 assert.equal(req.headers['x-rebuild-operation-journal'], '1');
                 assert.equal(previewOperations.has(operationId), false);
                 previewOperations.add(operationId);
-                const linkId = mode === 'acknowledged' && removed.has(tail) ? head : tail;
+                const linkId = removed.has(tail) ? head : tail;
                 assert.deepEqual(JSON.parse(raw), { linkId, remove: true });
                 return send({ allowed: true, removal: true, previewId: previewId(linkId), nodes: [{ nodeId: relay, role: 'relay',
                     profiles: [{ profile: 'main', change: 'replace', protectedChanged: false, sections: ['routing'] }] }] });
@@ -110,8 +110,8 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
                 assert.equal(removed.has(tail), false);
                 operations.push(operationId);
                 removed.add(tail);
-                // Both branches remove the row in the fixture. Only this exact
-                // original DELETE reply can authorize the next advisory step.
+                // Both branches remove the row in the fixture. Neither reply
+                // can reopen the advisory or authorize a subsequent handoff.
                 return send({ allowed: true, removal: true, executionMode: 'rebuild', kind: 'delete',
                     operationId, deleted: tail, deleteOutcome: 'applied', previewId: mode === 'acknowledged' ? previewId(tail) : previewId(head) });
             }
@@ -119,17 +119,18 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
             if (pathname.startsWith('/panel/delete-precheck/')) {
                 const [, , , kind, id] = pathname.split('/');
                 if (availability === 'unavailable') return send({ error: { code: 'precheck-unavailable' } }, 503);
-                if (planGate && kind === 'link' && id === head) {
-                    server.emit('fixture-plan-read');
-                    await planGate.promise;
+                if (mode === 'journal-only' && removed.has(tail) && id === head) {
+                    return send({ ...inventory(visibleLocale, 'link', head, false, removed), blockers: ['operation-unknown'],
+                        actions: { standard: false, unreachable: false, retire: false, chain: false },
+                        operation: { id: operations.at(-1), status: 'journal' } });
                 }
                 return send(inventory(visibleLocale, kind, id, availability === 'partial', removed));
             }
             if (pathname === '/panel/nodes') {
-                const lang = searchParams.get('lang'), map = searchParams.has('map');
+                const lang = searchParams.get('lang'), map = searchParams.has('map'), rebuild = !searchParams.has('frozen');
                 const { nodes, links } = data(lang);
                 const html = await ejs.renderFile(join(root, 'views/nodes.ejs'), { lang, t: key => t(key, lang), locales: getLocale(lang),
-                    useModernMap: map, nodesMapQuery: map ? 'modern' : '', c3Rebuild: true, c3RemoveUnreachable: true, csrfToken: token,
+                    useModernMap: map, nodesMapQuery: map ? 'modern' : '', c3Rebuild: rebuild, c3RemoveUnreachable: rebuild, csrfToken: token,
                     nodes, groups: [], linksCount: links.length, ipProtocolCount: {}, loadBalancingEnabled: false });
                 const layout = await ejs.renderFile(join(root, 'views/layout.ejs'), { lang, title: '', page: 'nodes', t: key => key,
                     content: '', classicNodesCss: !map });
@@ -137,7 +138,10 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
                 res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:");
                 return send(`<!doctype html><html lang="${lang}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">${styles.join('')}${html}`, 200, 'text/html; charset=utf-8');
             }
-            if (pathname === '/api/cascade/topology') return send(data(visibleLocale).topology);
+            if (pathname === '/api/cascade/topology') {
+                const topology = data(visibleLocale).topology;
+                return send({ ...topology, edges: topology.edges.filter(({ data }) => !removed.has(data.linkId)) });
+            }
             if (pathname === '/api/cascade/links') return send({ links: [], topologyRevision: 1 });
             if (/^\/api\/cascade\/rebuild\/operations\/[a-f0-9-]{36}\/journal$/.test(pathname)) {
                 assert.notEqual(mode, 'passive', 'no journal before explicit stock Preview');
@@ -223,6 +227,9 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
         const close = async () => {
             await browser.click('#deleteWindowClose'); await browser.wait(`!${modal}.open`); noWrite();
         };
+        await browser.navigate(`${origin}/panel/nodes?lang=ru&frozen=1`);
+        assert.equal(await browser.evaluate(`!${modal} && !window.C3DeleteWindow && !!document.querySelector('link[href="/css/network.min.css"]')`), true);
+        assert.deepEqual(wire, []);
         await page('ru', false); await chooseNode(false); await screen('delete-ru', 'node', 'ru'); await close();
         await page('en', true); await chooseLink('en'); await screen('delete-en', 'link', 'en'); await close();
         await page('zh-CN', true); await chooseLink('zh-CN'); await screen('delete-zh-CN', 'link', 'zh-CN'); await close();
@@ -241,8 +248,8 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
         const beforeStock = [['GET', precheck('link', tail)], ['POST', preview]];
         const stock = q('#rebuildPreview'), apply = q('#rebuildPreviewApply');
         const removedCopy = t('network.map.rebuild.removed', 'en');
-        const { chainPreview, chainRefreshing, chainUnknown } = getLocale('en').deleteWindow;
-        assert.ok(removedCopy && chainPreview?.includes('{link}') && chainRefreshing && chainUnknown);
+        const { chainPreview, standardLink, reasons } = getLocale('en').deleteWindow;
+        assert.ok(removedCopy && chainPreview?.includes('{link}') && standardLink && reasons['operation-unknown']);
         const stockResult = () => browser.wait(`${stock}.open && ${apply}.hidden && ${q('#rebuildPreviewWarning')}.textContent === ${wrap(removedCopy)}`);
         const chainFor = label => browser.wait(`${modal}.open && ${q(chain)}?.textContent === ${wrap(chainPreview.replace('{link}', label))}`);
         const openFirst = async start => {
@@ -259,42 +266,42 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
             await browser.click('#rebuildPreviewCancel');
         };
         mode = 'acknowledged';
-        planGate = Promise.withResolvers();
         await openFirst(passive.length);
-        await browser.wait(`${modal}.open && ${q('#deleteWindowStatus')}.textContent === ${wrap(chainRefreshing)}`);
-        if (!wire.slice(passive.length).some(([method, url]) => method === 'GET' && url === precheck('link', head))) {
-            await once(server, 'fixture-plan-read', { signal: AbortSignal.timeout(5000) });
-        }
+        await browser.wait(`!${stock}.open`);
+        const firstWire = [...beforeStock, ['DELETE', removeLink(tail)]];
+        assert.equal(await browser.evaluate(`${modal}.open`), false, 'stock close must not reopen the advisory');
+        assert.deepEqual(wire.slice(passive.length), firstWire);
+        await page('en', true); await chooseLink('en');
+        const standard = '[data-delete-action="standard"]';
+        await browser.wait(`${q(standard)}?.textContent === ${wrap(standardLink)}`);
+        assert.ok(await browser.evaluate(`${q('#deleteWindowTarget')}.textContent === ${wrap(freshHead)}`));
         assert.equal(await browser.evaluate(`!${q(chain)}`), true);
-        planGate.resolve(); planGate = undefined;
-        await chainFor(freshHead);
-        const afterRecheck = [...beforeStock, ['DELETE', removeLink(tail)], ['GET', precheck('link', tail)],
-            ['GET', precheck('link', tail)], ['GET', precheck('link', head)]];
+        const afterRecheck = [...firstWire, ['GET', precheck('link', head)]];
         assert.deepEqual(wire.slice(passive.length), afterRecheck);
-        await browser.click(chain);
+        await browser.click(standard);
         await browser.wait(`${stock}.open && !${apply}.hidden`);
         assert.deepEqual(wire.slice(passive.length), [...afterRecheck, ['POST', preview]]);
         await browser.click('#rebuildPreviewCancel'); // never confirms the second DELETE
-        await browser.wait(`${modal}.open && !${stock}.open`);
-        await browser.click('#deleteWindowClose');
+        await browser.wait(`!${stock}.open && !${modal}.open`);
 
         mode = 'journal-only'; removed.clear();
         const negative = wire.length;
         await openFirst(negative);
-        await browser.wait(`${modal}.open && ${q('#deleteWindowStatus')}.textContent === ${wrap(chainUnknown)}`);
+        await browser.wait(`!${stock}.open`);
+        assert.equal(await browser.evaluate(`${modal}.open`), false);
+        assert.deepEqual(wire.slice(negative), firstWire);
         const operationId = operations.at(-1);
-        const statusLink = q('#deleteWindowBody a');
         assert.ok(journalReads.some(([method, path]) => method === 'GET' && path === journal(operationId)), 'stock recovered its displayed result from this journal');
+        await page('en', true); await chooseLink('en');
+        await browser.wait(`${q('#deleteWindowStatus')}.textContent === ${wrap(reasons['operation-unknown'])}`);
+        const statusLink = q('#deleteWindowBody a');
         assert.equal(await browser.evaluate(`${statusLink}.getAttribute('href')`), journal(operationId));
         assert.ok(await browser.evaluate(`${statusLink}.textContent.includes(${wrap(operationId)})`));
         assert.equal(await browser.evaluate(`${q('#deleteWindowActions')}.childElementCount`), 0);
-        await browser.click('#deleteWindowClose');
-        assert.equal(await browser.evaluate(`window.C3DeleteWindow.open({kind: 'link', id: ${wrap(tail)}})`), true);
-        assert.equal(await browser.evaluate(`${statusLink}.getAttribute('href')`), journal(operationId));
         const beforeLookup = journalReads.length;
         assert.equal(await browser.evaluate(`fetch(${statusLink}.href).then(r => r.json()).then(row => row.operationId)`), operationId);
         assert.deepEqual(journalReads.slice(beforeLookup), [['GET', journal(operationId)]]);
-        assert.deepEqual(wire.slice(negative), [...beforeStock, ['DELETE', removeLink(tail)]]);
+        assert.deepEqual(wire.slice(negative), [...firstWire, ['GET', precheck('link', head)]]);
         assert.equal(operations.length, 2);
         assert.notEqual(operations[0], operations[1]);
         assert.deepEqual(errors, []); assert.equal(assets.size, published.size);
@@ -303,7 +310,6 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
         assert.deepEqual(external, []);
         if (captures) writeFileSync(join(captures, 'browser-wire.json'), JSON.stringify({ passive, wire, operations, journalReads, geometry }, null, 2) + '\n');
     } finally {
-        planGate?.resolve();
         if (browser.child?.exitCode === null && browser.socket?.readyState === 1) {
             await browser.send('browser.close').catch(() => {});
             if (browser.child.exitCode === null) await once(browser.child, 'exit', { signal: AbortSignal.timeout(5000) }).catch(() => {});

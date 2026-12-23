@@ -969,7 +969,7 @@ function nodeMetaFor(node) {
 <%- include('partials/rebuild-relay-retire') %>
 <% } %>
 <% } %>
-<% if (panelToken) { %><%- include('partials/delete-window') %><% } %>
+<% if (panelToken && (modernMap || canRebuildLinks)) { %><%- include('partials/delete-window') %><% } %>
 <script>
 const i18n = {
     statusUnknown: <%- JSON.stringify(t('nodes.statusUnknown')) %>,
@@ -1190,6 +1190,7 @@ async function restartNode(id) {
     btn.disabled = false;
 }
 
+<% if (modernMap || locals.c3Rebuild === true) { %>
 const pendingNodeDeletes = new Set();
 async function deleteNode(id) {
     if (!/^[a-f0-9]{24}(?![\s\S])/.test(id)) return;
@@ -1221,6 +1222,23 @@ async function deleteNode(id) {
     <% } %>
     return proceed();
 }
+<% } else { %>
+async function deleteNode(id) {
+    if (!confirm(i18n.confirmDelete)) return;
+
+    const res = await fetch(`/api/nodes/${id}`, {
+        method: 'DELETE',
+        credentials: 'include'
+    });
+
+    if (res.ok) {
+        location.reload();
+    } else {
+        const data = await res.json().catch(() => ({}));
+        showToast(data.error || i18n.deleteError, 'error');
+    }
+}
+<% } %>
 
 
 // ==================== View Tabs ====================
@@ -1454,22 +1472,7 @@ function loadNetworkScripts() {
         if (idx >= scripts.length) return;
         const s = document.createElement('script');
         s.src = scripts[idx];
-        s.onload = function() {
-            if (idx === scripts.length - 1 && !window._c3Rebuild && window._networkCsrfToken &&
-                typeof window._cascadeDelete === 'function') {
-                const stockDelete = window._cascadeDelete;
-                window._cascadeDelete = function(linkId) {
-                    if (typeof window.C3DeleteWindow?.open !== 'function') return stockDelete.call(this, linkId);
-                    // The frozen Classic renderer resolves the global from its rendered, enabled button.
-                    const button = document.getElementById('btnDelete');
-                    if (!/^[a-f0-9]{24}(?![\s\S])/.test(linkId) || !button || button.disabled ||
-                        button.getAttribute('onclick') !== `window._cascadeDelete('${linkId}')`) return;
-                    return window.C3DeleteWindow.open({ kind: 'link', id: linkId, proceed: () => stockDelete.call(this, linkId) });
-                };
-            }
-            idx++;
-            next();
-        };
+        s.onload = function() { idx++; next(); };
         s.onerror = function() { idx++; next(); };
         document.body.appendChild(s);
     }

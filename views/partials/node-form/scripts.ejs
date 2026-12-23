@@ -1878,6 +1878,7 @@ async function cascadeAction(linkId, action, btn) {
     }
 }
 
+<% if (locals.c3Rebuild === true) { %>
 const classicDeletePending = new Map();
 const classicDeleteUnknown = <%- JSON.stringify(t('network.removeUnreachable.confirmUnknown')) %>;
 const classicDeleteWaiting = <%- JSON.stringify(t('network.jobStillWaiting')) %>;
@@ -1955,6 +1956,36 @@ async function deleteClassicLink(linkId, name) {
     }
     alert(classicDeleteUnknown);
 }
+<% } else { %>
+async function cascadeDelete(linkId, name) {
+    const confirmMsg = i18n.confirmDeleteCascade.replace('{name}', name);
+    if (!confirm(confirmMsg)) return;
+    try {
+        const linksRes = await fetch('/api/cascade/links');
+        const linksData = await linksRes.json().catch(() => ({}));
+        if (!linksRes.ok || typeof linksData.topologyRevision !== 'number') {
+            throw new Error('HTTP ' + linksRes.status);
+        }
+        const res = await fetch('/api/cascade/links/' + linkId, {
+            method: 'DELETE',
+            headers: { 'Content-Type': 'application/json', 'x-csrf-token': csrfToken },
+            body: JSON.stringify({ expectedTopologyRevision: linksData.topologyRevision }),
+        });
+        if (res.ok) {
+            location.reload();
+        } else {
+            const data = await res.json().catch(() => ({}));
+            const errorValue = data?.error;
+            const message = typeof errorValue === 'string'
+                ? errorValue
+                : (errorValue?.message || errorValue?.code || data?.message || 'Unknown error');
+            alert(i18n.error + ': ' + message);
+        }
+    } catch (err) {
+        alert(i18n.error + ': ' + err.message);
+    }
+}
+<% } %>
 <% } %>
 
 function switchNodesViewNetwork() {

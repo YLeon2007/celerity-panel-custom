@@ -16,7 +16,6 @@
     const dispositions = ['panel-only', 'not-verified', 'settings-change'];
     const actionKeys = ['standard', 'unreachable', 'retire', 'chain'];
     const blockedDuringRead = ['operation-running', 'operation-unknown', 'inventory-changed'];
-    const retained = new Map();
     let active, graphOff, graphVersion = 0, actionVersion = 0;
 
     const idOk = value => typeof value === 'string' && value.length === 24 && /^[a-f0-9]{24}$/.test(value);
@@ -197,19 +196,6 @@
         return steps.every(Boolean) ? steps : [];
     }
 
-    const targetKey = (kind, id) => `${kind}:${id}`;
-    const checking = state => ['handoff', 'checking-absence', 'checking-plan'].includes(state?.phase);
-    const stopped = state => ['unknown', 'chain-changed', 'chain-refused'].includes(state?.phase);
-
-    function overlap(state, report) {
-        for (const chain of retained.values()) {
-            if (chain === state || ['chain-finished', 'chain-original'].includes(chain.phase) ||
-                chain.phase === 'chain-refused' && !chain.done.length) continue;
-            if (chain.plan.some(step => (state.kind === 'link' ? state.id === step.id :
-                state.id === step.source || state.id === step.target) || report?.links.some(row => row.id === step.id))) return chain;
-        }
-    }
-
     function appendOperationStatus(operationId, lookup = 'journal') {
         if (!operationIdOk(operationId)) return;
         const link = text('a', fmt(copy.chainOperationStatus, { id: operationId }));
@@ -240,15 +226,9 @@
         details.open = false;
         title.textContent = state.kind === 'node' ? copy.nodeTitle : copy.linkTitle;
         const report = state.report;
-        const target = state.original ?? report?.target;
+        const target = report?.target;
         subject.hidden = !target;
         subject.textContent = target ? display(target.label, target.id) : '';
-        const blockedBy = overlap(state, report);
-        if (blockedBy && !stopped(state)) {
-            setStatus(copy.chainRelated, true);
-            if (stopped(blockedBy)) appendOperationStatus(blockedBy.operationId);
-            return;
-        }
         if (!report) {
             setStatus(state.phase === 'loading' ? copy.loading : copy.unavailable, state.phase !== 'loading');
             return;
@@ -269,22 +249,6 @@
             codes.append(...report.blockers.map(code => text('li', code)));
             details.hidden = false;
         }
-        if (state.done.length) list(body, copy.chainVerified, state.done.map(step => display(step.label, step.id)), 'ol');
-
-        if (stopped(state)) {
-            setStatus(state.phase === 'unknown' ? copy.chainUnknown : state.phase === 'chain-changed' ? copy.chainChanged : copy.chainRefused, true);
-            appendOperationStatus(state.operationId);
-            return;
-        }
-        if (checking(state)) {
-            setStatus(state.phase === 'checking-absence' ? copy.chainChecking : copy.chainRefreshing);
-            return;
-        }
-        if (state.phase === 'chain-finished') {
-            setStatus(confirmedAbsent(report) ? copy.chainFinishedAbsent : copy.chainFinished);
-            if (!confirmedAbsent(report)) button(state, 'refresh', copy.chainCheckOriginal, () => reviewChain(state, true));
-            return;
-        }
         const activity = report.blockers.find(code => blockedDuringRead.includes(code));
         if (activity) {
             setStatus(knownCopy(copy.reasons, activity, copy.blocked), true);
@@ -294,22 +258,21 @@
         if (confirmedAbsent(report)) { setStatus(copy.absent); return; }
         if (report.coverage !== 'complete') { setStatus(copy.truncated, true); return; }
         if (report.target.presence !== 'present') { setStatus(copy.unavailable, true); return; }
-        const steps = state.plan ? state.remaining ?? [] : chainSteps(report);
+        const steps = chainSteps(report);
         if (steps.length) {
             body.append(text('p', copy.chainOrdered));
             list(body, copy.chainTitle, steps.map(step => display(step.label, step.id)), 'ol');
             if (typeof state.chainStep === 'function') {
                 const step = steps[0];
-                button(state, 'chain', fmt(copy.chainPreview, { link: display(step.label, step.id) }), () => runStep(state, steps));
+                button(state, 'chain', fmt(copy.chainPreview, { link: display(step.label, step.id) }), () => handoff(() => state.chainStep(step.id)));
             }
-        } else if (!state.plan && (report.chain.state === 'ambiguous' || report.chain.state === 'ordered')) {
-            body.append(text('p', copy.chainAmbiguous));
+        } else {
+            if (report.chain.state !== 'none') body.append(text('p', copy.chainAmbiguous));
+            originalActions(state, report);
         }
-        // The original writer is a separate, explicit action after the last read.
-        if (!state.plan || state.phase === 'chain-original') originalActions(state, report);
         const actionable = actions.childElementCount > 0;
         setStatus(actionable ? copy.ready : copy.blocked, !actionable);
-        if (!state.original || report.target.kind === state.kind && report.target.id === state.id) showGraph(state, report, report.links);
+        showGraph(state, report, report.links);
     }
 
     function restoreFocus(state) {
@@ -319,7 +282,6 @@
     function dismiss(restore = true) {
         const state = active;
         active = undefined;
-        if (checking(state)) state.phase = 'unknown';
         state?.request?.abort();
         clearActions();
         clearGraph();
@@ -330,123 +292,12 @@
     function handoff(callback) {
         dismiss();
         // The selected stock entry point owns every confirmation and any mutation.
-        void callback();
-    }
-
-    function show(state) {
-        if (!dialog.open) {
-            if (document.querySelector('dialog[open]')) return false;
-            dialog.showModal();
-            close.focus({ preventScroll: true });
-        }
-        state.suspended = false;
-        render(state);
-        return true;
-    }
-
-    function resume(state) {
-        return active === state && show(state);
-    }
-
-    const sameEdge = (edge, pin) => !!pin && edge.source === pin.source && edge.target === pin.target;
-
-    function freshSteps(state, report, remaining, viaLink) {
-        if (report?.coverage !== 'complete' || report.target.presence !== 'present') return;
-        const links = new Map(report.links.map(link => [link.id, link]));
-        const done = new Set(state.done.map(step => step.id));
-        if (report.links.some(row => done.has(row.id) || !sameEdge(row, state.context.get(row.id))) ||
-            remaining.some(step => !links.has(step.id)) || viaLink && links.size !== remaining.length) return;
-        if (remaining.length) {
-            const ordered = chainSteps(report);
-            // The stock inventory reports no ordered chain for a true singleton.
-            if (report.chain.state === 'none') {
-                if (report.target.kind !== 'link' || remaining.length !== 1 || links.size !== 1 || !report.actions.standard) return;
-            } else if (ordered.length !== remaining.length || ordered.some((row, i) => row.id !== remaining[i].id)) return;
-        } else if (report.chain.state !== 'none') return;
-        return remaining.map(step => links.get(step.id));
-    }
-
-    async function reviewChain(state, allowOriginal = false) {
-        state.phase = 'checking-plan';
-        if (!resume(state)) { state.phase = 'unknown'; return; }
-        const original = await read(state, state.kind, state.id);
-        if (active !== state || !dialog.open) return;
-        const done = new Set(state.done.map(step => step.id));
-        const remaining = state.plan.filter(step => !done.has(step.id));
-        // Absence of the original is evidence only of row absence, never of
-        // completion. A selected link can be absent because a prior, separately
-        // acknowledged and checked step removed it. Re-anchor only to the exact
-        // next admitted link and require its complete component to match.
-        const originalRemoved = state.kind === 'link' && done.has(state.id);
-        let fresh = original, steps;
-        if (originalRemoved && confirmedAbsent(original)) {
-            if (!remaining.length) steps = [];
-            else {
-                fresh = await read(state, 'link', remaining[0].id);
-                if (active !== state || !dialog.open) return;
-                steps = freshSteps(state, fresh, remaining, true);
-            }
-        } else if (!originalRemoved) steps = freshSteps(state, fresh, remaining, false);
-        if (!steps || overlap(state, fresh)) {
-            state.phase = 'chain-changed';
-            state.report = original ?? state.report;
-        } else {
-            state.remaining = steps;
-            state.report = fresh;
-            state.phase = steps.length ? 'chain-next' : allowOriginal ? 'chain-original' : 'chain-finished';
-        }
-        resume(state);
-    }
-
-    async function runStep(state, steps) {
-        const step = steps[0];
-        if (!state.plan) {
-            state.plan = steps.map(row => ({ ...row }));
-            state.context = new Map(state.report.links.map(row => [row.id, { ...row }]));
-            state.original = { ...state.report.target };
-            state.receipts = new Set();
-            retained.set(targetKey(state.kind, state.id), state);
-        }
-        clearActions();
-        clearGraph();
-        state.phase = 'handoff';
-        state.suspended = true;
-        state.operationId = undefined;
-        dialog.close();
-        restoreFocus(state);
-        let outcome;
-        try { outcome = await state.chainStep(step.id); } catch (_) { /* Not proof of non-dispatch. */ }
-        const bound = isObject(outcome) && outcome.kind === 'delete' && outcome.linkId === step.id;
-        const operationId = bound && operationIdOk(outcome.operationId) && !state.receipts.has(outcome.operationId) ? outcome.operationId : undefined;
-        state.operationId = operationId;
-        if (active !== state || state.phase !== 'handoff') return;
-        const clean = bound && !Object.hasOwn(outcome, 'error');
-        if (clean && outcome.status === 'refused' && (operationId || outcome.operationId === undefined)) {
-            state.phase = 'chain-refused';
-            resume(state);
-            return;
-        }
-        if (clean && operationId && outcome.status === 'succeeded') {
-            state.receipts.add(operationId);
-            state.phase = 'checking-absence';
-            if (!resume(state)) { state.phase = 'unknown'; return; }
-            const confirmed = await read(state, 'link', step.id);
-            if (active !== state || !dialog.open) return;
-            if (confirmedAbsent(confirmed)) {
-                state.done.push(step);
-                await reviewChain(state);
-                return;
-            }
-        }
-        // Do not replace or poll the stock operation dialog. Its own dismissal
-        // or later advisory reopening must not create another Preview.
-        state.phase = 'unknown';
-        resume(state);
+        // The advisory never treats a return value or a lost reply as proof.
+        void Promise.resolve(callback()).catch(() => {});
     }
 
     async function load(state) {
         state.report = undefined;
-        state.done = [];
         state.phase = 'loading';
         close.focus({ preventScroll: true });
         part('Scroll').scrollTop = 0;
@@ -461,29 +312,18 @@
     close.addEventListener('click', () => dismiss());
     dialog.addEventListener('cancel', event => { event.preventDefault(); dismiss(); });
     dialog.addEventListener('close', () => {
-        // Native close events are queued; do not invalidate a newer open or the
-        // intentional suspension while stock owns a chain step.
-        if (active && !dialog.open && !active.suspended) dismiss();
+        // A close queued by a previous opening must not dismiss a newer one.
+        if (active && !dialog.open) dismiss();
     });
     window.addEventListener('pagehide', () => dismiss(false));
 
     window.C3DeleteWindow = Object.freeze({ open(options = {}) {
         const { kind, id, proceed, unreachable, chainStep } = options || {};
         if (!kinds.includes(kind) || !idOk(id)) return false;
-        if (checking(active)) return false;
         if (!dialog.open && document.querySelector('dialog[open]')) return false;
         const trigger = active?.trigger && dialog.open ? active.trigger : document.activeElement;
         active?.request?.abort();
-        const saved = retained.get(targetKey(kind, id));
-        if (saved) {
-            active = saved;
-            Object.assign(saved, { trigger, proceed, unreachable, chainStep });
-            if (stopped(saved)) return show(saved);
-            void reviewChain(saved);
-            return true;
-        }
-        active = { kind, id, proceed, unreachable, chainStep, trigger, done: [], phase: 'loading' };
-        if (overlap(active)) return show(active);
+        active = { kind, id, proceed, unreachable, chainStep, trigger, phase: 'loading' };
         if (!dialog.open) {
             dialog.showModal();
             close.focus({ preventScroll: true });

@@ -259,5 +259,5 @@ Object.assign(locals, {
 <script src="/js/portal-publication.js?v=c0cd2d5d8600997a" defer></script>
 <% } %>
 
-<% if (node?._id && locals.csrfToken) { %><%- include('partials/delete-window') %><% } %>
+<% if (node?._id && locals.c3Rebuild === true && locals.csrfToken) { %><%- include('partials/delete-window') %><% } %>
 <%- include('partials/node-form/scripts', { extraInboundExitOptions }) %>
