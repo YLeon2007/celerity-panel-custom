@@ -218,6 +218,25 @@ test('HTTP and MCP DELETE do not retain a singleton admission failure', async t 
     assert.equal(unknownCount(), before);
 });
 
+test('a stock Classic node delete without a Rebuild lock cannot leave a Rebuild advisory unknown', async t => {
+    const { deleteStockNode } = require('../../services/rebuildRelayRoleGuard');
+    const Node = require('../../models/hyNodeModel');
+    const mode = process.env.C3_REBUILD_ENABLED;
+    process.env.C3_REBUILD_ENABLED = 'false';
+    t.after(() => { process.env.C3_REBUILD_ENABLED = mode; });
+    const original = failure('MODELED_CLASSIC_NODE_WRITE_FAILED');
+    let calls = 0;
+    t.mock.method(Node, 'findByIdAndDelete', async (id, options) => {
+        assert.equal(id, linkId);
+        assert.deepEqual(options, {});
+        calls++;
+        throw original;
+    });
+    await assert.rejects(deleteStockNode(linkId), error => error === original);
+    assert.equal(calls, 1);
+    assert.equal(inFlight.snapshot().code, undefined);
+});
+
 test('remove-unreachable ignores failed admission but retains an uncertain settlement with the ticket scope', async t => {
     const { BSON, ObjectId } = require('mongoose').mongo;
     const { createUnreachableFlow } = require('../../services/rebuildUnreachableFlow');

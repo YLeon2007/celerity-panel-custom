@@ -256,11 +256,16 @@ async function assertRelayNodeWritable(nodeId, code = WRITE_BLOCKED, bareDelete 
 }
 
 async function deleteStockNode(nodeId) {
-    const flight = require('./rebuildInFlight').begin('node-delete');
+    // Frozen Classic never enters the Rebuild singleton, even on a failed write.
+    const flight = isRebuildEnabled() ? require('./rebuildInFlight').begin('node-delete', { requireWriterStart: true }) : undefined;
     flight?.scopeNodes([nodeId]);
     let uncertain = false;
     try {
-        return await deleteStockNodeOriginal(nodeId, () => { uncertain = true; });
+        return await deleteStockNodeOriginal(nodeId, () => {
+            // Both guarded node-delete paths reach here only under their writer.
+            flight?.writerStarted();
+            uncertain = true;
+        });
     } catch (error) {
         // A staged transaction write followed by a stock refusal is not a
         // dispatched COMMIT. The stock guard brands that unknown separately.
