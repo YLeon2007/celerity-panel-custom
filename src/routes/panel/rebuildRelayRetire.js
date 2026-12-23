@@ -159,7 +159,8 @@ function mountRetire(router, { requireSessionId, checkCsrf, requireCompletedOnbo
     observedRoute('l2tp-retire', async (req, res, _next, complete, journal) => {
         const nodeId = req.path.split('/')[3];
         if (!isConfirm(req.path)) return sendPreview(req, res, nodeId, false, complete);
-        const flight = inFlight.begin('l2tp-retire');
+        const flight = inFlight.begin('l2tp-retire', { requireWriterStart: true });
+        flight?.scopeNodes([nodeId]);
         let disposition;
         try {
             try {

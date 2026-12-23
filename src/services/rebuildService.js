@@ -201,7 +201,11 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             }
         };
         heldVerifiers.set(verify,{retain});
-        try{return await fn(verify,retain);}finally{heldVerifiers.delete(verify);}
+        try{
+            // Attribute entry only to this async request, after the prelude.
+            require('./rebuildInFlight').noteWriterStarted();
+            return await fn(verify,retain);
+        }finally{heldVerifiers.delete(verify);}
     }),options) };
     const withHeldLock=(verify,retain,fn)=>{
         const scope=heldVerifiers.get(verify);

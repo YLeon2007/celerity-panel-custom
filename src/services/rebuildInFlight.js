@@ -26,12 +26,15 @@ function createInFlight(now = () => performance.now()) {
         for (const row of retained) if (row.expires <= at) retained.delete(row);
     };
 
-    function begin(kind) {
+    function begin(kind, { requireWriterStart = false } = {}) {
         try {
             const row = { kind };
             live.add(row);
             generation++;
             const flight = {
+                writerStarted() {
+                    if (live.has(row)) row.writerStarted = true;
+                },
                 selectLink(id) {
                     if (live.has(row) && resourceId(id)) row.link = id.toLowerCase();
                 },
@@ -61,7 +64,8 @@ function createInFlight(now = () => performance.now()) {
                     try {
                         if (!live.delete(row)) return;
                         generation++;
-                        if (!unknown) return;
+                        // Writer entry is necessary, not proof of an effect.
+                        if (!unknown || (requireWriterStart && !row.writerStarted)) return;
                         const at = now();
                         prune(at);
                         row.expires = at + localReceiptTtl;
@@ -109,6 +113,7 @@ function createInFlight(now = () => performance.now()) {
     }
     return { begin, confirmed, capture, snapshot: (owner, matches) => capture()(owner, matches),
         observing: (flight, work) => flight ? context.run(flight, work) : work(),
+        noteWriterStarted: () => context.getStore()?.writerStarted(),
         noteNodes: ids => context.getStore()?.scopeNodes(ids) };
 }
 

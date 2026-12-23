@@ -408,7 +408,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
  };
  const wrap=(fn,kind)=>async(req,res)=>{
     const outcome={};
-    if(kind)outcome.flight=inFlight.begin(kind);
+    if(kind)outcome.flight=inFlight.begin(kind,{requireWriterStart:true});
     try{res.json(await inFlight.observing(outcome.flight,()=>fn(req,outcome)));}catch(e){
         const rawCode=errorField(e,'code');
         const code=rawCode===INVALID_KCP_LINK_SETTINGS?rawCode:typeof rawCode==='string'&&rawCode!=='REBUILD_RETIRE_NEIGHBOR_REFUSED'&&/^(?:REBUILD_|L2TP_FOLLOW_RELAY_)[A-Z0-9_]+(?![\s\S])/.test(rawCode)?rawCode:'REBUILD_FAILED';
@@ -485,7 +485,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         if(deleteRefused)deleteOperation.row.status='not-dispatched';
         if(kind==='delete')outcome.uncertain=outcome.applyStarted&&!deleteRefused&&
             !outcome.removalRefusal&&!deleteRefusedBeforeDispatch(e,outcome.deleteInput)&&code!=='REBUILD_BUSY';
-        if(kind==='apply')outcome.uncertain=outcome.applyStarted&&!outcome.rolledBack&&
+        if(kind==='apply')outcome.uncertain=outcome.applyStarted&&!outcome.applySelecting&&!outcome.rolledBack&&
             !outcome.noDispatchConfirmed&&outcome.applyRow?.status!=='not-dispatched'&&code!=='REBUILD_BUSY'&&
             !preview&&refusal?.outcome!=='not-dispatched';
         if(kind==='unreachable-confirm')outcome.uncertain=outcome.applyStarted&&[
@@ -570,7 +570,19 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
   // Unscoped Apply is only unambiguous if the DB contains one component.
   if(remove)throw fail('REBUILD_INVALID_REQUEST');
   startingApply(false);
-  return service.locks.run(async verify=>{const all=await Link.find({active:true}).select('_id portalNode bridgeNode').sort({_id:1}).lean();if(!all.length)throw fail('REBUILD_LINK_NOT_FOUND');const seen=new Set(componentFor(all,[String(all[0].portalNode)]));if(all.some(l=>!seen.has(String(l.portalNode))))throw fail('REBUILD_SELECT_COMPONENT');return executeSelected({linkId:String(all[0]._id),preview,remove,expectedPreview,...observed},verify);});};
+  if(outcome&&!preview)outcome.applySelecting=true;
+  return service.locks.run(async verify=>{
+    const all=await Link.find({active:true}).select('_id portalNode bridgeNode').sort({_id:1}).lean();
+    if(!all.length)throw fail('REBUILD_LINK_NOT_FOUND');
+    const seen=new Set(componentFor(all,[String(all[0].portalNode)]));
+    if(all.some(l=>!seen.has(String(l.portalNode))))throw fail('REBUILD_SELECT_COMPONENT');
+    const input={linkId:String(all[0]._id),preview,remove,expectedPreview,...observed};
+    // The selection above reads inventory only. Keep the existing public
+    // status, but do not retain an advisory unknown until we hand off.
+    if(outcome&&!preview)outcome.applySelecting=false;
+    return executeSelected(input,verify);
+  });
+ };
  // The transfer-drafts token route is disabled in rebuild. Reread the same
  // panel-session token used by the page and write guard, never an API-key token.
  router.get('/rebuild/csrf-token',read,(req,res)=>{
@@ -679,6 +691,10 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     if(!applySession(req))return res.sendStatus(403);
     const id=req.params.id;
     if(!applyId(id))return res.sendStatus(404);
+    const reply=body=>{
+        if(['succeeded','not-dispatched','rolled-back'].includes(body.status))inFlight.confirmed('apply',id,req);
+        return res.json(body);
+    };
     const resolve=resolveStatuses.get(id);
     const row=applyStatuses.get(id);
     const ownApply=row?.expires>Date.now()&&row.sessionId===req.sessionID&&row.actor===req.session.adminUsername;
@@ -686,15 +702,15 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     try{
         const binding=journalBinding(req);
         if(resolve?.binding===binding&&resolve.expires>Date.now())localResolve=resolve.reply;
-        if(localResolve&&(localResolve.status!=='unknown'||resolve.ordinary))return res.json(localResolve);
-        if(ownApply&&row.ordinaryObservation)return res.json({operationId:id,status:row.status});
+        if(localResolve&&(localResolve.status!=='unknown'||resolve.ordinary))return reply(localResolve);
+        if(ownApply&&row.ordinaryObservation)return reply({operationId:id,status:row.status});
         durable=await service.getMembershipOperation?.(id,binding);
-        if(durable&&durable.status!=='unknown')return res.json({operationId:id,status:durable.status});
+        if(durable&&durable.status!=='unknown')return reply({operationId:id,status:durable.status});
     }catch{/* the existing local receipt remains independently usable */}
-    if(ownApply&&row.status!=='unknown')return res.json({operationId:id,status:row.status});
+    if(ownApply&&row.status!=='unknown')return reply({operationId:id,status:row.status});
     try{
         const main=projectMainRecovery(id,await service.getMainCutover?.(id),true);
-        if(main?.status&&main.status!=='unknown')return res.json(main);
+        if(main?.status&&main.status!=='unknown')return reply(main);
         if(main?.detail)return res.json(localResolve?{...localResolve,detail:main.detail}:main);
         if(main&&!localResolve&&!durable&&!ownApply){
             // Older v4 journals can lack a diagnostic and have a separate
@@ -775,11 +791,9 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     };
     report('resolve-prepare');
     resolveStatuses.set(id,row);
-    const flight=inFlight.begin('apply-resolution');
     // The request is finished before the recovery starts. The status row has
     // no effect authority. The retained owner and native receipts decide that.
     setImmediate(async()=>{
-      try{
         let result;
         try{
             const observation=live(apply)?apply.ordinaryObservation:
@@ -815,7 +829,6 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         row.reply={...envelope,...result};
         row.expires=Date.now()+applyStatusTtl;
         if(['succeeded','not-dispatched','rolled-back'].includes(result?.status))inFlight.confirmed('apply',id,req);
-      }finally{flight?.finish();}
     });
     return res.status(202).json(accepted);
  });
@@ -836,7 +849,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     const result = await timed(outcome, () => progress
         ? service.prepareAppliedProfileSnapshot(body.linkId, progress) : service.prepareAppliedProfileSnapshot(body.linkId));
     return done(outcome, result, result?.status === 'prepared' ? 'succeeded' : 'unknown');
- },'profile-snapshot'));
+ }));
  router.post('/rebuild/preview',...write,wrap(async(req,outcome)=>{
     outcome.preview=true;
     const body=req.body;

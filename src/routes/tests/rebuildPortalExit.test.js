@@ -435,6 +435,38 @@ test('mounted removal with a lost commit acknowledgement stays unknown and does 
     unchangedAfterCommit();
 });
 
+test('MCP removal with a lost commit acknowledgement retains the original component across the split', async t => {
+    const f = fixture(t, { transport: true });
+    const { send, rows, effects, tool } = f;
+    const inFlight = require('../../services/rebuildInFlight');
+    const selector = { linkId: ids.exit };
+    const original = [ids.relay, ids.bridge, ids.otherBridge].sort().join(',');
+    const scopedUnknowns = () => {
+        let count = 0;
+        inFlight.snapshot(undefined, ({ link, nodes }) => {
+            if (link === ids.exit && nodes && [...nodes].sort().join(',') === original) count++;
+            return false;
+        });
+        return count;
+    };
+    const initial = await send('POST', '/rebuild/preview', selector);
+    assert.equal(initial.json.allowed, true);
+    assert.equal((await send('POST', `/links/${ids.exit}/deploy`, { expectedPreview: initial.json.previewId })).status, 200);
+    const { preview } = await tool('manage_cascade', { action: 'preview_remove', id: ids.exit });
+    assert.equal(preview.allowed, true);
+    effects.length = 0;
+    f.loseCommit();
+    const before = scopedUnknowns();
+    const reply = await tool('manage_cascade', { action: 'delete', id: ids.exit, expectedPreview: preview.previewId });
+    assert.equal(reply.status, 409);
+    assert.equal(reply.code, 'REBUILD_DELETE_OUTCOME_UNKNOWN');
+    assert.ok(!rows.some(row => String(row._id) === ids.exit));
+    assert.deepEqual(effects.filter(effect => ['finish', 'commit', 'abort', 'retain', 'node-cache', 'cache'].includes(effect)),
+        ['finish', 'commit', 'retain']);
+    assert.equal(scopedUnknowns(), before + 1,
+        'the original selected link and pre-split component must be captured together');
+});
+
 test('mounted Rebuild API rejects malformed exit selectors before draft or transport effects', async t => {
     const { send, insert, update, effects } = fixture(t);
     for (const details of [

@@ -69,6 +69,7 @@ function mount(t, enabled = true) {
             async confirmRetireRelay(nodeId, estimate, decision) {
                 calls.push({ action: 'confirm', nodeId, estimate, decision, generation });
                 if (state.confirmError) throw state.confirmError;
+                if (state.confirmEffect) await state.confirmEffect();
                 if (state.barrier) await state.barrier;
                 return { nodeId, status: 'deleted', secret: privateValue, ...state.result };
             },
@@ -349,6 +350,56 @@ test('invalid outage time stays unknown; a preview or deletion receipt for anoth
     assert.deepEqual(checked(await submit(f, preview.ticket, 'abandon'), 503), { error: { code: 'REBUILD_RETIRE_OUTCOME_UNCONFIRMED' } });
     f.state.extra = { nodeId: other };
     checked(await f.send(url('preview')), 503);
+});
+
+test('Retire does not retain a busy Confirm, but an admitted unknown already names the target node', async t => {
+    const inFlight = require('../../../services/rebuildInFlight');
+    const { makeLocks } = require('../../../services/rebuildLocks');
+    const { createRebuildService } = require('../../../services/rebuildService');
+    const f = mount(t);
+    let lock, effects = 0, releases = 0;
+    const service = createRebuildService({ assertNoRelayAccountIntent: async () => {}, grantDb: null,
+        locks: makeLocks({
+            async insertOne(candidate) {
+                if (lock) throw Object.assign(new Error('fixture busy'), { code: 11000 });
+                lock = candidate;
+                return { acknowledged: true };
+            },
+            async findOne({ token }) { return lock && (!token || lock.token === token) ? lock : null; },
+            async deleteMany({ token }) {
+                assert.equal(lock.token, token);
+                lock = undefined;
+                releases++;
+                return { acknowledged: true, deletedCount: 1 };
+            },
+        }),
+    });
+    f.state.confirmEffect = () => service.locks.run(async (verify, retain) => {
+        await verify();
+        effects++;
+        retain();
+        throw Object.assign(new Error('modeled uncertain retirement'), { code: 'REBUILD_RETIRE_OUTCOME_UNCONFIRMED' });
+    });
+    const unknownCount = predicate => {
+        let count = 0;
+        inFlight.snapshot(undefined, scope => { if (predicate(scope)) count++; return false; });
+        return count;
+    };
+    const scoped = scope => scope.nodes?.size === 1 && scope.nodes.has(id);
+    const initial = unknownCount(() => true), scopedInitial = unknownCount(scoped);
+    const competitor = lock = { _id: 'apply', token: 'fixture-other-owner' };
+    const refused = checked(await submit(f, (await getPreview(f)).ticket, 'delete'), 503);
+    assert.strictEqual(lock, competitor);
+    assert.equal(effects, 0);
+    const afterRefusal = unknownCount(() => true);
+    lock = undefined;
+    const uncertain = checked(await submit(f, (await getPreview(f)).ticket, 'delete'), 503);
+    assert.deepEqual(refused, { error: { code: 'REBUILD_RETIRE_OUTCOME_UNCONFIRMED' } });
+    assert.deepEqual(uncertain, refused);
+    assert.equal(effects, 1);
+    assert.equal(releases, 0);
+    assert.ok(lock);
+    assert.deepEqual([afterRefusal - initial, unknownCount(scoped) - scopedInitial], [0, 1]);
 });
 
 test('classic panel does not mount the retirement API', async t => {
