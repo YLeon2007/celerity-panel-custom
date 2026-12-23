@@ -261,7 +261,10 @@ async function deleteStockNode(nodeId) {
     try {
         return await deleteStockNodeOriginal(nodeId, () => { uncertain = true; });
     } catch (error) {
-        flight?.finish(uncertain);
+        // A staged transaction write followed by a stock refusal is not a
+        // dispatched COMMIT. The stock guard brands that unknown separately.
+        flight?.finish(error instanceof StockNodeDeleteRefusal
+            ? error.code === 'REBUILD_NODE_DELETE_COMMIT_UNKNOWN' : uncertain);
         throw error;
     } finally { flight?.finish(); }
 }

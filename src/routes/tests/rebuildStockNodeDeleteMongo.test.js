@@ -49,6 +49,7 @@ function mount() {
     const { routerForRebuild } = require('../cascadeRebuild');
     const { createRebuildService } = require('../../services/rebuildService');
     const service = createRebuildService({ cache: { async invalidateAllSubscriptions() {} } });
+    require('../panel/deletePrecheck').mount(app, { ipWhitelist: (_req, _res, next) => next() });
     require('../panel/rebuildIncidentLinks').mount(app);
     app.use('/api/cascade', authMiddleware, routerForRebuild({ service }));
     app.use('/api/nodes', authMiddleware, require('../nodes'));
@@ -439,6 +440,35 @@ test('native Mongo stock bare node DELETE', { skip: !parent, timeout: 48_000 }, 
             await statusGone(fixture.id);
         });
 
+        await t.test('stock refusal after a staged node write rolls back without marking the advisory unknown', async st => {
+            const cache = cacheFixture(st);
+            const fixture = await seed();
+            const updateMany = native.Collection.prototype.updateMany;
+            let hits = 0;
+            st.mock.method(native.Collection.prototype, 'updateMany', async function (filter, update, options) {
+                const result = await updateMany.call(this, filter, update, options);
+                if (this.client !== client || this.dbName !== dbName || this.collectionName !== userName ||
+                    !options?.session?.inTransaction() || !fixture.id.equals(filter.nodes)) return result;
+                assert.equal(result.modifiedCount, 2);
+                hits++;
+                return { ...result, acknowledged: false };
+            });
+            const response = await send(fixture.id);
+            assert.equal(hits, 1);
+            assert.equal(response.status, 409);
+            assert.equal(response.body.code, 'REBUILD_NODE_DELETE_UNAVAILABLE');
+            assert.equal(commits().length, 0);
+            assert.equal(commands.filter(row => row.name === 'abortTransaction').length, 1);
+            assert.equal(await owner(), null);
+            await fixture.check(false);
+            cache(false);
+
+            const advisory = await call(socketPath, `/panel/delete-precheck/node/${fixture.id}`, headers, 'GET');
+            assert.equal(advisory.status, 200);
+            assert.equal(advisory.body.target.presence, 'present');
+            assert.ok(!advisory.body.blockers.includes('operation-unknown'));
+        });
+
         await t.test('clean delete commits node and user pull, releases singleton, and invalidates cache', async st => {
             const cache = cacheFixture(st);
             const fixture = await seed();
@@ -505,6 +535,10 @@ test('native Mongo stock bare node DELETE', { skip: !parent, timeout: 48_000 }, 
                     await assert.rejects(contender(), { code: 'REBUILD_BUSY' });
                     assert.deepEqual(await owner(), retained);
                     cache(false);
+                    const advisory = await call(socketPath, `/panel/delete-precheck/node/${fixture.id}`, headers, 'GET');
+                    assert.equal(advisory.status, 200);
+                    assert.ok(advisory.body.blockers.includes('operation-unknown'));
+                    assert.equal(advisory.body.operation, undefined);
                 }
                 await statusGone(fixture.id);
                 await fixture.check(true);
