@@ -877,10 +877,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
             if (!ownsNode() || (row !== null && (!Array.isArray(nodes) || writerRoster(nodes).includes(nodeKey(nodeId))))) throw blocked();
         } catch { throw blocked(); }
     }
-    return {run:(fn,options)=>afterPathReaders(()=>run(fn,options)),runLinkHealth:async fn=>{
-        const flight=inFlight.begin('link-health');
-        try{return await run(fn,undefined,healthPublication);}finally{flight?.finish();}
-    },
+    return {run:(fn,options)=>afterPathReaders(()=>run(fn,options)),runLinkHealth:fn=>run(fn,undefined,healthPublication),
         runRestore:fn=>afterPathReaders(()=>runRestore(fn)),withIdlePathSource,status,unlock,releaseCutover,readInstallRecovery,assertAgentWriterAllowed,
         withMainCutoverRecovery,withMembershipRecovery,membershipActive:id=>activeMembership.has(id)};
 }

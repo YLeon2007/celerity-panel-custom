@@ -439,6 +439,49 @@ test('mounted delete precheck on native MongoDB', { skip: !parent, timeout: 40_0
         assert.ok(result.blockers.includes('inventory-incomplete'));
     });
 
+    await t.test('native health-only publication leaves precheck available without hiding any other lock', async st => {
+        let betweenReads;
+        const { use, db, node } = await fixture(st, rebuild, native => ({ collection(name) {
+            const collection = native.collection(name);
+            if (name !== 'c3_rebuild_locks' || !betweenReads) return collection;
+            return { async findOne(...args) {
+                const row = await collection.findOne(...args);
+                const work = betweenReads;
+                betweenReads = undefined;
+                await work?.();
+                return row;
+            } };
+        } }));
+        const card = node('Exit', 'bridge');
+        await db.collection('hynodes').insertOne(card);
+        const collection = db.collection('c3_rebuild_locks');
+        const locks = require('../../services/rebuildLocks').makeLocks(collection);
+        const ready = Promise.withResolvers(), release = Promise.withResolvers();
+        const running = locks.runLinkHealth(async verify => {
+            await verify();
+            ready.resolve();
+            await release.promise;
+        });
+        try {
+            await Promise.race([ready.promise, running]);
+            assert.equal((await collection.findOne({ _id: 'apply' })).healthOnly, true);
+            const result = await use('node', card._id);
+            assert.equal(result.coverage, 'complete');
+            assert.deepEqual(result.actions, { ...blocked, standard: true });
+            assert.deepEqual(result.blockers, []);
+        } finally { release.resolve(); await running; }
+        betweenReads = () => locks.runLinkHealth(verify => verify());
+        const crossed = await use('node', card._id);
+        assert.deepEqual(crossed.actions, { ...blocked, standard: true }, 'health does not move the inventory generation');
+        for (const mode of [{}, { healthOnly: false }, { healthOnly: 'true' }, { healthOnly: [true] }, { restore: true }]) {
+            await collection.insertOne({ _id: 'apply', token: marker, allowStaleUnlock: false, ...mode });
+            const result = await use('node', card._id);
+            assert.deepEqual(result.actions, blocked);
+            assert.ok(result.blockers.includes('operation-running'));
+            await collection.deleteOne({ _id: 'apply' });
+        }
+    });
+
     await t.test('a non-pristine relay-state residue blocks panel-only on an otherwise unlinked Rebuild node', async st => {
         const { use, db, node } = await fixture(st, rebuild);
         const card = node('Exit', 'bridge');

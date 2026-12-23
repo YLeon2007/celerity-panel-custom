@@ -334,7 +334,11 @@ function block(result, code) {
 
 async function inspectDeletePrecheck({ db, env, kind, id, owner, reply }) {
     const read = reader(db);
-    const lock = async () => await read.findOne('c3_rebuild_locks', {}, { _id: 1 }) !== null;
+    // Query equality can also match an array element. Ignore only the
+    // scalar boolean produced by the stock telemetry lock writer.
+    const lock = async () => await read.findOne('c3_rebuild_locks', {
+        $expr: { $ne: [{ $ifNull: ['$healthOnly', false] }, true] },
+    }, { _id: 1 }) !== null;
     const before = inFlight.snapshot(owner);
     const firstLock = await lock().catch(() => undefined);
     const result = await inventory({ read, env, kind, id });
