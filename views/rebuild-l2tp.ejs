@@ -95,7 +95,7 @@ function secretControl(kind, url, index, login) {
     #rebuild-l2tp dialog.card::backdrop { background: rgb(0 0 0 / 70%); }
     #rebuild-l2tp dialog.card code, #rebuild-l2tp [data-foreign-cleanup-title] { overflow-wrap: anywhere; }
     #rebuild-l2tp [data-admission-console] pre { white-space: pre-wrap; }
-    #rebuild-l2tp [data-admission-actions] { display: flex; flex-wrap: wrap; align-items: stretch; gap: .5rem; margin-top: .75rem; }
+    #rebuild-l2tp .l2tp-admission-actions { display: flex; flex-wrap: wrap; align-items: stretch; gap: .5rem; margin-top: .75rem; }
     /* The shared .btn display otherwise overrides the browser's hidden style. */
     #rebuild-l2tp dialog.card:not([open]),
     #rebuild-l2tp dialog.card[hidden],
@@ -354,7 +354,7 @@ function secretControl(kind, url, index, login) {
             <p data-admission-step="revoke" hidden><%= l('admission.revokeInstructions') %></p>
             <p data-admission-status role="status"></p>
             <p data-admission-install-ppp hidden><%= l('oneWindow.pppNotChecked') %></p>
-            <div data-admission-actions>
+            <div class="l2tp-admission-actions">
                 <a class="btn btn-secondary" href="/panel/network" data-admission-install-guide hidden><%= l('oneWindow.openNetwork') %></a>
                 <% for (const [action, key] of [['verify', 'approveKey'], ['confirm', 'confirmGrant'], ['revoke', 'confirmRevoke']]) { %>
                     <button type="button" class="btn btn-primary" data-admission-approve="<%= action %>" data-standalone-label="<%= l(`admission.${key}`) %>" hidden><%= l(`admission.${key}`) %></button>
