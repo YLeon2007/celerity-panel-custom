@@ -3425,6 +3425,7 @@
       "probe": "1 of 4 · Read the relay SSH fingerprint",
       "verify": "2 of 4 · Verify the relay identity",
       "confirm": "3 of 4 · Confirm the relay grant",
+      "granted": "3 of 4 · Grant issued, installation was not started",
       "install": "4 of 4 · Install the L2TP service",
       "cleanup": "4 of 4 · Review existing relay configuration",
       "finished": "Installation finished",

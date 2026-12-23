@@ -5,6 +5,7 @@
 # If not installed, C3_FIREFOX_ESR_ROOT can point to an already verified, locally
 # extracted Debian Firefox ESR package root (no package install or download here).
 # C3_FIREFOX_FONTS can point to a local CJK font directory if system fonts lack zh-CN.
+# C3_BROWSER_SCENARIOS=grant-readback selects only the three grant readback cases.
 # Evidence is always a fresh private directory under C3_BROWSER_EVIDENCE_ROOT or TMPDIR.
 set -euo pipefail
 umask 077
@@ -81,6 +82,7 @@ printf 'Evidence (TAP, receipt.json, Firefox log and PNGs): %s\n' "$out"
     --ro-bind "$root" /source --ro-bind "$deps" /deps --ro-bind "$node" /node --bind "$out" /evidence \
     --setenv C3_BROWSER_EVIDENCE /evidence --setenv C3_BROWSER_CHECKOUT "$commit" \
     --setenv C3_BROWSER_RELOAD "$mode" --setenv C3_TEST_FIREFOX "$firefox" \
+    --setenv C3_BROWSER_SCENARIOS "${C3_BROWSER_SCENARIOS:-}" \
     "${runtime_mount[@]}" "${fonts_mount[@]}" --chdir /source \
     /bin/bash -euc '
         chmod 700 "$XDG_RUNTIME_DIR"

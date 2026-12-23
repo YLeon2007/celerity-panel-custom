@@ -230,7 +230,11 @@ for (const stage of ['probe', 'verify', 'confirm', 'install']) test(`lost ${stag
     assert.equal(server.posts.length, positions.indexOf(stage) + 1);
 });
 
-test('reload between confirm and first Install allows manual stock Install only with the exact observed grant', async context => {
+for (const [lang, copy] of Object.entries({
+    ru: '3 из 4 · Допуск выдан, установка не запускалась',
+    en: '3 of 4 · Grant issued, installation was not started',
+    'zh-CN': '第 3 步（共 4 步）· 已授权，尚未启动安装',
+})) test(`reload between confirm and first Install allows manual stock Install only with the exact observed grant (${lang})`, async context => {
     const server = state();
     let held;
     server.replies.push([200, probe], [200, verify], call => new Promise(resolve => {
@@ -238,19 +242,24 @@ test('reload between confirm and first Install allows manual stock Install only 
         server.observations.set(call.nonce, 'granted');
         held = () => resolve([200, grant]);
     }));
-    const f = await launch(context, server);
+    const f = await launch(context, server, { lang });
     await reachConfirm(f);
     f.click(f.approve('confirm'));
     await until(() => held, 'confirm in flight');
     const pointer = f.storage();
     f.w.dispatchEvent(new f.w.Event('pagehide'));
     held();
-    const restored = await launch(context, server, { storage: pointer });
+    const restored = await launch(context, server, { lang, storage: pointer });
     await until(() => restored.$('[data-admission-manual-install]')?.hidden === false, 'exact grant readback offers only manual install');
     assert.equal(restored.$('[data-admission-status]').textContent, restored.words.oneWindow.grantNotStarted);
+    assert.equal(restored.$('[data-admission-install-phase]').textContent, copy);
+    assert.equal(restored.$('[data-admission-install-progress] progress').value, 75);
+    assert.equal(restored.$('[data-admission-install-percent]').textContent, '75%');
+    assert.equal(restored.$('[data-admission-check-result]').hidden, true);
     assert.deepEqual(trail(server), entryTrail);
     server.replies.push([200, installed]);
     restored.click('[data-admission-manual-install]');
+    assert.equal(restored.$('[data-admission-install-phase]').textContent, restored.words.oneWindow.install);
     await until(() => server.posts.length === 4, 'manual install');
     assert.deepEqual(trail(server).at(-1), [expectedPath('install'), {}, null]);
 });

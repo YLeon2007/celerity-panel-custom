@@ -245,6 +245,8 @@ if (process.argv.includes('--assets-only')) {
     assert.match(readFileSync('/proc/self/mountinfo', 'utf8'), /^\S+ \S+ \S+ \S+ \/source ro(?:,| )/m, 'source must be read-only');
     assert.equal(statSync(C3_BROWSER_EVIDENCE).mode & 0o077, 0, 'evidence root must be private');
     const f5 = process.env.C3_BROWSER_RELOAD === 'f5';
+    const grantReadbackOnly = process.env.C3_BROWSER_SCENARIOS === 'grant-readback';
+    assert.ok(grantReadbackOnly || !process.env.C3_BROWSER_SCENARIOS, 'unknown Firefox scenario selection');
     assert.ok(f5 ? DISPLAY : (!DISPLAY && process.env.C3_BROWSER_RELOAD === 'bidi'), 'only explicit F5/X11 or BiDi reload mode');
     const mode = f5 ? 'X11 literal F5' : 'BiDi reload (not F5)';
     const report = { checkout: C3_BROWSER_CHECKOUT, browserExecutable: C3_TEST_FIREFOX, reload: mode,
@@ -400,7 +402,7 @@ if (process.argv.includes('--assets-only')) {
         const { browserName, browserVersion } = ff.session.capabilities;
         assert.equal(browserName, 'firefox');
         report.browser = { name: browserName, version: browserVersion };
-        for (const locale of Object.keys(localized)) await runCase(`${locale}: explicit consent, exact ticket, double click, positive close`, async () => {
+        for (const locale of (grantReadbackOnly ? [] : Object.keys(localized))) await runCase(`${locale}: explicit consent, exact ticket, double click, positive close`, async () => {
             const w = words(locale), recipe = model();
             const heldConfirm = Promise.withResolvers(), heldInstall = Promise.withResolvers();
             recipe[2].push({ hold: heldConfirm });
@@ -433,7 +435,7 @@ if (process.argv.includes('--assets-only')) {
                 state.evidence.push('stock modal closed; row acknowledged; install and PPP-not-checked are separate');
             } finally { pending(); pending = null; }
         });
-        for (const locale of Object.keys(localized)) for (const stage of stages) await runCase(`${locale}: lost ${stage}, ${mode}, original GET only`, async () => {
+        for (const locale of Object.keys(localized)) for (const stage of (grantReadbackOnly ? ['confirm'] : stages)) await runCase(`${locale}: lost ${stage}, ${mode}, original GET only until explicit action`, async () => {
             const w = words(locale), recipe = model().slice(0, stages.indexOf(stage) + 1);
             recipe.at(-1).push({ loss: true, terminal: ['probe', 'verify'].includes(stage) ? 'unknown' : 'succeeded' });
             const state = await start(locale, `lost-${stage}`, recipe);
@@ -478,10 +480,17 @@ if (process.argv.includes('--assets-only')) {
                 state.statusProof = proof;
                 await ff.click(checkResult);
                 if (stage === 'confirm') {
+                    await phase(w, 'granted', 75);
                     await expectText(status, localized[locale][3]);
-                    await ff.wait(ready(manualInstall)); // available for a future explicit action, never clicked here
+                    await ff.wait(ready(manualInstall));
                     await expectMarker(stage, post);
                     assert.equal(await ff.evaluate(visible(ppp)), false);
+                    assert.equal(await ff.evaluate(visible(checkResult)), false);
+                    const [gap, topDelta, heightDelta] = await ff.evaluate(`(() => {
+                        const a = ${$(manualInstall)}.getBoundingClientRect(), b = ${$(closeDialog)}.getBoundingClientRect();
+                        return [a.top - ${$(status)}.getBoundingClientRect().bottom, Math.abs(a.top-b.top), Math.abs(a.height-b.height)];
+                    })()`);
+                    assert.ok(gap >= 8 && topDelta <= 1 && heightDelta <= 1, `action layout: ${gap}, ${topDelta}, ${heightDelta}`);
                 } else await expectInstalled(w, locale);
                 readbackProof(state, proofOffset, post, proof);
                 await snap(state, 'proved-by-get');
@@ -491,8 +500,20 @@ if (process.argv.includes('--assets-only')) {
             assert.ok(state.requests.slice(lastPost + 1).every(r => r.method === 'GET'));
             checkRoster(state, recipe);
             state.evidence.push(`${mode}; same journal UUID; no replay`);
+            if (stage === 'confirm') {
+                const hold = Promise.withResolvers();
+                recipe.push(['install', {}, installed, { hold }]);
+                try {
+                    await ff.click(manualInstall);
+                    await waitServer(() => state.posts.length === 4, 'explicit manual install');
+                    await phase(w, 'install', 75);
+                } finally { hold.resolve(); }
+                await expectInstalled(w, locale);
+                checkRoster(state, recipe);
+                state.evidence.push('only the explicit click starts stage 4; Install body is unchanged and ticketless');
+            }
         });
-        await runCase('EN: foreign config requires a separate explicit approval with no reused ticket', async () => {
+        if (!grantReadbackOnly) await runCase('EN: foreign config requires a separate explicit approval with no reused ticket', async () => {
             const w = words('en'), recipe = model().slice(0, 3);
             recipe.push(['install', installBody, foreign, { status: 409 }], ['install', cleanupBody, installed]);
             const state = await start('en', 'foreign', recipe);
@@ -511,7 +532,7 @@ if (process.argv.includes('--assets-only')) {
             checkRoster(state, recipe);
             state.evidence.push('foreign cleanup POST follows separate approval and carries only the cleanup token');
         });
-        await runCase('EN: wrong identity in otherwise successful confirm is not Install authority', async () => {
+        if (!grantReadbackOnly) await runCase('EN: wrong identity in otherwise successful confirm is not Install authority', async () => {
             const w = words('en'), recipe = model().slice(0, 3);
             recipe[2][2] = wrongGrant;
             const state = await start('en', 'mismatched-confirm', recipe);
@@ -528,9 +549,9 @@ if (process.argv.includes('--assets-only')) {
         assert.deepEqual(ff.events.filter(e => e.method === 'log.entryAdded' && e.params.type === 'javascript'), []);
         assert.deepEqual(ff.events.filter(e => e.method === 'network.responseCompleted').map(e => e.params.request.url)
             .filter(url => /^https?:/.test(url) && new URL(url).origin !== origin), []);
-        assert.equal(fixture.all.length, 17);
+        assert.equal(fixture.all.length, grantReadbackOnly ? 3 : 17);
         assert.ok(fixture.all.every(state => state.passed && state.posts.length === state.recipe.length));
-        assert.equal(report.screenshots.length, 22);
+        assert.equal(report.screenshots.length, grantReadbackOnly ? 6 : 22);
     } catch (error) {
         failure = error;
         report.failure = error.message;

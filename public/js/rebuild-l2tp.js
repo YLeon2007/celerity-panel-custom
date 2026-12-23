@@ -736,7 +736,7 @@
         const fields = ['name', 'endpoint', 'login', 'key-type', 'key', 'machine'];
         const hostKeyTypes = new Set(['ssh-ed25519', 'ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp384', 'ecdsa-sha2-nistp521', 'ssh-rsa', 'ssh-dss']);
         const installMeter = field('install-progress'), manualInstall = field('manual-install'), checkResult = field('check-result');
-        const windowPercent = { probe: 0, verify: 25, confirm: 50, install: 75, cleanup: 75, finished: 100 };
+        const windowPercent = { probe: 0, verify: 25, confirm: 50, granted: 75, install: 75, cleanup: 75, finished: 100 };
 
         function showWindowStage(stage) {
             field('install-phase').textContent = windowWords[stage];
@@ -846,8 +846,9 @@
                 if (!alive(current) || !samePointer(pointer, readWindowPointer()) || !reply?.current()) return;
                 if (pointer.stage === 'confirm' && !current.rejectManual && reply.outcome === 'granted' && applyOverview(reply)) {
                     current.manual = pointer;
-                    showWindowStage('install');
+                    showWindowStage('granted');
                     windowNotice(current, windowWords.grantNotStarted);
+                    checkResult.hidden = true;
                     manualInstall.hidden = !canManuallyInstall(current);
                     field('install-effects').hidden = manualInstall.hidden;
                 } else if (pointer.stage === 'install' && reply.outcome === 'installed' && applyOverview(reply)) {

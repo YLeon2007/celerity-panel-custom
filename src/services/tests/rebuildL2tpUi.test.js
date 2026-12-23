@@ -233,15 +233,17 @@ test('unproved inspection replaces the working status with localized, allowliste
     }
 });
 
-test('renders EN, RU and English fallback for every relay status and fails closed for missing binding and load error', async () => {
+test('renders every relay status in EN, RU and zh-CN with English fallback and fails closed for missing binding and load error', async () => {
     const relays = statuses.map((status, i) => ({ ...fresh, id: i.toString(16).padStart(24, '0'), status, canInstall: false }));
     relays.push({ ...installed, status: 'constructor', bound: false, canInstall: true });
     for (const lang of ['en', 'ru', 'zh-CN']) {
         const { content } = await render(lang, { relays, accounts: [], canManageAccounts: false });
         const files = require(`../../locales/${lang === 'zh-CN' ? 'en' : lang}.json`).rebuildL2tp;
+        const translated = lang === 'zh-CN' ? { not_installed: '未安装', installed: '已安装' } : {};
         for (const status of statuses) {
-            assert.ok(files.status[status], `${lang}: missing ${status}`);
-            assert.ok(content.includes(`>${files.status[status]}</`), `${lang}: did not render ${status}`);
+            const expected = translated[status] ?? files.status[status];
+            assert.ok(expected, `${lang}: missing ${status}`);
+            assert.ok(content.includes(`>${expected}</`), `${lang}: did not render ${status}`);
         }
         assert.ok(content.includes(files.status.unknown));
         assert.ok(content.includes(lang === 'ru' ? bindingRu : 'No SSH/machine-id binding. Add the relay to the operator settings.'));
