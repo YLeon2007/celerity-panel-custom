@@ -1322,6 +1322,9 @@ const accountProfileReceivers = new Map([
     // Preserve the enrolled L2TP policy across networkd restarts.
     ['45e9b9ad0a25ed819c4b905615a9ca626bca707ddd46426545662f91ec6f90f3',
         '32e61263dd9a9fbee44738c4a3129727ee4cd75594bc037dda446df851c23f44'],
+    // Complete a settled legacy DIRECT receipt before a reserve Apply.
+    ['6d7c84d58f76dac0498a456edc86c6fa4580b55a533523d5ff8e9e72446f89ef',
+        'a8b6cb6c948fedeb611860a9e0beea53af38fb20205a5eeb34b1668930c4e7aa'],
 ]);
 function supportsAccountProfileApply() {
     try {
