@@ -29,6 +29,7 @@ const emptyFields = ['pskEncrypted', 'pskHint', 'backupId', 'managedVersion', 'c
     'rebuildMachineId', 'activePathKey', 'routeGroup', 'routingVersion', 'operationId', 'installedAt', 'lastVerifiedAt',
     'lastSyncAt', 'appliedTopologyRevision'];
 const zeroFields = ['secretRevision', 'pppDriftQueueFence', 'replacementFence'];
+const pristineStateFields = ['status', 'desiredState', APPLIED_ACCOUNT_MAP, 'routingMode', ...zeroFields, ...emptyFields].join(' ');
 function isPristine(row) {
     return row == null || (row.status === 'not_installed' && row.desiredState === 'absent'
         && !hasAppliedAccountExits(row)
@@ -185,4 +186,4 @@ function createStore(State, User, listMode) {
     return { snapshot, sourceRows, reserve, verifyReservation, finish, restore, progress };
 }
 
-module.exports = { createStore, read, isPristine };
+module.exports = { createStore, read, isPristine, pristineStateFields };

@@ -6,6 +6,9 @@ const { isRebuildEnabled } = require('./rebuildMode');
 const { exitRefusalForError, plainName } = require('./rebuildExit');
 const { planRemoval, removalRefusalForError } = require('./rebuildRemovalPlan');
 const { createUnreachableDependencies } = require('./rebuildUnreachableDependencies');
+const { assertRelayDeleteExitsClear } = require('./rebuildNodeDeleteGuard');
+const { ACCOUNT_EXIT_ASSIGNED } = require('./rebuildAccountExitGuard');
+const { isPristine, pristineStateFields } = require('./rebuildRelayBackendStore');
 const { PIN_FIELD } = require('./rebuildExtraInboundExitStore');
 const inFlight = require('./rebuildInFlight');
 
@@ -100,8 +103,10 @@ function reader(db) {
         options();
         requireProof(selected.length === 1 && idOf(selected[0]._id) === id && selected[0].active === true);
     };
-    return { rows, scan, planLink, checkTime: options,
-        findOne: (name, filter, projection) => db.collection(name).findOne(filter, { ...options(), projection }),
+    const findOne = (name, filter, projection) => db.collection(name).findOne(filter, { ...options(), projection });
+    const witness = name => ({ collection: { findOne: (filter, { projection }) => findOne(collections[name], filter, projection) } });
+    const assertRetireExitsClear = id => assertRelayDeleteExitsClear(witness('state'), witness('account'), id);
+    return { rows, scan, planLink, assertRetireExitsClear, checkTime: options, findOne,
         assignments: id => db.collection(collections.user).countDocuments({ nodes: refs([id]) },
         { ...options(), limit: assignmentLimit + 1 }) };
 }
@@ -302,13 +307,18 @@ async function inventory({ read, env, kind, id, noteGraph }) {
     } catch { incomplete(); }
     if (kind === 'node' && rebuild && !relay && complete && !dependencyRows.size) {
         try {
-            // Bare DELETE separately requires a pristine relay state. The
-            // generic census can omit a not_installed row. This advisory
-            // reads only its ID; it cannot distinguish pristine from residue.
-            for (const row of await read.rows(collections.state, '', { node: refs([id]) })) {
-                addDependency({ kind: 'relay-state', id: idOf(row._id) });
-            }
+            // The census can omit a not_installed row. Reuse bare DELETE's
+            // pristine-state predicate; only the public ID leaves this check.
+            const [row] = await read.rows(collections.state, pristineStateFields, { node: refs([id]) }, 1);
+            if (!isPristine(row)) addDependency({ kind: 'relay-state', id: idOf(row._id) });
         } catch { incomplete(); }
+    }
+    if (relay && complete) {
+        try { await read.assertRetireExitsClear(id); }
+        catch (error) {
+            if (error?.code === ACCOUNT_EXIT_ASSIGNED) addBlocker('retire-preview-unavailable');
+            else incomplete();
+        }
     }
 
     const dependencies = [...dependencyRows.values()].sort((a, b) => compare(a.kind, b.kind) || compare(a.id, b.id));

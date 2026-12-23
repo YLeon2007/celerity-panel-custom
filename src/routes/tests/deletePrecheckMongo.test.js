@@ -623,6 +623,26 @@ test('mounted delete precheck on native MongoDB', { skip: !parent, timeout: 40_0
         assert.deepEqual(linkResult.actions, { ...blocked, standard: true, unreachable: true });
     });
 
+    await t.test('Retire Preview is not offered over an owned account with an explicit exit', async st => {
+        const { use, db, node } = await fixture(st, rebuild);
+        const relay = node('Relay', 'relay'), bridge = node('Exit outside this component', 'bridge');
+        await db.collection('hynodes').insertMany([relay, bridge]);
+        const account = { _id: new ObjectId(), relayNode: relay._id, rebuildExit: { nodeId: bridge._id, relayGeo: false } };
+        const accounts = db.collection('l2tpusers');
+        await accounts.insertOne(account);
+        const { assertRelayDeleteExitsClear } = require('../../services/rebuildNodeDeleteGuard');
+        const check = () => assertRelayDeleteExitsClear({ collection: db.collection('relayl2tpstates') },
+            { collection: accounts }, relay._id.toHexString());
+        await assert.rejects(check, { code: 'REBUILD_ACCOUNT_EXIT_ASSIGNED' });
+        const denied = await use('node', relay._id);
+        assert.equal(denied.coverage, 'complete');
+        assert.deepEqual(denied.actions, blocked);
+        assert.ok(denied.blockers.includes('retire-preview-unavailable'));
+        await accounts.updateOne({ _id: account._id }, { $unset: { rebuildExit: '' } });
+        await check();
+        assert.deepEqual((await use('node', relay._id)).actions, { ...blocked, retire: true });
+    });
+
     await t.test('legacy applied listener creates a real incident dependency without inventing a chain', async st => {
         const { use, db, node, link } = await fixture(st, rebuild);
         const portal = node('Ingress', 'portal'), bridge = node('Exit', 'bridge'), oldListener = node('Previous listener', 'bridge');
@@ -769,5 +789,22 @@ test('mounted delete precheck on native MongoDB', { skip: !parent, timeout: 40_0
         assert.deepEqual(result.actions, blocked);
         assert.equal(result.hosts[0].disposition, 'not-verified');
         assert.ok(result.dependencies.some(row => row.kind === 'relay-state' && row.id === `${state._id}`));
+    });
+
+    await t.test('a stock-pristine relay state does not hide ordinary node deletion', async st => {
+        const { use, db, node } = await fixture(st, rebuild);
+        const card = node('Exit', 'bridge');
+        await db.collection('hynodes').insertOne(card);
+        const state = { _id: new ObjectId(), node: card._id, status: 'not_installed', desiredState: 'absent',
+            routingMode: 'route-group', secretRevision: 0, pskEncrypted: '', rebuildAppliedAccountMap: [] };
+        await db.collection('relayl2tpstates').insertOne(state);
+        assert.equal(require('../../services/rebuildRelayBackendStore').isPristine(state), true);
+        for (let i = 0; i < 2; i++) {
+            const result = await use('node', card._id);
+            assert.equal(result.coverage, 'complete');
+            assert.deepEqual(result.actions, { ...blocked, standard: true });
+            assert.deepEqual(result.dependencies, []);
+            assert.equal(result.hosts[0].disposition, 'panel-only');
+        }
     });
 });
