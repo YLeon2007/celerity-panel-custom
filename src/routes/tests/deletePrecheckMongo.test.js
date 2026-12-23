@@ -383,7 +383,8 @@ test('mounted delete precheck on native MongoDB', { skip: !parent, timeout: 40_0
     });
 
     for (const scenario of ['no selected exit', 'two portals sharing a relay', 'redundant path to the exit',
-        'portal extra inbound', 'active reserve', 'applied-only exit', 'all chain candidates refused']) {
+        'portal extra inbound', 'active reserve', 'applied-only exit', 'all chain candidates refused',
+        'draft exit pin on a portal outside the component']) {
         await t.test(`first removal checked against stock planner: ${scenario}`, async st => {
             const { use, db, node, link } = await fixture(st, rebuild);
             const portal = node('Portal with selection', 'portal'), other = node('Another portal', 'portal');
@@ -433,10 +434,19 @@ test('mounted delete precheck on native MongoDB', { skip: !parent, timeout: 40_0
                     first = undefined; standard = false; expectedOrder = [];
                     refused.push(head, tail);
                     break;
+                case 'draft exit pin on a portal outside the component': {
+                    const { PIN_FIELD } = require('../../services/rebuildExtraInboundExitStore');
+                    other[PIN_FIELD] = [`draft:${tail._id}`];
+                    rows.push(other);
+                    first = head; expectedOrder = [head];
+                    refused.push(tail);
+                    break;
+                }
             }
             await db.collection('hynodes').insertMany(rows);
             await db.collection('cascadelinks').insertMany(links);
             const plan = await stockPlan(st, db);
+            for (const row of refused) await assert.rejects(plan(row), { code: 'REBUILD_EXIT_IN_USE' });
             const result = await use('link', selected._id);
             assert.equal(result.coverage, 'complete');
             assert.deepEqual(result.chain.steps, expectedOrder.map(row => String(row._id)));
@@ -452,15 +462,46 @@ test('mounted delete precheck on native MongoDB', { skip: !parent, timeout: 40_0
                 assert.ok(result.blockers.includes('exit-in-use'));
             }
             for (const row of refused) {
-                await assert.rejects(plan(row), { code: 'REBUILD_EXIT_IN_USE' });
                 const denied = await use('link', row._id);
                 assert.equal(denied.actions.standard, false);
                 assert.ok(denied.blockers.includes('exit-in-use'));
                 const info = denied.exitRefusals.find(info => info.linkId === String(row._id));
-                assert.deepEqual(info?.portalNames, scenario === 'active reserve' ? [] : [portal.name]);
+                const owner = scenario === 'draft exit pin on a portal outside the component' ? other : portal;
+                assert.deepEqual(info?.portalNames, scenario === 'active reserve' ? [] : [owner.name]);
             }
         });
     }
+
+    await t.test('a changed link found by the stock planner asks for a fresh check', async st => {
+        let changed = false;
+        const { use, db, node, link } = await fixture(st, rebuild, native => ({ collection(name) {
+            const collection = native.collection(name);
+            if (name !== 'cascadelinks') return collection;
+            return { find(filter, options) {
+                if (!options.raw || !options.projection?.rebuildRelayReserveFor || !filter.$or || changed) {
+                    return collection.find(filter, options);
+                }
+                return { async *[Symbol.asyncIterator]() {
+                    const update = await db.collection(name).updateOne({ _id: edge._id }, { $set: { source: bridge._id } });
+                    assert.equal(update.modifiedCount, 1);
+                    changed = true;
+                    yield* collection.find(filter, options);
+                } };
+            } };
+        } }));
+        const portal = node('Portal', 'portal'), bridge = node('Exit', 'bridge');
+        const edge = link('Connection', portal, bridge);
+        await db.collection('hynodes').insertMany([portal, bridge]);
+        await db.collection('cascadelinks').insertOne(edge);
+        const result = await use('link', edge._id);
+        assert.equal(changed, true);
+        const plan = await stockPlan(st, db);
+        await assert.rejects(plan(edge), { code: 'REBUILD_LINK_CHANGED' });
+        assert.equal(result.coverage, 'partial');
+        assert.deepEqual(result.actions, blocked);
+        assert.ok(result.blockers.includes('inventory-changed'));
+        assert.ok(!result.blockers.includes('inventory-incomplete'));
+    });
 
     for (const mode of ['read error', 'unrecognized code', 'result after the common deadline']) {
         await t.test(`the candidate check fails closed on ${mode}`, async st => {

@@ -3,7 +3,8 @@
 const { performance } = require('node:perf_hooks');
 const { mongo: { BSON, ObjectId } } = require('mongoose');
 const { isRebuildEnabled } = require('./rebuildMode');
-const { assertExitsUnused, exitRefusalForError, plainName } = require('./rebuildExit');
+const { exitRefusalForError, plainName } = require('./rebuildExit');
+const { planRemoval, removalRefusalForError } = require('./rebuildRemovalPlan');
 const { createUnreachableDependencies } = require('./rebuildUnreachableDependencies');
 const { PIN_FIELD } = require('./rebuildExtraInboundExitStore');
 const inFlight = require('./rebuildInFlight');
@@ -73,34 +74,33 @@ function reader(db) {
     const model = name => ({ db: connection, collection: { name: collections[name] } });
     const scan = env => createUnreachableDependencies({ Link: model('link'), Node: model('node'),
         State: model('state'), L2tpUser: model('account'), env });
-    // assertExitsUnused requires only this find/select/lean interface. Bind it
-    // to the same read budget as the census, without registering any models.
+    // Bind the stock planner's read-only phase to the same total budget as
+    // the census. No model registration, sessions, project() or node I/O.
     function castIds(filter) {
         if (filter.$or) return { $or: filter.$or.map(castIds) };
-        return filter._id ? { ...filter, _id: { $in: filter._id.$in.map(id => new ObjectId(id)) } } : filter;
+        if (!filter._id) return filter;
+        const ids = filter._id;
+        return { ...filter, _id: typeof ids === 'string' ? new ObjectId(ids)
+            : { $in: ids.$in.map(id => new ObjectId(id)) } };
     }
-    let exitCensus;
-    const exitModel = name => ({ find(filter) {
+    const planModel = name => ({ find(filter) {
         let fields;
         const query = {
-            select(value) { fields = value; return query; },
+            select(value) { fields = value.replace(/(^| )\+/g, '$1'); return query; },
             read() { return query; },
             readConcern() { return query; },
-            lean() {
-                options();
-                const read = () => rows(collections[name], fields, castIds(filter), name === 'link' ? graphLimit : limit);
-                return name === 'link' && !filter._id ? (exitCensus ??= read()) : read();
-            },
+            maxTimeMS() { return query; }, // rows() sets the smaller remaining budget.
+            lean: () => rows(collections[name], fields, castIds(filter), name === 'link' ? graphLimit : limit),
         };
         return query;
     } });
-    const exitsUnused = async id => {
+    const planLink = async id => {
         options();
-        const selected = await assertExitsUnused({ Link: exitModel('link'), Node: exitModel('node'), removedIds: [id] });
+        const { rows: selected } = await planRemoval({ Link: planModel('link'), Node: planModel('node'), removedIds: [id] });
         options();
         requireProof(selected.length === 1 && idOf(selected[0]._id) === id && selected[0].active === true);
     };
-    return { rows, scan, exitsUnused, checkTime: options,
+    return { rows, scan, planLink, checkTime: options,
         findOne: (name, filter, projection) => db.collection(name).findOne(filter, { ...options(), projection }),
         assignments: id => db.collection(collections.user).countDocuments({ nodes: refs([id]) },
         { ...options(), limit: assignmentLimit + 1 }) };
@@ -334,7 +334,7 @@ async function inventory({ read, env, kind, id, noteGraph }) {
             async function permitted(candidate) {
                 if (checked.has(candidate)) return checked.get(candidate);
                 try {
-                    await read.exitsUnused(candidate);
+                    await read.planLink(candidate);
                     checked.set(candidate, true);
                     return true;
                 } catch (error) {
@@ -343,7 +343,7 @@ async function inventory({ read, env, kind, id, noteGraph }) {
                     read.checkTime();
                     if (error?.code !== 'REBUILD_EXIT_IN_USE') throw error;
                     checked.set(candidate, false);
-                    const portalNames = (exitRefusalForError(error)?.portalNames ?? [])
+                    const portalNames = (exitRefusalForError(error)?.portalNames ?? [removalRefusalForError(error)?.nodeName])
                         .map(plainName).filter(name => name && !validId(name)).slice(0, 4);
                     (result.exitRefusals ??= []).push({ linkId: candidate, portalNames });
                     return false;
@@ -356,8 +356,11 @@ async function inventory({ read, env, kind, id, noteGraph }) {
                 if (steps.length) result.chain = first < steps.length
                     ? { state: 'ordered', steps: steps.slice(first) } : emptyChain('ambiguous');
                 if (standardLink) standardLink = await permitted(id);
-            } catch {
-                incomplete();
+            } catch (error) {
+                if (error?.code === 'REBUILD_LINK_CHANGED') {
+                    complete = false;
+                    addBlocker('inventory-changed');
+                } else incomplete();
                 result.chain = emptyChain('ambiguous');
             }
             if (result.exitRefusals?.length) addBlocker('exit-in-use');
