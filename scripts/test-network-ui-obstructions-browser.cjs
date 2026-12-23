@@ -11,6 +11,7 @@ const { createHash } = require('node:crypto');
 // The current wrapper supplies native form fills; the frozen base driver's
 // historical fill() is a synthetic DOM setter and cannot close this gate.
 const { Firefox, sleep } = require('./anyorder-browser-acceptance/firefox.cjs');
+const { clickClassicEdge } = require('./browser/click-classic-edge.cjs');
 
 const root = path.resolve(__dirname, '..');
 const CY = "document.getElementById('cy')._cyreg.cy";
@@ -160,14 +161,7 @@ async function main() {
             // Match the existing lifecycle's native graph viewport setup. The
             // form's focus scrolling otherwise leaves the toolbar below the
             // historical overlap band, which is not the regression under test.
-            await browser.evaluate("(()=>{document.getElementById('cy').scrollIntoView({block:'center'});return true;})()");
-            await sleep(350);
-            const point = await browser.evaluate(`(()=>{
-                const e=${CY}.edges().filter(e=>e.data('linkId')===${JSON.stringify(link._id)});
-                const p=e[0].renderedMidpoint(),r=document.getElementById('cy').getBoundingClientRect();
-                return {x:p.x+r.x,y:p.y+r.y};
-            })()`);
-            await browser.pointer(point.x, point.y);
+            await clickClassicEdge(browser, link._id);
             await browser.wait("document.getElementById('nodeInfoModal').classList.contains('active')");
             await sleep(300);
             const geometry = await browser.evaluate(`(()=>{

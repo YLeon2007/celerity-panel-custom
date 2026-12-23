@@ -2,6 +2,7 @@
 const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
 const {Firefox,sleep}=require('./firefox-bidi.cjs');
 const {createApp,sha}=require('./local-app.cjs');
+const {clickClassicEdge}=require('../scripts/browser/click-classic-edge.cjs');
 const ROOT=path.resolve(__dirname,'..');
 const OUT=path.resolve(process.argv[2]||path.join(__dirname,'run-01'));fs.mkdirSync(OUT,{recursive:true});
 const CY="document.getElementById('cy')._cyreg.cy";
@@ -13,7 +14,7 @@ let app,browser;
 function save(){fs.writeFileSync(path.join(OUT,'evidence.json'),JSON.stringify(evidence,null,2)+'\n');}
 async function check(name,fn){const t=Date.now();try{const detail=await fn();evidence.cases.push({name,status:'PASS',durationMs:Date.now()-t,detail});console.log('PASS',name);}catch(e){evidence.cases.push({name,status:'FAIL',durationMs:Date.now()-t,error:e.stack});save();throw e;}save();}
 async function graph(){return browser.evaluate(`(()=>{const c=${CY};return {nodes:c.nodes().map(n=>({id:n.id(),position:n.position()})),pan:c.pan(),zoom:c.zoom(),edges:c.edges().filter(e=>e.data('linkId')).map(e=>({linkId:e.data('linkId'),label:e.data('label'),status:e.data('status'),applicationState:e.data('applicationState'),routeState:e.data('routeState'),progress:e.data('progress')}))};})()`);}
-async function edge(id){await closeDrawer();await browser.evaluate("document.getElementById('cy').scrollIntoView({block:'center'})");const p=await browser.evaluate(`(()=>{const e=${CY}.edges().filter(e=>e.data('linkId')===${JSON.stringify(id)});if(!e.length)throw Error('Missing edge');const p=e[0].renderedMidpoint(),r=document.getElementById('cy').getBoundingClientRect();return {x:p.x+r.x,y:p.y+r.y};})()`);await browser.pointer(p.x,p.y);await browser.wait("document.getElementById('nodeInfoModal').classList.contains('active')");}
+async function edge(id){await closeDrawer();await clickClassicEdge(browser,id);await browser.wait("document.getElementById('nodeInfoModal').classList.contains('active')");}
 async function closeDrawer(){if(await browser.evaluate("document.getElementById('nodeInfoModal').classList.contains('active')")){
   try{await browser.click('#nodeInfoClose');}catch(e){
     if(!e.message.startsWith('Button unavailable #nodeInfoClose'))throw e;
