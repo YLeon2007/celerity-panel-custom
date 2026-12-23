@@ -58,3 +58,25 @@ test('a newly constructed registry after restart makes no local success claim', 
     assert.equal(first.snapshot().code, 'operation-running');
     assert.deepEqual(createInFlight().snapshot(), { generation: 0n, code: undefined, own: undefined });
 });
+
+test('no receipt kind can keep an advisory unknown beyond fifteen minutes', () => {
+    let at = 100;
+    const flights = createInFlight(() => at);
+    for (const kind of ['delete', 'apply', 'unreachable-confirm', 'l2tp-retire', 'node-delete']) {
+        flights.begin(kind).finish(true, 30 * 24 * 60 * 60_000);
+    }
+    at += localReceiptTtl - 1;
+    assert.equal(flights.snapshot().code, 'operation-unknown');
+    at++;
+    assert.equal(flights.snapshot().code, undefined);
+});
+
+test('an observation failure expires without claiming a settlement', () => {
+    let at = 100;
+    const flights = createInFlight(() => at);
+    flights.confirmed('apply', id, { get apiKey() { throw new Error('read failed'); } });
+    at += localReceiptTtl - 1;
+    assert.equal(flights.snapshot().code, 'inventory-incomplete');
+    at++;
+    assert.equal(flights.snapshot().code, undefined);
+});

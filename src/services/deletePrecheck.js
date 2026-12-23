@@ -112,7 +112,7 @@ function component(edges, kind, id) {
         for (const end of row.ends) nodes.add(end);
         requireProof(members.size <= limit && nodes.size <= limit);
     }
-    return { selected, nodes, edges: [...members].sort((a, b) => compare(a.id, b.id)), incident: at.get(id) ?? [] };
+    return { selected, nodes, members, byId, edges: [...members].sort((a, b) => compare(a.id, b.id)), incident: at.get(id) ?? [] };
 }
 
 function order(edges) {
@@ -180,7 +180,7 @@ async function extraInbounds(read, kind, id, incident) {
     });
 }
 
-async function inventory({ read, env, kind, id }) {
+async function inventory({ read, env, kind, id, noteGraph }) {
     const actions = { standard: false, unreachable: false, retire: false, chain: false };
     const [target] = await read.rows(collections[kind], kind === 'node' ? nodeFields : linkFields, { _id: refs([id]) }, 1);
     const result = { version: 1, target: { kind, id, label: label(target?.name, id), presence: target ? 'present' : 'absent' },
@@ -247,6 +247,7 @@ async function inventory({ read, env, kind, id }) {
                 && observed.ordered === graph.selected.ordered && observed.active === graph.selected.active
                 && observed.pending === graph.selected.pending);
         }
+        noteGraph(graph);
     } catch { incomplete(); }
 
     try {
@@ -339,10 +340,21 @@ async function inspectDeletePrecheck({ db, env, kind, id, owner, reply }) {
     const lock = async () => await read.findOne('c3_rebuild_locks', {
         $expr: { $ne: [{ $ifNull: ['$healthOnly', false] }, true] },
     }, { _id: 1 }) !== null;
-    const before = inFlight.snapshot(owner);
+    const first = inFlight.capture();
     const firstLock = await lock().catch(() => undefined);
-    const result = await inventory({ read, env, kind, id });
-    const middle = inFlight.snapshot(owner);
+    let graph;
+    const result = await inventory({ read, env, kind, id, noteGraph: value => { graph = value; } });
+    const matches = ({ nodes, link }) => {
+        if (!graph) return true;
+        const edge = graph.byId.get(link);
+        if (edge && graph.members.has(edge)) return true;
+        if (nodes?.size) return [...nodes].some(node => graph.nodes.has(node));
+        // An anchor still present in this census can locate its group. A
+        // vanished/unproved source alone cannot prove disjointness.
+        return !edge || edge.invalid;
+    };
+    const before = first(owner, matches);
+    const middle = inFlight.snapshot(owner, matches);
     const own = middle.own;
     let operation;
     if (own?.status === 'apply') operation = { id: own.id, status: own.status };
@@ -356,7 +368,7 @@ async function inspectDeletePrecheck({ db, env, kind, id, owner, reply }) {
         } catch { /* A status link is optional, and must be known to exist. */ }
     }
     const lastLock = await lock().catch(() => undefined);
-    const after = inFlight.snapshot(owner);
+    const after = inFlight.snapshot(owner, matches);
     if (firstLock === undefined || lastLock === undefined || [before, middle, after].some(row => row.code === 'inventory-incomplete')) {
         block(result, 'inventory-incomplete');
     } else if (after.code || lastLock) {

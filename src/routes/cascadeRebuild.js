@@ -30,7 +30,7 @@ const snapshotMessages = Object.freeze({
 });
 const {detectLanguage,t}=require('../middleware/i18n');
 const {sessionBinding,resolveSteps,unit}=require('../services/rebuildOperationProgress');
-const {createRebuildOperationStore,journalReceiptTtl}=require('../services/rebuildOperationStore');
+const {createRebuildOperationStore}=require('../services/rebuildOperationStore');
 const {publishObservers}=require('../services/rebuildOrdinaryApplyObservation');
 const {randomUUID}=require('node:crypto');
 const {listenerCollisionCode,listenerCollisionForError}=require('../modules/relay-l2tp/domain/rebuildListenerCollision');
@@ -409,7 +409,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
  const wrap=(fn,kind)=>async(req,res)=>{
     const outcome={};
     if(kind)outcome.flight=inFlight.begin(kind);
-    try{res.json(await fn(req,outcome));}catch(e){
+    try{res.json(await inFlight.observing(outcome.flight,()=>fn(req,outcome)));}catch(e){
         const rawCode=errorField(e,'code');
         const code=rawCode===INVALID_KCP_LINK_SETTINGS?rawCode:typeof rawCode==='string'&&rawCode!=='REBUILD_RETIRE_NEIGHBOR_REFUSED'&&/^(?:REBUILD_|L2TP_FOLLOW_RELAY_)[A-Z0-9_]+(?![\s\S])/.test(rawCode)?rawCode:'REBUILD_FAILED';
         const accountKey=[GEO_CHAIN_UNSUPPORTED,PLAIN_CHAIN_UNVERIFIED].includes(code)?accountExitReason(code):null;
@@ -511,8 +511,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     }finally{
         if(outcome.applyRow)outcome.applyRow.expires=Date.now()+applyStatusTtl;
         if(outcome.deleteOperation)outcome.deleteOperation.row.expires=Date.now()+applyStatusTtl;
-        const journalStatus=kind==='delete'||kind==='unreachable-confirm';
-        outcome.flight?.finish(outcome.uncertain===true,journalStatus&&inFlight.ownsJournal(outcome.progress)?journalReceiptTtl:applyStatusTtl);
+        outcome.flight?.finish(outcome.uncertain===true);
     }
  };
  const run=async(req,preview=false,remove=false,allowNode=false,allowConsent=false,outcome)=>{
@@ -537,6 +536,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     }
     if(outcome&&!preview&&!remove){
         outcome.applyInput=input;
+        outcome.flight?.selectLink(input.linkId);
         if(!consent&&!portalConsent&&outcome.applyRow)publishObservers.set(input,observation=>{outcome.applyRow.ordinaryObservation=observation;});
     }
     return verify===undefined?service.execute(input):service.execute(input,verify);
@@ -661,6 +661,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
              outcome.applyStarted=true;
          }
          const id=req.params.id.toLowerCase();
+         if(confirm)outcome.flight?.selectLink(id);
          const result=confirm?await service.confirmUnreachableLink(id,{...principal,...body},progress)
              :await service.previewUnreachableLink(id,principal,progress);
          return done(outcome,result,confirm||result.mode==='ordinary'||result.token?'succeeded':'refused');
@@ -934,6 +935,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     watch(req,outcome,'delete',id);
     const input=removalInput(req,false,outcome.deleteOperation);
     outcome.removalLinkId=input.linkId;
+    outcome.flight?.selectLink(input.linkId);
     if(outcome.progress){
         const {finish,...progress}=outcome.progress;
         input.progress=progress;

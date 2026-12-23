@@ -10,7 +10,6 @@ const { neighborRefusalForError } = require('../../services/rebuildNeighborRefus
 const { ACCOUNT_EXIT_ASSIGNED } = require('../../services/rebuildAccountExitGuard');
 const { accountExitAssignedResponse } = require('./rebuildAccountExitRefusal');
 const inFlight = require('../../services/rebuildInFlight');
-const { journalReceiptTtl } = require('../../services/rebuildOperationStore');
 
 const retirePath = /^\/rebuild\/relays\/[^/]+\/retire\/(?:preview|confirm)$/;
 const invalid = 'REBUILD_RETIRE_INVALID_REQUEST';
@@ -167,9 +166,9 @@ function mountRetire(router, { requireSessionId, checkCsrf, requireCompletedOnbo
                 if (journal) flight?.identify(req, req.get('X-Rebuild-Operation-Id'), 'journal',
                     require('../../services/panelOperationObserver').panelJournalBinding(req), journal);
             } catch { /* Status is optional. */ }
-            return await confirm(req, res, nodeId, status => { disposition = status; complete(status); });
+            return await inFlight.observing(flight, () => confirm(req, res, nodeId, status => { disposition = status; complete(status); }));
         } finally {
-            flight?.finish(!disposition && res.statusCode === 503, inFlight.ownsJournal(journal) ? journalReceiptTtl : undefined);
+            flight?.finish(!disposition && res.statusCode === 503);
         }
     }));
     router.all(retirePath, (_req, res) => respondError(res.set('Allow', 'POST'), 405, 'METHOD_NOT_ALLOWED'));

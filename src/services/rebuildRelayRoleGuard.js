@@ -257,6 +257,7 @@ async function assertRelayNodeWritable(nodeId, code = WRITE_BLOCKED, bareDelete 
 
 async function deleteStockNode(nodeId) {
     const flight = require('./rebuildInFlight').begin('node-delete');
+    flight?.scopeNodes([nodeId]);
     let uncertain = false;
     try {
         return await deleteStockNodeOriginal(nodeId, () => { uncertain = true; });

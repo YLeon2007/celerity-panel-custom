@@ -339,6 +339,7 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
                     freshTicket();
                     progress?.advance?.('recheck');
                     const scope = await checkedCapture(undefined, scope => scope.consentSha256 === ticket.consentSha256);
+                    require('./rebuildInFlight').noteNodes(ticket.nodeIds);
                     // Once locked, demand the full confirmed BSON image at
                     // every host/transaction checkpoint, even for telemetry.
                     const current = session => checkedCapture(session, value => value.scopeSha256 === scope.scopeSha256);

@@ -1195,8 +1195,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         },reserveConfirmation?{reclaimHealthOrphan:false,allowStaleUnlock:false,ordinaryMembership:true}:
             req.reserveProposal!==undefined?{reclaimHealthOrphan:false,allowStaleUnlock:false}:
             req.ordinaryObservation||captureAppliedProfileScope||incidentPreview?{reclaimHealthOrphan:false,allowStaleUnlock:false}:(publicationConfirmed||membershipConfirmed||scopedConfirmed||exactRemoval&&!req.preview)?{allowStaleUnlock:false,ordinaryMembership:true}:
-            (serialEligible&&!req.preview)||ordinaryConfirmed?{allowStaleUnlock:false}:undefined),withNodes:(ids,fn)=>withNodes(ids,()=>
-            usingTransports(ordinaryTransports,()=>usingTransports(transports,fn))),
+            (serialEligible&&!req.preview)||ordinaryConfirmed?{allowStaleUnlock:false}:undefined),withNodes:(ids,fn)=>withNodes(ids,()=>{
+                require('./rebuildInFlight').noteNodes(ids);
+                return usingTransports(ordinaryTransports,()=>usingTransports(transports,fn));
+            }),
             ...(!req.preview&&Link.db?.db?.collection&&{protectChainDraftsFromCancellation: rows =>
                 require('./rebuildChainDraft').protectChainDraftsFromCancellation(Link, rows)}),
             ...(captureAppliedProfileScope && { captureAppliedProfileScope: check => captureSnapshot(check) }),

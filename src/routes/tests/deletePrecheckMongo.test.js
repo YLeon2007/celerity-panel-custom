@@ -439,6 +439,55 @@ test('mounted delete precheck on native MongoDB', { skip: !parent, timeout: 40_0
         assert.ok(result.blockers.includes('inventory-incomplete'));
     });
 
+    await t.test('unknown removal follows both sides of a split without blocking a disconnected card', async st => {
+        const { use, db, node, link } = await fixture(st, rebuild);
+        const left = node('Left', 'portal'), right = node('Right', 'bridge'), unrelated = node('Unrelated', 'bridge');
+        const removed = link('Separator', left, right);
+        await db.collection('hynodes').insertMany([left, right, unrelated]);
+        await db.collection('cascadelinks').insertOne(removed);
+        const registry = require('../../services/rebuildInFlight');
+        const operation = '11111111-1111-4111-8111-111111111111';
+        const owner = { sessionID: 'synthetic-owner', session: { authenticated: true, adminUsername: 'synthetic-admin' } };
+        const flight = registry.begin('apply');
+        flight.identify(owner, operation, 'apply');
+        // Project only the IDs captured by the stock writer before persistence.
+        await registry.observing(flight, async () => {
+            await Promise.resolve();
+            registry.noteNodes([String(left._id), String(right._id)]);
+            await db.collection('cascadelinks').deleteOne({ _id: removed._id });
+        });
+        flight.finish(true);
+        try {
+            const unaffected = await use('node', unrelated._id);
+            assert.deepEqual(unaffected.actions, { ...blocked, standard: true });
+            assert.ok(!unaffected.blockers.includes('operation-unknown'));
+            for (const card of [left, right]) {
+                const result = await use('node', card._id);
+                assert.deepEqual(result.actions, blocked);
+                assert.ok(result.blockers.includes('operation-unknown'));
+            }
+        } finally { registry.confirmed('apply', operation, owner); }
+    });
+
+    await t.test('a vanished anchor without a captured group falls back to a global advisory', async st => {
+        const { use, db, node } = await fixture(st, rebuild);
+        const card = node('Standalone', 'bridge');
+        await db.collection('hynodes').insertOne(card);
+        const registry = require('../../services/rebuildInFlight');
+        const operation = '22222222-2222-4222-8222-222222222222';
+        const owner = { sessionID: 'synthetic-owner', session: { authenticated: true, adminUsername: 'synthetic-admin' } };
+        const flight = registry.begin('apply');
+        flight.identify(owner, operation, 'apply');
+        flight.selectLink('333333333333333333333333');
+        flight.finish(true);
+        try {
+            const result = await use('node', card._id);
+            assert.deepEqual(result.actions, blocked);
+            assert.ok(result.blockers.includes('operation-unknown'));
+        } finally { registry.confirmed('apply', operation, owner); }
+        assert.equal((await use('node', card._id)).actions.standard, true);
+    });
+
     await t.test('native health-only publication leaves precheck available without hiding any other lock', async st => {
         let betweenReads;
         const { use, db, node } = await fixture(st, rebuild, native => ({ collection(name) {
