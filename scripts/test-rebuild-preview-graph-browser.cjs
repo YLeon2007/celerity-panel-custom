@@ -31,6 +31,7 @@ for (const [i, row] of topology.nodes.entries()) {
     Object.assign(row.data, { flag: ['🇺🇸', '🇩🇪', '🇨🇳', '🇳🇱'][i], onlineUsers: i + 2 });
 }
 const preview = '/api/cascade/rebuild/preview', reserveRead = `/api/cascade/rebuild/relay-reserve/${relay}`;
+const precheck = `/panel/delete-precheck/link/${linkId}`;
 const graphModule = '/js/network/dist/preview-graph.js';
 const graphBytes = readFileSync(join(root, 'public', graphModule));
 const graphRev = createHash('sha256').update(graphBytes).digest('hex').slice(0, 16);
@@ -117,6 +118,10 @@ test('native Preview renders only the returned graph; fallbacks and cancel send 
                 return send(`<!doctype html><meta charset="utf-8">${styles.join('')}${html}`, 200, 'text/html; charset=utf-8');
             }
             if (pathname === '/api/cascade/topology') { topologyReads++; return send(topology); }
+            if (pathname === precheck) return send({ version: 1, target: { kind: 'link', id: linkId, label: 'Selected link', presence: 'present' },
+                coverage: 'complete', dependencies: [], blockers: [], hosts: [], links: [],
+                chain: { state: 'none', steps: [] }, clientImpact: { kind: 'unknown' },
+                actions: { standard: true, unreachable: false, retire: false, chain: false } });
             if (pathname === reserveRead) return send({ chains: [{ linkId, gatewayId: gateway, gatewayName: 'Шлюз',
                 reserveNodeId: null, appliedReserveNodeId: reserve, options: [{ nodeId: reserve, name: 'Резерв' }] }] });
             if (pathname.startsWith('/api/cascade/rebuild/operations/')) return send({}, 404);
@@ -164,7 +169,12 @@ test('native Preview renders only the returned graph; fallbacks and cancel send 
             })()`);
         };
         const openRemoval = async lang => {
+            const before = [previews.length, mutations.length];
             await browser.click('#fixture-remove');
+            const standard = '#deleteWindow [data-delete-action="standard"]';
+            await browser.wait(`!!${q(standard)}`);
+            assert.deepEqual([previews.length, mutations.length], before);
+            await browser.click(standard);
             await browser.wait(`${dialog}.open && ${q(apply)}.textContent === ${quote(t('network.rebuildPreview.remove', lang))}`);
         };
         const empty = `${q(graphHost)}.hidden && !${q(graphHost)}.childElementCount`;

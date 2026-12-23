@@ -1,0 +1,125 @@
+<%
+const deleteCopy = Object.fromEntries([
+    'nodeTitle', 'linkTitle', 'loading', 'unavailable', 'truncated', 'absent', 'ready', 'blocked',
+    'dependencies', 'dependencyUnknown', 'hosts', 'links', 'blockers', 'details', 'unnamed', 'unknownRole',
+    'clientImpact', 'impactUnknown', 'impactAssignments', 'impactTraffic', 'impactCount',
+    'standardNode', 'standardLink', 'unreachable', 'retire', 'chainTitle', 'chainOrdered', 'chainAmbiguous',
+    'chainPreview', 'chainVerified', 'chainFinished', 'chainFinishedAbsent', 'chainCheckOriginal', 'chainChecking',
+    'chainRefreshing', 'chainUnknown', 'chainChanged', 'chainRelated', 'chainOperationStatus', 'chainRefused',
+    'reasonUnknown', 'graphNodeTitle', 'graphLinkTitle', 'graphSelectedNode', 'graphSelectedLink',
+    'graphOtherNode', 'graphOtherLink', 'graphUnavailable',
+].map(key => [key, t('deleteWindow.' + key)]));
+deleteCopy.dispositions = Object.fromEntries(['panel-only', 'not-verified', 'settings-change']
+    .map(key => [key, t('deleteWindow.dispositions.' + key)]));
+deleteCopy.reasons = typeof locales !== 'undefined' ? locales?.deleteWindow?.reasons : undefined;
+deleteCopy.dependencyKinds = typeof locales !== 'undefined' ? locales?.deleteWindow?.dependencyKinds : undefined;
+deleteCopy.graph = {
+    removeNodeTitle: deleteCopy.graphNodeTitle,
+    removeLinkTitle: deleteCopy.graphLinkTitle,
+    retainedNode: deleteCopy.graphOtherNode,
+    retainedEdge: deleteCopy.graphOtherLink,
+    removedNode: deleteCopy.graphSelectedNode,
+    removedEdge: deleteCopy.graphSelectedLink,
+    roles: Object.fromEntries(['portal', 'relay', 'bridge', 'standalone', 'cdn'].map(key => [key, t('network.map.role.' + key)])),
+    statuses: { unknown: t('network.map.status.unknown') },
+};
+deleteCopy.graph.roles.unknown = deleteCopy.unknownRole;
+%>
+<style>
+    #deleteWindow:not([open]), #deleteWindow [hidden] { display: none !important; }
+    #deleteWindow {
+        color-scheme: dark;
+        display: grid;
+        grid-template-rows: auto minmax(0, 1fr) auto;
+        position: fixed;
+        inset: 0;
+        margin: auto;
+        width: min(43rem, calc(100% - 2rem));
+        max-height: calc(100% - 2rem);
+        height: fit-content;
+        box-sizing: border-box;
+        overflow: hidden;
+        overflow-wrap: anywhere;
+        padding: 1.25rem;
+        border: 1px solid #64748b;
+        border-radius: .75rem;
+        background: #111827;
+        color: #f8fafc;
+    }
+    #deleteWindow:has(#deleteWindowGraph:not([hidden])) { width: min(61rem, calc(100% - 2rem)); }
+    #deleteWindow::backdrop { background: rgb(0 0 0 / 70%); }
+    #deleteWindowScroll { overflow: auto; min-height: 0; padding: 0 4px; }
+    #deleteWindow h2 { margin: 0 0 .5rem; font-size: 1.25rem; }
+    #deleteWindow h3 { margin: .9rem 0 .3rem; font-size: 1rem; }
+    #deleteWindow p { margin: .35rem 0; }
+    #deleteWindowTarget { font-weight: 700; }
+    #deleteWindowBody ul, #deleteWindowBody ol, #deleteWindowCodes { margin: .25rem 0; padding-inline-start: 1.4rem; }
+    #deleteWindowDetails { margin-top: .75rem; }
+    #deleteWindowDetails summary { cursor: pointer; }
+    #deleteWindowFooter, #deleteWindowActions { display: flex; flex-wrap: wrap; gap: .5rem; justify-content: end; }
+    #deleteWindowFooter { margin-top: 1rem; }
+    #deleteWindowFooter button { white-space: normal; text-align: center; }
+    #deleteWindow :focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+    #deleteWindowStatus[data-tone="warning"] { color: #fda4af; font-weight: 600; }
+    #deleteWindowGraph { --nm-stage: #0b0b0d; }
+    /* The shared Preview renderer uses these same read-only card and plot primitives.
+       Scope the skin here so Classic pages do not load the modern map stylesheet. */
+    #deleteWindowGraph .rebuild-graph-viewport { max-height: min(38vh, 23rem); overflow: auto;
+        background: var(--nm-stage); border: 1px solid #475569; border-radius: .5rem; }
+    #deleteWindowGraph .rebuild-graph-plot { position: relative; min-height: 5.75rem; margin-inline: auto; overflow: hidden;
+        font: 13px 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+    #deleteWindowGraph .rebuild-graph-plane { position: absolute; inset: 0 auto auto 0; transform-origin: top left; }
+    #deleteWindowGraph .rebuild-graph-lines { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+    #deleteWindowGraph .nmg-card { --rc: #64748b; position: absolute; top: 0; left: 0; width: 200px; height: 60px;
+        box-sizing: border-box; display: flex; align-items: center; gap: 10px; padding: 0 24px 0 14px;
+        border: 1px solid #2a2a2f; border-radius: 12px; background: #141417;
+        box-shadow: inset 3px 0 0 var(--rc), 0 4px 14px rgb(0 0 0 / 35%); }
+    #deleteWindowGraph .r-portal { --rc: #6366f1; }
+    #deleteWindowGraph .r-relay { --rc: #a855f7; }
+    #deleteWindowGraph .r-bridge { --rc: #f59e0b; }
+    #deleteWindowGraph .r-cdn { --rc: #38bdf8; }
+    #deleteWindowGraph .flag { font-size: 22px; }
+    #deleteWindowGraph .body { flex: 1; min-width: 0; }
+    #deleteWindowGraph .nm { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+        overflow: hidden; overflow-wrap: anywhere; font-weight: 600; line-height: 14px; }
+    #deleteWindowGraph .meta { color: #cbd5e1; font-size: 11px; }
+    #deleteWindowGraph .st { position: absolute; top: 8px; right: 8px; }
+    #deleteWindowGraph .nm-dot { display: block; border-radius: 50%; background: #71717a; width: 7px; height: 7px; }
+    #deleteWindowGraph .nmg-card.preview-removed { outline: 2px solid #f87171; }
+    #deleteWindowGraph .rebuild-graph-node-cross { position: absolute; bottom: 1px; right: 5px; color: #f87171;
+        font: 700 26px/1 sans-serif; }
+    #deleteWindowGraph path.nm-conn { fill: none; stroke: #94a3b8; stroke-width: 2; stroke-dasharray: none; }
+    #deleteWindowGraph path.nm-conn.preview-removed { stroke: #f87171; stroke-width: 3; }
+    #deleteWindowGraph .rebuild-graph-cross { fill: #f87171; stroke: var(--nm-stage); stroke-width: 5;
+        paint-order: stroke; font: 700 24px sans-serif; dominant-baseline: central; text-anchor: middle; }
+    #deleteWindowGraph .rebuild-graph-legend { display: flex; flex-wrap: wrap; gap: .35rem 1rem; margin: .5rem 0 0;
+        padding: 0; list-style: none; font-size: .875rem; }
+    #deleteWindowGraph .rebuild-graph-legend li { display: flex; align-items: center; gap: .4rem; }
+    #deleteWindowGraph .rebuild-graph-icon { display: inline-grid; place-items: center; position: relative;
+        width: 1.1rem; height: 1.1rem; flex: none; box-sizing: border-box; font-weight: 700; line-height: 1; }
+    #deleteWindowGraph .rebuild-graph-icon.node { border: 2px solid currentColor; border-radius: 4px; }
+    #deleteWindowGraph .rebuild-graph-icon.edge { isolation: isolate; }
+    #deleteWindowGraph .rebuild-graph-icon.edge::before { content: ''; position: absolute; inset: 50% 0 auto;
+        border-top: 2px solid currentColor; z-index: -1; }
+    @media (max-width: 660px) { #deleteWindowGraph .rebuild-graph-viewport { max-height: none; } }
+</style>
+<dialog id="deleteWindow" aria-labelledby="deleteWindowTitle" aria-describedby="deleteWindowStatus">
+    <h2 id="deleteWindowTitle"></h2>
+    <div id="deleteWindowScroll">
+        <p id="deleteWindowTarget" hidden></p>
+        <p id="deleteWindowStatus" role="status" aria-live="polite"></p>
+        <div id="deleteWindowBody"></div>
+        <div id="deleteWindowGraph" hidden></div>
+        <p id="deleteWindowGraphFallback" hidden><%= deleteCopy.graphUnavailable %></p>
+        <details id="deleteWindowDetails" hidden>
+            <summary><%= deleteCopy.details %></summary>
+            <ul id="deleteWindowCodes"></ul>
+        </details>
+    </div>
+    <footer id="deleteWindowFooter">
+        <button type="button" id="deleteWindowClose" class="btn btn-secondary" autofocus><%= t('common.close') %></button>
+        <div id="deleteWindowActions"></div>
+    </footer>
+</dialog>
+<script type="application/json" id="deleteWindowCopy"><%- JSON.stringify(deleteCopy).replace(/</g, '\\u003c') %></script>
+<script src="/js/delete-window.js?v=228d77f553d5a839" defer></script>

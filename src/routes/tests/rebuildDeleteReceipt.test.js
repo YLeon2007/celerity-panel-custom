@@ -353,7 +353,7 @@ async function controller(t, f, deliver, legacy = false, { lang = 'en', progress
         delete labels.removeUnreachable;
         const source = readFileSync(join(__dirname, '../../../public/js/network.js'), 'utf8');
         const extract = name => source.match(new RegExp(`    async function ${name}\\([^\\n]*\\) \\{[\\s\\S]*?\\n    \\}`))[0];
-        const remove = runInNewContext(extract('rebuildPreview') + '\nlet deletingRebuildLink = false;\n' +
+        const remove = runInNewContext(extract('rebuildPreview') + '\n' + extract('deleteLinkOrdinarily') + '\nlet deletingRebuildLink = false;\n' +
             source.match(/    window\._cascadeDelete = async function \(linkId\) \{[\s\S]*?\n    \};/)[0] + '\nwindow._cascadeDelete', {
             window, previewLabels: labels, rebuild: true, csrfToken: window._networkCsrfToken,
             topologyRevision: undefined, _allLinks: [{ _id: linkId }], _allNodes: new Map(),

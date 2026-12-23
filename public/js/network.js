@@ -1476,7 +1476,8 @@
             }
             const action = previewLabels?.removeUnreachable;
             const preview = window.C3RebuildPreview;
-            if (!action || typeof preview?.removeUnreachable !== 'function' || !/^[a-f0-9]{24}$/i.test(lid || '') ||
+            if (typeof window.C3DeleteWindow?.open === 'function' || !action ||
+                typeof preview?.removeUnreachable !== 'function' || !/^[a-f0-9]{24}$/i.test(lid || '') ||
                 !csrfToken || d.isCdnEdge) return;
             const button = document.createElement('button');
             button.type = 'button';
@@ -2556,6 +2557,23 @@
 
     let deletingRebuildLink = false;
     window._cascadeDelete = async function (linkId) {
+        const deleteWindow = window.C3DeleteWindow;
+        if (typeof deleteWindow?.open !== 'function') return deleteLinkOrdinarily(linkId);
+        const dialog = window.C3RebuildPreview;
+        if (dialog?.isRemovingUnreachable?.() || deletingRebuildLink) return;
+        const button = document.getElementById('btnDelete');
+        if (!csrfToken || !/^[a-f0-9]{24}(?![\s\S])/i.test(linkId || '') || !button || button.disabled ||
+            button.getAttribute('onclick') !== `window._cascadeDelete('${linkId}')`) return;
+        const link = cy?.getElementById(`link-${linkId}`)?.data();
+        const unreachable = rebuild && previewLabels?.removeUnreachable && typeof dialog?.removeUnreachable === 'function' &&
+            link && !link.isInternetEdge && !link.isCdnEdge
+            ? () => dialog.removeUnreachable({ linkId, lookupNode: id => _allNodes.get(id) }) : undefined;
+        const chainStep = rebuild && typeof dialog?.removeUnreachable === 'function'
+            ? id => dialog.removeUnreachable({ linkId: id, lookupNode: key => _allNodes.get(key), ordinaryOnly: true }) : undefined;
+        return deleteWindow.open({ kind: 'link', id: linkId, proceed: () => deleteLinkOrdinarily(linkId), unreachable, chainStep });
+    };
+
+    async function deleteLinkOrdinarily(linkId) {
         const dialog = window.C3RebuildPreview;
         if (dialog?.isRemovingUnreachable?.() || deletingRebuildLink) return;
         if (!rebuild) return deleteCascadeLink(linkId);
@@ -2609,7 +2627,7 @@
             deletingRebuildLink = false;
             resetActionLoading();
         }
-    };
+    }
 
     async function deleteCascadeLink(linkId) {
         const pending = deleteTombstones.get(linkId);

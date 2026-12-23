@@ -291,7 +291,7 @@ export function createInspector(el, { store, actions, onGoto, loadForm, isVisibl
             h('div.row', null,
                 inspectBtn('', 'stethoscope', t('map.linkActions.checkHealth'), run('checkHealth')),
                 inspectBtn('.danger', 'trash', t('map.linkActions.remove'), run('remove'))),
-            unreachable && typeof actions.removeUnreachable === 'function' ? h('div.row', null,
+            unreachable && typeof window.C3DeleteWindow?.open !== 'function' && typeof actions.removeUnreachable === 'function' ? h('div.row', null,
                 h('button.nm-btn.danger', { type: 'button', 'data-remove-unreachable-link': linkIdOf(id),
                     on: { click: run('removeUnreachable') } }, icon('plug-connected-x'), unreachable.title)) : null,
             canEdit(link) && store.index.links.has(id) ? h('div.row', null,

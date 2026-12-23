@@ -9,7 +9,7 @@ const canApplySettings = node => canRebuildLinks && node._id && node.type === 'x
 const canEditReserve = node => locals.c3RelayReserve === true && canApplySettings(node) && node.cascadeRole === 'relay';
 const canRemoveUnreachable = canRebuildLinks && locals.c3RemoveUnreachable === true;
 const canManageLinks = modernMap && canRebuildLinks;
-const mapAssetRevision = '1bf6aeee439ac0a5';
+const mapAssetRevision = 'a3892d76bb80b7dd';
 const nodeMetaLabels = {
     transportTitle: t('nodes.nodeMetaTransport'),
     securityTitle: t('nodes.nodeMetaSecurity'),
@@ -964,16 +964,18 @@ function nodeMetaFor(node) {
 
 <% if (typeof c3Rebuild !== 'undefined' && c3Rebuild) { %>
 <% // Both map implementations use this single page-level dialog and script. %>
-<%- include('partials/rebuild-preview', { modernMap, canRemoveUnreachable, canEditRelayReserve: nodes.some(canEditReserve) }) %>
+<%- include('partials/rebuild-preview', { modernMap, canRemoveUnreachable, canUseRebuildLinkActions: canRebuildLinks, canEditRelayReserve: nodes.some(canEditReserve) }) %>
 <% if (nodes.some(node => node.cascadeRole === 'relay')) { %>
 <%- include('partials/rebuild-relay-retire') %>
 <% } %>
 <% } %>
+<% if (panelToken) { %><%- include('partials/delete-window') %><% } %>
 <script>
 const i18n = {
     statusUnknown: <%- JSON.stringify(t('nodes.statusUnknown')) %>,
     confirmDelete: <%- JSON.stringify(t("nodes.confirmDelete")) %>,
     deleteError: <%- JSON.stringify(t("nodes.deleteError")) %>,
+    deleteUnconfirmed: <%- JSON.stringify(t('network.removeUnreachable.nodeUnknown')) %>,
     restartSuccess: <%- JSON.stringify(t("nodes.restartSuccess")) %>,
     restartFailed: <%- JSON.stringify(t("nodes.restartFailed")) %>,
     total: <%- JSON.stringify(t("common.total")) %>,
@@ -1188,20 +1190,36 @@ async function restartNode(id) {
     btn.disabled = false;
 }
 
+const pendingNodeDeletes = new Set();
 async function deleteNode(id) {
-    if (!confirm(i18n.confirmDelete)) return;
-    
-    const res = await fetch(`/api/nodes/${id}`, {
-        method: 'DELETE',
-        credentials: 'include'
-    });
-    
-    if (res.ok) {
-        location.reload();
-    } else {
-        const data = await res.json().catch(() => ({}));
-        showToast(data.error || i18n.deleteError, 'error');
+    if (!/^[a-f0-9]{24}(?![\s\S])/.test(id)) return;
+    if (pendingNodeDeletes.has(id)) return showToast(i18n.deleteUnconfirmed, 'error');
+    const proceed = async () => {
+        if (pendingNodeDeletes.has(id) || !confirm(i18n.confirmDelete)) return;
+        pendingNodeDeletes.add(id);
+        try {
+            const res = await fetch(`/api/nodes/${id}`, {
+                method: 'DELETE', credentials: 'same-origin', redirect: 'error',
+                <% if (panelToken) { %>headers: { 'x-csrf-token': <%- JSON.stringify(panelToken).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029') %> },<% } %>
+            });
+            const data = await res.json().catch(() => null);
+            if (res.status === 200 && data?.success === true && !data.error && !data.warning) return location.reload();
+            if ([400, 401, 403, 404].includes(res.status) && data?.retryAllowed !== false) {
+                pendingNodeDeletes.delete(id);
+                return showToast(i18n.deleteError, 'error');
+            }
+        } catch (_) { /* A failed response does not prove non-dispatch. */ }
+        showToast(i18n.deleteUnconfirmed, 'error');
+    };
+    <% if (panelToken) { %>
+    if (typeof window.C3DeleteWindow?.open === 'function') {
+        const preview = window.C3RebuildPreview;
+        const chainStep = <%= canRebuildLinks ? 'true' : 'false' %> && typeof preview?.removeUnreachable === 'function'
+            ? linkId => preview.removeUnreachable({ linkId, ordinaryOnly: true }) : undefined;
+        return window.C3DeleteWindow.open({ kind: 'node', id, proceed, chainStep });
     }
+    <% } %>
+    return proceed();
 }
 
 
@@ -1428,7 +1446,7 @@ function loadNetworkScripts() {
         'https://cdnjs.cloudflare.com/ajax/libs/dagre/0.8.5/dagre.min.js',
         'https://cdn.jsdelivr.net/npm/cytoscape-dagre@2.5.0/cytoscape-dagre.min.js',
         '/js/network-link-state.js?v=ae9d2386a5fd06e3',
-        window._c3Rebuild ? '/js/network.js?v=f1dc52d57601a488' : '/js/network.min.js?v=6c884281f57bbcce'
+        window._c3Rebuild ? '/js/network.js?v=2249c49c6aa24a3b' : '/js/network.min.js?v=6c884281f57bbcce'
     ];
 
     let idx = 0;
@@ -1436,7 +1454,22 @@ function loadNetworkScripts() {
         if (idx >= scripts.length) return;
         const s = document.createElement('script');
         s.src = scripts[idx];
-        s.onload = function() { idx++; next(); };
+        s.onload = function() {
+            if (idx === scripts.length - 1 && !window._c3Rebuild && window._networkCsrfToken &&
+                typeof window._cascadeDelete === 'function') {
+                const stockDelete = window._cascadeDelete;
+                window._cascadeDelete = function(linkId) {
+                    if (typeof window.C3DeleteWindow?.open !== 'function') return stockDelete.call(this, linkId);
+                    // The frozen Classic renderer resolves the global from its rendered, enabled button.
+                    const button = document.getElementById('btnDelete');
+                    if (!/^[a-f0-9]{24}(?![\s\S])/.test(linkId) || !button || button.disabled ||
+                        button.getAttribute('onclick') !== `window._cascadeDelete('${linkId}')`) return;
+                    return window.C3DeleteWindow.open({ kind: 'link', id: linkId, proceed: () => stockDelete.call(this, linkId) });
+                };
+            }
+            idx++;
+            next();
+        };
         s.onerror = function() { idx++; next(); };
         document.body.appendChild(s);
     }

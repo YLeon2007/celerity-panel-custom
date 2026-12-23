@@ -1878,33 +1878,82 @@ async function cascadeAction(linkId, action, btn) {
     }
 }
 
+const classicDeletePending = new Map();
+const classicDeleteUnknown = <%- JSON.stringify(t('network.removeUnreachable.confirmUnknown')) %>;
+const classicDeleteWaiting = <%- JSON.stringify(t('network.jobStillWaiting')) %>;
+const classicDeleteJob = (data, linkId) => {
+    const job = data?.job ?? data?.autoDeployJob;
+    return job?.version === 2 && job.kind === 'link.delete' && job.linkId === linkId && job.desiredSaved === true &&
+        /^[a-f0-9]{24}(?![\s\S])/.test(job.jobId ?? '') &&
+        (!data.job || !data.autoDeployJob || data.job.jobId === data.autoDeployJob.jobId) ? job : null;
+};
+
+async function showClassicDeleteStatus(linkId) {
+    const id = classicDeletePending.get(linkId);
+    if (!id) return alert(classicDeleteUnknown);
+    try {
+        const res = await fetch(`/api/cascade/links/auto-deploy-jobs/${id}`, { credentials: 'same-origin', cache: 'no-store', redirect: 'error' });
+        const job = res.status === 200 && classicDeleteJob(await res.json(), linkId);
+        if (job?.jobId === id && job.status === 'succeeded') return location.reload();
+        if (job?.jobId === id && !['failed', 'blocked'].includes(job.status)) return alert(`${classicDeleteWaiting} (${id})`);
+    } catch (_) { /* An unavailable job does not authorize a retry. */ }
+    alert(`${classicDeleteUnknown} (${id})`);
+}
+
 async function cascadeDelete(linkId, name) {
+    if (!/^[a-f0-9]{24}(?![\s\S])/.test(linkId)) return;
+    if (classicDeletePending.has(linkId)) return showClassicDeleteStatus(linkId);
+    if (csrfToken && typeof window.C3DeleteWindow?.open === 'function') {
+        return window.C3DeleteWindow.open({ kind: 'link', id: linkId, proceed: () => deleteClassicLink(linkId, name) });
+    }
+    return deleteClassicLink(linkId, name);
+}
+
+async function deleteClassicLink(linkId, name) {
+    if (classicDeletePending.has(linkId)) return showClassicDeleteStatus(linkId);
     const confirmMsg = i18n.confirmDeleteCascade.replace('{name}', name);
     if (!confirm(confirmMsg)) return;
+    classicDeletePending.set(linkId, null);
+    let dispatched = false;
     try {
         const linksRes = await fetch('/api/cascade/links');
         const linksData = await linksRes.json().catch(() => ({}));
         if (!linksRes.ok || typeof linksData.topologyRevision !== 'number') {
             throw new Error('HTTP ' + linksRes.status);
         }
+        const crypto = window.crypto;
+        const requestKey = crypto?.randomUUID?.() ?? (crypto?.getRandomValues && 'ui-' +
+            Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join(''));
+        if (!requestKey) throw new Error(classicDeleteUnknown);
+        dispatched = true;
         const res = await fetch('/api/cascade/links/' + linkId, {
-            method: 'DELETE',
-            headers: { 'Content-Type': 'application/json', 'x-csrf-token': csrfToken },
+            method: 'DELETE', credentials: 'same-origin', redirect: 'error',
+            headers: { 'Content-Type': 'application/json', 'x-csrf-token': csrfToken, 'Idempotency-Key': requestKey },
             body: JSON.stringify({ expectedTopologyRevision: linksData.topologyRevision }),
         });
-        if (res.ok) {
-            location.reload();
-        } else {
-            const data = await res.json().catch(() => ({}));
+        const data = await res.json().catch(() => null);
+        if (res.status === 202) {
+            const job = classicDeleteJob(data, linkId);
+            if (job) classicDeletePending.set(linkId, job.jobId);
+            return showClassicDeleteStatus(linkId);
+        }
+        if (res.status === 200 && Array.isArray(data?.links) && !data.error &&
+            !data.links.some(link => link?._id === linkId)) return location.reload();
+        if ([400, 401, 403, 404].includes(res.status) && data?.retryAllowed !== false) {
+            classicDeletePending.delete(linkId);
             const errorValue = data?.error;
             const message = typeof errorValue === 'string'
                 ? errorValue
-                : (errorValue?.message || errorValue?.code || data?.message || 'Unknown error');
-            alert(i18n.error + ': ' + message);
+                : (errorValue?.message || data?.message || classicDeleteUnknown);
+            return alert(i18n.error + ': ' + message);
         }
     } catch (err) {
-        alert(i18n.error + ': ' + err.message);
+        if (!dispatched) {
+            classicDeletePending.delete(linkId);
+            return alert(i18n.error + ': ' + err.message);
+        }
     }
+    alert(classicDeleteUnknown);
 }
 <% } %>
 

@@ -19,6 +19,9 @@ const node = { _id: source, name: 'Portal fixture', type: 'xray', cascadeRole: '
 const bridge = { ...node, _id: peer, name: 'Bridge fixture', cascadeRole: 'bridge' };
 const page = `/panel/nodes/${source}`;
 const api = '/api/cascade', linkPath = `${api}/links/${linkId}`;
+const precheck = `/panel/delete-precheck/link/${linkId}`;
+const jobId = '4'.repeat(24), jobPath = `${api}/links/auto-deploy-jobs/${jobId}`;
+const pendingJob = { version: 2, kind: 'link.delete', jobId, linkId, desiredSaved: true, status: 'queued' };
 const previewPath = `${api}/rebuild/preview`, deployPath = `${api}/topology/deploy`;
 const planPath = `${api}/rebuild/links/${linkId}/remove-unreachable`;
 const report = { allowed: true, previewId: expectedPreview, nodes: [source, peer].map(nodeId => ({ nodeId,
@@ -48,7 +51,7 @@ test('Firefox: node-card cascade actions are bound to the stock Rebuild Preview'
                 const lang = 'en';
                 const html = await ejs.renderFile(join(root, 'views/node-form.ejs'), {
                     lang, t: key => t(key, lang), locales: getLocale(lang), csrfToken: csrf,
-                    c3Rebuild: scenario !== 'classic', c3RemoveUnreachable: scenario !== 'flag-off',
+                    c3Rebuild: !scenario.startsWith('classic'), c3RemoveUnreachable: scenario !== 'flag-off',
                     node, groups: [], error: null, panelDomain: '', panelAcmeEmail: '', lastInitScript: '', candidateNodes: [], baseUrl: '',
                     cascadeLinks: present ? [{ _id: linkId, name: 'Cascade fixture', portalNode: node, bridgeNode: bridge,
                         status: 'deployed', tunnelPort: 10086 }] : [],
@@ -59,6 +62,17 @@ test('Firefox: node-card cascade actions are bound to the stock Rebuild Preview'
             if (req.method === 'GET' && /^\/(js|css|img)\//.test(path)) {
                 const type = path.endsWith('.js') ? 'text/javascript' : path.endsWith('.css') ? 'text/css' : 'image/svg+xml';
                 try { return send(readFileSync(join(root, 'public', path)), 200, type); } catch { return send({}, 404); }
+            }
+            if (req.method === 'GET' && path === precheck) {
+                ledger.push(['GET', path]);
+                return send({ version: 1, target: { kind: 'link', id: linkId, label: 'Cascade fixture', presence: 'present' },
+                    coverage: 'complete', dependencies: [], blockers: [], hosts: [], links: [],
+                    chain: { state: 'none', steps: [] }, clientImpact: { kind: 'unknown' },
+                    actions: { standard: true, unreachable: !scenario.startsWith('classic') && scenario !== 'flag-off', retire: false, chain: false } });
+            }
+            if (req.method === 'GET' && path === jobPath && scenario === 'classic-pending') {
+                ledger.push(['GET', path]);
+                return send({ job: pendingJob });
             }
             if (req.method === 'GET' && path === linkPath) {
                 ledger.push(['GET', path]);
@@ -90,7 +104,7 @@ test('Firefox: node-card cascade actions are bound to the stock Rebuild Preview'
             if (path === deployPath) return send({ ...report, executionMode: 'rebuild', status: 'succeeded',
                 operationId: req.headers['x-rebuild-operation-id'] });
             if (path === linkPath && req.method === 'DELETE') {
-                if (scenario !== 'classic') {
+                if (!scenario.startsWith('classic')) {
                     const operationId = req.headers['x-rebuild-operation-id'];
                     assert.match(operationId, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
                     assert.equal(deletionIds.has(operationId), false);
@@ -100,8 +114,10 @@ test('Firefox: node-card cascade actions are bound to the stock Rebuild Preview'
                     return send({ ...report, removal: true, deleted: linkId, executionMode: 'rebuild',
                         operationId, kind: 'delete', deleteOutcome: 'applied' });
                 }
+                assert.match(req.headers['idempotency-key'], /^(?:[a-f0-9-]{36}|ui-[a-f0-9]{32})$/);
+                if (scenario === 'classic-pending') return send({ job: pendingJob }, 202);
                 present = false;
-                return send({ ...report, deleted: linkId, executionMode: 'rebuild' });
+                return send({ links: [], topologyRevision: 8 });
             }
             if (path === `${planPath}/confirm`) {
                 present = false;
@@ -120,8 +136,8 @@ test('Firefox: node-card cascade actions are bound to the stock Rebuild Preview'
             await browser.navigate(origin + page);
             assert.equal(await browser.evaluate(`document.querySelectorAll(${JSON.stringify(actions)}).length`), 2);
             await browser.evaluate(`(window.fixturePrompts = 0, window.confirm = () => {
-                window.fixturePrompts++; return ${name === 'classic'};
-            }, true)`);
+                window.fixturePrompts++; return ${name.startsWith('classic')};
+            }, window.fixtureAlerts = [], window.alert = value => window.fixtureAlerts.push(value), true)`);
         };
         const activate = async selector => assert.equal(await browser.evaluate(`(() => {
             const button = document.querySelector(${JSON.stringify(selector)});
@@ -130,7 +146,13 @@ test('Firefox: node-card cascade actions are bound to the stock Rebuild Preview'
             return true;
         })()`), true, `Cannot activate ${selector}`);
         const deploy = () => activate(`${actions}:first-of-type`);
-        const remove = () => activate(`${actions}:last-of-type`);
+        const remove = async (action = 'standard') => {
+            await activate(`${actions}:last-of-type`);
+            const selector = `#deleteWindow [data-delete-action="${action}"]`;
+            await browser.wait(`!!document.querySelector(${JSON.stringify(selector)})`);
+            expect([['GET', precheck]]);
+            await activate(selector);
+        };
         const noClassicPrompt = async () => assert.equal(await browser.evaluate('window.fixturePrompts'), 0);
         const expect = entries => { assert.deepEqual(errors, []); assert.deepEqual(ledger, entries); };
         const ordinary = ['POST', previewPath, { linkId, remove: true }];
@@ -164,17 +186,17 @@ test('Firefox: node-card cascade actions are bound to the stock Rebuild Preview'
             ['flag-off', [ordinary], removeWrite],
         ]) {
             await open(name);
-            await remove();
+            await remove(name === 'flag-off' ? 'standard' : 'unreachable');
             await noClassicPrompt();
             await browser.wait(offered);
-            expect(previews);
+            expect([['GET', precheck], ...previews]);
             await activate(approve);
             await browser.wait(`!document.querySelector(${JSON.stringify(row)}) && document.querySelector('#rebuildPreview')?.open`);
             if (name === 'offline-remove') assert.equal(await browser.evaluate("!document.querySelector('#rebuildPreviewFollowup').hidden"), true);
             await activate(close);
             await browser.wait("!document.querySelector('#rebuildPreview').open && !C3RebuildPreview.isRemovingUnreachable()");
             assert.equal(await browser.evaluate("sessionStorage.getItem('c3.rebuild.pendingDelete') === null"), true);
-            expect([...previews, write, readback]);
+            expect([['GET', precheck], ...previews, write, readback]);
         }
         assert.equal(deletionIds.size, 2);
 
@@ -190,7 +212,19 @@ test('Firefox: node-card cascade actions are bound to the stock Rebuild Preview'
         await open('classic');
         await remove();
         await browser.wait(`!document.querySelector(${JSON.stringify(row)})`);
-        expect([['GET', `${api}/links`], ['DELETE', linkPath, { expectedTopologyRevision: 7 }]]);
+        expect([['GET', precheck], ['GET', `${api}/links`], ['DELETE', linkPath, { expectedTopologyRevision: 7 }]]);
+
+        await open('classic-pending');
+        const currentPageReads = pageReads;
+        await remove();
+        await browser.wait(`window.fixtureAlerts.length === 1 && window.fixtureAlerts[0].includes(${JSON.stringify(jobId)})`);
+        const accepted = [['GET', precheck], ['GET', `${api}/links`], ['DELETE', linkPath, { expectedTopologyRevision: 7 }], ['GET', jobPath]];
+        expect(accepted);
+        await activate(`${actions}:last-of-type`);
+        await browser.wait('window.fixtureAlerts.length === 2');
+        expect([...accepted, ['GET', jobPath]]);
+        assert.equal(pageReads, currentPageReads);
+        assert.equal(await browser.evaluate('window.fixturePrompts'), 1);
     } catch (error) {
         const view = await browser.evaluate(`({ prompts: window.fixturePrompts,
             dialog: document.querySelector('#rebuildPreview')?.open, warning: document.querySelector('#rebuildPreviewWarning')?.textContent,

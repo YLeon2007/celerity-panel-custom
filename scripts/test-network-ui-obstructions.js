@@ -64,6 +64,7 @@ test('nodes loader requests only used map dependencies before the shipped networ
             'https://cdnjs.cloudflare.com/ajax/libs/cytoscape/3.30.4/cytoscape.min.js',
             'https://cdnjs.cloudflare.com/ajax/libs/dagre/0.8.5/dagre.min.js',
             'https://cdn.jsdelivr.net/npm/cytoscape-dagre@2.5.0/cytoscape-dagre.min.js',
+            '/js/network-link-state.js?v=' + createHash('sha256').update(read('public/js/network-link-state.js')).digest('hex').slice(0, 16),
         ], 'unused edgehandles must not execute without lodash during map startup');
         const asset = '/js/network' + (c3Rebuild ? '.js' : '.min.js');
         const hash = createHash('sha256').update(read('public' + asset)).digest('hex');

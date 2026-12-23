@@ -171,7 +171,8 @@
                         <button class="btn btn-sm btn-success" onclick="cascadeAction('<%= link._id %>', 'deploy', this)">
                             <i class="ti ti-upload"></i> <%= t('network.deploy') %>
                         </button>
-                        <button class="btn btn-sm btn-danger btn-icon" onclick="cascadeDelete('<%= link._id %>', '<%= link.name.replace(/'/g, "\\'") %>')" title="<%= t('common.delete') %>">
+                        <button type="button" class="btn btn-sm btn-danger btn-icon" data-classic-delete-link="<%= link._id %>" data-link-name="<%= link.name %>"
+                                onclick="cascadeDelete(this.dataset.classicDeleteLink, this.dataset.linkName)" title="<%= t('common.delete') %>">
                             <i class="ti ti-trash"></i>
                         </button>
                         </div>

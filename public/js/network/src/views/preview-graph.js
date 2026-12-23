@@ -16,7 +16,8 @@ const PADDING = 16;
 export function mount(container, graph, copy, onFailure) {
     const plot = h('div.rebuild-graph-plot', { role: 'img' });
     const viewport = h('div.rebuild-graph-viewport', { tabindex: '0' }, plot);
-    const title = h('h3', null, copy[graph.kind === 'remove-link' ? 'removeLinkTitle' : 'removeReserveTitle']);
+    const nodeRemoval = graph.kind === 'remove-node';
+    const title = h('h3', null, copy[nodeRemoval ? 'removeNodeTitle' : graph.kind === 'remove-link' ? 'removeLinkTitle' : 'removeReserveTitle']);
     const legend = h('ul.rebuild-graph-legend');
     const plane = h('div.rebuild-graph-plane');
     const lines = svg('svg', { class: 'rebuild-graph-lines', 'aria-hidden': 'true' });
@@ -32,7 +33,7 @@ export function mount(container, graph, copy, onFailure) {
             if (!used.has(state)) continue;
             const icon = h(`span.rebuild-graph-icon.${kind}.${state}`, {
                 style: { color }, 'aria-hidden': 'true',
-            }, mark);
+            }, nodeRemoval && kind === 'node' && state === 'removed' ? '×' : mark);
             legend.append(h('li', null, icon, copy[key]));
         }
     }
@@ -54,6 +55,9 @@ export function mount(container, graph, copy, onFailure) {
         const card = h('div', { title: node.label });
         renderGraphCard(card, { ...node, roleLabel: copy.roles[node.role] });
         card.classList.add(`preview-${node.state}`);
+        if (nodeRemoval && node.state === 'removed') {
+            card.append(h('span.rebuild-graph-node-cross', { 'aria-hidden': 'true' }, '×'));
+        }
         visuals.set(node.key, card);
         plane.append(card);
     }

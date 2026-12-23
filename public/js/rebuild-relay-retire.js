@@ -156,29 +156,43 @@
         for (const button of buttons) if (button.dataset.retireNode === id) button.disabled = true;
     }
 
-    for (const button of buttons) {
-        if (!/^[a-f0-9]{24}(?![\s\S])/.test(button.dataset.retireNode)) continue;
-        button.addEventListener('click', async () => {
-            if (selected || submitting) return;
-            const context = Object.freeze({ id: button.dataset.retireNode });
-            selected = context;
-            hideApproval();
-            target.textContent = `${button.dataset.retireName} (${context.id})`;
-            message.textContent = '';
-            status.textContent = copy.loading;
-            dialog.showModal();
-            try {
-                const { response, data } = await post(context, 'preview', {});
-                if (selected !== context) return;
-                status.textContent = '';
-                if (showNeighborRefusal(response, data?.error)) return;
-                if (showChangedPreview(context, response, data)) return;
-                if (!response.ok || !applyPreview(context, data?.preview)) {
-                    showError(refusal(data?.error?.code) ?? 'previewUnavailable');
-                }
-            } catch {
-                if (selected === context) showError('previewUnavailable');
+    async function previewRetirement(button, id) {
+        if (button.disabled || selected || submitting) return;
+        const context = Object.freeze({ id });
+        selected = context;
+        hideApproval();
+        target.textContent = `${button.dataset.retireName} (${context.id})`;
+        message.textContent = '';
+        status.textContent = copy.loading;
+        dialog.showModal();
+        try {
+            const { response, data } = await post(context, 'preview', {});
+            if (selected !== context) return;
+            status.textContent = '';
+            if (showNeighborRefusal(response, data?.error)) return;
+            if (showChangedPreview(context, response, data)) return;
+            if (!response.ok || !applyPreview(context, data?.preview)) {
+                showError(refusal(data?.error?.code) ?? 'previewUnavailable');
             }
+        } catch {
+            if (selected === context) showError('previewUnavailable');
+        }
+    }
+
+    for (const button of buttons) {
+        const id = button.dataset.retireNode;
+        if (!/^[a-f0-9]{24}(?![\s\S])/.test(id)) continue;
+        button.addEventListener('click', () => {
+            if (button.disabled || selected || submitting) return;
+            const proceed = () => previewRetirement(button, id);
+            const deleteWindow = window.C3DeleteWindow;
+            if (typeof deleteWindow?.open === 'function') {
+                const preview = window.C3RebuildPreview;
+                const chainStep = typeof preview?.removeUnreachable === 'function'
+                    ? linkId => preview.removeUnreachable({ linkId, ordinaryOnly: true }) : undefined;
+                return deleteWindow.open({ kind: 'node', id, proceed, chainStep });
+            }
+            return proceed();
         });
         button.disabled = false;
     }

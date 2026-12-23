@@ -336,11 +336,22 @@ export function createActions(store) {
     async function applySelection(edgeId, operation) {
         const linkId = selectedLinkId(edgeId);
         if (!linkId) return false;
-        if (operation === 'remove' && window._networkRebuildPreviewI18n?.removeUnreachable &&
-            typeof window.C3RebuildPreview?.removeUnreachable === 'function') {
-            return run(() => window.C3RebuildPreview.removeUnreachable({ linkId, lookupNode, ordinaryOnly: true }), false);
+        const preview = window.C3RebuildPreview;
+        const canRemoveUnreachable = window._networkRebuildPreviewI18n?.removeUnreachable && typeof preview?.removeUnreachable === 'function';
+        const proceed = () => operation === 'remove' && canRemoveUnreachable
+            ? run(() => preview.removeUnreachable({ linkId, lookupNode, ordinaryOnly: true }), false)
+            : run((markWrite, refuse) => runExistingLink(linkId, operation, markWrite, refuse), false);
+        const deleteWindow = window.C3DeleteWindow;
+        if (operation === 'remove' && typeof deleteWindow?.open === 'function') {
+            const edge = store.index.links.get(edgeId);
+            if (busy || preview?.isRemovingUnreachable?.() || edge.isInternetEdge || edge.isCdnEdge) return false;
+            try { createRebuildClient(); } catch (_) { return false; }
+            const unreachable = canRemoveUnreachable ? () => run(() => preview.removeUnreachable({ linkId, lookupNode }), false) : undefined;
+            const chainStep = typeof preview?.removeUnreachable === 'function'
+                ? id => run(() => preview.removeUnreachable({ linkId: id, lookupNode, ordinaryOnly: true }), false) : undefined;
+            return deleteWindow.open({ kind: 'link', id: linkId, proceed, unreachable, chainStep });
         }
-        return run((markWrite, refuse) => runExistingLink(linkId, operation, markWrite, refuse), false);
+        return proceed();
     }
 
     async function saveAndDeploy(body, markWrite, refuse, binding = null) {

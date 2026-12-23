@@ -123,6 +123,11 @@ test('rendered node cards and shipped map share one unreachable-link workflow', 
                 if (reply?.holdNodeRead) await new Promise(resolve => { waiting = resolve; });
                 return nodePresent ? send({ status: 'online' }) : send({ error: 'Node not found' }, 404);
             }
+            // This suite exercises the stock workflow behind the advisory
+            // handoff, including its existing fallback if the advisory asset
+            // is unavailable. The separate delete-window and node-card suites
+            // exercise the actual advisory and its explicit handoff in Firefox.
+            if (req.method === 'GET' && route === '/js/delete-window.js') return send('', 404, 'text/plain');
             if (req.method === 'GET' && /^\/(js|css|img)\//.test(route)) {
                 try {
                     return send(readFileSync(path.join(root, 'public', route)), 200,

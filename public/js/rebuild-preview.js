@@ -383,7 +383,7 @@
         };
         try {
             const deadline = performance.now() + 2000;
-            const url = new URL('/js/network/dist/preview-graph.js?v=6896890ea86ce5aa', window.location.origin);
+            const url = new URL('/js/network/dist/preview-graph.js?v=73ca3653c52131d5', window.location.origin);
             window.addEventListener('pagehide', stop, { once: true });
             const styles = loadPreviewGraphStyles();
             void Promise.all([import(url.href), styles]).then(([module]) => {
@@ -1579,45 +1579,63 @@
             details: section(copy.dependencies, remaining, copy), blocked: remaining.length > 0 };
     }
 
+    const ordinaryDeleteResult = (linkId, status, operationId) => ({ kind: 'delete', linkId, status,
+        ...(operationId && { operationId }) });
+
     async function removeOrdinary(linkId, csrf, lookupNode, copy) {
+        let result = ordinaryDeleteResult(linkId, 'refused');
         try {
             const { status, data: report } = await requestPreview({ linkId, remove: true }, csrf);
             if (status !== 200 || !report || Object.hasOwn(report, 'error')) {
                 const refusal = describeRemovalFailure(status, report, lookupNode);
                 await showRefusal(refusal?.message || copy.refused, refusal?.title || copy.title);
-                return;
+                return result;
             }
             const approval = await confirmRemove({ report, lookupNode });
-            if (!approval) return;
+            if (!approval) return result;
             const { expectedPreview } = approval;
-            if (window._networkCsrfToken !== csrf) return await showRefusal(copy.sessionChanged);
+            if (window._networkCsrfToken !== csrf) {
+                await showRefusal(copy.sessionChanged);
+                return result;
+            }
             let key = 'confirmUnknown';
             const operationId = beginApply('delete');
-            if (operationId === null) return await showApplyUnknown();
-            if (!operationId) return await showRefusal(copy.refused, copy.title);
+            if (!operationId) {
+                if (operationId === null) await showApplyUnknown();
+                else await showRefusal(copy.refused, copy.title);
+                return result;
+            }
+            result = ordinaryDeleteResult(linkId, 'unknown', operationId);
             let refusal;
             const send = () => cascadeJson(`/links/${linkId}`, { method: 'DELETE', csrf, body: approval, timeout: 120000, operationId });
             const classify = ({ value }) => deleteReceipt(value, linkId, expectedPreview, operationId);
             try {
                 const progress = window.C3RebuildProgress;
                 const { value, recovered } = progress ? await progress.track(operationId, 'delete', send, classify) : { value: await send() };
-                if (recovered || classify({ value }) === 'succeeded') key = 'ordinaryDeleted';
-                else if (classify({ value }) === 'failed') {
+                const acknowledged = classify({ value });
+                // Stock progress can recover its display verdict from the journal.
+                // A chain can advance only on the original link/Preview/ID-bound DELETE reply.
+                if (acknowledged === 'succeeded') result = ordinaryDeleteResult(linkId, 'succeeded', operationId);
+                if (recovered || acknowledged === 'succeeded') key = 'ordinaryDeleted';
+                else if (acknowledged === 'failed') {
+                    result = ordinaryDeleteResult(linkId, 'refused', operationId);
                     key = ordinaryStale(value?.status, value?.data, expectedPreview) ? 'ordinaryStale' : 'confirmRefused';
                     if (key === 'confirmRefused') refusal = describeRemovalFailure(value.status, value.data, lookupNode);
                 }
             } catch (_) { /* A lost reply does not prove that Remove was not dispatched. */ }
             if (key === 'confirmUnknown') {
                 const readback = () => refreshRemovedLink(linkId);
-                return await Promise.all([readback(), showApplyUnknown(operationId, copy.confirmUnknown, readback)]);
+                await Promise.all([readback(), showApplyUnknown(operationId, copy.confirmUnknown, readback)]);
+                return result;
             }
             finishApply(operationId);
-            if (refusal) return await Promise.all([refreshRemovedLink(linkId), showRefusal(refusal.message, refusal.title)]);
-            await showRemovalResult(linkId, key, copy);
+            if (refusal) await Promise.all([refreshRemovedLink(linkId), showRefusal(refusal.message, refusal.title)]);
+            else await showRemovalResult(linkId, key, copy);
         } catch (error) {
             const timeout = previewTimeoutMessage(error);
             await showRefusal(timeout || copy.refused, timeout ? window._networkRebuildPreviewI18n?.operationErrorTitle : undefined);
         }
+        return result;
     }
 
     async function showRemovalResult(linkId, key, copy, code) {
@@ -1710,13 +1728,23 @@
     async function removeUnreachable({ linkId, ordinaryOnly = false, lookupNode = () => null }) {
         const labels = window._networkRebuildPreviewI18n;
         const copy = removalCopy() || (ordinaryOnly ? labels?.ordinaryRemove : null);
-        if (!copy || !publicId(linkId) || removingUnreachable || previewDialogPending || document.getElementById('rebuildPreview')?.open) return;
-        if (applyAttempt) return showApplyUnknown();
+        const refused = ordinaryOnly ? ordinaryDeleteResult(linkId, 'refused') : undefined;
+        if (!copy || !publicId(linkId) || removingUnreachable || previewDialogPending || document.getElementById('rebuildPreview')?.open) return refused;
+        if (applyAttempt) {
+            await showApplyUnknown();
+            return refused;
+        }
         removingUnreachable = true;
         try {
             const csrf = window._networkCsrfToken;
-            if (removalResults.has(linkId)) return await showRefusal(removalResults.get(linkId), copy.title);
-            if (!panelToken(csrf)) return await showRefusal(copy.sessionChanged);
+            if (removalResults.has(linkId)) {
+                await showRefusal(removalResults.get(linkId), copy.title);
+                return refused;
+            }
+            if (!panelToken(csrf)) {
+                await showRefusal(copy.sessionChanged);
+                return refused;
+            }
             if (ordinaryOnly) return await removeOrdinary(linkId, csrf, lookupNode, copy);
             const path = `/rebuild/links/${linkId}/remove-unreachable`;
             let plan, refusal;
@@ -1764,6 +1792,17 @@
         }
     }
 
+    function openLinkDelete({ linkId, ordinaryOnly = false, lookupNode = () => null }) {
+        const deleteWindow = window.C3DeleteWindow;
+        if (typeof deleteWindow?.open !== 'function') return removeUnreachable({ linkId, ordinaryOnly, lookupNode });
+        if (!publicId(linkId) || !panelToken(window._networkCsrfToken) || removingUnreachable ||
+            previewDialogPending || document.getElementById('rebuildPreview')?.open) return;
+        const chainStep = id => removeUnreachable({ linkId: id, lookupNode, ordinaryOnly: true });
+        const proceed = () => chainStep(linkId);
+        const unreachable = !ordinaryOnly && removalCopy() ? () => removeUnreachable({ linkId, lookupNode }) : undefined;
+        return deleteWindow.open({ kind: 'link', id: linkId, proceed, unreachable, chainStep });
+    }
+
     function installRemovalCards() {
         const cards = [...document.querySelectorAll('[data-remove-unreachable-node]')];
         const deleteButtons = document.querySelectorAll('[data-delete-rebuild-node]');
@@ -1784,8 +1823,9 @@
                     btn.type = 'button';
                     btn.className = 'btn btn-sm btn-outline';
                     btn.dataset.removeUnreachableLink = id;
-                    btn.textContent = oneLine(name) ? `${copy.title}: ${oneLine(name)}` : copy.title;
-                    btn.onclick = () => removeUnreachable({ linkId: id });
+                    const action = typeof window.C3DeleteWindow?.open === 'function' ? window._networkRebuildPreviewI18n.remove : copy.title;
+                    btn.textContent = oneLine(name) ? `${action}: ${oneLine(name)}` : action;
+                    btn.onclick = () => openLinkDelete({ linkId: id });
                     row.append(' ', btn);
                 } else row.append(` · ${copy.referenceOnly}`);
                 return row;
@@ -1835,9 +1875,11 @@
         onRemoveReadback(() => Promise.all([...openIds()].map(id => refresh(id, true))));
 
         const nodeResults = new Map();
-        deleteButtons.forEach(button => button.addEventListener('click', async () => {
+        const canDeleteNode = (button, nodeId) => !button.disabled && publicId(nodeId) && !removingUnreachable &&
+            !previewDialogPending && !document.getElementById('rebuildPreview')?.open;
+        async function deleteRebuildNode(button) {
             const nodeId = button.dataset.deleteRebuildNode;
-            if (!publicId(nodeId) || removingUnreachable || previewDialogPending || document.getElementById('rebuildPreview')?.open) return;
+            if (!canDeleteNode(button, nodeId)) return;
             if (applyAttempt) return showApplyUnknown();
             const labels = window._networkRebuildPreviewI18n;
             removingUnreachable = true;
@@ -1893,6 +1935,17 @@
             } finally {
                 removingUnreachable = false;
             }
+        }
+        deleteButtons.forEach(button => button.addEventListener('click', () => {
+            const nodeId = button.dataset.deleteRebuildNode;
+            if (!canDeleteNode(button, nodeId)) return;
+            const proceed = () => deleteRebuildNode(button);
+            const deleteWindow = window.C3DeleteWindow;
+            if (typeof deleteWindow?.open !== 'function') return proceed();
+            if (applyAttempt) return showApplyUnknown();
+            if (!panelToken(window._networkCsrfToken)) return showRefusal(copy.sessionChanged, copy.nodeDeleteTitle);
+            return deleteWindow.open({ kind: 'node', id: nodeId, proceed,
+                chainStep: linkId => removeUnreachable({ linkId, ordinaryOnly: true }) });
         }));
     }
 
@@ -2136,8 +2189,9 @@
             if (count) count.textContent = String(list.querySelectorAll('[data-node-cascade-link]').length);
         });
         for (const button of buttons) button.addEventListener('click', () => {
+            if (button.disabled) return;
             const linkId = button.dataset.deleteRebuildLink;
-            void window.C3RebuildPreview.removeUnreachable({ linkId, ordinaryOnly: button.hasAttribute('data-ordinary-only'), lookupNode: cardLinkLookup(button) });
+            void openLinkDelete({ linkId, ordinaryOnly: button.hasAttribute('data-ordinary-only'), lookupNode: cardLinkLookup(button) });
         });
     }
 

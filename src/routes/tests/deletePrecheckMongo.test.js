@@ -1,0 +1,380 @@
+'use strict';
+
+// Opt in only in the same private loopback Mongo fixture as rebuildStockNodeDeleteMongo.test.js.
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const { execFileSync } = require('node:child_process');
+const { randomUUID } = require('node:crypto');
+const { once } = require('node:events');
+const { mkdtempSync, readlinkSync, rmSync } = require('node:fs');
+const { request } = require('node:http');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
+
+const parent = process.env.C3_DELETE_PRECHECK_FIXTURE_PARENT || process.env.C3_NODE_DELETE_FIXTURE_PARENT;
+const endpoint = '127.0.0.1:27359';
+const replica = 'node-delete-fixture';
+const host = 'panel.fixture.invalid';
+const marker = 'synthetic-precheck-private-detail';
+const blocked = { standard: false, unreachable: false, retire: false, chain: false };
+
+function send(socketPath, path, headers, method = 'GET') {
+    return new Promise((resolve, reject) => {
+        const req = request({ socketPath, path, headers: { host, ...headers }, method, agent: false }, res => {
+            const chunks = [];
+            res.on('data', chunk => chunks.push(chunk));
+            res.on('error', reject);
+            res.on('end', () => {
+                try {
+                    const body = Buffer.concat(chunks).toString();
+                    assert.ok(!body.includes(marker), 'the route must not reveal private fields or errors');
+                    resolve({ status: res.statusCode, headers: res.headers, body: body.startsWith('{') ? JSON.parse(body) : body });
+                } catch (error) { reject(error); }
+            });
+        });
+        req.setTimeout(8_000, () => req.destroy(new Error('precheck fixture HTTP deadline')));
+        req.on('error', reject);
+        req.end();
+    });
+}
+
+function panel(getDb, env, ipWhitelist = (_req, _res, next) => next()) {
+    const app = require('express')();
+    const session = require('express-session');
+    const store = new session.MemoryStore();
+    const secret = 'synthetic-delete-precheck-cookie-secret';
+    const sid = 'delete-precheck-fixture';
+    store.set(sid, { authenticated: true, adminUsername: 'fixture', cookie: { path: '/' } });
+    const cookie = `connect.sid=${encodeURIComponent(`s:${require('cookie-signature').sign(sid, secret)}`)}`;
+    app.use(require('cors')({ origin: `http://${host}`, credentials: true }), session({ store, secret, resave: false, saveUninitialized: false }));
+    app.use(require('cookie-parser')());
+    require('../panel/deletePrecheck').mount(app, { getDb, env, ipWhitelist });
+    app.use((_req, res) => res.status(500).send('must not enter generic pipeline'));
+    return { app, cookie };
+}
+
+async function wire(t, getDb, env, ipWhitelist) {
+    const { app, cookie } = panel(getDb, env, ipWhitelist);
+    const dir = mkdtempSync(join(tmpdir(), 'dp-'));
+    const path = join(dir, 's');
+    const server = app.listen(path);
+    t.after(async () => {
+        try { await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve())); }
+        finally { rmSync(dir, { recursive: true, force: true }); }
+    });
+    await once(server, 'listening');
+    return { get: (kind, id) => send(path, `/panel/delete-precheck/${kind}/${id}`, { cookie }), path, cookie };
+}
+
+test('mounted precheck rejects non-GET, unauthorized, cross-origin and malformed input before reading inventory', async t => {
+    let accesses = 0;
+    const { path, cookie } = await wire(t, () => { accesses++; throw Error(marker); }, {});
+    const url = '/panel/delete-precheck/node/100000000000000000000001';
+    for (const method of ['HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']) {
+        const reply = await send(path, url, { cookie }, method);
+        // CORS in the production index handles generic OPTIONS ahead of this mount.
+        if (method === 'OPTIONS') { assert.equal(reply.status, 204); continue; }
+        assert.equal(reply.status, 405);
+        assert.equal(reply.headers.allow, 'GET');
+        assert.equal(reply.headers['cache-control'], 'no-store');
+    }
+    for (const headers of [{}, { cookie, 'x-api-key': marker }, { cookie, authorization: `Bearer ${marker}` },
+        { cookie, origin: 'http://other.invalid' }, { cookie, 'sec-fetch-site': 'cross-site' }]) {
+        const reply = await send(path, url, headers);
+        assert.equal(reply.status, 403);
+        assert.equal(reply.headers['cache-control'], 'no-store');
+        assert.equal(reply.headers['access-control-allow-origin'], undefined);
+    }
+    for (const bad of [url + '?x=1', url + '%0a', url + '%ZZ', url.replace('/node/', '/relay/'), url.replace('/node/', '/Node/')]) {
+        const reply = await send(path, bad, { cookie });
+        assert.equal(reply.status, 400);
+        assert.equal(reply.headers['cache-control'], 'no-store');
+    }
+    assert.equal(accesses, 0);
+    const unavailable = await send(path, url, { cookie });
+    assert.equal(unavailable.status, 503);
+    assert.deepEqual(unavailable.body, { error: { code: 'precheck-unavailable' } });
+    assert.equal(accesses, 1);
+});
+
+test('mounted precheck still requires the panel IP middleware after authenticated-session checks', async t => {
+    let checks = 0, accesses = 0;
+    const { path, cookie } = await wire(t, () => { accesses++; throw Error(marker); }, {}, (_req, res) => {
+        checks++;
+        res.status(403).type('text/plain').send('Forbidden');
+    });
+    const url = '/panel/delete-precheck/node/100000000000000000000001';
+    assert.equal((await send(path, url, {})).status, 403);
+    assert.equal(checks, 0);
+    const denied = await send(path, url, { cookie });
+    assert.equal(denied.status, 403);
+    assert.equal(denied.headers['cache-control'], 'no-store');
+    assert.equal(denied.body, 'Forbidden');
+    assert.equal(checks, 1);
+    assert.equal(accesses, 0);
+});
+
+test('mounted delete precheck on native MongoDB', { skip: !parent, timeout: 40_000 }, async t => {
+    assert.match(parent, /^net:\[\d+\]$/);
+    assert.notEqual(readlinkSync('/proc/self/ns/net'), parent);
+    const ip = (...args) => JSON.parse(execFileSync('/usr/sbin/ip', ['-j', ...args], { timeout: 1000 }));
+    const interfaces = ip('link', 'show');
+    assert.deepEqual(interfaces.map(link => link.ifname), ['lo']);
+    assert.ok(interfaces[0].flags.includes('UP'));
+    assert.deepEqual(ip('-4', 'route', 'show'), []);
+    assert.deepEqual(ip('-6', 'route', 'show'), []);
+
+    const { MongoClient, ObjectId } = require('mongoose').mongo;
+    const uri = `mongodb://${endpoint}/?replicaSet=${replica}`;
+    const options = { serverSelectionTimeoutMS: 1500, timeoutMS: 5000 };
+    const writer = new MongoClient(uri, options), reader = new MongoClient(uri, { ...options, monitorCommands: true });
+    t.after(async () => { await Promise.all([writer.close(), reader.close()]); });
+    const hello = await writer.db('admin').command({ hello: 1 });
+    assert.equal(hello.isWritablePrimary, true);
+    assert.equal(hello.setName, replica);
+    assert.deepEqual(hello.hosts, [endpoint]);
+    assert.match((await writer.db('admin').command({ buildInfo: 1 })).version, /^7\./);
+    const commands = [];
+    reader.on('commandStarted', event => commands.push(event));
+
+    async function fixture(st, env, seam) {
+        const name = `delete_precheck_${randomUUID().replaceAll('-', '')}`;
+        const db = writer.db(name);
+        assert.deepEqual(await db.listCollections().toArray(), []);
+        const readDb = reader.db(name);
+        const { get } = await wire(st, () => seam?.(readDb) ?? readDb, env);
+        const use = async (kind, id) => {
+            commands.length = 0;
+            const result = await get(kind, id);
+            assert.equal(result.status, 200);
+            assert.equal(result.headers['cache-control'], 'no-store');
+            assert.equal(result.headers.etag, undefined);
+            assert.equal(result.headers['set-cookie'], undefined);
+            assert.deepEqual(Object.keys(result.body).sort(), ['actions', 'blockers', 'chain', 'clientImpact', 'coverage', 'dependencies', 'hosts', 'links', 'target', 'version']);
+            assert.equal(result.body.version, 1);
+            assert.ok(commands.some(command => command.commandName === 'find'));
+            for (const { command, databaseName, commandName } of commands) {
+                assert.equal(databaseName, name);
+                assert.ok(['find', 'aggregate', 'getMore', 'killCursors'].includes(commandName), `non-read command: ${commandName}`);
+                assert.notEqual(command.autocommit, false);
+                if (['find', 'aggregate'].includes(commandName)) {
+                    assert.equal(command.readConcern.level, 'majority');
+                    assert.ok(command.maxTimeMS > 0 && command.maxTimeMS <= 5000);
+                }
+            }
+            return result.body;
+        };
+        const node = (name, cascadeRole) => ({ _id: new ObjectId(), name, type: 'xray', active: true, cascadeRole, ip: marker,
+            ssh: { password: marker }, xray: { agentToken: marker } });
+        const link = (name, from, to) => ({ _id: new ObjectId(), name, portalNode: from._id, bridgeNode: to._id, active: true,
+            rebuildApplied: null, tunnelUuid: marker + name, kcpPassword: marker });
+        return { use, db, node, link };
+    }
+
+    await t.test('classic unlinked card is panel-only; assignments count rows, not repeated memberships', async st => {
+        const { use, db, node } = await fixture(st, { C3_REBUILD_ENABLED: 'false' });
+        const card = node('Plain card', 'bridge');
+        await db.collection('hynodes').insertOne(card);
+        const assignments = [{ nodes: [card._id, card._id], username: marker }, { nodes: [card._id], password: marker }, { nodes: [new ObjectId()] }];
+        await db.collection('hyusers').insertMany(assignments);
+        const result = await use('node', card._id);
+        assert.deepEqual(result.target, { kind: 'node', id: `${card._id}`, label: 'Plain card', presence: 'present' });
+        assert.equal(result.coverage, 'complete');
+        assert.deepEqual(result.hosts, [{ id: `${card._id}`, label: 'Plain card', role: 'bridge', disposition: 'panel-only' }]);
+        assert.deepEqual(result.clientImpact, { kind: 'assignments', assigned: 2 });
+        assert.deepEqual(result.actions, { ...blocked, standard: true });
+        assert.deepEqual(result.dependencies, []);
+        assert.deepEqual(await db.collection('hynodes').findOne({ _id: card._id }), card);
+        assert.deepEqual(await db.collection('hyusers').find().sort({ _id: 1 }).toArray(), assignments);
+        const absentId = new ObjectId();
+        const absent = await use('node', absentId);
+        assert.deepEqual(absent.target, { kind: 'node', id: `${absentId}`, label: `${absentId}`, presence: 'absent' });
+        assert.deepEqual(absent.actions, blocked);
+    });
+
+    const rebuild = { C3_REBUILD_ENABLED: 'true', C3_REBUILD_REMOVE_UNREACHABLE: '1' };
+    await t.test('frozen Classic keeps its existing single-link confirmation without gaining Rebuild actions', async st => {
+        const { use, db, node, link } = await fixture(st, { C3_REBUILD_ENABLED: 'false' });
+        const portal = node('Classic entry', 'portal'), bridge = node('Classic exit', 'bridge');
+        const edge = link('Classic link', portal, bridge);
+        await db.collection('hynodes').insertMany([portal, bridge]);
+        await db.collection('cascadelinks').insertOne(edge);
+        const result = await use('link', edge._id);
+        assert.equal(result.coverage, 'complete');
+        assert.deepEqual(result.actions, { ...blocked, standard: true });
+        assert.ok(result.hosts.every(row => row.disposition === 'not-verified'));
+    });
+    await t.test('persisted inventory shows inactive edges and blockers without offering an inactive stock step', async st => {
+        const { use, db, node, link } = await fixture(st, rebuild);
+        const portal = node('Ingress', 'portal'), relay = node('Relay', 'relay'), bridge = node('Exit', 'bridge');
+        const head = link('Head', portal, relay), tail = { ...link('Tail', relay, bridge), active: false };
+        await db.collection('hynodes').insertMany([portal, relay, bridge]);
+        await db.collection('cascadelinks').insertMany([tail, head]);
+        const group = { _id: new ObjectId(), name: 'Group', active: false, paths: [{ pathKey: 'old', linkIds: [tail._id] }] };
+        await db.collection('cascaderoutegroups').insertOne(group);
+        const operation = { _id: new ObjectId(), status: 'queued', resourceNodeIds: [bridge._id], error: marker };
+        await db.collection('topologyoperations').insertOne(operation);
+        const card = await use('node', bridge._id);
+        assert.equal(card.coverage, 'complete');
+        assert.deepEqual(card.links.map(row => row.id).sort(), [`${head._id}`, `${tail._id}`].sort());
+        assert.deepEqual(card.chain, { state: 'ambiguous', steps: [] });
+        for (const [kind, id, label] of [['incident-link', tail._id, 'Tail'], ['route-group', group._id, 'Group'],
+            ['topology-operation', operation._id, `${operation._id}`]]) {
+            assert.deepEqual(card.dependencies.find(row => row.kind === kind && row.id === `${id}`), { kind, id: `${id}`, label });
+        }
+        assert.deepEqual(card.actions, blocked);
+        assert.ok(card.hosts.every(row => row.disposition === 'not-verified'));
+        const edge = await use('link', tail._id);
+        assert.equal(edge.coverage, 'complete');
+        assert.deepEqual(edge.actions, blocked);
+        assert.equal(edge.clientImpact.kind, 'unknown');
+        assert.ok(edge.hosts.length >= 2 && edge.hosts.every(row => row.disposition === 'not-verified'));
+
+        const fork = node('Alternate', 'bridge');
+        await db.collection('hynodes').insertOne(fork);
+        await db.collection('cascadelinks').insertOne(link('Fork', relay, fork));
+        const branched = await use('node', bridge._id);
+        assert.deepEqual(branched.chain, { state: 'ambiguous', steps: [] });
+        assert.equal(branched.actions.chain, false);
+    });
+
+    await t.test('link census includes downstream non-endpoint operation and lock, not disconnected work', async st => {
+        const { use, db, node, link } = await fixture(st, rebuild);
+        const portal = node('Ingress', 'portal'), relay = node('Near relay', 'relay'),
+            farRelay = node('Far relay', 'relay'), bridge = node('Far exit', 'bridge'), foreign = node('Other', 'bridge');
+        const head = link('Head', portal, relay), middle = link('Middle', relay, farRelay), tail = link('Tail', farRelay, bridge);
+        await db.collection('hynodes').insertMany([portal, relay, farRelay, bridge, foreign]);
+        await db.collection('cascadelinks').insertMany([head, middle, tail]);
+        const clean = await use('link', head._id);
+        assert.deepEqual(clean.actions, { ...blocked, standard: true, unreachable: true, chain: true });
+        assert.deepEqual(clean.chain, { state: 'ordered', steps: [`${tail._id}`, `${middle._id}`, `${head._id}`] });
+        const operation = { _id: new ObjectId(), status: 'queued', resourceNodeIds: [bridge._id] };
+        const lock = { _id: new ObjectId(), node: farRelay._id };
+        const foreignLock = { _id: new ObjectId(), node: foreign._id };
+        await db.collection('topologyoperations').insertOne(operation);
+        await db.collection('nodeoperationlocks').insertMany([lock, foreignLock]);
+        const result = await use('link', head._id);
+        assert.equal(result.coverage, 'complete');
+        assert.deepEqual(result.hosts.map(row => row.id).sort(), [portal, relay, farRelay, bridge].map(row => `${row._id}`).sort());
+        assert.deepEqual(result.actions, blocked);
+        assert.deepEqual(result.chain, { state: 'ambiguous', steps: [] });
+        assert.ok(result.dependencies.some(row => row.kind === 'topology-operation' && row.id === `${operation._id}`));
+        assert.ok(result.dependencies.some(row => row.kind === 'node-operation-lock' && row.id === `${lock._id}`));
+        assert.ok(!result.dependencies.some(row => row.id === `${foreignLock._id}`));
+    });
+
+    await t.test('node advisory keeps the full displayed path but offers only a proven incident tail', async st => {
+        const { use, db, node, link } = await fixture(st, rebuild);
+        const portal = node('Ingress', 'portal'), relay = node('First relay', 'relay'),
+            other = node('Other relay', 'relay'), bridge = node('Exit', 'bridge');
+        const head = link('Head', portal, relay), middle = link('Middle', relay, other), tail = link('Tail', other, bridge);
+        await db.collection('hynodes').insertMany([portal, relay, other, bridge]);
+        await db.collection('cascadelinks').insertMany([head, middle, tail]);
+        const exit = await use('node', bridge._id);
+        assert.equal(exit.coverage, 'complete');
+        assert.deepEqual(exit.links.map(row => row.id).sort(), [head, middle, tail].map(row => `${row._id}`).sort());
+        assert.deepEqual(exit.chain, { state: 'ordered', steps: [`${tail._id}`] });
+        assert.deepEqual(exit.actions, { ...blocked, chain: true });
+        assert.ok(exit.hosts.every(row => row.disposition === 'not-verified'));
+        const ingress = await use('node', portal._id);
+        assert.deepEqual(ingress.links, exit.links);
+        assert.deepEqual(ingress.chain, { state: 'ambiguous', steps: [] });
+        assert.deepEqual(ingress.actions, blocked);
+    });
+
+    await t.test('legacy tombstone and durable lifecycle block all new actions, even from another link or the relay card', async st => {
+        const { use, db, node, link } = await fixture(st, rebuild);
+        const portal = node('Ingress', 'portal'), relay = node('Relay', 'relay'), bridge = node('Exit', 'bridge');
+        const head = link('Head', portal, relay), tail = link('Tail', relay, bridge);
+        await db.collection('hynodes').insertMany([portal, relay, bridge]);
+        await db.collection('cascadelinks').insertMany([head, tail]);
+        for (const pending of [{ rebuildDelete: true }, { lifecycle: { state: 'deleting', deleteJobId: new ObjectId(), desiredVersion: 'a'.repeat(64) } },
+            { lifecycle: { state: 'unrecognized' } }]) {
+            await db.collection('cascadelinks').replaceOne({ _id: tail._id }, { ...tail, ...pending });
+            for (const [kind, id] of [['link', tail._id], ['link', head._id], ['node', relay._id]]) {
+                const result = await use(kind, id);
+                assert.equal(result.coverage, 'complete');
+                assert.deepEqual(result.actions, blocked);
+                assert.deepEqual(result.chain, { state: 'ambiguous', steps: [] });
+                assert.ok(result.blockers.includes('link-removal-pending'));
+                assert.ok(result.dependencies.some(row => row.kind === 'link-removal-pending' && row.id === `${tail._id}`));
+                assert.ok(result.hosts.every(row => row.disposition === 'not-verified'));
+            }
+        }
+    });
+
+    await t.test('bare-delete dependencies on a relay do not suppress the ordinary Retire Preview', async st => {
+        const { use, db, node, link } = await fixture(st, rebuild);
+        const relay = node('Relay', 'relay'), bridge = node('Exit', 'bridge');
+        const edge = link('Attached', relay, bridge);
+        await db.collection('hynodes').insertMany([relay, bridge]);
+        await db.collection('cascadelinks').insertOne(edge);
+        const state = { _id: new ObjectId(), node: relay._id, status: 'installed', desiredState: 'installed', pskEncrypted: marker };
+        await db.collection('relayl2tpstates').insertOne(state);
+        const result = await use('node', relay._id);
+        assert.equal(result.coverage, 'complete');
+        assert.deepEqual(result.actions, { ...blocked, retire: true });
+        assert.equal(result.clientImpact.kind, 'unknown');
+        assert.ok(result.hosts.every(row => row.disposition === 'not-verified'));
+        assert.ok(result.dependencies.some(row => row.kind === 'relay-state' && row.id === `${state._id}`));
+        assert.ok(result.blockers.includes('bare-delete-dependencies'));
+        const linkResult = await use('link', edge._id);
+        assert.deepEqual(linkResult.actions, { ...blocked, standard: true, unreachable: true });
+    });
+
+    await t.test('legacy applied listener creates a real incident dependency without inventing a chain', async st => {
+        const { use, db, node, link } = await fixture(st, rebuild);
+        const portal = node('Ingress', 'portal'), bridge = node('Exit', 'bridge'), oldListener = node('Previous listener', 'bridge');
+        await db.collection('hynodes').insertMany([portal, bridge, oldListener]);
+        const edge = { ...link('Legacy', portal, bridge), active: false,
+            rebuildApplied: { listener: oldListener._id.toHexString().toUpperCase(), secret: marker } };
+        await db.collection('cascadelinks').insertOne(edge);
+        const result = await use('node', oldListener._id);
+        assert.equal(result.coverage, 'complete');
+        assert.deepEqual(result.dependencies, [{ kind: 'incident-link', id: `${edge._id}`, label: 'Legacy' }]);
+        assert.deepEqual(result.actions, blocked);
+        assert.deepEqual(result.chain, { state: 'ambiguous', steps: [] });
+    });
+
+    await t.test('exceeding the graph read cap fails closed rather than reporting an empty complete census', async st => {
+        const { use, db, node, link } = await fixture(st, rebuild);
+        const portal = node('Ingress', 'portal'), bridge = node('Exit', 'bridge');
+        await db.collection('hynodes').insertMany([portal, bridge]);
+        await db.collection('cascadelinks').insertMany(Array.from({ length: 513 }, (_, i) => link(`Edge ${i}`, portal, bridge)));
+        const result = await use('node', bridge._id);
+        assert.equal(result.target.presence, 'present');
+        assert.equal(result.coverage, 'partial');
+        assert.deepEqual(result.actions, blocked);
+        assert.ok(result.dependencies.length <= 64 && result.links.length <= 64);
+    });
+
+    await t.test('an unproved otherwise plain node is not panel-only and has no handoffs', async st => {
+        const { use, db, node } = await fixture(st, rebuild, native => ({ collection(name) {
+            if (name === 'topologyoperations') throw new Error(marker);
+            return native.collection(name);
+        } }));
+        const card = node('Exit', 'bridge');
+        await db.collection('hynodes').insertOne(card);
+        const result = await use('node', card._id);
+        assert.equal(result.target.presence, 'present');
+        assert.equal(result.coverage, 'partial');
+        assert.deepEqual(result.actions, blocked);
+        assert.equal(result.hosts[0].disposition, 'not-verified');
+        assert.ok(result.blockers.includes('inventory-incomplete'));
+    });
+
+    await t.test('a non-pristine relay-state residue blocks panel-only on an otherwise unlinked Rebuild node', async st => {
+        const { use, db, node } = await fixture(st, rebuild);
+        const card = node('Exit', 'bridge');
+        await db.collection('hynodes').insertOne(card);
+        const clean = await use('node', card._id);
+        assert.deepEqual(clean.actions, { ...blocked, standard: true });
+        assert.equal(clean.hosts[0].disposition, 'panel-only');
+        const state = { _id: new ObjectId(), node: card._id, status: 'not_installed', desiredState: 'absent', pskEncrypted: marker };
+        await db.collection('relayl2tpstates').insertOne(state);
+        const result = await use('node', card._id);
+        assert.deepEqual(result.actions, blocked);
+        assert.equal(result.hosts[0].disposition, 'not-verified');
+        assert.ok(result.dependencies.some(row => row.kind === 'relay-state' && row.id === `${state._id}`));
+    });
+});
