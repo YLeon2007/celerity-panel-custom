@@ -208,6 +208,7 @@ if (rebuildEnabled) {
 }
 
 app.all(cascadeTopologyClients.path, cascadeTopologyClients.noStore);
+app.use(require('./src/routes/panel/deletePrecheck').noStore);
 app.use(cors({
     origin: config.BASE_URL,
     credentials: true,

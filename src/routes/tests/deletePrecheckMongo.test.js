@@ -18,7 +18,7 @@ const host = 'panel.fixture.invalid';
 const marker = 'synthetic-precheck-private-detail';
 const blocked = { standard: false, unreachable: false, retire: false, chain: false };
 
-function send(socketPath, path, headers, method = 'GET') {
+function send(socketPath, path, headers, method = 'GET', body) {
     return new Promise((resolve, reject) => {
         const req = request({ socketPath, path, headers: { host, ...headers }, method, agent: false }, res => {
             const chunks = [];
@@ -34,7 +34,7 @@ function send(socketPath, path, headers, method = 'GET') {
         });
         req.setTimeout(8_000, () => req.destroy(new Error('precheck fixture HTTP deadline')));
         req.on('error', reject);
-        req.end();
+        req.end(body);
     });
 }
 
@@ -46,9 +46,12 @@ function panel(getDb, env, ipWhitelist = (_req, _res, next) => next()) {
     const sid = 'delete-precheck-fixture';
     store.set(sid, { authenticated: true, adminUsername: 'fixture', cookie: { path: '/' } });
     const cookie = `connect.sid=${encodeURIComponent(`s:${require('cookie-signature').sign(sid, secret)}`)}`;
-    app.use(require('cors')({ origin: `http://${host}`, credentials: true }), session({ store, secret, resave: false, saveUninitialized: false }));
+    app.use(require('../panel/deletePrecheck').noStore);
+    app.use(require('cors')({ origin: `http://${host}`, credentials: true }), require('express').json(),
+        session({ store, secret, resave: false, saveUninitialized: false }));
     app.use(require('cookie-parser')());
     require('../panel/deletePrecheck').mount(app, { getDb, env, ipWhitelist });
+    app.use((err, _req, res, _next) => res.status(err.status ?? 500).end());
     app.use((_req, res) => res.status(500).send('must not enter generic pipeline'));
     return { app, cookie };
 }
@@ -73,7 +76,11 @@ test('mounted precheck rejects non-GET, unauthorized, cross-origin and malformed
     for (const method of ['HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']) {
         const reply = await send(path, url, { cookie }, method);
         // CORS in the production index handles generic OPTIONS ahead of this mount.
-        if (method === 'OPTIONS') { assert.equal(reply.status, 204); continue; }
+        if (method === 'OPTIONS') {
+            assert.equal(reply.status, 204);
+            assert.equal(reply.headers['cache-control'], 'no-store');
+            continue;
+        }
         assert.equal(reply.status, 405);
         assert.equal(reply.headers.allow, 'GET');
         assert.equal(reply.headers['cache-control'], 'no-store');
@@ -112,6 +119,23 @@ test('mounted precheck still requires the panel IP middleware after authenticate
     assert.equal(denied.body, 'Forbidden');
     assert.equal(checks, 1);
     assert.equal(accesses, 0);
+});
+
+test('no-store covers parser failure without modifying adjacent CORS and parser responses', async t => {
+    const { path, cookie } = await wire(t, () => { assert.fail('parser failure must not reach precheck'); }, {});
+    const url = '/panel/delete-precheck/node/100000000000000000000001';
+    const other = url.replace('/delete-precheck/', '/other/');
+    const headers = { cookie, 'content-type': 'application/json', 'content-length': '1' };
+    const parsed = await send(path, url, headers, 'POST', '{');
+    assert.equal(parsed.status, 400);
+    assert.equal(parsed.headers['cache-control'], 'no-store');
+    const adjacent = await send(path, other, headers, 'POST', '{');
+    assert.equal(adjacent.status, 400);
+    assert.equal(adjacent.headers['cache-control'], undefined);
+    const options = await send(path, other, { origin: `http://${host}` }, 'OPTIONS');
+    assert.equal(options.status, 204);
+    assert.equal(options.headers['access-control-allow-origin'], `http://${host}`);
+    assert.equal(options.headers['cache-control'], undefined);
 });
 
 test('mounted delete precheck on native MongoDB', { skip: !parent, timeout: 40_000 }, async t => {

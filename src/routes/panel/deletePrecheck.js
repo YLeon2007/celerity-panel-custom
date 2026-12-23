@@ -7,6 +7,10 @@ const { inspectDeletePrecheck, validId } = require('../../services/deletePrechec
 // decoder before this private route sets no-store and rejects the input.
 const path = /^\/panel\/delete-precheck\/[^/]*\/[^/]*$/;
 const error = (res, status, code) => res.status(status).json({ error: { code } });
+function noStore(req, res, next) {
+    if (req.path.startsWith('/panel/delete-precheck/')) res.set('Cache-Control', 'no-store');
+    next();
+}
 
 function mount(app, {
     getDb = () => require('mongoose').connection.db,
@@ -44,4 +48,4 @@ function mount(app, {
     });
 }
 
-module.exports = { mount };
+module.exports = { mount, noStore };
