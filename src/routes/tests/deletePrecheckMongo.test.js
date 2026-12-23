@@ -38,26 +38,29 @@ function send(socketPath, path, headers, method = 'GET', body) {
     });
 }
 
-function panel(getDb, env, ipWhitelist = (_req, _res, next) => next()) {
+function panel(getDb, env, ipWhitelist = (_req, _res, next) => next(), mountExtra) {
     const app = require('express')();
     const session = require('express-session');
     const store = new session.MemoryStore();
     const secret = 'synthetic-delete-precheck-cookie-secret';
     const sid = 'delete-precheck-fixture';
-    store.set(sid, { authenticated: true, adminUsername: 'fixture', cookie: { path: '/' } });
+    const sessionData = { authenticated: true, adminUsername: 'fixture', cookie: { path: '/' } };
+    const csrf = require('../panel/csrf').issuePanelCsrfToken({ session: sessionData });
+    store.set(sid, sessionData);
     const cookie = `connect.sid=${encodeURIComponent(`s:${require('cookie-signature').sign(sid, secret)}`)}`;
     app.use(require('../panel/deletePrecheck').noStore);
     app.use(require('cors')({ origin: `http://${host}`, credentials: true }), require('express').json(),
         session({ store, secret, resave: false, saveUninitialized: false }));
     app.use(require('cookie-parser')());
     require('../panel/deletePrecheck').mount(app, { getDb, env, ipWhitelist });
+    mountExtra?.(app);
     app.use((err, _req, res, _next) => res.status(err.status ?? 500).end());
     app.use((_req, res) => res.status(500).send('must not enter generic pipeline'));
-    return { app, cookie };
+    return { app, cookie, csrf };
 }
 
-async function wire(t, getDb, env, ipWhitelist) {
-    const { app, cookie } = panel(getDb, env, ipWhitelist);
+async function wire(t, getDb, env, ipWhitelist, mountExtra) {
+    const { app, cookie, csrf } = panel(getDb, env, ipWhitelist, mountExtra);
     const dir = mkdtempSync(join(tmpdir(), 'dp-'));
     const path = join(dir, 's');
     const server = app.listen(path);
@@ -66,7 +69,7 @@ async function wire(t, getDb, env, ipWhitelist) {
         finally { rmSync(dir, { recursive: true, force: true }); }
     });
     await once(server, 'listening');
-    return { get: (kind, id) => send(path, `/panel/delete-precheck/${kind}/${id}`, { cookie }), path, cookie };
+    return { get: (kind, id) => send(path, `/panel/delete-precheck/${kind}/${id}`, { cookie }), path, cookie, csrf };
 }
 
 test('mounted precheck rejects non-GET, unauthorized, cross-origin and malformed input before reading inventory', async t => {
@@ -217,6 +220,55 @@ test('mounted delete precheck on native MongoDB', { skip: !parent, timeout: 40_0
     });
 
     const rebuild = { C3_REBUILD_ENABLED: 'true', C3_REBUILD_REMOVE_UNREACHABLE: '1' };
+    await t.test('a relay grant is still a deletion dependency while stock revoke waits before the writer lock', async st => {
+        const db = writer.db(`delete_precheck_${randomUUID().replaceAll('-', '')}`);
+        const nodeId = new ObjectId();
+        const grants = db.collection('c3_rebuild_l2tp_relay_grants');
+        await db.collection('hynodes').insertOne({ _id: nodeId, name: 'Relay awaiting revoke', type: 'xray', active: true, cascadeRole: 'relay' });
+        await grants.insertOne({ nodeId: String(nodeId) });
+        const env = { ...rebuild, C3_REBUILD_L2TP_INSTALL_ENABLED: 'true' };
+        const entered = Promise.withResolvers(), release = Promise.withResolvers();
+        const { createRebuildRelayAdmission } = require('../../services/rebuildRelayAdmission');
+        const service = createRebuildRelayAdmission({ db, env, probe: {}, store: {
+            async snapshot({ nodeIds }) {
+                assert.deepEqual(nodeIds, [String(nodeId)]);
+                entered.resolve();
+                await release.promise;
+                throw Error('fixture stops revoke before any host access or write');
+            },
+            audit: async () => {},
+            mutate: () => assert.fail('paused fixture must not revoke'),
+        }, loadNode: () => assert.fail('paused fixture must not access a host') });
+        const { get, path, cookie, csrf } = await wire(st, () => db, env, undefined, app => {
+            const router = require('express').Router();
+            const pass = (_req, _res, next) => next();
+            require('../panel/rebuildRelayAdmission').mountAdmission(router, () => service, {
+                requireSessionId: (req, _res, next) => { assert.ok(req.sessionID); next(); },
+                checkCsrf: require('../panel/csrf').requirePanelCsrf,
+                requireCompletedOnboarding: () => pass,
+            }, pass);
+            app.use('/panel', router);
+        });
+        const pending = send(path, `/panel/rebuild/relays/${nodeId}/l2tp/admission/revoke`, {
+            cookie, 'x-csrf-token': csrf, 'content-type': 'application/json', 'content-length': '2',
+        }, 'POST', '{}');
+        try {
+            await Promise.race([entered.promise, pending.then(() => assert.fail('revoke never reached its prior read'))]);
+            assert.equal(await db.collection('c3_rebuild_locks').findOne({}), null);
+            const result = await get('node', nodeId);
+            assert.equal(result.status, 200);
+            assert.equal(result.body.coverage, 'complete');
+            assert.equal(result.body.actions.standard, false);
+            assert.ok(result.body.blockers.includes('bare-delete-dependencies'));
+            assert.ok(!result.body.blockers.includes('operation-running'));
+            assert.deepEqual(result.body.dependencies.find(row => row.kind === 'relay-grant'),
+                { kind: 'relay-grant', id: String(nodeId), label: 'Relay awaiting revoke' });
+        } finally {
+            release.resolve();
+            assert.equal((await pending).status, 503);
+        }
+        assert.ok(await grants.findOne({ nodeId: String(nodeId) }));
+    });
     await t.test('frozen Classic keeps its existing single-link confirmation without gaining Rebuild actions', async st => {
         const { use, db, node, link } = await fixture(st, { C3_REBUILD_ENABLED: 'false' });
         const portal = node('Classic entry', 'portal'), bridge = node('Classic exit', 'bridge');
