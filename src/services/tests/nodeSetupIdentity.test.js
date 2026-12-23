@@ -225,6 +225,84 @@ test('the verified, nondefault SSH connection survives same-key rekey and stages
     assert.equal(remote.handshakes, 2);
 });
 
+for (const read of [0, 1, 2]) {
+    test(`pinned Auto Setup without If-Match tolerates a timestamp advance at read ${read}`, async t => {
+        const locks = classicWriterFixture(t);
+        const { withSetupIdentity, connectSetupSSH, parseSetupApproval } = require('../nodeSetupIdentity');
+        const remote = await peer(t);
+        const row = card(remote, { machineId, sshHostKeySha256: remote.pin, setupIdentityTrustSource: 'tofu' });
+        const original = Node.hydrate(row);
+        let phase = 0;
+        cards(t, row, { beforeCardRead() {
+            if (phase++ === read) row.updatedAt = new Date(2000);
+        } });
+        const result = await withSetupIdentity(original, async () => setup.execSSH(await connectSetupSSH(original), 'fixture-verified'),
+            parseSetupApproval(undefined, undefined, false));
+        assert.equal(result.success, true);
+        assert.deepEqual(remote.commands, [machineCommand, 'fixture-verified']);
+        assert.equal(row.updatedAt.getTime(), 2000);
+        assert.equal(locks.size, 0);
+    });
+
+    test(`pinned Auto Setup refuses connection changes with a timestamp advance at read ${read}`, async t => {
+        const { withSetupIdentity, connectSetupSSH } = require('../nodeSetupIdentity');
+        const changes = {
+            ip: '127.0.0.2', type: 'hysteria', active: false, cascadeRole: 'standalone', role: 'bridge', useCustomConfig: true,
+            'ssh.port': 222, 'ssh.username': 'other-fixture', 'ssh.privateKey': 'different-fixture-key',
+            'ssh.password': 'different-fixture-password', machineId: 'cd'.repeat(16), sshHostKeySha256: '0'.repeat(64),
+            'ssh.machineId': 'cd'.repeat(16), 'ssh.hostKeySha256': '0'.repeat(64), setupIdentityTrustSource: 'rotated',
+        };
+        for (const [field, value] of Object.entries(changes)) await t.test(field, async t => {
+            const locks = classicWriterFixture(t);
+            const remote = await peer(t);
+            const row = card(remote, { machineId, sshHostKeySha256: remote.pin, setupIdentityTrustSource: 'tofu' });
+            const original = Node.hydrate(row);
+            let phase = 0;
+            cards(t, row, { beforeCardRead() {
+                if (phase++ !== read) return;
+                row.updatedAt = new Date(2000);
+                if (field.startsWith('ssh.')) row.ssh[field.slice(4)] = value;
+                else row[field] = value;
+            } });
+            await assert.rejects(withSetupIdentity(original, () => connectSetupSSH(original)), { code: 'SETUP_IDENTITY_STALE' });
+            assert.equal(remote.sessions, read < 2 ? 0 : 1);
+            assert.deepEqual(remote.commands, read < 2 ? [] : [machineCommand]);
+            assert.equal(locks.size, 0);
+        });
+    });
+
+    for (const firstPin of [true, false]) {
+        test(`${firstPin ? 'first pinning' : 'pinned Setup with If-Match'} stays strict at read ${read}`, async t => {
+            const { withSetupIdentity, connectSetupSSH, readSetupIdentity, parseSetupApproval } = require('../nodeSetupIdentity');
+            const locks = classicWriterFixture(t);
+            const remote = await peer(t);
+            const row = card(remote, firstPin ? {} : { machineId, sshHostKeySha256: remote.pin });
+            const original = Node.hydrate(row);
+            let phase = -1; // Read the tag before starting the three Setup reads.
+            let casCalls = 0;
+            let timestampPredicate;
+            cards(t, row, { beforeCardRead() {
+                if (phase++ === read) row.updatedAt = new Date(2000);
+            }, async writePin(filter) {
+                casCalls++;
+                // Enrollment uses the CAS, not a third pre-write read.
+                row.updatedAt = new Date(2000);
+                timestampPredicate = filter.$expr.$and.find(term => term.$eq?.[0] === '$updatedAt');
+                const matchedCount = timestampPredicate?.$eq[1]?.$literal?.getTime() === 1000 ? 0 : 1;
+                return { acknowledged: true, matchedCount, modifiedCount: matchedCount };
+            } });
+            const { cardTag } = await readSetupIdentity(id);
+            const request = parseSetupApproval(firstPin ? { identity: { trustOnFirstUse: true } } : undefined, cardTag, firstPin);
+            await assert.rejects(withSetupIdentity(original, () => connectSetupSSH(original), request), { code: 'SETUP_IDENTITY_STALE' });
+            assert.equal(casCalls, firstPin && read === 2 ? 1 : 0);
+            if (casCalls) assert.deepEqual(timestampPredicate, { $eq: ['$updatedAt', { $literal: original.updatedAt }] });
+            assert.equal(remote.sessions, read < 2 ? 0 : 1);
+            assert.deepEqual(remote.commands, read < 2 ? [] : [machineCommand]);
+            assert.equal(locks.size, 0);
+        });
+    }
+}
+
 test('Setup stops before the next checked exec after the pinned card changes', async t => {
     classicWriterFixture(t);
     let row;

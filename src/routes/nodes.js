@@ -987,7 +987,7 @@ router.post('/:id/setup', requireScope(setupScope), (req, res, next) => {
     try {
         const reply = (status, body) => ({ status, body });
         const result = await withNodeWrite(req.params.id, async (options, current, verify, nodeLock) => {
-            const node = current ?? await HyNode.findById(req.params.id);
+            const node = current ?? await HyNode.findById(req.params.id, '+setupIdentityTrustSource');
 
             if (!node) {
                 return reply(404, { error: 'Node not found' });

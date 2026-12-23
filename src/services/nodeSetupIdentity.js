@@ -61,6 +61,22 @@ function matchCaller(node, row) {
     return keys.every(key => isDeepStrictEqual(field(node, key) ?? defaults[key], field(row, key) ?? defaults[key]));
 }
 
+function sameSetupTimestamp(a, b, pinnedWithoutTag) {
+    return same(a, b, ['updatedAt']) || (pinnedWithoutTag && [a.updatedAt, b.updatedAt].every(
+        value => value instanceof Date && Number.isFinite(value.getTime())));
+}
+
+function sameCallerConnection(node, row) {
+    // A hydrated card can carry schema defaults that were absent on disk,
+    // or omit a private field. Require a complete preimage for timestamp drift.
+    return connectionFields.every(key => {
+        if (typeof node.isSelected !== 'function') return same(node, row, [key]);
+        if (!node.isSelected(key)) return false;
+        const value = node.$isDefault(key) ? undefined : node.get(key, null, { getters: false });
+        return isDeepStrictEqual(value, field(row, key));
+    });
+}
+
 function cardsFor(nodeId) {
     if (!hex(nodeId, 24)) throw fail('INVALID');
     const Node = require('../models/hyNodeModel');
@@ -491,9 +507,11 @@ async function withSetupIdentity(node, work, request) {
     }
     const store = cardsFor(String(node._id));
     const initial = await readCard(store);
-    if (!matchCaller(node, initial) || (node.updatedAt && !same(node, initial, ['updatedAt']))) throw fail('STALE');
-    validTarget(initial);
     const binding = identity(initial);
+    const pinnedWithoutTag = binding.status === 'pinned' && request?.tag === undefined && !request?.approval;
+    if (!matchCaller(node, initial) || (node.updatedAt && !same(node, initial, ['updatedAt']) &&
+        !(sameSetupTimestamp(node, initial, pinnedWithoutTag) && sameCallerConnection(node, initial)))) throw fail('STALE');
+    validTarget(initial);
     if (binding.status === 'review') throw fail('REVIEW');
     if (request?.tag !== undefined && request.tag !== tagFor(initial)) throw fail('STALE');
     let enroll;
@@ -511,7 +529,7 @@ async function withSetupIdentity(node, work, request) {
     const { nodeSetupIdentityFence, borrowPinnedSetupWriter, withClassicSetupWriter } = require('./rebuildRelayRoleGuard');
     const expectedBinding = binding.pin ? binding : { pin: enroll?.pin };
     const run = async (fence, aliasIds) => {
-        const held = { node, store, initial, binding, active: true, enroll, fence, rebuild, request, aliasIds };
+        const held = { node, store, initial, binding, active: true, enroll, fence, rebuild, request, aliasIds, pinnedWithoutTag };
         try {
             await verifyFence(held);
             const freshAliases = await setupAliasIds(initial, expectedBinding);
@@ -541,7 +559,8 @@ async function withSetupIdentity(node, work, request) {
 
 async function openSetupSSH(held, onIdentityStage) {
     const current = await readCard(held.store);
-    if (!same(held.initial, current, fields)) throw fail('STALE');
+    if (!same(held.initial, current, connectionFields) ||
+        !sameSetupTimestamp(held.initial, current, held.pinnedWithoutTag)) throw fail('STALE');
     await verifyFence(held);
     checkScope(held);
     const conn = await dial(current, held.binding.pin ?? held.enroll?.pin);
@@ -558,7 +577,8 @@ async function openSetupSSH(held, onIdentityStage) {
         if (held.enroll) {
             await enrollIdentity(held, conn.connectedPin, machineId);
         } else {
-            if (!same(current, await readCard(held.store), fields)) throw fail('STALE');
+            const after = await readCard(held.store);
+            if (!same(current, after, connectionFields) || !sameSetupTimestamp(current, after, held.pinnedWithoutTag)) throw fail('STALE');
             await verifyFence(held);
         }
         await held.fence.beforeSetupEffects?.();

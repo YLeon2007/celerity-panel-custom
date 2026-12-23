@@ -217,7 +217,7 @@ async function withNodeWrite(nodeId, write, { bareDelete = false, requireRemoval
         const query = primary(Node.findById(nodeId));
         if (select) query.select(select);
         query.select(`+${PIN_FIELD}`);
-        if (fullSetup) query.select(`+${require('./rebuildExtraInboundPublication').publicationField}`);
+        if (fullSetup) query.select(`+${require('./rebuildExtraInboundPublication').publicationField} +setupIdentityTrustSource`);
         const node = await query;
         if (bareDelete) {
             if (node?.cascadeRole === 'relay') await assertRelayDeleteExitsClear(
