@@ -3,7 +3,7 @@
 const { performance } = require('node:perf_hooks');
 const { mongo: { BSON, ObjectId } } = require('mongoose');
 const { isRebuildEnabled } = require('./rebuildMode');
-const { plainName } = require('./rebuildExit');
+const { assertExitsUnused, exitRefusalForError, plainName } = require('./rebuildExit');
 const { createUnreachableDependencies } = require('./rebuildUnreachableDependencies');
 const { PIN_FIELD } = require('./rebuildExtraInboundExitStore');
 const inFlight = require('./rebuildInFlight');
@@ -72,7 +72,35 @@ function reader(db) {
     const model = name => ({ db: connection, collection: { name: collections[name] } });
     const scan = env => createUnreachableDependencies({ Link: model('link'), Node: model('node'),
         State: model('state'), L2tpUser: model('account'), env });
-    return { rows, scan, findOne: (name, filter, projection) => db.collection(name).findOne(filter, { ...options(), projection }),
+    // assertExitsUnused requires only this find/select/lean interface. Bind it
+    // to the same read budget as the census, without registering any models.
+    function castIds(filter) {
+        if (filter.$or) return { $or: filter.$or.map(castIds) };
+        return filter._id ? { ...filter, _id: { $in: filter._id.$in.map(id => new ObjectId(id)) } } : filter;
+    }
+    let exitCensus;
+    const exitModel = name => ({ find(filter) {
+        let fields;
+        const query = {
+            select(value) { fields = value; return query; },
+            read() { return query; },
+            readConcern() { return query; },
+            lean() {
+                options();
+                const read = () => rows(collections[name], fields, castIds(filter), name === 'link' ? graphLimit : limit);
+                return name === 'link' && !filter._id ? (exitCensus ??= read()) : read();
+            },
+        };
+        return query;
+    } });
+    const exitsUnused = async id => {
+        options();
+        const selected = await assertExitsUnused({ Link: exitModel('link'), Node: exitModel('node'), removedIds: [id] });
+        options();
+        requireProof(selected.length === 1 && idOf(selected[0]._id) === id && selected[0].active === true);
+    };
+    return { rows, scan, exitsUnused, checkTime: options,
+        findOne: (name, filter, projection) => db.collection(name).findOne(filter, { ...options(), projection }),
         assignments: id => db.collection(collections.user).countDocuments({ nodes: refs([id]) },
         { ...options(), limit: assignmentLimit + 1 }) };
 }
@@ -87,8 +115,9 @@ function edge(row) {
     const ends = new Set([from, to, legacyFrom, legacyTo, listener, desiredReserve, appliedReserve].filter(Boolean));
     const invalid = !(source && target) || (from && legacyFrom && from !== legacyFrom) || (to && legacyTo && to !== legacyTo)
         || values.some(value => value != null && !idOf(value));
-    return { id, source, target, ends, invalid,
-        ordered: !invalid && row.portalNode instanceof ObjectId && row.bridgeNode instanceof ObjectId && source !== target && ends.size === 2,
+    const stockEndpoints = !invalid && row.portalNode instanceof ObjectId && row.bridgeNode instanceof ObjectId && source !== target;
+    return { id, source, target, ends, invalid, stockEndpoints,
+        ordered: stockEndpoints && ends.size === 2,
         active: row.active === true, pending: hasRemovalMarker(row),
         native: row._id instanceof ObjectId, label: label(row.name, id) };
 }
@@ -255,7 +284,7 @@ async function inventory({ read, env, kind, id, noteGraph }) {
         let stock;
         if (kind === 'node') stock = await nodeDependencies(scan, id);
         else {
-            requireProof(graph?.selected?.ordered);
+            requireProof(graph?.selected?.stockEndpoints);
             // Stock ordinary Preview walks its active/tombstone component;
             // the unreachable snapshot also takes inactive and applied
             // references into account. This bounded inventory is a superset,
@@ -295,8 +324,42 @@ async function inventory({ read, env, kind, id, noteGraph }) {
         : hostDependencies.has(row.kind) ? cards.get(row.id) : row.kind === 'route-group' ? groups.get(row.id) : undefined) ?? row.label }));
     result.hosts.sort((a, b) => compare(a.id, b.id));
     const unresolved = dependencies.some(row => unresolvedDependencies.has(row.kind));
+    let standardLink = kind === 'link' && (!rebuild || graph?.selected.active);
     if (graph?.edges.length && rebuild) {
         result.chain = complete && !unresolved ? actionableChain(graph, kind, dependencies) : emptyChain('ambiguous');
+        if (complete && !unresolved) {
+            const checked = new Map();
+            async function permitted(candidate) {
+                if (checked.has(candidate)) return checked.get(candidate);
+                try {
+                    await read.exitsUnused(candidate);
+                    checked.set(candidate, true);
+                    return true;
+                } catch (error) {
+                    // An expired read is incomplete even if its late result
+                    // was a typed stock refusal.
+                    read.checkTime();
+                    if (error?.code !== 'REBUILD_EXIT_IN_USE') throw error;
+                    checked.set(candidate, false);
+                    const portalNames = (exitRefusalForError(error)?.portalNames ?? [])
+                        .map(plainName).filter(name => name && !validId(name)).slice(0, 4);
+                    (result.exitRefusals ??= []).push({ linkId: candidate, portalNames });
+                    return false;
+                }
+            }
+            try {
+                const steps = result.chain.steps;
+                let first = 0;
+                while (first < steps.length && !(await permitted(steps[first]))) first++;
+                if (steps.length) result.chain = first < steps.length
+                    ? { state: 'ordered', steps: steps.slice(first) } : emptyChain('ambiguous');
+                if (standardLink) standardLink = await permitted(id);
+            } catch {
+                incomplete();
+                result.chain = emptyChain('ambiguous');
+            }
+            if (result.exitRefusals?.length) addBlocker('exit-in-use');
+        }
     }
     if (dependencies.some(row => row.kind === removalPending)) addBlocker(removalPending);
     if (kind === 'node' && dependencies.length) addBlocker('bare-delete-dependencies');
@@ -314,7 +377,7 @@ async function inventory({ read, env, kind, id, noteGraph }) {
     if (complete && !unresolved) {
         // Classic has its own confirmation and revision check. For an
         // ordinary Rebuild handoff the exact link must be a live anchor.
-        actions.standard = kind === 'link' ? !rebuild || graph.selected.active : !relay && dependencies.length === 0;
+        actions.standard = kind === 'link' ? !!standardLink : !relay && dependencies.length === 0;
         actions.retire = relay && !result.blockers.includes('retire-preview-unavailable');
         actions.unreachable = kind === 'link' && actions.standard && rebuild
             && env.C3_REBUILD_REMOVE_UNREACHABLE === '1' && dependencies.length === 0;

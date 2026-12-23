@@ -177,7 +177,9 @@ test('mounted delete precheck on native MongoDB', { skip: !parent, timeout: 40_0
             assert.equal(result.headers['cache-control'], 'no-store');
             assert.equal(result.headers.etag, undefined);
             assert.equal(result.headers['set-cookie'], undefined);
-            assert.deepEqual(Object.keys(result.body).sort(), ['actions', 'blockers', 'chain', 'clientImpact', 'coverage', 'dependencies', 'hosts', 'links', 'target', 'version']);
+            const keys = ['actions', 'blockers', 'chain', 'clientImpact', 'coverage', 'dependencies', 'hosts', 'links', 'target', 'version'];
+            if (result.body.exitRefusals !== undefined) keys.push('exitRefusals');
+            assert.deepEqual(Object.keys(result.body).sort(), keys.sort());
             assert.equal(result.body.version, 1);
             assert.ok(commands.some(command => command.commandName === 'find'));
             for (const { command, databaseName, commandName } of commands) {
@@ -338,6 +340,159 @@ test('mounted delete precheck on native MongoDB', { skip: !parent, timeout: 40_0
         assert.ok(result.dependencies.some(row => row.kind === 'node-operation-lock' && row.id === `${lock._id}`));
         assert.ok(!result.dependencies.some(row => row.id === `${foreignLock._id}`));
     });
+
+    async function stockPlan(st, db) {
+        const mongoose = require('mongoose');
+        const conn = mongoose.createConnection(uri, { dbName: db.databaseName, autoCreate: false, autoIndex: false,
+            serverSelectionTimeoutMS: 1500 });
+        st.after(() => conn.close());
+        await conn.asPromise();
+        const Node = conn.model('HyNode', require('../../models/hyNodeModel').schema, 'hynodes');
+        const Link = conn.model('CascadeLink', require('../../models/cascadeLinkModel').schema, 'cascadelinks');
+        const { planRemoval } = require('../../services/rebuildRemovalPlan');
+        return row => planRemoval({ Node, Link, removedIds: [String(row._id)] });
+    }
+
+    await t.test('the first chain step cannot be a link that stock removal refuses for a configured portal exit', async st => {
+        const { use, db, node, link } = await fixture(st, rebuild);
+        const portal = node('Portal with configured exit', 'portal');
+        const relay = node('Relay', 'relay');
+        const bridge = node('Configured exit', 'bridge');
+        const head = { ...link('Portal to relay', portal, relay), rebuildExit: { nodeId: bridge._id, relayGeo: false } };
+        const tail = link('Relay to configured exit', relay, bridge);
+        await db.collection('hynodes').insertMany([portal, relay, bridge]);
+        await db.collection('cascadelinks').insertMany([head, tail]);
+
+        const plan = await stockPlan(st, db);
+        await assert.rejects(plan(tail), { code: 'REBUILD_EXIT_IN_USE' });
+        assert.equal((await plan(head)).rows.length, 1);
+        const selected = await use('link', head._id);
+        assert.equal(selected.coverage, 'complete');
+        assert.ok(selected.dependencies.some(row => row.kind === 'portal-desired-exit' && row.id === String(head._id)));
+        st.diagnostic(JSON.stringify({ target: selected.target.label, first: selected.links.find(row => row.id === selected.chain.steps[0])?.label,
+            actions: selected.actions, stockFirstStep: 'REBUILD_EXIT_IN_USE' }));
+        assert.ok(!selected.actions.chain || selected.chain.steps[0] !== String(tail._id),
+            'advisory offered an ordinary Preview for a different link that stock removal demonstrably refuses');
+        assert.equal(selected.actions.chain, true);
+        assert.deepEqual(selected.chain.steps, [String(head._id)]);
+        assert.deepEqual(selected.exitRefusals, [{ linkId: String(tail._id), portalNames: [portal.name] }]);
+        const exit = await use('link', tail._id);
+        assert.equal(exit.actions.standard, false);
+        assert.deepEqual(exit.chain.steps, [String(head._id)]);
+        assert.deepEqual(exit.exitRefusals, selected.exitRefusals);
+    });
+
+    for (const scenario of ['no selected exit', 'two portals sharing a relay', 'redundant path to the exit',
+        'portal extra inbound', 'active reserve', 'applied-only exit', 'all chain candidates refused']) {
+        await t.test(`first removal checked against stock planner: ${scenario}`, async st => {
+            const { use, db, node, link } = await fixture(st, rebuild);
+            const portal = node('Portal with selection', 'portal'), other = node('Another portal', 'portal');
+            const relay = node('Common relay', 'relay'), alternate = node('Alternate relay', 'relay'), bridge = node('Exit', 'bridge');
+            const head = link('Portal to relay', portal, relay), tail = link('Relay to exit', relay, bridge);
+            const links = [head, tail], rows = [portal, relay, bridge];
+            const selector = { nodeId: bridge._id, relayGeo: false };
+            let selected = head, first = tail, standard = true, expectedOrder = [tail, head];
+            const refused = [];
+            switch (scenario) {
+                case 'two portals sharing a relay': {
+                    head.rebuildExit = selector;
+                    rows.push(other);
+                    const otherHead = link('Second ingress', other, relay);
+                    links.push(otherHead);
+                    selected = otherHead; first = otherHead; expectedOrder = [];
+                    refused.push(tail);
+                    break;
+                }
+                case 'redundant path to the exit':
+                    head.rebuildExit = selector;
+                    rows.push(alternate);
+                    links.push(link('Alternative approach', relay, alternate), link('Alternative exit', alternate, bridge));
+                    selected = tail; expectedOrder = [];
+                    break;
+                case 'portal extra inbound':
+                    portal.xray.extraInbounds = [{ inboundTag: 'extra', exitLinkId: head._id }];
+                    standard = false;
+                    refused.push(head);
+                    break;
+                case 'active reserve':
+                    rows.push(alternate);
+                    head.rebuildRelayReserve = { nodeId: alternate._id, inboundLinkId: head._id, outboundLinkId: tail._id };
+                    first = undefined; standard = false; expectedOrder = [];
+                    refused.push(head, tail);
+                    break;
+                case 'applied-only exit':
+                    head.rebuildAppliedExit = selector;
+                    for (const row of links) row.rebuildApplied = { mode: 'reverse', protocol: 'vless', listener: row.portalNode,
+                        port: 20443, uuid: String(row._id) };
+                    first = head; expectedOrder = [head];
+                    refused.push(tail);
+                    break;
+                case 'all chain candidates refused':
+                    head.rebuildExit = selector;
+                    portal.xray.extraInbounds = [{ inboundTag: 'extra', exitLinkId: head._id }];
+                    first = undefined; standard = false; expectedOrder = [];
+                    refused.push(head, tail);
+                    break;
+            }
+            await db.collection('hynodes').insertMany(rows);
+            await db.collection('cascadelinks').insertMany(links);
+            const plan = await stockPlan(st, db);
+            const result = await use('link', selected._id);
+            assert.equal(result.coverage, 'complete');
+            assert.deepEqual(result.chain.steps, expectedOrder.map(row => String(row._id)));
+            assert.equal(result.actions.standard, standard);
+            assert.equal(result.actions.chain, expectedOrder.length > 0);
+            if (first) {
+                const proposedId = result.actions.chain ? result.chain.steps[0] : result.actions.standard ? String(selected._id) : null;
+                assert.equal(proposedId, String(first._id));
+                assert.equal(String((await plan(first)).rows[0]._id), proposedId);
+                if (result.actions.standard && first !== selected) assert.equal(String((await plan(selected)).rows[0]._id), String(selected._id));
+            } else {
+                assert.deepEqual(result.actions, blocked);
+                assert.ok(result.blockers.includes('exit-in-use'));
+            }
+            for (const row of refused) {
+                await assert.rejects(plan(row), { code: 'REBUILD_EXIT_IN_USE' });
+                const denied = await use('link', row._id);
+                assert.equal(denied.actions.standard, false);
+                assert.ok(denied.blockers.includes('exit-in-use'));
+                const info = denied.exitRefusals.find(info => info.linkId === String(row._id));
+                assert.deepEqual(info?.portalNames, scenario === 'active reserve' ? [] : [portal.name]);
+            }
+        });
+    }
+
+    for (const mode of ['read error', 'unrecognized code', 'result after the common deadline']) {
+        await t.test(`the candidate check fails closed on ${mode}`, async st => {
+            let hits = 0;
+            const { use, db, node, link } = await fixture(st, rebuild, native => ({ collection(name) {
+                const collection = native.collection(name);
+                if (name !== 'cascadelinks') return collection;
+                return { find(filter, options) {
+                    if (!options.raw || !options.projection?.rebuildRelayReserveFor || !filter.$or) return collection.find(filter, options);
+                    hits++;
+                    if (mode === 'read error') throw new Error(marker);
+                    if (mode === 'unrecognized code') throw Object.assign(new Error(marker), { code: 'UNKNOWN_FIXTURE_REFUSAL' });
+                    const cursor = collection.find(filter, options);
+                    return { async *[Symbol.asyncIterator]() {
+                        const rows = await cursor.toArray();
+                        await require('node:timers/promises').setTimeout(4550);
+                        yield* rows;
+                    } };
+                } };
+            } }));
+            const portal = node('Portal', 'portal'), bridge = node('Exit', 'bridge');
+            const edge = link('Connection', portal, bridge);
+            await db.collection('hynodes').insertMany([portal, bridge]);
+            await db.collection('cascadelinks').insertOne(edge);
+            const result = await use('link', edge._id);
+            assert.equal(hits, 1);
+            assert.equal(result.coverage, 'partial');
+            assert.deepEqual(result.actions, blocked);
+            assert.ok(result.blockers.includes('inventory-incomplete'));
+            assert.ok(!result.blockers.includes('exit-in-use'));
+        });
+    }
 
     await t.test('late route read error preserves the known link blocker but marks the mounted inventory partial', async st => {
         let hits = 0;
