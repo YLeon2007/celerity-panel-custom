@@ -656,7 +656,7 @@ async function manageNodeAction(args, emit, translate) {
         case 'setup': {
             if (!id) throw new Error('id is required for setup');
             return await withNodeWrite(id, async (options, current, verify, nodeLock) => {
-                const node = current ?? await HyNode.findById(id);
+                const node = current ?? await HyNode.findById(id, '+setupIdentityTrustSource');
                 if (!node) return { error: `Node '${id}' not found`, code: 404 };
 
                 if (node.type === 'virtual') {

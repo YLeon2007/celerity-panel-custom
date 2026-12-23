@@ -10,7 +10,7 @@ async function executePanelNodeSetup({ HyNode, setupIdentity, describeSetupIdent
         const approval = setupIdentity.parseSetupApproval(body, ifMatch, isJson);
         const reply = (status, body) => ({ status, body: { ...body, ...(confirmed && { identity: confirmed }) } });
         const result = await withNodeWrite(nodeId, async (options, current, verify, nodeLock) => {
-            const node = current ?? await HyNode.findById(nodeId);
+            const node = current ?? await HyNode.findById(nodeId, '+setupIdentityTrustSource');
 
             if (!node) {
                 return reply(404, { success: false, error: 'Нода не найдена', logs: [] });
