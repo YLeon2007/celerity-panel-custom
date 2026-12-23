@@ -1309,16 +1309,42 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         await readClassicProfile({exec:()=>({code:0,stdout:text,stderr:''})},path);
         return data;
     }
-    let observedDirect;
-    async function readOrdinaryScopedDirectAuthority(){
-        const observed=await require('./rebuildRelayDirect').observeOrdinaryScopedAuthority(runOrdinaryScopedRead,
-            authority.machineId,String(node._id??''),authority.installation);
+    let observedDirect, completedDirect, scopedCompletionUsed=false;
+    const readScopedDirectRecord=observation=>require('./rebuildRelayDirect').observeOrdinaryScopedAuthority(
+        runOrdinaryScopedRead,authority.machineId,String(node._id??''),authority.installation,undefined,observation);
+    async function readOrdinaryScopedDirectAuthority(allowLegacy=false){
+        const observed=await readScopedDirectRecord(allowLegacy===true?'settledLegacy':undefined);
         // The held MAIN step can replace the receipt as it advances MAIN.
         // Its bytes and physical generation must advance together.
         if(observedDirect&&(observedDirect.receipt===observed.receipt)!==(observedDirect.generation===observed.generation))
             throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+        if(completedDirect&&(observed.receipt!==completedDirect.receipt||observed.generation!==completedDirect.generation))
+            throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
         observedDirect=observed;
         return observed.authority;
+    }
+    async function completeOrdinaryScopedRuntime(expectedAuthority,verify){
+        const opening=observedDirect;
+        if(!opening||opening.authority!==expectedAuthority)throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+        if(!opening.completion)return false;
+        if(scopedCompletionUsed)throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+        scopedCompletionUsed=true;
+        if(verify&&await verify()===false)throw fail('REBUILD_LOCK_LOST');
+        let ack;
+        try{
+            ack=await require('./rebuildRelayDirect').completeOrdinaryScopedRuntime(runOrdinaryScopedRead,
+                authority.machineId,String(node._id??''),authority.installation,opening);
+        }catch(error){
+            if(error?.code==='REBUILD_L2TP_SCOPED_RUNTIME_IO'||isIdentityChanged(error))throw error;
+            // No second writer attempt. Only the exact live successor under
+            // the original binding and a separately acquired read flock counts.
+        }
+        const observed=await readScopedDirectRecord('settledRuntimeReadback');
+        if(observedDirect!==opening||observed.authority!==opening.authority||observed.receipt!==opening.completion||
+            observed.generation===opening.generation||ack&&observed.generation!==ack.generation)
+            throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+        completedDirect=observedDirect=observed;
+        return true;
     }
     const readOrdinaryScopedDirectPreimage=preimage=>require('./rebuildRelayDirect').observeOrdinaryScopedAuthority(
         runOrdinaryScopedRead,authority.machineId,String(node._id??''),authority.installation,preimage);
@@ -1524,6 +1550,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
                 bridgeUnit:generateBridgeSystemdService(),bridgeActive:side.active,...(account&&{accountMap})},account});
             networkProof=published.proof;
             bridgeUnchanged=published.bridgeUnchanged===true;
+            completedDirect=undefined;
         }
         if(account){
             if(!bridgeUnchanged)throw fail('REBUILD_L2TP_APPLY_NETWORK_REFUSED');
@@ -1700,7 +1727,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
                     throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
                 return runOrdinaryScopedRead(command,{timeout:rpcTimeout,maxOutputBytes:65536,stdin});
             },
-            ...(authority.relay&&authority.installation&&{readOrdinaryScopedDirectAuthority})}),
+            ...(authority.relay&&authority.installation&&{readOrdinaryScopedDirectAuthority,completeOrdinaryScopedRuntime})}),
         ...(authority?.merged&&{verifyIdentity}),
         ...(authority?.relay&&{observeAccountPorts}),
         readExact:(profile,sha256)=>read(profile,sha256,true),

@@ -1475,7 +1475,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const readDirect = async () => {
                     if(!directBinding)return;
                     const { paired, bytes } = await readDirectProfiles();
-                    const authority = await transports.get(opening.reserveId).readOrdinaryScopedDirectAuthority();
+                    const authority = await transports.get(opening.reserveId).readOrdinaryScopedDirectAuthority(Boolean(opening.busy));
                     checkDirectPins(paired);
                     return {state:directState,bytes,pins:paired,authority};
                 };

@@ -1,7 +1,7 @@
 'use strict';
 
 const stages = Object.freeze([
-    'recheck', 'controller-inspect-before', 'sibling-before', 'profile-attest-before',
+    'recheck', 'controller-inspect-before', 'sibling-before', 'direct-runtime-completion', 'profile-attest-before',
     'profile-replace', 'profile-readback', 'profile-inspect-read', 'profile-inspect-runtime',
     'profile-attest-after', 'profiles-attest', 'controller-inspect-after', 'controller-apply',
     'controller-ready', 'carriers-ready', 'final-attest', 'settle',
@@ -12,7 +12,8 @@ const codes = Object.freeze([
     'REBUILD_FAMILY_PROFILE_REFUSED', 'REBUILD_FAMILY_PROFILE_BUSY',
     'REBUILD_FAMILY_PROFILE_APPLIED_UNVERIFIED', 'REBUILD_FAMILY_PROFILE_OUTCOME_UNKNOWN',
     'REBUILD_PATH_CONTROLLER_UNAVAILABLE', 'REBUILD_PATH_CONTROLLER_FAILED', 'REBUILD_PATH_GROUP_INVALID',
-    'REBUILD_MAIN_AUTHORITY_UNPROVED', 'REBUILD_OPERATION_STALE', 'UNCLASSIFIED',
+    'REBUILD_MAIN_AUTHORITY_UNPROVED', 'REBUILD_OPERATION_STALE', 'REBUILD_L2TP_ORDINARY_SCOPED_AUTHORITY_UNPROVED',
+    'REBUILD_L2TP_SCOPED_RUNTIME_IO', 'UNCLASSIFIED',
 ]);
 const roles = Object.freeze(['portal', 'reserve', 'gateway']);
 const fields = Object.freeze(['bootId', 'generation', 'config', 'running', 'enabled', 'release']);
