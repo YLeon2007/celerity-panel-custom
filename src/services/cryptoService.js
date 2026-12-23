@@ -40,6 +40,9 @@ class CryptoService {
      */
     decryptSafe(value) {
         if (!value) return '';
+        // encrypt() always emits the OpenSSL "Salted__" header. Without it CryptoJS
+        // picks a random salt and can turn legacy plaintext into garbage.
+        if (!String(value).startsWith('U2FsdGVkX1')) return value;
         try {
             const d = this.decrypt(value);
             if (d) return d;
