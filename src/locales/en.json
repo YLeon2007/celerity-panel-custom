@@ -1806,6 +1806,7 @@
     "linkTitle": "Review link deletion",
     "loading": "Checking what the panel knows about this target…",
     "unavailable": "The deletion check is unavailable. Nothing was sent for deletion.",
+    "refreshUnavailable": "Fresh data could not be read.",
     "truncated": "The panel could not check the full inventory or reach all of its records. The information below may be incomplete; deletion cannot proceed from this window.",
     "absent": "The panel record was not found. This does not verify anything on the servers.",
     "ready": "You can continue.",

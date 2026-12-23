@@ -236,7 +236,13 @@
         subject.hidden = !target;
         subject.textContent = target ? display(target.label, target.id) : '';
         if (!report) {
-            setStatus(state.phase === 'loading' ? copy.loading : copy.unavailable, state.phase !== 'loading');
+            const loading = state.phase === 'loading';
+            if (state.refusal) {
+                setStatus(state.refusal, true);
+                body.append(text('p', loading ? copy.loading : copy.refreshUnavailable));
+            } else {
+                setStatus(loading ? copy.loading : copy.unavailable, !loading);
+            }
             return;
         }
 

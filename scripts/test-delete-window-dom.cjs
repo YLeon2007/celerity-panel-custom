@@ -170,6 +170,39 @@ test('a displayed stock Preview refusal rereads once after dismissal without sen
     assert.deepEqual(calls, [first]);
 });
 
+test('a failed fresh read keeps the stock Preview refusal and offers no action', async () => {
+    const ui = fixture('ru');
+    const done = Promise.withResolvers();
+    const reason = 'На сервере нельзя проверить профиль';
+    const calls = [];
+    const options = { kind: 'link', id: first, unreachable: () => { calls.push(first); ui.showStock(); return done.promise; } };
+    const value = report('link', first, { links, actions: { ...ordered.actions, chain: false, unreachable: true } });
+    ui.open(options);
+    await ui.read(0, value);
+    ui.action('unreachable').click();
+    ui.previewRefused(first, reason);
+    assert.equal(ui.dialog.open, false);
+    assert.equal(ui.requests.length, 1);
+    ui.hideStock();
+    done.resolve();
+    await tick();
+    assert.equal(ui.dialog.open, true);
+    await ui.read(1, {}, 503);
+    assert.equal(ui.part('Status').textContent, reason);
+    assert.equal(ui.part('Body').textContent, 'Свежие данные прочитать не удалось.');
+    assert.equal(ui.part('Actions').childElementCount, 0);
+    assert.deepEqual(calls, [first]);
+    const check = ['GET', `/panel/delete-precheck/link/${first}`];
+    assert.deepEqual(ui.requests.map(({ method, url }) => [method, url]), [check, check]);
+    ui.cancel();
+    ui.open(options);
+    await ui.read(2, value);
+    assert.equal(ui.part('Status').textContent, ui.copy.ready);
+    assert.ok(ui.action('unreachable'));
+    assert.deepEqual(ui.requests.map(({ method, url }) => [method, url]), [check, check, check]);
+    assert.deepEqual(calls, [first]);
+});
+
 test('known exit refusal paints the exact link and names its owner, without repeating unverified on every card', async () => {
     const ui = fixture('ru', { realGraph: true });
     const result = report('link', first, { hosts: hosts.map(host => ({ ...host, flag: '🇱🇻' })), links,

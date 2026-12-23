@@ -144,6 +144,32 @@ test('the route, shared dialog and localized removal refusal lists match', async
     }
 });
 
+for (const [name, respond, reason] of [
+    ['typed HTTP refusal', () => ({ status: 409, data: { error: {
+        code: 'REBUILD_UNREACHABLE_MAIN_HOST_AUTHORITY_UNPROVED', message: privateText,
+    } } }), 'REBUILD_UNREACHABLE_MAIN_HOST_AUTHORITY_UNPROVED'],
+    ['blocked plan', () => ({ data: { linkId, mode: 'panel-only', skipped: [
+        { nodeId, side: 'source' }, { nodeId: peerId, side: 'target' },
+    ], changes: [], dependencies: [{ kind: 'route-group', id: peerId }] } }), 'REBUILD_UNREACHABLE_IN_USE'],
+    ['unreadable reply', () => { throw new Error(privateText); }, undefined],
+]) test(`unreachable Preview: ${name} passes the displayed refusal to the deletion window`, async t => {
+    const ui = await fixture(t, 'en', 'unreachable', respond, { canRemoveUnreachable: true });
+    const notices = [];
+    ui.window.C3DeleteWindow = { previewRefused: (...args) => notices.push(args) };
+    const result = ui.remove();
+    await flush();
+    const copy = ui.labels.removeUnreachable;
+    const expected = [copy.refused, reason && copy.reasons[reason]].filter(Boolean).join(' ');
+    assert.equal(ui.dialog.open, true);
+    assert.equal(ui.part('Apply').hidden, true);
+    assert.equal(ui.part('Warning').textContent, expected);
+    assert.ok(!expected.includes(privateText));
+    ui.part('Cancel').click();
+    assert.equal(await result, undefined);
+    assert.deepEqual(ui.calls, [{ method: 'POST', path: `/api/cascade/rebuild/links/${linkId}/remove-unreachable/preview`, body: {} }]);
+    assert.deepEqual(notices, [[linkId, expected]]);
+});
+
 for (const path of ['original', 'modern', 'ordinaryOnly']) test(`${path}: a session change invalidates consent before DELETE`, async t => {
     const ui = await fixture(t, 'en', path, ({ method }) => {
         assert.equal(method, 'POST');

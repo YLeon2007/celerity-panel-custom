@@ -1766,16 +1766,21 @@
                 else refusal = data?.error?.code;
             } catch (_) { /* A failed preview never supplies authority. */ }
             if (window._networkCsrfToken !== csrf) return await showRefusal(copy.sessionChanged);
-            if (!plan) return await showRefusal(removalWarning(copy, 'refused', refusal), copy.title);
+            if (!plan) {
+                const warning = removalWarning(copy, 'refused', refusal);
+                noteRemovalPreviewRefusal(linkId, warning);
+                return await showRefusal(warning, copy.title);
+            }
             if (plan.mode === 'ordinary') {
                 return await removeOrdinary(linkId, csrf, lookupNode, copy);
             }
             const oneSide = plan.mode === 'one-side';
             const notice = oneSide ? plan.text(copy.oneSideWarning) : copy.panelOnlyWarning;
+            const warning = plan.allowed ? [notice, plan.relayWarning].filter(Boolean).join('\n\n') :
+                removalWarning(copy, 'refused', plan.blocked ? 'REBUILD_UNREACHABLE_IN_USE' : undefined);
+            if (!plan.allowed) noteRemovalPreviewRefusal(linkId, warning);
             const approved = await showRebuildPreview({ title: copy.title, details: plan.details, allowed: plan.allowed,
-                warning: plan.allowed ? [notice, plan.relayWarning].filter(Boolean).join('\n\n') :
-                    removalWarning(copy, 'refused', plan.blocked ? 'REBUILD_UNREACHABLE_IN_USE' : undefined),
-                applyLabel: copy.confirmPanelOnly, progressWaiting: true }, labels);
+                warning, applyLabel: copy.confirmPanelOnly, progressWaiting: true }, labels);
             if (!approved) return;
             if (applyAttempt) return await showApplyUnknown();
             if (window._networkCsrfToken !== csrf) return await showRefusal(copy.sessionChanged);
