@@ -2198,7 +2198,8 @@
         "succeeded": "操作已完成",
         "failed": "操作失败或被拒绝",
         "unknown": "结果未知。继续前请检查操作和当前状态。",
-        "waiting": "等待确认"
+        "waiting": "等待确认",
+        "refused": "请求已被拒绝。"
       },
       "stage": {
         "snapshot": "读取拓扑快照",

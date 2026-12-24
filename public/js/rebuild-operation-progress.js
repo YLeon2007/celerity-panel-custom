@@ -125,9 +125,10 @@
             ? format(words.ordinal, { index: stepNumber, count: stepCount }) : '';
         root.querySelector('[data-progress-text]').textContent = status === 'waiting' ? '' : [ordinal, stageText(current, !ordinal)].filter(Boolean).join(' · ');
         const rawPercent = workPercent(detail);
-        const percent = integer(rawPercent) && rawPercent <= 100 && status !== 'waiting'
+        const hideBar = status === 'waiting' || status === 'refused';
+        const percent = integer(rawPercent) && rawPercent <= 100 && !hideBar
             ? Math.min(status === 'succeeded' ? 100 : 99, rawPercent) : null;
-        bar.hidden = status === 'waiting';
+        bar.hidden = hideBar;
         if (percent !== null) bar.value = percent;
         else bar.removeAttribute('value');
         root.querySelector('[data-progress-percent]').textContent = percent === null ? '' : `${percent}%`;
@@ -201,15 +202,18 @@
                 await pause();
             }
         })();
-        let accepted = false;
+        let disposition;
         try {
             const value = await pending;
-            try { accepted = acknowledge(value) === true; } catch { /* Display only. */ }
+            try { disposition = acknowledge(value); } catch { /* Display only. */ }
             return value;
         } finally {
             polling = false;
             void observer.catch(() => {});
-            const display = detail => show(accepted ? 'succeeded' : detail?.status === 'failed' ? 'failed' : 'unknown', detail);
+            // An explicit refusal in the original response outranks advisory
+            // progress. Keep the journal rows and the caller's reply unchanged.
+            const display = detail => show(disposition === true ? 'succeeded' : disposition === 'refused' ? 'refused'
+                : detail?.status === 'failed' ? 'failed' : 'unknown', detail);
             display(last);
             if (epoch === generation) void readJournal(id, kind).then(detail => { if (detail) display(detail); }).catch(() => {});
         }

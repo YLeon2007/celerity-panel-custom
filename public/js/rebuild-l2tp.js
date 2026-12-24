@@ -110,6 +110,8 @@
             || ([400, 403, 429].includes(response.status) && data && (typeof error?.code === 'string'
                 || typeof data.code === 'string' || response.status === 429))) return 'failed';
     }
+    const installRefused = (response, data) => response.status >= 400 && response.status < 500
+        && !ambiguous(response, data) && data?.error?.outcome === 'refused' && typeof data.error.code === 'string';
     function sendObserved(scope, send, acknowledge) {
         const progress = window.C3RebuildProgress;
         if (!progress?.observe || !progress.newId || !progress.headers) return send({});
@@ -126,6 +128,7 @@
         return progress.observe(id, operationKinds[scope], () => send(headers), result => {
             const disposition = acknowledge(result);
             if (disposition) forgetOperation(scope, id);
+            if (scope === 'install' && installRefused(result.response, result.data)) return 'refused';
             return disposition === 'succeeded';
         });
     }
@@ -557,7 +560,10 @@
             const result = await progress.observe(id, operationKinds[stage], () => {
                 if (!active || current !== flow || !dialog.open || !samePointer(pointer, readWindowPointer())) throw new Error();
                 return post(url, body, undefined, token, current.csrf, { ...headers, ...continuation });
-            }, ({ response, data }) => response.ok && !ambiguous(response, data) && !noRetry(data) && acknowledged(data));
+            }, ({ response, data }) => {
+                if (stage === 'install' && installRefused(response, data)) return 'refused';
+                return response.ok && !ambiguous(response, data) && !noRetry(data) && acknowledged(data);
+            });
             return { ...result, pointer };
         } catch { return {}; } // Lost reply, not a retry signal.
     }

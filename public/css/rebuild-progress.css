@@ -45,7 +45,8 @@
     margin-block-start: .5rem;
     box-shadow: none;
 }
-#rebuildOperationProgress[data-status="failed"], #rebuildOperationProgress[data-status="unknown"] {
+#rebuildOperationProgress[data-status="failed"], #rebuildOperationProgress[data-status="unknown"],
+#rebuildOperationProgress[data-status="refused"] {
     border-color: #fca5a5;
     background: #7f1d1d;
 }
@@ -56,6 +57,8 @@
     gap: .75rem;
     margin-bottom: .4rem;
 }
+#rebuildOperationProgress .rebuild-progress-heading strong { min-width: 0; }
+#rebuildOperationProgress .rebuild-progress-heading button { flex: none; white-space: nowrap; }
 #rebuildOperationJournal:not([open]), #rebuildOperationJournal [hidden] { display: none; }
 #rebuildOperationJournal {
     position: fixed;

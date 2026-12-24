@@ -2032,7 +2032,8 @@
         "succeeded": "Operation completed",
         "failed": "Operation failed or was refused",
         "unknown": "The outcome is unknown. Check the operation and current state before taking further action.",
-        "waiting": "Awaiting confirmation"
+        "waiting": "Awaiting confirmation",
+        "refused": "Request refused."
       },
       "stage": {
         "snapshot": "Read topology snapshot",

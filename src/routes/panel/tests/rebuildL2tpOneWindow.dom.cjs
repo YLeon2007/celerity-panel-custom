@@ -408,7 +408,11 @@ for (const [label, error, map] of [
     ['unknown', { ...topologyRefusal, outcome: 'unknown', linkId: blockedLink }, false],
 ]) test(`Install ${label} never selects a Preview target`, async context => {
     const server = state();
-    server.replies.push([200, probe], [200, verify], [200, grant], [409, { error }]);
+    server.replies.push([200, probe], [200, verify], [200, grant], call => {
+        if (!map) server.journals.set(call.journalId, { operationId: call.journalId, kind: 'l2tp-install', status: 'unknown',
+            current: { step: 'l2tp-preflight' }, events: [], completed: 2, total: 3, percent: 100 });
+        return [409, { error }];
+    });
     const f = await launch(context, server);
     await reachConfirm(f);
     f.click(f.approve('confirm'));
@@ -417,6 +421,12 @@ for (const [label, error, map] of [
     await flush();
     assert.equal(f.$(`${modal} ${previewButton}`).hidden, true);
     assert.equal(f.$('[data-admission-install-guide]').hidden, !map);
+    if (!map) {
+        const progress = f.$('#rebuildOperationProgress');
+        assert.equal(progress.dataset.status, 'unknown');
+        assert.ok(progress.textContent.includes(t('network.rebuildProgress.error.unconfirmed', 'en')));
+        assert.equal(progress.querySelector('[data-progress-percent]').textContent, '99%');
+    }
     assert.deepEqual(server.posts.map(call => call.path), ['probe', 'verify', 'confirm', 'install'].map(expectedPath));
 });
 
@@ -427,7 +437,11 @@ for (const mode of ['one window', 'already granted']) test(`an exact Install ref
         server.grant = true;
         return [200, grant];
     });
-    server.replies.push([409, { error: { ...topologyRefusal, linkId: blockedLink } }], [200, previewReport]);
+    server.replies.push(call => {
+        server.journals.set(call.journalId, { operationId: call.journalId, kind: 'l2tp-install', status: 'failed',
+            current: { step: 'l2tp-preflight' }, events: [], completed: 2, total: 3, percent: 100 });
+        return [409, { error: { ...topologyRefusal, linkId: blockedLink } }];
+    }, [200, previewReport]);
     const f = await launch(context, server);
     if (mode === 'one window') {
         await reachConfirm(f);
@@ -435,6 +449,10 @@ for (const mode of ['one window', 'already granted']) test(`an exact Install ref
     } else f.click('[data-install-url]');
     const selector = `${mode === 'one window' ? modal : `#relay-${id}`} ${previewButton}`;
     await until(() => f.$(selector)?.hidden === false, 'bound Preview action');
+    const progress = f.$('#rebuildOperationProgress');
+    assert.equal(progress.querySelector('[data-operation-status]').textContent, 'Request refused.');
+    assert.equal(progress.querySelector('[data-progress-percent]').textContent, '');
+    assert.equal(progress.querySelector('progress').hidden, true);
     assert.equal(server.posts.filter(call => call.path.endsWith('/install')).length, 1);
     assert.equal(server.posts.filter(call => call.path === l2tpPreviewPath).length, 0);
     f.click(selector);

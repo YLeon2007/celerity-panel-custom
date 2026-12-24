@@ -440,6 +440,16 @@ if (process.argv.includes('--assets-only')) {
             const guide = `${modal} [data-l2tp-link-preview]`;
             await expectText(guide, w.oneWindow.openLinkPreview);
             await expectText(field('install-guide'), w.oneWindow.openNetwork);
+            const progressStatus = '#rebuildOperationProgress [data-operation-status]';
+            assert.equal(await ff.evaluate(`${$(progressStatus)}.textContent`),
+                t('network.rebuildProgress.status.refused', locale));
+            assert.equal(await ff.evaluate(`${$('#rebuildOperationProgress [data-progress-percent]')}.textContent`), '');
+            assert.equal(await ff.evaluate(`(() => {
+                const button = ${$('#rebuildOperationProgress .rebuild-progress-heading button')};
+                const range = document.createRange();
+                range.selectNodeContents(button);
+                return getComputedStyle(button).whiteSpace === 'nowrap' && range.getClientRects().length === 1;
+            })()`), true, 'Journal button label fits on one line');
             assert.equal(state.requests.filter(r => r.path === previewPath).length, 0);
             await snap(state, 'refusal');
             await ff.click(guide);
