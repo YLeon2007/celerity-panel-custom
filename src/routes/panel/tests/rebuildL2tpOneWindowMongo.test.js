@@ -418,4 +418,62 @@ test('mounted one-window L2TP over real Mongo and stock panel', {
         assert.deepEqual(f.commands.slice(mark).filter(row => writes.has(row.name) && row.coll === 'cascadelinks'), []);
         await emptyInstall(f);
     });
+
+    await t.test('mounted Install and link Preview reject an inactive reserve tied only to the draft ID', { timeout: 20_000 }, async child => {
+        const { createRebuildService } = require('../../../services/rebuildService');
+        const profileReads = [];
+        // Keep the real router, service, locks and Mongo reads. Model only
+        // ordinary host observations, so RED can finish without SSH retries.
+        const connect = node => ({
+            attest: async () => {}, close: async () => {}, requireSupportedCore: async () => '26.3.27',
+            read: async profile => {
+                profileReads.push([String(node._id), profile]);
+                return { inbounds: [], outbounds: [], routing: { rules: [] } };
+            },
+        });
+        const f = await mounted(child, env, { cascade: true,
+            cascadeService: createRebuildService({ connect, connectBoundRelay: connect }) });
+        f.json(await f.admission('confirm', { challenge: await f.freshChallenge() }), 200);
+        const oid = digit => new f.mongoose.Types.ObjectId(digit.repeat(24));
+        const links = f.db.collection('cascadelinks');
+        const doc = { _id: oid('d') }, owner = { _id: oid('6') };
+        const linkId = String(doc._id);
+        const applied = await links.findOne(doc);
+        assert.ok(applied?.rebuildApplied);
+        child.after(async () => {
+            await links.deleteOne(owner, write);
+            await links.replaceOne(doc, applied, write);
+        });
+        assert.equal((await links.updateOne(doc, { $set: { status: 'pending', tunnelTransport: 'tcp', rebuildApplied: null },
+            $unset: { rebuildApplyEpoch: '', rebuildAppliedMainSha256: '' } }, write)).modifiedCount, 1);
+        const reference = { ...owner, portalNode: oid('7'), bridgeNode: oid('8'), active: false, status: 'deployed' };
+        assert.ok([reference.portalNode, reference.bridgeNode].every(node =>
+            ![String(applied.portalNode), String(applied.bridgeNode)].includes(String(node))));
+        assert.equal((await links.insertOne({ ...reference, rebuildRelayReserveFor: oid('9') }, write)).acknowledged, true);
+        const installRefusal = async () => f.json(await f.post(install, '{}'), 409).error;
+        const contacts = f.remote.contacts.slice();
+        const control = await installRefusal();
+        assert.deepEqual([control.code, control.outcome, control.linkId], ['REBUILD_L2TP_TOPOLOGY_NOT_APPLIED', 'refused', linkId]);
+        const observe = () => f.post('/api/cascade/rebuild/preview', { nodeId, linkId, intent: 'l2tp-install-link-observation' });
+        assert.equal(f.json(await observe(), 200).previewId, undefined);
+        assert.ok(profileReads.length > 0);
+        const readCount = profileReads.length;
+
+        assert.equal((await links.updateOne(owner, { $set: { rebuildRelayReserveFor: doc._id } }, write)).modifiedCount, 1);
+        const before = await links.find({}).sort({ _id: 1 }).toArray();
+        assert.deepEqual(await links.findOne(owner), { ...reference, rebuildRelayReserveFor: doc._id });
+        const mark = f.commands.length;
+        const blocked = await installRefusal();
+        const reply = await observe();
+        const preview = JSON.parse(reply.body);
+        assert.deepEqual([blocked.code, blocked.outcome, blocked.linkId, reply.status, preview.error?.code],
+            ['REBUILD_L2TP_TOPOLOGY_NOT_APPLIED', 'refused', undefined, 409, 'REBUILD_LINK_CHANGED']);
+        assert.equal(preview.preview, undefined);
+        assert.equal(preview.previewId, undefined);
+        assert.equal(profileReads.length, readCount);
+        assert.deepEqual(f.remote.contacts, contacts);
+        assert.deepEqual(await links.find({}).sort({ _id: 1 }).toArray(), before);
+        assert.deepEqual(f.commands.slice(mark).filter(row => writes.has(row.name) && row.coll === 'cascadelinks'), []);
+        await emptyInstall(f);
+    });
 });

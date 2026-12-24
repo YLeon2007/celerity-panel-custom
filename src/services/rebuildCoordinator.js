@@ -111,12 +111,15 @@ const unappliedDraft = row => row.rebuildApplied===null && !row.lifecycle && !ro
 function installDraftLink(rows, nodeId) {
     const link = uniqueIncidentLink(rows, nodeId);
     if (!link || link.status !== 'pending' || link.tunnelTransport !== 'tcp' || !unappliedDraft(link) ||
-        link.rebuildAppliedPathGroup != null || id(link.portalNode) !== nodeId ||
+        link.rebuildAppliedPathGroup != null || link.rebuildRelayPrimaryProbe != null || link.rebuildExit != null ||
+        id(link.portalNode) !== nodeId ||
         (link.source != null && id(link.source) !== nodeId) ||
         (link.target != null && id(link.target) !== id(link.bridgeNode))) return;
-    const scope = new Set(componentFor(rows, [nodeId]));
-    if (scope.size !== 2 || rows.some(row => row !== link && (row.active !== false || row.rebuildDelete) &&
-        ends(row).every(node => scope.has(node)))) return;
+    const target = id(link.bridgeNode), linkId = id(link);
+    if (componentFor(rows, [nodeId]).length !== 2 || rows.some(row => row !== link && (
+        // The ordinary graph omits private probe pins, endpoint aliases and inactive applied rows.
+        id(row.rebuildRelayPrimaryProbe) === linkId || [nodeId, target].includes(id(row.rebuildAppliedExit?.nodeId)) ||
+        ((row.active !== false || !unappliedDraft(row)) && incidentTo(row, target))))) return;
     return link;
 }
 function installDraftEndpoints(link, nodes) {
@@ -363,7 +366,7 @@ async function runGraph(d, req, retire = false) {
         if(installLinkObservation){
             // Include foreign/inactive owner rows, not just the incident component.
             await require('./rebuildRelayReserveAdmission').assertRelayReserveFree(null,{
-                nodeIds:ends(link), rows, code:'REBUILD_LINK_CHANGED',
+                nodeIds:ends(link), linkIds:[id(link)], rows, code:'REBUILD_LINK_CHANGED',
             });
             if(!installDraftEndpoints(link,await d.readInstallDraftEndpoints(ends(link))))throw fail('REBUILD_LINK_CHANGED');
         }

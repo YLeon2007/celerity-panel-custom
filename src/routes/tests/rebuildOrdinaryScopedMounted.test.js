@@ -168,22 +168,36 @@ for (const scenario of ['unique', 'unique non-anchor', 'ambiguous', 'drifted']) 
     } else assert.equal(response.body.error.previewGuidance, undefined);
 });
 
-for (const change of ['none', 'disjoint reserve', 'second link', 'same link applied', 'inactive reserve owner', 'reserve during readback']) {
+for (const change of ['none', 'disjoint reserve', 'second link', 'same link applied', 'inactive reserve owner',
+    'reserve during readback', 'inactive owner by link ID', 'owner by link ID during readback', 'detached probe by link ID',
+    'draft with detached probe', 'foreign source alias to bridge', 'foreign target alias to bridge',
+    'inactive applied listener on bridge', 'inactive applied exit on bridge', 'draft with desired exit']) {
     test(`mounted L2TP Install link Preview: ${change}`, async t => {
         const draft = { _id: FIRST, portalNode: R, bridgeNode: EAST, active: true,
             status: 'pending', tunnelTransport: 'tcp', rebuildApplied: null };
         const owner = { _id: GEO_EDGE, portalNode: P, bridgeNode: MIDDLE, active: false,
             rebuildAppliedRelayReserve: { nodeId: R } };
+        const foreign = { _id: GEO_EDGE, portalNode: P, bridgeNode: MIDDLE, active: false, rebuildApplied: null };
+        const ownerById = { ...foreign, rebuildRelayReserveFor: FIRST };
         const rows = [draft];
         if (change === 'second link') rows.push({ ...draft, _id: MIDDLE, portalNode: P });
         if (change === 'same link applied') rows[0] = { ...draft, status: 'deployed', rebuildApplied: {} };
         if (change === 'inactive reserve owner') rows.push(owner);
-        if (change === 'disjoint reserve') rows.push({ ...owner, rebuildAppliedRelayReserve: { nodeId: THIRD } });
+        if (change === 'disjoint reserve') rows.push({ ...owner, rebuildAppliedRelayReserve: { nodeId: THIRD }, rebuildRelayReserveFor: MIDDLE });
+        if (change === 'inactive owner by link ID') rows.push(ownerById);
+        if (change === 'detached probe by link ID') rows.push({ ...foreign, rebuildRelayPrimaryProbe: FIRST });
+        if (change === 'draft with detached probe') rows[0] = { ...draft, rebuildRelayPrimaryProbe: GEO_EDGE };
+        if (change === 'foreign source alias to bridge') rows.push({ ...foreign, active: true, source: EAST });
+        if (change === 'foreign target alias to bridge') rows.push({ ...foreign, active: true, target: EAST });
+        if (change === 'inactive applied listener on bridge') rows.push({ ...foreign, rebuildApplied: { listener: EAST } });
+        if (change === 'inactive applied exit on bridge') rows.push({ ...foreign, rebuildApplied: { listener: P }, rebuildAppliedExit: { nodeId: EAST } });
+        if (change === 'draft with desired exit') rows[0] = { ...draft, rebuildExit: { nodeId: EAST } };
+        const late = change === 'reserve during readback' ? owner : change === 'owner by link ID during readback' ? ownerById : null;
         let reads = 0, builds = 0;
         const noEffect = () => assert.fail('Install guidance must not dispatch');
         const service = { execute: input => runRebuild({
             global: fn => fn(async () => true), withNodes: (_ids, fn) => fn(),
-            async links() { return change === 'reserve during readback' && ++reads > 1 ? [...rows, owner] : rows; },
+            async links() { return ++reads > 1 && late ? [...rows, late] : rows; },
             readInstallDraftEndpoints: async () => [
                 { _id: R, type: 'xray', active: true, cascadeRole: 'relay' },
                 { _id: EAST, type: 'xray', active: true, cascadeRole: 'bridge' },
@@ -202,7 +216,8 @@ for (const change of ['none', 'disjoint reserve', 'second link', 'same link appl
         const reply = await app.send(`${base}/rebuild/preview`, { method: 'POST', body }).result;
         if (!['none', 'disjoint reserve'].includes(change)) {
             assert.deepEqual([reply.status, reply.body.error?.code], [409, 'REBUILD_LINK_CHANGED']);
-            assert.equal(builds, change === 'reserve during readback' ? 1 : 0);
+            assert.equal(builds, late ? 1 : 0);
+            assert.equal(reads, late ? 2 : 1);
             return;
         }
         assert.equal(reply.status, 200, reply.body.error?.code);
