@@ -2296,6 +2296,38 @@ test('mounted first native read refusal hands back the real scoped owner and adm
     assert.deepEqual(snapshot(), before);
 });
 
+test('mounted DIRECT busctl refusal is localized and Apply requires real lock handback', async t => {
+    const code = 'REBUILD_L2TP_XRAY_BUSCTL_FAILED';
+    const { t: translate } = require('../../middleware/i18n');
+    const { locks, trace } = dbModel([], []);
+    const result = { status: 'not-dispatched', allowed: false, retryAllowed: false, reason: code };
+    let handedBack = true;
+    const app = await mount(t, { async execute(input) {
+        if (input.preview) throw Object.assign(new Error(privateObservation), { code });
+        if (!handedBack) return { ...result, handbackConfirmed: true };
+        return locks.run(() => ({ ...result }), { allowStaleUnlock: false, ordinaryMembership: true });
+    } }, persistence().operations);
+    const post = (path, lang, body, id) => app.send(`${base}${path}`, { method: 'POST', body, lang, id, journal: false }).result;
+    for (const lang of ['en', 'ru', 'zh-CN']) {
+        const message = translate(`network.rebuildPreview.operationErrors.${code}`, lang);
+        const preview = await post('/rebuild/preview', lang, { linkId: FIRST });
+        assert.deepEqual([preview.status, preview.body], [409, { error: { code, message } }]);
+        const apply = await post(`/links/${FIRST}/deploy`, lang, { expectedPreview: 'a'.repeat(64) }, randomUUID());
+        assert.equal(apply.status, 409);
+        assert.equal(apply.body.applyOutcome, 'not-dispatched');
+        const error = apply.body.error;
+        assert.deepEqual([error.code, error.reason, error.outcome, error.handbackConfirmed, error.retryAllowed],
+            ['REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', code, 'not-dispatched', true, false]);
+        assert.equal(error.message, `${translate('network.rebuildPreview.mainCutover.notDispatched', lang)} ${message}`);
+    }
+    assert.equal(trace.filter(event => event === 'release-owner').length, 3);
+    handedBack = false;
+    const unconfirmed = await post(`/links/${FIRST}/deploy`, 'ru', { expectedPreview: 'a'.repeat(64) }, randomUUID());
+    assert.deepEqual([unconfirmed.status, unconfirmed.body.applyOutcome, unconfirmed.body.error.code,
+        unconfirmed.body.error.reason, unconfirmed.body.error.handbackConfirmed],
+        [409, 'unknown', 'REBUILD_MAIN_CUTOVER_UNRESOLVED', undefined, undefined]);
+});
+
 test('mounted scoped Apply projects runtime reads through the HTTP and operation journal dispositions', async t => {
     const journal = persistence();
     const { locks, trace } = dbModel([], []);

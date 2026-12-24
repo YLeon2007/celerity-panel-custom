@@ -5501,6 +5501,11 @@ def reattest_sample(request, backup, *, observe_main_tcp=None, observe_pinned_po
 
 
 SCOPED_AUTHORITY_READ = 'observe-ordinary-scoped-authority'
+SCOPED_RUNTIME_COMPLETE = 'complete-ordinary-scoped-runtime'
+
+
+class ScopedRuntimeIO(Exception):
+    pass
 
 
 def scoped_preimage_metadata(request, pin):
@@ -5544,10 +5549,29 @@ def scoped_preimage_metadata(request, pin):
     return {'sha256': pin['sha256'], 'generation': pin['generation'], 'metadata': first[3]}
 
 
-def observe_ordinary_scoped_authority(request):
+def scoped_settled_runtime(backup, observed):
+    bad = 'ROLLBACK_DRIFT'
+    runtime = backup['runtime']
+    epoch, units, processes, *_ = observed
+    need(('boot' in runtime) == ('pids' in runtime), bad)
+    recorded_boot = runtime['boot'] if 'boot' in runtime else installed_boot(backup)
+    need(epoch['boot'] == recorded_boot and epoch['invocations'][1:] == runtime['invocations'][1:], bad)
+    if 'pids' in runtime:
+        need(epoch['pids'][1:] == runtime['pids'][1:], bad)
+        return runtime
+    # A stock Install predates PID and boot pins. Preserve every non-MAIN
+    # invocation, and prove the live MAIN loaded the exact published file.
+    x = units[X]
+    main_loaded_after_file(x, processes[x['MainPID']], backup['currentApply']['files']['main'][1])
+    return {**runtime, 'boot': epoch['boot'], 'pids': epoch['pids']}
+
+
+def observe_ordinary_scoped_authority(request, lock_fd=None):
     bad = 'ROLLBACK_DRIFT'
     fields = {'action', 'machineId', 'backupId', 'nodeId', 'network'}
-    need(set(request) in (fields, fields | {'preimage'})
+    need(set(request) in (fields, fields | {'preimage'}, fields | {'settledLegacy'},
+                          fields | {'settledRuntimeReadback'})
+         and all(request[k] is True for k in ('settledLegacy', 'settledRuntimeReadback') if k in request)
          and all(type(request[key]) is str and re.fullmatch(pattern, request[key])
                  for key, pattern in (('machineId', r'[a-f0-9]{32}'), ('backupId', r'[a-f0-9]{32}'),
                                       ('nodeId', r'[a-f0-9]{24}'))), 'CANDIDATE_INVALID')
@@ -5573,7 +5597,7 @@ def observe_ordinary_scoped_authority(request):
         path, manifest, backup, _ = owned_installation(request)
         need(path == expected_path and generation is not None and manifest == entry(encode(backup)), bad)
         recovery_scan(os.path.dirname(path), lambda name: name != 'manifest.json', private=True)
-        applied, runtime = backup['currentApply'], backup['runtime']
+        applied = backup['currentApply']
         need(set(applied) == {'nodeId', 'files', 'bridgeActive', 'bridgeUnit', 'tcp'}
              and set(applied['files']) == {'main', 'bridge'} and type(applied['bridgeActive']) is bool
              and applied['nodeId'] == request['nodeId'] and 'bridge' not in backup['after']
@@ -5581,10 +5605,11 @@ def observe_ordinary_scoped_authority(request):
         records = reattest_files(backup)
         kind = network_kind(records['net'], request['network'], False, token, backup['after']['nft']['data'])
         need(kind != 'requires', bad)
-        epoch, units, processes, connections, policy, listeners = reattest_sample(request, backup)
+        observed = reattest_sample(request, backup)
+        epoch, units, processes, connections, policy, listeners = observed
         x = units[X]
-        need(epoch['boot'] == runtime['boot'] and epoch['invocations'][1:] == runtime['invocations'][1:]
-             and epoch['pids'][1:] == runtime['pids'][1:], bad)
+        need('boot' in backup['runtime'] or request.get('settledLegacy') is True, 'PREREQUISITE')
+        runtime = scoped_settled_runtime(backup, observed)
         bridge = unit(B)
         need(apply_bridge_state(bridge, applied['bridgeActive']) == applied['bridgeUnit'], bad)
         bridge_tcp = apply_tcp_pin(sock_rows(), bridge)
@@ -5610,15 +5635,55 @@ def observe_ordinary_scoped_authority(request):
                                     non_main, digest(connections), policy]))
         need(remove_generation(path) == generation and read(path, 2 * MAX_FILE) == manifest
              and remove_generation(path) == generation, bad)
-        return stable_pin, generation, digest(raw(manifest)), epoch['invocations'][0], processes[x['MainPID']]
+        completion = None if 'boot' in backup['runtime'] else digest(encode({**backup, 'runtime': {**runtime, **epoch}}))
+        return stable_pin, generation, digest(raw(manifest)), epoch['invocations'][0], processes[x['MainPID']], completion
 
-    with directory(SYSTEM) as system:
+    with (directory(SYSTEM) if lock_fd is None else contextlib.nullcontext(lock_fd)) as system:
+        if request.get('settledRuntimeReadback') is True:
+            # A lost response does not establish that the metadata writer
+            # has closed. Never infer completion from an in-progress rename.
+            fcntl.flock(system, fcntl.LOCK_SH | fcntl.LOCK_NB)
         first = sample(system)
         need(first == sample(system) and time.monotonic() < DEADLINE, bad)
-    return {'authority': first[0], 'receipt': first[2], 'generation': ':'.join(map(str, first[1]))}
+    result = {'authority': first[0], 'receipt': first[2], 'generation': ':'.join(map(str, first[1]))}
+    if first[5] is not None:
+        result['completion'] = first[5]
+    return result
 
 
-def reattest_runtime(request, lock_fd, *, repair_witness=None):
+def complete_scoped_runtime(request, lock_fd, opening):
+    """Perform one stock receipt re-attestation while the caller owns SYSTEM."""
+    bad = 'ROLLBACK_DRIFT'
+    scope_request = {**request, 'action': SCOPED_AUTHORITY_READ, 'settledLegacy': True}
+    need(observe_ordinary_scoped_authority(scope_request, lock_fd) == opening and 'completion' in opening, bad)
+    path, record, backup, _ = owned_installation(scope_request)
+    generation = remove_generation(path)
+    need(generation is not None and ':'.join(map(str, generation)) == opening['generation']
+         and digest(raw(record)) == opening['receipt'] and 'boot' not in backup['runtime'] and 'pids' not in backup['runtime'], bad)
+    observed = reattest_sample(scope_request, backup)
+
+    def confirm(first):
+        need(first == observed and first == reattest_sample(scope_request, backup), bad)
+        runtime = scoped_settled_runtime(backup, first)
+        need(digest(encode({**backup, 'runtime': {**runtime, **first[0]}})) == opening['completion'], bad)
+
+    try:
+        reattest_runtime(scope_request, lock_fd, repair_witness=(record, generation, confirm), complete_legacy=True)
+    except OSError as error:
+        raise ScopedRuntimeIO from error
+    except (Refusal, subprocess.TimeoutExpired) as error:
+        if isinstance(error, Refusal) and str(error) == XRAY_BUSCTL_FAILED:
+            raise
+        # The commit can be durable even when the writer has no acknowledgement.
+        # The next and only action is exact readback under this same lock.
+        pass
+    closing = observe_ordinary_scoped_authority(request, lock_fd)
+    need(set(closing) == {'authority', 'receipt', 'generation'} and closing['authority'] == opening['authority']
+         and closing['receipt'] == opening['completion'] and closing['generation'] != opening['generation'], bad)
+    return closing
+
+
+def reattest_runtime(request, lock_fd, *, repair_witness=None, complete_legacy=False):
     global REATTEST_ENTERED
     bad = RUNTIME_FOREIGN_CHANGE
     try:
@@ -5644,10 +5709,12 @@ def reattest_runtime(request, lock_fd, *, repair_witness=None):
         if confirm is not None:
             confirm(first)
         runtime = backup['runtime']
-        # No publication for an already-attested legacy epoch. In particular
+        # Unless this confirmed scoped operation must complete the layout,
+        # there is no publication for an already-attested legacy epoch. In particular
         # do not replace the original Install rollback witness for a no-op.
-        if (installed_boot(backup), runtime['invocations'], runtime.get('pids', epoch['pids'])) != (
-                epoch['boot'], epoch['invocations'], epoch['pids']):
+        if (complete_legacy and 'pids' not in runtime or
+                (installed_boot(backup), runtime['invocations'], runtime.get('pids', epoch['pids'])) != (
+                    epoch['boot'], epoch['invocations'], epoch['pids'])):
             replacement = entry(encode({**backup, 'runtime': {**runtime, **epoch}}))
             need(len(raw(replacement)) <= 2 * MAX_FILE, bad)
             REATTEST_ENTERED = True
@@ -5670,7 +5737,7 @@ def reattest_runtime(request, lock_fd, *, repair_witness=None):
     except (BlockingIOError, subprocess.TimeoutExpired):
         raise
     except (Refusal, OSError, ValueError, KeyError, TypeError, IndexError) as error:
-        if REATTEST_ENTERED or str(error) in ('IDENTITY', 'IN_FLIGHT', OBSERVATION_REQUIRED):
+        if REATTEST_ENTERED or str(error) in ('IDENTITY', 'IN_FLIGHT', OBSERVATION_REQUIRED, XRAY_BUSCTL_FAILED):
             raise
         raise Refusal(bad) from None
     return {'ok': True, 'backupId': request['backupId']}
@@ -5815,12 +5882,20 @@ def repair_missing_rule(request):
     return {'ok': True, 'backupId': token, 'repaired': True}
 
 
+XRAY_BUSCTL_FAILED = 'XRAY_BUSCTL_FAILED'
+
+
 def main_loaded_after_file(x, ticks, generation):
     # Bound proc birth from both the live clocks and systemd's timestamp at
     # launch. A later forward clock step must not make an old process new.
-    stamp = command('/usr/bin/busctl', '--no-pager', 'get-property', 'org.freedesktop.systemd1',
-                    '/org/freedesktop/systemd1/unit/xray_2eservice', 'org.freedesktop.systemd1.Service',
-                    'ExecMainStartTimestamp', 'ExecMainStartTimestampMonotonic')
+    try:
+        stamp = command('/usr/bin/busctl', '--no-pager', 'get-property', 'org.freedesktop.systemd1',
+                        '/org/freedesktop/systemd1/unit/xray_2eservice', 'org.freedesktop.systemd1.Service',
+                        'ExecMainStartTimestamp', 'ExecMainStartTimestampMonotonic', refusal=XRAY_BUSCTL_FAILED)
+    except BlockingIOError:
+        raise
+    except OSError:
+        raise Refusal(XRAY_BUSCTL_FAILED) from None
     words = re.fullmatch(rb't ([1-9][0-9]{0,19})\nt ([1-9][0-9]{0,19})\n', stamp)
     hz = os.sysconf('SC_CLK_TCK')
     need(words is not None and hz > 0 and ticks > 0, 'RUNTIME_UNPROVED')
@@ -9606,6 +9681,23 @@ def dispatch(request: dict[str, Any]):
         return repair_missing_rule(request)
     if action == SCOPED_AUTHORITY_READ:
         return observe_ordinary_scoped_authority(request)
+    if action == SCOPED_RUNTIME_COMPLETE:
+        need(set(request) == {'action', 'machineId', 'backupId', 'nodeId', 'network', 'opening'}, 'CANDIDATE_INVALID')
+        opening = request.get('opening')
+        need(type(opening) is dict and set(opening) == {'authority', 'receipt', 'generation', 'completion'} and
+             all(type(opening[k]) is str and re.fullmatch(r'[a-f0-9]{64}', opening[k]) for k in ('authority', 'receipt', 'completion')) and
+             type(opening['generation']) is str and re.fullmatch(r'(?:0|[1-9][0-9]{0,24})(?::(?:0|[1-9][0-9]{0,24})){2}', opening['generation']),
+             'CANDIDATE_INVALID')
+        try:
+            with directory(SYSTEM) as fd:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return complete_scoped_runtime({k: v for k, v in request.items() if k != 'opening'}, fd, opening)
+        except BlockingIOError:
+            raise
+        except OSError as error:
+            # A positive successor read cannot clear a reported host I/O
+            # fault, including one during the final observation after rename.
+            raise ScopedRuntimeIO from error
     if action in ACCOUNT_MAP_ACTIONS:
         return account_map_wire(request)
     cleanup = request.get('foreignCleanup')
@@ -9828,7 +9920,7 @@ def main():
         account_publication = action == 'publish-apply-profiles' and 'accountMap' in request
         account_layout = action in ACCOUNT_LAYOUT_CHECKS and 'account' in request
         if action in ('preflight', 'prove-applied-main', 'prepare-packages', 'reconcile-install', 'reattest-runtime', 'reattest-main',
-                      SCOPED_AUTHORITY_READ, RULE_REPAIR) + ACCOUNT_MAP_ACTIONS \
+                      SCOPED_AUTHORITY_READ, SCOPED_RUNTIME_COMPLETE, RULE_REPAIR) + ACCOUNT_MAP_ACTIONS \
                 or account_publication or account_layout or type(request) is dict and 'foreignCleanup' in request:
             def exact(condition):
                 if not condition and action == 'reattest-main':
@@ -9854,11 +9946,19 @@ def main():
             need(time.monotonic() < DEADLINE, 'IN_FLIGHT')
         if action in ('prepare-packages', 'reconcile-install', 'reattest-runtime', 'reattest-main') or action == 'preflight' and 'packagePreparation' in result:
             need(time.monotonic() < DEADLINE, 'IN_FLIGHT')
+    except ScopedRuntimeIO:
+        print('DIRECT_SCOPED_RUNTIME_IO', file=sys.stderr)
+        return 70
     except subprocess.TimeoutExpired:
         return unknown_rollback('TIMEOUT')
     except BlockingIOError:
         return unknown_rollback('UNPROVED')
     except Refusal as error:
+        if action == SCOPED_RUNTIME_COMPLETE and str(error) == XRAY_BUSCTL_FAILED:
+            # As with scoped I/O faults, even a published receipt does not
+            # clear the error. This action cannot write profiles or services.
+            print('DIRECT_' + XRAY_BUSCTL_FAILED, file=sys.stderr)
+            return 70
         if action == 'reattest-main':
             if REATTEST_ENTERED or type(error) is not MainReattestRefusal or time.monotonic() >= DEADLINE:
                 return 75

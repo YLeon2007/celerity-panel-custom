@@ -17,6 +17,7 @@ const {lifecycleScopedRefusal}=require('../services/rebuildClientChanges');
 const {projectAgentHealthReason}=require('../services/rebuildAgentHealth');
 const {neighborRefusalForError,componentSshUnavailable}=require('../services/rebuildNeighborRefusal');
 const {operationRefusalForError}=require('../services/rebuildKcpAdmission');
+const {firstApplyRefusalFor}=require('../services/rebuildRelayReserveScope');
 const {operationSshFailureForError,publicOperationErrorCode,operationErrorMessage}=require('../services/rebuildOperationErrors');
 const {reserveSnapshotRefusalFor,reserveSnapshotMissing,snapshotProfileMismatch,snapshotAccountState,
     isSnapshotWriteUnknown,shortLinkScopeReason,predecessorProfileMismatch}=require('../services/rebuildShortLinkScope');
@@ -318,13 +319,15 @@ function formatTransitRefusal(req,res,error,code,{noDispatchConfirmed,activation
     const fencePredicate=outcome!=='rolled-back'&&safeFencePredicate(error);
     const sshNodeId=outcome==='not-dispatched'&&activationRefusal?.detail.code==='SCOPE:SSH'&&activationRefusal.detail.nodeId;
     const runtimeFailure=outcome==='not-dispatched'&&runtimeReadFailure(activationRefusal);
-    const unavailable=outcome==='not-dispatched'&&ownValue(error,'reason')==='REBUILD_PATHS_UNAVAILABLE';
+    const reserveReason=outcome==='not-dispatched'&&ownValue(error,'reason');
+    const unavailable=reserveReason==='REBUILD_PATHS_UNAVAILABLE';
+    const busctlFailed=reserveReason==='REBUILD_L2TP_XRAY_BUSCTL_FAILED';
     return {code,outcome,retryAllowed:false,...(outcome==='not-dispatched'&&{handbackConfirmed:true}),...(fencePredicate&&{fencePredicate}),
-        ...(unavailable&&{reason:'REBUILD_PATHS_UNAVAILABLE'}),
+        ...((unavailable||busctlFailed)&&{reason:reserveReason}),
         failure:runtimeFailure||{phase,reason,...(checks&&{checks}),...(checkId&&{checkId}),...(sshNodeId&&{sshNodeId})},
         message:[copy(label),outcome==='unknown'&&phase&&copy(`phase.${phase}`),reason&&copy(`reason.${reason}`),
             checks&&`(${checks.join(', ')})`,sshNodeId&&`${copy('scopedSshUnavailable')} #${sshNodeId}`,
-            unavailable&&copy('reservePrimaryUnavailable')].filter(Boolean).join(' ')};
+            unavailable&&copy('reservePrimaryUnavailable'),busctlFailed&&operationErrorMessage(reserveReason,lang)].filter(Boolean).join(' ')};
 }
 // Do not echo arbitrary fingerprint input or any transport diagnostics. This
 // is the public label vocabulary, not the version-specific acceptance policy.
@@ -459,7 +462,13 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         // Advisory fields are confined to this read-only Preview route. Neither
         // an error's raw properties nor any request-supplied hint can mint one.
         if(outcome.preview&&!outcome.removal&&req.path==='/rebuild/preview'){
-            if(code==='REBUILD_NODE_SELECTION_DISABLED'){
+            const firstApply=applySession(req)&&firstApplyRefusalFor(e,outcome.previewInput);
+            if(firstApply&&objectId(req.body?.linkId)&&req.body.linkId.toLowerCase()===firstApply.anchorLinkId&&
+                (req.body.reserveNodeId===undefined||objectId(req.body.reserveNodeId)&&
+                    req.body.reserveNodeId.toLowerCase()===firstApply.reserveNodeId)){
+                error={code:'REBUILD_RELAY_RESERVE_FIRST_APPLY_REQUIRED',message:t('network.relayReserve.firstApplyRequired',lang),
+                    previewGuidance:firstApply};
+            }else if(code==='REBUILD_NODE_SELECTION_DISABLED'){
                 const hint=incidentLinkHintForError(e);
                 if(hint&&objectId(req.body?.nodeId)&&hint.nodeId===req.body.nodeId.toLowerCase()&&objectId(hint.linkId))
                     error={...error,previewGuidance:{kind:'incident-link',nodeId:hint.nodeId,linkId:hint.linkId}};
@@ -516,7 +525,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
  };
  const run=async(req,preview=false,remove=false,allowNode=false,allowConsent=false,outcome)=>{
   const body=req.body, expectedPreview=body?.expectedPreview;
-  if(['reserve-add-observation','reserve-add-preview'].includes(body?.intent))throw fail('REBUILD_INVALID_REQUEST');
+  if(['reserve-add-observation','reserve-add-preview','reserve-first-apply-preview'].includes(body?.intent))throw fail('REBUILD_INVALID_REQUEST');
   const startingApply=lateKcpCheck=>{
     if(outcome&&!preview){outcome.applyStarted=true;outcome.lateKcpCheck=lateKcpCheck;}
   };
@@ -531,6 +540,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
   const confirmation=consent?{acceptClientChanges:body.acceptClientChanges}:portalConsent?{acceptPortalRestart:body.acceptPortalRestart}:{};
   const observed=outcome?.progress?{progress:outcome.progress}:{};
   const executeSelected=(input,verify)=>{
+    if(outcome&&preview)outcome.previewInput=input;
     if(verify===undefined&&!preview&&!remove&&!portalConsent&&outcome?.operationId&&isOrdinaryScopedPreview(input,!!consent)){
         input.scopedOperationId=outcome.operationId;
     }
@@ -865,7 +875,15 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
             Object.getPrototypeOf(body)!==Object.prototype||Object.keys(body).length!==3||
             !objectId(body.linkId)||!objectId(body.reserveNodeId))throw fail('REBUILD_INVALID_REQUEST');
         const selector=body.intent==='reserve-add-observation'?'reserveProposal':'reserveAddExpected';
-        result=await timed(outcome,()=>service.execute({linkId:body.linkId.toLowerCase(),[selector]:body.reserveNodeId.toLowerCase(),
+        const input={linkId:body.linkId.toLowerCase(),[selector]:body.reserveNodeId.toLowerCase(),
+            preview:true,...(outcome.progress&&{progress:outcome.progress})};
+        outcome.previewInput=input;
+        result=await timed(outcome,()=>service.execute(input));
+    }else if(body?.intent==='reserve-first-apply-preview'){
+        if(!isRelayReserveEnabled(env)||!applySession(req)||!req.is('application/json')||
+            Object.getPrototypeOf(body)!==Object.prototype||Object.keys(body).length!==3||
+            !objectId(body.linkId)||!objectId(body.nodeId))throw fail('REBUILD_INVALID_REQUEST');
+        result=await timed(outcome,()=>service.execute({linkId:body.linkId.toLowerCase(),ownLinkNodeId:body.nodeId.toLowerCase(),
             preview:true,...(outcome.progress&&{progress:outcome.progress})}));
     }else if(incident){
         // Ordinary and older servers still reject the paired selector;
@@ -915,9 +933,10 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         }
         outcome.rolledBack=result.status==='rolled-back';
         const fencePredicate=safeFencePredicate(result);
-        const pathsUnavailable=outcome.noDispatchConfirmed&&result.reason==='REBUILD_PATHS_UNAVAILABLE';
+        const reserveReason=outcome.noDispatchConfirmed&&
+            ['REBUILD_PATHS_UNAVAILABLE','REBUILD_L2TP_XRAY_BUSCTL_FAILED'].includes(result.reason)&&result.reason;
         throw Object.assign(fail(result.status==='rolled-back'?'REBUILD_MAIN_CUTOVER_ROLLED_BACK':'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED'),
-            {failure:result.failure,...(fencePredicate&&{fencePredicate}),...(pathsUnavailable&&{reason:result.reason})});
+            {failure:result.failure,...(fencePredicate&&{fencePredicate}),...(reserveReason&&{reason:reserveReason})});
     }
     const reply={executionMode:'rebuild',status:'succeeded',...result};
     const applied=reply.executionMode==='rebuild'&&reply.status==='succeeded'&&reply.allowed===true

@@ -1022,6 +1022,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         let reserveCommitted = false;
         const nodeSelected=!retire&&req.nodeSelection===true;
         const incidentPreview=req.incidentNodeId!==undefined;
+        const advisoryLinkPreview=incidentPreview||req.ownLinkNodeId!==undefined;
         const exactRemoval=!retire&&exactRemovalRequest(req);
         const publicationConfirmed=!retire&&!req.preview&&isCascadePublicationPreview(req);
         let cascadePlan, publicationEffects=false, publicationCommitted=false;
@@ -1198,7 +1199,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             }
         },reserveConfirmation?{reclaimHealthOrphan:false,allowStaleUnlock:false,ordinaryMembership:true}:
             req.reserveProposal!==undefined?{reclaimHealthOrphan:false,allowStaleUnlock:false}:
-            req.ordinaryObservation||captureAppliedProfileScope||incidentPreview?{reclaimHealthOrphan:false,allowStaleUnlock:false}:(publicationConfirmed||membershipConfirmed||scopedConfirmed||exactRemoval&&!req.preview)?{allowStaleUnlock:false,ordinaryMembership:true}:
+            req.ordinaryObservation||captureAppliedProfileScope||advisoryLinkPreview?{reclaimHealthOrphan:false,allowStaleUnlock:false}:(publicationConfirmed||membershipConfirmed||scopedConfirmed||exactRemoval&&!req.preview)?{allowStaleUnlock:false,ordinaryMembership:true}:
             (serialEligible&&!req.preview)||ordinaryConfirmed?{allowStaleUnlock:false}:undefined),withNodes:(ids,fn)=>withNodes(ids,()=>{
                 require('./rebuildInFlight').noteNodes(ids);
                 return usingTransports(ordinaryTransports,()=>usingTransports(transports,fn));
@@ -1209,8 +1210,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             ...(reserveEnabled && { proposeRelayReserve:(links,linkId,nodeId)=>
                 require('./rebuildRelayReserveDraft').proposeRelayReserveDraft({Link,Node,State},linkId,nodeId,links),
                 async relayReserve({rows, ids, req, verify, originalInventory}) {
-                const { relayReserveOpening, planRelayReserveScope, isSimpleForkDirectState } = require('./rebuildRelayReserveScope');
-                const { requireReserveAddress } = require('./rebuildRelayReserveTopology');
+                const { relayReserveOpening, planRelayReserveScope, isSimpleForkDirectState, provePreparedBusyReserve,
+                    busyReserveInstallOnlyLink, firstApplyRefusal } = require('./rebuildRelayReserveScope');
+                const { requireReserveAddress, reserveMarker } = require('./rebuildRelayReserveTopology');
                 const { readReserveProfilePins, prepareRelayReserveActivation } = require('./rebuildRelayReserveActivation');
                 const { settleRelayReserve, sameReserveLinkRows } = require('./rebuildRelayReserveSettlement');
                 const { linkScopeCompositionHints, reserveIdentityRefusal, UNPROVED } = require('./rebuildShortLinkScope');
@@ -1249,6 +1251,18 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const nodes = (await readCards()).sort((a,b)=>String(a._id).localeCompare(String(b._id)));
                 requireProof(nodes.length === ids.length && sameReserveLinkRows(await readScope(),rows));
                 const input = {nodes, links:rows, linkId:req.linkId};
+                // Check a persisted Add before a snapshot capture or host contact.
+                // An existing reserve Remove never depends on this admission.
+                const selected = rows.find(row => String(row._id) === req.linkId);
+                if (selected?.rebuildRelayReserve && selected.rebuildAppliedRelayReserve == null) {
+                    const { nodeId:reserveId, inboundLinkId, outboundLinkId, geoOutboundLinkId } = reserveMarker(selected.rebuildRelayReserve);
+                    const owned = new Set([inboundLinkId,outboundLinkId,geoOutboundLinkId].filter(Boolean));
+                    const family = rows.filter(row => owned.has(String(row._id))).map(row => row.ipVersion ?? 4);
+                    if (family.includes(6)) {
+                        const states = await primaryRead(State.find({node:reserveId},null,{schemaLevelProjections:false}));
+                        require('./rebuildRelayReserveDraft').requireBusyDirectIpv4(rows,reserveId,owned,family,states);
+                    }
+                }
                 const opening = relayReserveOpening(input);
                 const liveIds = [...opening.roles.keys()];
                 const liveCards = nodes.filter(row => opening.roles.has(String(row._id)));
@@ -1259,7 +1273,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const machineIds = nodes.map(machineId);
                 // A withdrawal consumes an applied reserve receipt, not a
                 // detached stock snapshot the operator can prepare here.
-                const diagnoseStock = req.preview && opening.needsIdlePins;
+                const diagnoseStock = req.preview && opening.needsIdlePins && !opening.busy;
                 const proveReserveStock = async cards => {
                     const knownMachines = machineIds.filter(Boolean);
                     requireProof(new Set(knownMachines).size === knownMachines.length && new Set(nodes.map(card =>
@@ -1306,14 +1320,31 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 requireProof(snapshot);
                 if (Object.hasOwn(snapshot, 'coreIdentities')) await require('./rebuildCoreReattestation')
                     .verifyPublishedCoreSnapshot(snapshot, snapshotInput.nodes, verifyOwner, Link.db);
+                const additionalInput = opening.needsIdlePins && opening.busy ? {
+                    nodes:opening.busy.nodes,links:opening.busy.links,
+                } : undefined;
+                const additionalPredecessor = additionalInput && await linkSnapshots.read(additionalInput);
+                if (additionalInput) {
+                    requireProof(additionalPredecessor && additionalPredecessor._id !== snapshot._id);
+                    if (Object.hasOwn(additionalPredecessor, 'coreIdentities')) await require('./rebuildCoreReattestation')
+                        .verifyPublishedCoreSnapshot(additionalPredecessor, additionalInput.nodes, verifyOwner, Link.db);
+                }
                 const hints = linkScopeCompositionHints(snapshot);
+                if (additionalPredecessor) {
+                    const own = linkScopeCompositionHints(additionalPredecessor);
+                    for (const [id,version] of own.dialerVersions) {
+                        requireProof(!hints.dialerVersions.has(id));
+                        hints.dialerVersions.set(id,version);
+                    }
+                    for (const id of own.bridgesWithClientInbound) hints.bridgesWithClientInbound.add(id);
+                }
                 const owned = checkStockOpening();
                 function checkStockOpening() {
                     const draft = rows.find(row=>String(row._id)===req.linkId);
                     const marker = draft.rebuildRelayReserve ?? draft.rebuildAppliedRelayReserve;
                     const ownedIds = new Set([marker.inboundLinkId,marker.outboundLinkId,marker.geoOutboundLinkId].filter(Boolean).map(String));
                     const owned = rows.filter(row=>ownedIds.has(String(row._id)));
-                    const changingEdges = rows.filter(row => row===draft || owned.includes(row) ||
+                    const changingEdges = rows.filter(row => String(row._id)===req.linkId || owned.includes(row) ||
                         String(row.portalNode)===String(draft.bridgeNode));
                     requireProof(changingEdges.length === (opening.simple ? 6 : 4) && owned.length === (opening.simple ? 3 : 2) &&
                         changingEdges.every(row => !isKcp(row)));
@@ -1348,8 +1379,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         row===rawR2 && directState && isSimpleForkDirectState(directState) &&
                         Object.keys(directState).every(field=>isDeepStrictEqual(directState[field],rawR2[field])) &&
                         directState.rebuildMachineId===machineId(liveCards.find(card=>String(card._id)===opening.reserveId)) ||
-                        !opening.roles.has(String(row.node)) && row.status==='installed' && row.desiredState==='installed' &&
+                        (!opening.roles.has(String(row.node)) || opening.roles.get(String(row.node))==='preserved') &&
+                        row.status==='installed' && row.desiredState==='installed' &&
                         row.routingMode==='follow-relay' && row.routingVersion===1 && row.routeGroup==null && row.activePathKey==null));
+                    if (opening.busy) requireProof(directState);
                     if ([...activeStates.values()].some(row => Object.hasOwn(row, accountMapField)) ||
                         await hasStoredAccountExit(L2tpUser,activeStates,verifyOwner)) {
                         if (diagnoseAccounts) throw snapshotRefusal(snapshotAccountState);
@@ -1362,7 +1395,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     appliedBridgeClients:hints.bridgesWithClientInbound};
                 // Proposed links have no persisted key rows. This observation
                 // cannot issue an Add token; full composition follows Save.
-                const composition = originalRows ? undefined : await prepareComposition(compositionInput);
+                const composition = originalRows ? opening.busy && await prepareComposition({ ...compositionInput,links:originalRows }) :
+                    await prepareComposition(compositionInput);
+                const rosters = opening.busy && { own:controlPlaneFor(opening.busy.nodes), portal:controlPlaneFor(opening.busy.portalNodes) };
                 const sortCards = cards => cards.sort((a,b)=>String(a._id).localeCompare(String(b._id))).map(withoutNodeTelemetry);
                 const cardPreimage = sortCards(nodes.slice());
                 const checkedRows = async session => {
@@ -1409,7 +1444,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 }
                 const checkCores = async () => requireProof(isDeepStrictEqual(await readCores(),cores),'REBUILD_PREVIEW_CHANGED');
                 req.progress?.advance?.('profiles');
-                const pins = await readReserveProfilePins(transports,opening.roles,{needsIdlePins:opening.needsIdlePins,preview:req.preview}).catch(async error=>{
+                const pinOptions = { complete:!!opening.busy };
+                const pins = await readReserveProfilePins(transports,opening.roles,{...pinOptions,needsIdlePins:opening.needsIdlePins,preview:req.preview}).catch(async error=>{
                     if (originalRows && error?.code==='REBUILD_RELAY_RESERVE_BRIDGE_MISSING') {
                         await checkedRows();
                         await verifyOwner();
@@ -1419,20 +1455,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     }
                     throw error;
                 });
-                if (originalRows) {
-                    await checkedRows();
-                    if (!directState) {
-                        const bridge = pins.find(pin=>pin.nodeId===opening.reserveId&&pin.profile==='bridge');
-                        requireProof(bridge?.sha256===profileSha256(profileBytes(emptyRebuildBridgeProfile())) &&
-                            await idleRelayBridgeInactive(transports.get(opening.reserveId)));
-                    }
-                    requireProof(isDeepStrictEqual(pins, await readReserveProfilePins(transports,opening.roles)),'REBUILD_PREVIEW_CHANGED');
-                    await checkedRows();
-                    await verifyOwner();
-                    return;
-                }
-                const idlePins = opening.needsIdlePins ? pins.filter(pin=>pin.nodeId===opening.reserveId) : undefined;
-                const readDirect = async () => {
+                const idlePins = opening.needsIdlePins && !opening.busy ? pins.filter(pin=>pin.nodeId===opening.reserveId) : undefined;
+                const readDirectProfiles = async () => {
                     if(!directBinding)return;
                     await recheckReserveBindings();
                     const transport = transports.get(opening.reserveId);
@@ -1444,10 +1468,60 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         // path, including its stock decoder and exact hash.
                         requireProof(isDeepStrictEqual(await transport.readExact(pin.profile,pin.sha256),JSON.parse(bytes[pin.profile])));
                     }
-                    const authority = await transport.readOrdinaryScopedDirectAuthority();
-                    requireProof(isDeepStrictEqual(paired,pins.filter(pin=>pin.nodeId===opening.reserveId)),'REBUILD_PREVIEW_CHANGED');
+                    return { paired, bytes };
+                };
+                const checkDirectPins = paired => requireProof(isDeepStrictEqual(paired,
+                    pins.filter(pin=>pin.nodeId===opening.reserveId)),'REBUILD_PREVIEW_CHANGED');
+                const readDirect = async () => {
+                    if(!directBinding)return;
+                    const { paired, bytes } = await readDirectProfiles();
+                    const authority = await transports.get(opening.reserveId).readOrdinaryScopedDirectAuthority(Boolean(opening.busy));
+                    checkDirectPins(paired);
                     return {state:directState,bytes,pins:paired,authority};
                 };
+                const checkSnapshots = async () => {
+                    requireProof(isDeepStrictEqual(await linkSnapshots.read(snapshotInput),snapshot) &&
+                        (!additionalInput || isDeepStrictEqual(await linkSnapshots.read(additionalInput),additionalPredecessor)),
+                        'REBUILD_PREVIEW_CHANGED');
+                };
+                if (req.preview === true && directBinding && opening.needsIdlePins) {
+                    const ownLinkId = busyReserveInstallOnlyLink({ opening, composition, snapshot, additionalPredecessor,
+                        pins, rosters, linkId:req.linkId });
+                    if (ownLinkId) {
+                        // Install may not have currentApply yet. Only a refusal
+                        // can stop before the native settled-authority reader.
+                        checkDirectPins((await readDirectProfiles()).paired);
+                        await checkCores();
+                        requireProof(isDeepStrictEqual(pins, await readReserveProfilePins(transports,opening.roles,pinOptions)),
+                            'REBUILD_PREVIEW_CHANGED');
+                        await checkedRows();
+                        await checkSnapshots();
+                        await recheckReserveBindings();
+                        await verifyOwner();
+                        throw firstApplyRefusal(req, { kind:'reserve-first-apply', anchorLinkId:req.linkId,
+                            reserveNodeId:opening.reserveId, linkId:ownLinkId });
+                    }
+                }
+                if (originalRows) {
+                    await checkedRows();
+                    if (opening.busy) {
+                        const direct = await readDirect();
+                        provePreparedBusyReserve({opening,composition,snapshot,additionalPredecessor,pins,direct,rosters,linkId:req.linkId});
+                        const proof = await transports.get(opening.reserveId).checkActivation({readOnly:true});
+                        requireProof(typeof proof === 'string' && /^[a-f0-9]{64}(?![\s\S])/.test(proof));
+                        requireProof((await readDirect())?.authority === direct.authority,'REBUILD_PREVIEW_CHANGED');
+                        await checkSnapshots();
+                        await checkCores();
+                    } else if (!directState) {
+                        const bridge = pins.find(pin=>pin.nodeId===opening.reserveId&&pin.profile==='bridge');
+                        requireProof(bridge?.sha256===profileSha256(profileBytes(emptyRebuildBridgeProfile())) &&
+                            await idleRelayBridgeInactive(transports.get(opening.reserveId)));
+                    }
+                    requireProof(isDeepStrictEqual(pins, await readReserveProfilePins(transports,opening.roles,pinOptions)),'REBUILD_PREVIEW_CHANGED');
+                    await checkedRows();
+                    await verifyOwner();
+                    return;
+                }
                 const readProbeTargets = () => {
                     if (!opening.simple || !opening.needsIdlePins) return undefined;
                     const raw = env.C3_REBUILD_SIMPLE_FORK_PROBES;
@@ -1460,7 +1534,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     } catch { throw fail('REBUILD_SIMPLE_FORK_PROBE_UNPROVED'); }
                 };
                 const direct = await readDirect();
-                const planInput = {...input,snapshot,idlePins,direct,probeTargets:readProbeTargets(),refreshedPortalVersion,
+                const planInput = {...input,snapshot,idlePins,direct,probeTargets:readProbeTargets(),refreshedPortalVersion,additionalPredecessor,rosters,
                     controlPlaneWithoutReserve:controlPlaneFor(nodes.filter(row=>String(row._id)!==opening.reserveId))};
                 const plan = planRelayReserveScope({...planInput,composition});
                 requireProof(pins.every(pin=>plan.profiles.some(row=>row.nodeId===pin.nodeId && row.profile===pin.profile &&
@@ -1481,8 +1555,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     if (result.code) throw fail(result.code);
                 }
                 const recheck = async () => {
-                    requireProof(sameReserveLinkRows(await checkedRows(),rows) && isDeepStrictEqual(await linkSnapshots.read({
-                        nodes:opening.snapshotNodes,links:opening.snapshotLinks}),snapshot),'REBUILD_PREVIEW_CHANGED');
+                    requireProof(sameReserveLinkRows(await checkedRows(),rows),'REBUILD_PREVIEW_CHANGED');
+                    await checkSnapshots();
                     const next = await prepareComposition(compositionInput);
                     const freshDirect = await readDirect();
                     requireProof(freshDirect?.authority===direct?.authority &&
@@ -1504,7 +1578,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                                     isDeepStrictEqual(await readCore(plan.controller.nodeId),portalCore),'REBUILD_PREVIEW_CHANGED');
                                 await checkBeforeCommit?.();
                             } : checkBeforeCommit});
-                    }});
+                            }});
                 req.progress?.advance?.('recheck');
                 if(req.preview)req.progress?.plan?.(['recheck','finish']);
                 await recheck();
@@ -1519,6 +1593,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 return {binding:scopedDigest(linkSnapshotBytes({wire:lane.binding,cores,states:rawStates,reserveRestart,
                     ...(directBinding && { directBinding:relayBindingIdentity(directBinding) })})),
                     portalRestart:plan.simple?undefined:lane.portalRestart,reserveRestart,previewGraph,
+                    ...(plan.reserveDnsStrategy && { reserveDnsStrategy:plan.reserveDnsStrategy }),
                     nodes:plan.startup.map(step=>{
                         const {before,after}=plan.changedProfileBytes(step.nodeId,step.profile);
                         return {nodeId:step.nodeId,name:plainName(nodes.find(row=>String(row._id)===step.nodeId).name),
@@ -1664,6 +1739,11 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const extraRelayDesired=composedNodes.some(node=>node.xray?.extraInbounds?.some(inbound=>inbound?.relayExitNodeId!=null));
                 const extraRelayApplied=composedNodes.some(node=>hasPossiblyAppliedRelayExitPins(node[extraRelayPinField]));
                 const graph=compileRebuildGraph({nodes:composedNodes,links,affectedNodeIds:ids,refuseAmbiguousDefault:true});
+                if(req.ownLinkNodeId!==undefined){
+                    const relay=graph.byNodeId.get(req.ownLinkNodeId);
+                    if(roles.get(req.ownLinkNodeId)!=='relay'||relay?.defaultLink?.id!==req.linkId)
+                        throw fail('REBUILD_LINK_CHANGED');
+                }
                 const survivingExits=new Set(graph.nodeIds.filter(id=>graph.byNodeId.get(id).hasExit));
                 let extraRelayPaths;
                 if(extraRelayDesired||links.some(link=>link.rebuildExit!=null)){
@@ -1733,7 +1813,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         anchor.rebuildApplied?.port != null && anchor.rebuildApplied.port !== anchor.tunnelPort) {
                         // A navigation hint cannot authorize Preview's legacy
                         // insert-only predecessor capture. Leave it untouched.
-                        if(incidentPreview)throw fail('REBUILD_SHORT_LINK_SCOPE_UNPROVED');
+                        if(advisoryLinkPreview)throw fail('REBUILD_SHORT_LINK_SCOPE_UNPROVED');
                         snapshot = await captureMissingStock({ nodes, links, verify: verifyLock, check: checkCapture,
                             progress: req.progress, priorPortLinkId: linkId, async qualify({ candidate, composition: previous, candidates: before }) {
                                 const { links: prepared } = previous;
@@ -2376,8 +2456,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                                     await cache.invalidateNodes();
                                     await cache.invalidateAllSubscriptions();
                                     require('./cascadeService')._invalidateTopologyCache();
-                                }});
-                            // The business helper joins raw Mongo admission to the composer proof.
+                                    }});
+                                    // The business helper joins raw Mongo admission to the composer proof.
                             step='PREVIEW_CHANGED';
                             path=verifyBusinessPath(business);
                             step='PATH_PLAN';
@@ -2887,11 +2967,11 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     // read/compared above and must pass the host's strict
                     // under-flock reattestation; keep checks on every peer.
                     if(settledRelay?.id===id)continue;
-                    // Node, incident-link and consent previews have no repair authority.
+                    // Node, advisory-link and consent previews have no repair authority.
                     // Preserve legacy repair for unrelated eligible link previews.
                     try{await preflight(id,()=>transports.get(id).checkActivation?.({
                         readOnly:!!req.preview||exactRemoval||nodeSelected||clientAccepted||!!kcpAdmission||!!ipv6Admission,
-                        reattestRuntime:!incidentPreview&&!req.ordinaryObservation&&!exactRemoval&&!nodeSelected&&!clientConsentPreview&&!clientAccepted&&!settledRelay&&!kcpAdmission&&!ipv6Admission&&!transitBlocked&&!accountExitPreviewOnly,
+                        reattestRuntime:!advisoryLinkPreview&&!req.ordinaryObservation&&!exactRemoval&&!nodeSelected&&!clientConsentPreview&&!clientAccepted&&!settledRelay&&!kcpAdmission&&!ipv6Admission&&!transitBlocked&&!accountExitPreviewOnly,
                     }));}
                     catch(error){
                         if(req.preview&&(!retire||id!==req.nodeId)&&inventoryNames.has(id)){

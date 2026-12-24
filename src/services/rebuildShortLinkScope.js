@@ -491,6 +491,73 @@ function snapshotProfileEvidence(snapshot) {
     return evidence;
 }
 
+// The held reserve planner must first prove both stock preimages (or the
+// current shared preimage on Remove) and build the successors with the normal
+// snapshot constructor and exact profile bytes. This is the independent
+// membership/receipt check at the atomic persistence boundary, not a composer.
+function checkBusyReserveSnapshotPartition({ records, nodes, links, profiles, plan, split, predecessor }) {
+    const cards = index(nodes, rowId), edges = index(links, rowId);
+    const pins = profileIndex(profiles, cards);
+    need(Array.isArray(records) && records.length === (split ? 2 : 1));
+    const seenNodes = new Set(), seenLinks = new Set();
+    for (const record of records) {
+        need(record?.version === VERSION && Array.isArray(record.nodes) && Array.isArray(record.links));
+        const take = (tuples, source, seen) => tuples.map(tuple => {
+            need(Array.isArray(tuple) && source.has(tuple[0]) && !seen.has(tuple[0]));
+            seen.add(tuple[0]);
+            return source.get(tuple[0]);
+        });
+        const componentNodes = take(record.nodes, cards, seenNodes);
+        const componentLinks = take(record.links, edges, seenLinks);
+        const scope = inventory(componentNodes, componentLinks);
+        const anchor = scope.edges.get(plan.linkId);
+        need(record._id === scope.scopeId && equal(record.nodes, scope.nodePins));
+        if (split) {
+            // Exactly one component contains the portal anchor and the other
+            // contains the busy DIRECT relay. Neither is a detached idle card.
+            need(Boolean(anchor) !== scope.cards.has(plan.directNodeId));
+            if (!anchor) need(componentLinks.some(row => String(row.portalNode) === plan.directNodeId));
+        }
+        const observed = profileIndex(record.profiles, scope.cards);
+        need(equal(record.profiles.map(slot), [...observed.keys()].sort((a, b) => a.localeCompare(b))));
+        for (const [key, pin] of observed) {
+            need(hex(pin.sha256, 64) && pin.sha256 === pins.get(key).sha256);
+            if (pin.installBaseMainSha256 !== undefined) need(pin.profile === 'main' &&
+                hex(pin.installBaseMainSha256, 64) && pin.installBaseMainSha256 !== pin.sha256 &&
+                scope.cards.get(pin.nodeId).cascadeRole === 'relay');
+        }
+        const hints = linkScopeCompositionHints(record);
+        need(equal(compositionHints(hints, scope.cards), { versions: record.versions, bridgeClientIds: record.bridgeClientIds,
+            followRelayStates: record.followRelayStates }));
+        if (scope.cards.has(plan.directNodeId)) need(record.followRelayStates.some(row => row.node === plan.directNodeId &&
+            row.routeGroup === null && (row.activePathKey === null || row.activePathKey === '')));
+        need([...scope.edges].sort(byId).every(([id, row], i) => {
+            let variants = [row];
+            const source = observed.get(`${row.portalNode}:main`);
+            // Detached records have the ordinary source-MAIN receipt. The
+            // shared image may retain an untouched link's old source receipt
+            // while the reserve overlay changes MAIN; its exact row pin is
+            // still compared below. Owned reserve artifacts have no such gap.
+            if (split || id === plan.linkId || plan.ownedLinkIds.includes(id)) {
+                need(row.rebuildAppliedMainSha256 === (source.installBaseMainSha256 ?? source.sha256));
+            }
+            if (predecessor && id === plan.linkId) {
+                need(confirmed.has(row.status) && row.rebuildDesiredEdited !== true ||
+                    row.status === 'pending' && row.rebuildDesiredEdited === true);
+                const projected = { ...row };
+                delete projected.rebuildRelayReserve;
+                variants = split ? [projected, { ...projected, rebuildRelayReserve: null }]
+                    : [{ ...projected, rebuildRelayReserve: row.rebuildAppliedRelayReserve }];
+            } else {
+                need(confirmed.has(row.status) && (row.rebuildDesiredEdited === undefined || row.rebuildDesiredEdited === false));
+            }
+            return variants.some(candidate => equal(record.links[i], [...applied(candidate),
+                fingerprint(workingSnapshot(candidate)), options(candidate)]));
+        }));
+    }
+    need(seenNodes.size === cards.size && seenLinks.size === edges.size);
+}
+
 function createLinkScopeSnapshotStore({ Link }) {
     const db = Link.db;
     const store = () => db.collection(COLLECTION);
@@ -584,6 +651,6 @@ function createLinkScopeSnapshotStore({ Link }) {
 }
 
 module.exports = { createAppliedLinkScopeSnapshot, createLinkScopeSnapshotStore, linkScopeCompositionHints,
-    priorLinkScopeComposition, planShortLinkScope, reserveIdentityRefusal, reserveSnapshotRefusalFor, reserveSnapshotMissing,
+    priorLinkScopeComposition, planShortLinkScope, checkBusyReserveSnapshotPartition, reserveIdentityRefusal, reserveSnapshotRefusalFor, reserveSnapshotMissing,
     snapshotProfileMismatch, snapshotAccountState, snapshotRefusal, snapshotWriteUnknown, isSnapshotWriteUnknown, appliedPortPredecessor,
     shortLinkScopeReason, predecessorProfileMismatch, coreScopeLinks, snapshotProfileEvidence, COLLECTION, UNPROVED };

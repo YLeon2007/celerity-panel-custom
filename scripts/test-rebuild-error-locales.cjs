@@ -361,6 +361,25 @@ test('scoped Apply displays the SSH node only after confirmed handback', () => {
     }
 });
 
+test('DIRECT busctl diagnostics display page-local copy for Preview and confirmed Apply refusal', () => {
+    const code = 'REBUILD_L2TP_XRAY_BUSCTL_FAILED';
+    const texts = [];
+    for (const lang of languages) {
+        const browser = preview(lang, false);
+        const labels = copy[lang].network.rebuildPreview;
+        const localized = labels.operationErrors[code];
+        assert.match(localized, /busctl.*D-Bus.*xray\.service/);
+        texts.push(localized);
+        assert.equal(browser.describeOperationFailure(409, { code, message: marker }).message, localized);
+        const refused = { code: 'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', outcome: 'not-dispatched', retryAllowed: false,
+            handbackConfirmed: true, reason: code, message: marker };
+        assert.equal(browser.describeApplyFailure(409, refused).message, `${labels.mainCutover.notDispatched} ${localized}`);
+        assert.equal(browser.describeApplyFailure(409, { ...refused, handbackConfirmed: false }).message, labels.mainCutover.unknown);
+        assert.equal(browser.describeApplyFailure(409, { ...refused, reason: `${code}\n` }).message, labels.mainCutover.notDispatched);
+    }
+    assert.equal(new Set(texts).size, languages.length);
+});
+
 test('scoped runtime diagnostics use exact HTTP enums and local copy in all three languages', () => {
     for (const lang of languages) {
         const browser = preview(lang, false);

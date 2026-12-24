@@ -152,7 +152,7 @@ async function fixture(t, fault = {}) {
     const State = { db, find: f=>query(()=>[
         ...(hasInstalledSibling ? [state] : []),
         ...(fault.reserveState === 'absent' ? [{node:R,status:'not_installed',desiredState:'absent'}]
-            : fault.reserveState ? [{...state,node:R}] : []),
+            : fault.reserveState || fault.reserveDirectState ? [{...state,node:R,...fault.reserveDirectState}] : []),
         ...(fault.accountMap ? [{...state,node:M,rebuildAppliedAccountMap:[{ipAddress:'192.0.2.120',port:32120}]}] : []),
     ].filter(row=>matches(row,f)).map(plainCopy)) };
     const snapshotStore = db.collection(COLLECTION);
@@ -566,6 +566,35 @@ test('new reserve flow explains the refusal for an existing L2TP state or own ch
         if (!leftover) assert.deepEqual(f.contacts,[]);
         assert.equal(f.store.owner,undefined);
     });
+});
+
+test('busy DIRECT reserve rejects IPv6 before any stock capture or host access', async t => {
+    const f = await fixture(t, { autoStock:true, dualPrimary:true, sharedPortal:false, anchorFamily:6,
+        reserveDirectState:{ installedAt:new Date('2026-01-01T00:00:00.000Z'), backupId:'b'.repeat(32),
+            rebuildMachineId:'3'.repeat(32), rebuildInstallToken:'00000000-0000-4000-8000-000000000001' } });
+    const restoreDraft = detachDraft(f);
+    const row = f.store.current.links.get(SIBLING_EXIT);
+    f.store.current.links.set(SIBLING_EXIT, { ...row, portalNode:R });
+    const code = 'REBUILD_RELAY_RESERVE_BUSY_IPV4_ONLY';
+    for (const [lang,message] of [
+        ['ru','Для R2 с L2TP резервная связь пока только по IPv4; выберите IPv4 в мастере'],
+        ['en','Reserve links for R2 with L2TP currently support IPv4 only. Select IPv4 in the wizard.'],
+        ['zh-CN','使用 L2TP 的 R2 暂仅支持 IPv4 备用链路，请在向导中选择 IPv4。'],
+    ]) {
+        const options = { headers:{ 'accept-language':lang } };
+        const before = reserveEstate(f);
+        for (const result of [await f.send('/rebuild/preview',observation,undefined,options), await reserveDraftRequest(f,options)]) {
+            assert.deepEqual(result, { status:409, body:{ error:{ code, message } } });
+        }
+        assert.deepEqual(reserveEstate(f),before);
+    }
+    restoreDraft();
+    const before = reserveEstate(f);
+    const result = await f.send('/rebuild/preview',boundAdd,undefined,{ headers:{ 'accept-language':'ru' } });
+    assert.equal(result.status,409);
+    assert.equal(result.body.error.code,code);
+    assert.deepEqual(reserveEstate(f),before);
+    assert.deepEqual([f.contacts,f.effects,f.dispatches,f.publications,f.store.commits],[[],[],[],[],[]]);
 });
 
 test('reserve preparation observation refuses a grant and a link added during its pin read', async t => {

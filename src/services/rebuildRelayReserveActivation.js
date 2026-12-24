@@ -14,10 +14,10 @@ const digest = value => createHash('sha256').update(value).digest('hex');
 const key = ({ nodeId, profile }) => `${nodeId}:${profile}`;
 const knownControllerRefusals = new Set(['stale', 'restored', 'invalid']);
 
-async function readReserveProfilePins(transports, roles, { needsIdlePins = false, preview = false } = {}) {
+async function readReserveProfilePins(transports, roles, { needsIdlePins = false, preview = false, complete = false } = {}) {
     const result = [];
     for (const [nodeId, role] of roles) {
-        const profiles = role === 'reserve' ? ['main', 'bridge'] : [role === 'portal' ? 'main' : 'bridge'];
+        const profiles = role === 'reserve' || complete ? ['main', 'bridge'] : [role === 'portal' ? 'main' : 'bridge'];
         const pins = await observeSelectedProfilePins(transports.get(nodeId), profiles).catch(error => {
             if (needsIdlePins && role === 'reserve' && error.code === 'REBUILD_MAIN_AUTHORITY_UNPROVED') {
                 if (error.detail === 'STEP:profile-pins-bridge-missing') {
@@ -39,21 +39,23 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
     let location, controllerDiff, portalRestart;
     const directNodeId = plan.directNodeId;
     const directTransport = directNodeId && transports.get(directNodeId);
+    const allowLegacyDirect = Boolean(directNodeId && plan.snapshotTransition);
     const directPins = () => ['main', 'bridge'].map(profile => expected.get(key({ nodeId: directNodeId, profile })));
     const observeDirect = async () => {
         await verify();
-        const authority = await directTransport.readOrdinaryScopedDirectAuthority();
+        const authority = await directTransport.readOrdinaryScopedDirectAuthority(allowLegacyDirect);
         // No runtime re-attestation, network migration, or writes in Preview.
         const proof = await directTransport.checkActivation({ readOnly: true });
         need([authority, proof].every(value => typeof value === 'string' && /^[a-f0-9]{64}(?![\s\S])/.test(value)));
         await verify();
         return { authority, proof };
     };
-    let originalDirect, settledDirect;
+    let originalDirect, operativeDirect, settledDirect;
     if (directNodeId) {
         need(plan.simple && roles.get(directNodeId) === 'reserve' && directPins().every(Boolean));
         originalDirect = await observeDirect();
         need(originalDirect.authority === directAuthority, 'REBUILD_PREVIEW_CHANGED');
+        operativeDirect = originalDirect;
     }
     const inverseDirection = plan.direction === 'add' ? 'remove' : 'add';
     const replacementScope = (role, direction, nodeId) => {
@@ -71,7 +73,7 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
     };
     const attest = async () => {
         await verify();
-        const fresh = await readReserveProfilePins(transports, roles);
+        const fresh = await readReserveProfilePins(transports, roles, { complete: !!plan.snapshotTransition });
         need(fresh.length === expected.size);
         for (const pin of fresh) {
             need(equal(pin, expected.get(key(pin))), 'REBUILD_PREVIEW_CHANGED');
@@ -196,7 +198,7 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
     const replaceDirect = async step => {
         phase('direct-attest-before', step);
         await attest();
-        need(equal(await observeDirect(), originalDirect), 'REBUILD_PREVIEW_CHANGED');
+        need(equal(await observeDirect(), operativeDirect), 'REBUILD_PREVIEW_CHANGED');
         const [main, bridge] = directPins();
         const image = originals.get(key(step));
         const bridgeBytes = await directTransport.readOrdinaryScopedProfile('bridge', bridge.sha256);
@@ -211,13 +213,13 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
         phase('direct-stage', step);
         await directTransport.stagePair(pair);
         await attest();
-        need(equal(await observeDirect(), originalDirect), 'REBUILD_PREVIEW_CHANGED');
+        need(equal(await observeDirect(), operativeDirect), 'REBUILD_PREVIEW_CHANGED');
         // No ordinary compensation can infer the outcome of this step. The
         // original DIRECT manifest owns publication, restart and finalization.
         phase('direct-publish', step);
         directEntered = submitted = true;
         await directTransport.prepareActivation();
-        need(equal(await observeDirect(), originalDirect), 'REBUILD_PREVIEW_CHANGED');
+        need(equal(await observeDirect(), operativeDirect), 'REBUILD_PREVIEW_CHANGED');
         await directTransport.putPair(pair);
         phase('direct-readback', step);
         const fresh = await readReserveProfilePins(transports, new Map([[directNodeId, 'reserve']]));
@@ -226,7 +228,7 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
         need((await directTransport.readOrdinaryScopedProfile('main', fresh[0].sha256)).equals(image.after) &&
             (await directTransport.readOrdinaryScopedProfile('bridge', fresh[1].sha256)).equals(bridgeBytes), 'REBUILD_READBACK_MISMATCH');
         settledDirect = await observeDirect();
-        need(settledDirect.proof !== originalDirect.proof, 'REBUILD_READBACK_MISMATCH');
+        need(settledDirect.proof !== operativeDirect.proof, 'REBUILD_READBACK_MISMATCH');
         // BRIDGE can rotate even when its exact octets and role did not change.
         for (const pin of fresh) expected.set(key(pin), pin);
         await attest();
@@ -320,6 +322,16 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
             await confirmController();
             phase('sibling-before');
             if (plan.siblingCarrier) await requireCarriers([plan.siblingCarrier], false);
+            if (allowLegacyDirect) {
+                phase('direct-runtime-completion');
+                if (await directTransport.completeOrdinaryScopedRuntime(originalDirect.authority, verify)) {
+                    // The stock network check hashes the raw manifest. Refresh
+                    // that proof for execution without replacing Preview consent.
+                    operativeDirect = await observeDirect();
+                    need(operativeDirect.authority === originalDirect.authority && operativeDirect.proof !== originalDirect.proof,
+                        'REBUILD_PREVIEW_CHANGED');
+                }
+            }
             let index = 0;
             for (const step of plan.startup) {
                 // DIRECT pair and native replacements both own their complete host RPC.
@@ -386,6 +398,14 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
             return { status: 'applied' };
         } catch (cause) {
             recordFailure(cause);
+            if (location?.stage === 'direct-runtime-completion' && !submitted &&
+                ['REBUILD_L2TP_ORDINARY_SCOPED_AUTHORITY_UNPROVED', 'REBUILD_MAIN_AUTHORITY_UNPROVED',
+                    'REBUILD_L2TP_SCOPED_RUNTIME_IO', 'REBUILD_L2TP_XRAY_BUSCTL_FAILED', 'REBUILD_PREVIEW_CHANGED'].includes(cause?.code)) {
+                // The receipt write can have landed, but no profile or service
+                // change was dispatched. The outer lock must acknowledge handback.
+                return { status: 'not-dispatched', allowed: false, retryAllowed: false,
+                    ...(cause.code === 'REBUILD_L2TP_XRAY_BUSCTL_FAILED' && { reason: cause.code }) };
+            }
             if (!directEntered && !uncertain && !committing && changed.length) {
                 progress?.inverse?.(undefined, 1, 1);
                 try { await compensate(); }

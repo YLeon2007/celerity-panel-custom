@@ -101,8 +101,8 @@ function stockEdge({ id, source, target, mode, protocol, link, domains, geoip, p
         || primaryExit && hasSettledSingleHopPathGroup(link));
 }
 
-function proveForkRows(graph, { anchor, primaryExit, primaryGeoExit, reserveIngress, reserveExit, reserveGeoExit }) {
-    const edges = [anchor, primaryExit, primaryGeoExit, reserveIngress, reserveExit, reserveGeoExit];
+function proveForkRows(graph, { anchor, primaryExit, primaryGeoExit, reserveIngress, reserveExit, reserveGeoExit, own }) {
+    const edges = [anchor, primaryExit, primaryGeoExit, reserveIngress, reserveExit, reserveGeoExit, ...(own?.edges ?? [])];
     const portal = graph.byNodeId.get(anchor.source);
     const primary = graph.byNodeId.get(anchor.target);
     const reserve = graph.byNodeId.get(reserveIngress.target);
@@ -116,7 +116,7 @@ function proveForkRows(graph, { anchor, primaryExit, primaryGeoExit, reserveIngr
     }));
     need(portal.outgoing.length === 2 && primary.incoming.length === 1 && primary.incoming[0] === anchor &&
         gate.incoming.length === 2 && geoGate.incoming.length === 2 &&
-        reserve.outgoing.length === 2 && reserve.outgoing.includes(reserveGeoExit));
+        reserve.outgoing.includes(reserveGeoExit));
     need(equal(rawRow(primaryGeoExit.link).geoRouting, rawRow(reserveGeoExit.link).geoRouting));
     need((reserveIngress.priority ?? 100) > (anchor.priority ?? 100));
     const sockets = new Set();
@@ -136,6 +136,34 @@ function proveForkRows(graph, { anchor, primaryExit, primaryGeoExit, reserveIngr
         sockets.add(socket);
         tags.add(tag);
     }
+}
+
+// The raw attached graph must split into two disjoint components when the
+// exact three owned wires are removed. Other paths cannot reconnect the fork
+// to R2, even if the extra edges would not win the default route.
+function busyForkComponent(graph, { anchor, primaryExit, primaryGeoExit, reserveIngress, reserveExit, reserveGeoExit }) {
+    const reserve = graph.byNodeId.get(reserveIngress.target);
+    const owned = new Set([reserveIngress, reserveExit, reserveGeoExit]);
+    if (reserve.incoming.every(edge => owned.has(edge)) && reserve.outgoing.every(edge => owned.has(edge))) return;
+    const forkNodes = new Set([anchor.source, anchor.target, primaryExit.target, primaryGeoExit.target]);
+    const nodes = new Set([reserve.id]), edges = new Set();
+    for (const nodeId of nodes) {
+        const entry = graph.byNodeId.get(nodeId);
+        need(!forkNodes.has(nodeId) && ['portal', 'relay', 'bridge'].includes(entry?.role));
+        stockNode(graph, nodeId, entry.role);
+        for (const edge of [...entry.incoming, ...entry.outgoing]) if (!owned.has(edge)) {
+            nodes.add(edge.source);
+            nodes.add(edge.target);
+            edges.add(edge);
+        }
+    }
+    need(reserve.outgoing.some(edge => !owned.has(edge) && edge.domains == null && edge.geoip == null));
+    for (const edge of edges) {
+        stockEdge(edge, false, edge.domains != null);
+        const raw = rawRow(edge.link);
+        need(raw.rebuildRelayReserve == null && raw.rebuildAppliedRelayReserve == null && raw.rebuildRelayReserveFor === undefined);
+    }
+    return { nodeIds: [...nodes].sort(), edges: [...edges].sort((a, b) => a.id.localeCompare(b.id)) };
 }
 
 /** Prove a pair of two-hop branches in a compiled, acyclic physical graph. */
@@ -189,8 +217,8 @@ function planRelayReserveTopology(graph, { allowSimpleFork = false } = {}) {
         need(new Set([portalId, primaryRelayId, reserveRelayId, gatewayId]).size === 4);
         need(reserveIngress.source === portalId && reserveIngress.target === reserveRelayId
             && reserveExit.source === reserveRelayId && reserveExit.target === gatewayId);
-        need(reserveRelay.incoming.length === 1 && reserveRelay.incoming[0] === reserveIngress
-            && reserveRelay.outgoing.length === ownedIds.length - 1 && reserveRelay.outgoing.includes(reserveExit));
+        need(reserveRelay.incoming.includes(reserveIngress) && reserveRelay.outgoing.includes(reserveExit) &&
+            (reserveGeoExit || reserveRelay.incoming.length === 1 && reserveRelay.outgoing.length === 1));
         need(!ownerByEdge.has(primaryExit.id) && !anchors.has(primaryExit.id));
         for (const edge of [anchor, primaryExit, reserveIngress, reserveExit]) {
             stockEdge(edge, !reserveGeoExit && edge === primaryExit);
@@ -212,8 +240,14 @@ function planRelayReserveTopology(graph, { allowSimpleFork = false } = {}) {
                 stockEdge(edge, false, true);
                 branchEdges.add(edge.id);
             }
-            proveForkRows(graph, { anchor, primaryExit, primaryGeoExit, reserveIngress, reserveExit, reserveGeoExit });
-            fork = { primaryGeoExit, reserveGeoExit, geoGatewayId };
+            const branch = { anchor, primaryExit, primaryGeoExit, reserveIngress, reserveExit, reserveGeoExit };
+            const own = busyForkComponent(graph, branch);
+            if (own && [...Object.values(branch), ...own.edges].some(edge => (edge.link.ipVersion ?? 4) !== 4)) {
+                const code = 'REBUILD_RELAY_RESERVE_BUSY_IPV4_ONLY';
+                throw Object.assign(new Error(code), { code });
+            }
+            proveForkRows(graph, { ...branch, own });
+            fork = { primaryGeoExit, reserveGeoExit, geoGatewayId, ...(own && { own }) };
         }
         if ([[anchor, reserveIngress], [primaryExit, reserveExit], ...(fork ? [[primaryGeoExit, reserveGeoExit]] : [])]
             .some(([primary, reserve]) => (primary.link.ipVersion ?? 4) !== (reserve.link.ipVersion ?? 4))) {

@@ -2074,6 +2074,9 @@
       "saveUnconfirmed": "无法确认草稿是否已保存。请关闭并重新打开以查看当前选择。",
       "prepare": "准备 R2",
       "prepareRequired": "R2 没有 BRIDGE 配置，请先准备该节点。",
+      "firstApplyRequired": "安装 L2TP 后，R2 还未应用过链路。请先对 R2 自己的链路点击「应用」，再添加备用中继。",
+      "firstApplyDraft": "请先清除尚未应用的备用选择并保存。面板不会自动更改草稿。",
+      "openOwnLinkPreview": "预览 R2 自己的链路",
       "prepareWarning": "面板将在 R2 上创建空的 BRIDGE 配置，但不会启动它。MAIN 可能重启，客户端入站保持不变，备用节点暂不接入。",
       "prepareCancelled": "已取消准备，未保存草稿。",
       "preparing": "正在准备 R2…",
@@ -2459,6 +2462,7 @@
         "confirm": "重启 MAIN 并应用",
         "unsupportedCore": "门户 #{nodeId} 上安装的 Xray {version} 构建不支持此备用链路变更。支持通过 SHA-256 验证的 Xray 26.3.27 和 26.11.9 构建。"
       },
+      "reserveDnsStrategy": "{node} 上的 Xray DNS 策略将从 {from} 切换为 {to}。这会影响 R2 的自有链路和 L2TP。",
       "reserveRestart": {
         "warning": "应用此备用中继变更时会重启以下 Xray 配置。这些节点上的现有连接可能中断。",
         "row": "{node} · {profile}：预计中断 {from}–{to} 秒。",
@@ -2485,6 +2489,7 @@
         "REBUILD_RELAY_RESERVE_FAMILY_ADDRESS_REQUIRED": "请为备用中继链路两端的节点配置所需 IP 地址族的地址。",
         "REBUILD_RELAY_RESERVE_L2TP_GRANT_PRESENT": "下一版本将支持将已配置 L2TP 或拥有独立链路的 R2 用作备用节点。",
         "REBUILD_RELAY_RESERVE_R2_NOT_IDLE": "下一版本将支持将已配置 L2TP 或拥有独立链路的 R2 用作备用节点。",
+        "REBUILD_RELAY_RESERVE_BUSY_IPV4_ONLY": "使用 L2TP 的 R2 暂仅支持 IPv4 备用链路，请在向导中选择 IPv4。",
         "REBUILD_RELAY_RESERVE_BRIDGE_MISSING": "R2 没有 BRIDGE 配置。只有未使用的中继可以准备。如果已保存草稿，请先清除备用选择并保存更改。",
         "REBUILD_IPV6_PROBE_UNAVAILABLE": "无法完成 IPv6 连通性检查。",
         "REBUILD_EXTRA_INBOUND_EXIT_INVALID": "额外入站的出口不可用。请先应用新链路，或选择其他门户到网桥的直连链路或继承路由。",
@@ -2562,6 +2567,7 @@
         "REBUILD_L2TP_APPLIED_LINK_UNPROVED": "无法验证 L2TP 中继上已应用的链路。",
         "REBUILD_L2TP_BASELINE_MISMATCH": "L2TP 中继的配置与预期基线不符。",
         "REBUILD_L2TP_DIRECT_RUNTIME_REATTEST_REQUIRED": "需要重新验证 L2TP 中继的运行配置。",
+        "REBUILD_L2TP_XRAY_BUSCTL_FAILED": "无法通过 busctl 读取 Xray 的启动时间。请检查 L2TP 中继上的 D-Bus 和 xray.service 服务。",
         "REBUILD_L2TP_INSTALL_RECOVERY_BLOCKED": "L2TP 安装结果未确认，无法进行此更改。请先检查安装结果。",
         "REBUILD_L2TP_MACHINE_ID_MISMATCH": "节点的 machine-id 与面板中保存的值不一致。请核对面板所连接的服务器。",
         "REBUILD_L2TP_SSH_CONNECT_FAILED": "无法验证到 L2TP 中继的 SSH 连接。请检查其 SSH 设置和身份。",
@@ -2698,6 +2704,7 @@
         "REBUILD_ORDINARY_SCOPED_INSPECTION": "无法获得专用路由的检查结果。"
       },
       "scopedNoChanges": "节点配置已与目标配置一致，包括专用的多级中继通道。确认后不会重写配置、重启服务或更新已应用的链路记录。",
+
       "previewGuidance": {
         "noChangesTitle": "没有变更",
         "noChangesDetail": "节点配置和路由已与目标配置一致，无需应用任何变更。",

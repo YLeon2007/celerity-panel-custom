@@ -23,6 +23,26 @@
 - 安装进度提示会区分已确认的拒绝和结果未知。确认被拒绝时不显示百分比，“日志”按钮的文字保持在一行。
 - 对于已固定身份的节点，仅记录更新时间变化不再导致自动设置被拒绝。连接参数和身份校验保持不变。
 
+## v1.6.95 · Резерв на релейном узле с L2TP / Reserve on a relay with L2TP
+
+### RU
+
+- Релей со своей применённой цепочкой и L2TP в режиме DIRECT/follow-relay можно добавить как резерв IPv4 к другой цепочке и затем снять, сохранив собственную цепочку. IPv6 для такого резерва пока не поддерживается.
+- Предпросмотр проверяет старую квитанцию L2TP без записи. После подтверждения панель дополняет её до изменения профилей. При потере ответа панель сверяет квитанцию и не повторяет запись вслепую.
+- Панель читает ранее сохранённые незашифрованные учётные данные без попытки расшифровки. Зашифрованные значения читаются как раньше.
+
+### EN
+
+- A relay with its own applied cascade and L2TP in DIRECT/follow-relay mode can be added as IPv4 reserve to a separate cascade and withdrawn while retaining its own cascade. IPv6 reserve is not supported for this configuration.
+- Preview checks the legacy L2TP receipt without writing it. After confirmation, the panel completes the receipt before changing profiles. If the reply is lost, the panel reads the receipt back rather than blindly retrying the write.
+- The panel reads legacy plaintext credentials without trying to decrypt them. Encrypted values are read as before.
+
+### zh-CN
+
+- 已应用自身级联且以 DIRECT/follow-relay 模式运行 L2TP 的中继，可作为另一条级联的 IPv4 备用节点；撤下备用节点时保留其自身级联。此配置暂不支持 IPv6 备用。
+- 预览只检查旧版 L2TP 凭据，不写入。确认后，面板先补全凭据，再修改配置。若响应丢失，面板会回读凭据，不会盲目重试写入。
+- 面板直接读取旧版明文凭据，不再尝试解密。加密值的读取方式保持不变。
+
 ## v1.6.94 · Проверка перед удалением / Delete precheck
 
 ### RU

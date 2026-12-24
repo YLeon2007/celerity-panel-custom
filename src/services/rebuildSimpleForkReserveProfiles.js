@@ -14,6 +14,9 @@ const probeNeed = ok => requireRebuild(ok, 'REBUILD_SIMPLE_FORK_PROBE_UNPROVED')
 const isId = value => typeof value === 'string' && /^[a-f0-9]{24}(?![\s\S])/.test(value);
 const family = edge => edge.link.ipVersion ?? 4;
 const strategy = config => config.routing.domainStrategy;
+const exactBytes = config => Buffer.from(JSON.stringify(config));
+const pairNames = ['main', 'bridge'];
+const stockNode = ({ id, node }) => isId(id) && node.active === true && node.type === 'xray' && !node.useCustomConfig;
 const via = outboundTag => ({ outboundTag });
 const field = (ruleTag, inbound, target) => ({ type: 'field', ruleTag, inboundTag: [inbound], ...via(target) });
 const hostName = value => typeof value === 'string' && value.length <= 253 &&
@@ -35,16 +38,18 @@ function withRenderPriority({ link }, priority) {
     return Object.create(Object.getPrototypeOf(link), fields);
 }
 
+function unownedLink(link) {
+    for (const key of ['rebuildRelayReserve', 'rebuildAppliedRelayReserve', 'rebuildRelayReserveFor', 'rebuildRelayPrimaryProbe']) {
+        need(relayReserveLinkField(link, key) == null);
+    }
+}
+
 function scope(stock, reserveLinks) {
     need(stock?.nodes?.length === 5 && stock.links?.length === 3 && reserveLinks?.length === 3 && stock.affectedNodeIds === undefined);
-    for (const link of [...stock.links, ...reserveLinks]) {
-        for (const key of ['rebuildRelayReserve', 'rebuildAppliedRelayReserve', 'rebuildRelayReserveFor', 'rebuildRelayPrimaryProbe']) {
-            need(relayReserveLinkField(link, key) == null);
-        }
-    }
+    for (const link of [...stock.links, ...reserveLinks]) unownedLink(link);
     const graph = compileRebuildGraph({ ...stock, refuseAmbiguousDefault: true });
     const nodes = [...graph.byNodeId.values()];
-    need(nodes.every(({ id, node }) => isId(id) && node.active === true && node.type === 'xray' && !node.useCustomConfig));
+    need(nodes.every(stockNode));
     const portals = nodes.filter(row => row.role === 'portal');
     const relays = nodes.filter(row => row.role === 'relay');
     const gateways = nodes.filter(row => row.role === 'bridge');
@@ -147,6 +152,70 @@ const allowedTags = config => [config.api?.tag, ...config.inbounds.flatMap(row =
     ...(row.settings?.clients ?? []).map(client => client.reverse?.tag)]), ...config.outbounds.flatMap(row =>
     [row.tag, row.settings?.reverse?.tag]), ...config.routing.rules.map(row => row.ruleTag)].filter(Boolean);
 
+function proveBusyReserve(busy, fork) {
+    const { stock, detached, direction, pins, observed } = busy ?? {};
+    const { id, node } = fork.reserveRelay;
+    need((direction === 'add' || direction === 'remove') && Object.keys(detached ?? {}).length === 2
+        && pairNames.every(profile => Object.hasOwn(detached, profile) && Buffer.isBuffer(detached[profile]))
+        && Array.isArray(pins) && pins.length === 2 && Array.isArray(observed) && observed.length === 2 && Array.isArray(stock?.links)
+        && stock.affectedNodeIds === undefined && stock.accountExitsByRelay === undefined);
+    for (const row of stock.links) unownedLink(row);
+    const graph = compileRebuildGraph({ ...stock, refuseAmbiguousDefault: true });
+    const relay = graph.byNodeId.get(id);
+    const forkNodes = new Set([fork.portal.id, fork.primaryRelay.id, ...fork.mates.map(row => row.id)]);
+    need(relay?.role === 'relay' && equal(relay.node, node) && relay.defaultLink
+        && graph.byLinkId.size === stock.links.length && [...graph.byNodeId.values()].every(row => stockNode(row) && !forkNodes.has(row.id)));
+    const component = new Set([id]);
+    for (const nodeId of component) {
+        const { incoming, outgoing } = graph.byNodeId.get(nodeId);
+        for (const { source } of incoming) component.add(source);
+        for (const { target } of outgoing) component.add(target);
+    }
+    need(component.size === graph.byNodeId.size);
+    for (const edge of graph.byLinkId.values()) stockEdge(edge);
+    const forkEdges = [fork.anchor, fork.reserveIngress, ...fork.mates.flatMap(row => [row.primary, row.reserve])];
+    const suffixes = [...graph.byLinkId.keys(), ...forkEdges.map(edge => edge.id)].map(key => key.slice(-8));
+    need(new Set(suffixes).size === suffixes.length);
+
+    const states = (stock.followRelayStates ?? []).filter(state => rebuildId(state.node) === id);
+    const [state] = states;
+    // Busy unmanaged MAIN has no stock replacement lane: its family receiver
+    // requires the detached relay's sole outbound to be the stock blackhole.
+    need(states.length === 1 && state.routingVersion === 1 && state.routeGroup == null
+        && (state.activePathKey == null || state.activePathKey === '') && (state.operationId == null || state.operationId === '')
+        && !Object.hasOwn(state, 'rebuildAppliedAccountMap'));
+    const profiles = composeRebuildProfiles(stock);
+    const pair = Object.fromEntries(pairNames.map(profile => [profile, cfg(profiles, id, profile)]));
+    need(pairNames.every(profile => exactBytes(pair[profile]).equals(detached[profile])));
+    const { main, bridge } = pair;
+    const { rules } = main.routing;
+    const socks = 'rebuild-relay-ingress';
+    const receive = ingressTag(fork.reserveIngress);
+    need(!main.routing.balancers?.length && !main.routing.script && !main.observatory && !main.burstObservatory && !main.reverse
+        && main.outbounds[0]?.tag === 'block' && main.outbounds[0].protocol === 'blackhole'
+        && !allowedTags(main).includes(receive)
+        && rules.every(rule => rule.inboundTag?.length && !rule.inboundTag.includes(receive))
+        && ['IPIfNonMatch', 'IPOnDemand'].includes(strategy(main)));
+    // The unchanged DIRECT receiver's transit census requires IPv4
+    // wildcard listeners even for pre-existing, unrelated transit edges.
+    need(main.inbounds.filter(row => row.tag.startsWith('rebuild-rp-conn-')).every(row => row.listen === '0.0.0.0'));
+    const ownDefault = rules.filter(row => row.inboundTag.includes(socks)).at(-1);
+    need(ownDefault?.ruleTag === `${POLICY}default` && ownDefault.outboundTag === egressTag(relay.defaultLink));
+
+    return { pair, proveObserved(next) {
+        const expected = direction === 'add' ? main : next;
+        for (const [profile, image] of [['main', expected], ['bridge', bridge]]) {
+            const select = rows => rows.filter(row => row?.nodeId === id && row.profile === profile);
+            const expectedPins = select(pins), readbacks = select(observed);
+            const [pin] = expectedPins, [readback] = readbacks;
+            need(expectedPins.length === 1 && readbacks.length === 1 && Buffer.isBuffer(readback.bytes)
+                && exactBytes(image).equals(readback.bytes) && pin.sha256 === createHash('sha256').update(readback.bytes).digest('hex')
+                && Array.isArray(pin.generation) && pin.generation.length === 3 && equal(pin.generation, readback.generation)
+                && [...pin.generation].every(value => typeof value === 'string' && /^\d{1,24}(?![\s\S])/.test(value)));
+        }
+    } };
+}
+
 function primaryPolicy(primary, anchor, mates) {
     const tag = ingressTag(anchor);
     need(primary.routing.rules.every(rule => rule.inboundTag?.length));
@@ -172,10 +241,21 @@ function primaryPolicy(primary, anchor, mates) {
  * deliberately bypasses domain classification; host remains the TLS name.
  * Each path's probePorts is ordered [Geo exit, default exit], aligned with the
  * controller group's probeHosts for TLS SNI and hostname verification.
+ * Optional busyReserve: separate ordinary installed DIRECT stock input (own
+ * reverse TCP VLESS component), its pre-composed
+ * detached { main, bridge } Buffers, pins [{ nodeId, profile, sha256, generation }]
+ * and observed [{ nodeId, profile, bytes, generation }] for the current side
+ * (direction 'add' = detached, 'remove' = attached). The caller owns
+ * snapshot/host identity and holds writer exclusion across actual observations.
+ * The returned roster is still the five fork nodes; own peers are not written.
  */
-function composeSimpleForkReserveProfiles({ stock, reserveLinks, probeTargets }) {
-    const { wireRows, portal, primaryRelay, reserveRelay, anchor, reserveIngress, mates } = scope(stock, reserveLinks);
-    const previousProfiles = composeRebuildProfiles(stock);
+function composeSimpleForkReserveProfiles({ stock, reserveLinks, probeTargets, busyReserve }) {
+    const fork = scope(stock, reserveLinks);
+    const { wireRows, portal, primaryRelay, reserveRelay, anchor, reserveIngress, mates } = fork;
+    const busy = busyReserve === undefined ? null : proveBusyReserve(busyReserve, fork);
+    if (busy) need([reserveIngress, ...mates.map(row => row.reserve)].every(edge => family(edge) === 4));
+    const previousProfiles = composeRebuildProfiles(stock).map(row => busy && row.nodeId === reserveRelay.id
+        ? { ...row, config: busy.pair[row.profile] } : row);
     // Use only the physical wire artifacts from the expanded ordinary render;
     // its independently inferred routing policy is not the fork policy.
     const wires = composeRebuildProfiles({ ...stock, links: wireRows });
@@ -184,13 +264,18 @@ function composeSimpleForkReserveProfiles({ stock, reserveLinks, probeTargets })
     const primary = cfg(previousProfiles, primaryRelay.id);
     const r2 = cfg(profiles, reserveRelay.id);
     need(!p.routing.balancers?.length && !p.observatory && !p.burstObservatory && !r2.routing.balancers?.length
-        && r2.outbounds.length === 1 && r2.outbounds[0].tag === 'block'
-        && r2.routing.rules.every(rule => rule.inboundTag?.length && ['block', r2.api.tag].includes(rule.outboundTag))
-        && r2.inbounds.every(row => row.tag === 'API_INBOUND' || row.protocol === 'vless' && !row.settings?.clients?.length));
+        && (busy || r2.outbounds.length === 1 && r2.outbounds[0].tag === 'block'
+            && r2.routing.rules.every(rule => rule.inboundTag?.length && ['block', r2.api.tag].includes(rule.outboundTag))
+            && r2.inbounds.every(row => row.tag === 'API_INBOUND' || row.protocol === 'vless' && !row.settings?.clients?.length)));
     const policy = primaryPolicy(primary, anchor, mates);
     const endpoints = probeEndpoints(primary, policy, mates, probeTargets);
     const occupied = collectOccupiedAccountPorts(stock.occupiedPortsByNode ?? {});
     const ports = new Map();
+    if (busy) {
+        const id = reserveRelay.id;
+        const own = collectOccupiedAccountPorts(busyReserve.stock.occupiedPortsByNode ?? {});
+        ports.set(id, new Set([...(occupied.get(id) ?? []), ...(own.get(id) ?? [])]));
+    }
     for (const { nodeId, config } of profiles) {
         const set = ports.get(nodeId) ?? new Set(occupied.get(nodeId));
         for (const inbound of config.inbounds) set.add(inbound.port);
@@ -204,6 +289,7 @@ function composeSimpleForkReserveProfiles({ stock, reserveLinks, probeTargets })
         const dialers = cfg(wires, edge.target, targetProfile).outbounds.filter(row => row.settings?.reverse?.tag === receive);
         need(listeners.length === 1 && dialers.length === 1);
         const [listener] = listeners, [dialer] = dialers;
+        if (busy) need(listener.listen === '0.0.0.0' && isIP(dialer.settings.address) === 4 && dialer.settings.address !== '0.0.0.0');
         const used = ports.get(edge.source);
         need(!used.has(listener.port) && !allowedTags(from).some(tag => tag === listener.tag || tag === send)
             && !allowedTags(to).some(tag => tag === dialer.tag || tag === receive));
@@ -225,12 +311,20 @@ function composeSimpleForkReserveProfiles({ stock, reserveLinks, probeTargets })
         bridge.routing.rules.push(...inherited.map(rule => ({ ...rule, inboundTag: [ingressTag(reserve)] })));
         remap.set(egressTag(prior), egressTag(reserve));
     }
-    r2.routing.domainStrategy = strategy(primary);
+    r2.routing.domainStrategy = busy && strategy(r2) === 'IPOnDemand' ? 'IPOnDemand' : strategy(primary);
     const receive = ingressTag(reserveIngress);
-    for (const [index, rule] of policy.entries()) {
+    const classifiers = policy.map((rule, index) => {
         const ruleTag = `${PREFIX}classify-${index}`;
         need(!allowedTags(r2).includes(ruleTag));
-        r2.routing.rules.push({ ...structuredClone(rule), ruleTag, inboundTag: [receive], outboundTag: remap.get(rule.outboundTag) });
+        return { ...structuredClone(rule), ruleTag, inboundTag: [receive], outboundTag: remap.get(rule.outboundTag) };
+    });
+    r2.routing.rules.push(...classifiers);
+    if (busy) {
+        for (const endpoint of endpoints) {
+            const { reserve } = mates.find(row => row.id === endpoint.gatewayId);
+            proveProbe(r2, classifiers, endpoint.address, egressTag(reserve));
+        }
+        busy.proveObserved(r2);
     }
 
     const primaryTag = egressTag(anchor), reserveTag = egressTag(reserveIngress);

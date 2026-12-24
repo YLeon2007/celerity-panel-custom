@@ -1192,7 +1192,7 @@ async function applyRelayNetwork(run, machineId, state, action, proof, merged = 
     if (publishing && result?.code === 70 && result.stdout === '' && result.stderr === 'DIRECT_BRIDGE_PLACEHOLDER_UNPROVED\n') {
         throw fail('APPLY_BRIDGE_PLACEHOLDER_UNPROVED');
     }
-    if (result?.code === 70 && result.stdout === '' && /^DIRECT_(?:ROLLBACK_DRIFT|IDENTITY|PREREQUISITE|RUNTIME_UNPROVED|CANDIDATE_INVALID|COMMAND_FAILED)\n$(?![\s\S])/.test(result.stderr)) {
+    if (result?.code === 70 && result.stdout === '' && /^DIRECT_(?:ROLLBACK_DRIFT|IDENTITY|PREREQUISITE|RUNTIME_UNPROVED|XRAY_BUSCTL_FAILED|CANDIDATE_INVALID|COMMAND_FAILED)\n$(?![\s\S])/.test(result.stderr)) {
         if (finalizing) throw unknown();
         throw fail('APPLY_NETWORK_REFUSED');
     }
@@ -1206,7 +1206,7 @@ async function applyRelayNetwork(run, machineId, state, action, proof, merged = 
     return publishing ? reply : reply.proof;
 }
 
-async function observeOrdinaryScopedAuthority(run, machineId, nodeId, state, preimage) {
+async function scopedAuthorityRequest(run, machineId, nodeId, state, preimage, opening, observation) {
     const invalid = 'ORDINARY_SCOPED_AUTHORITY_UNPROVED';
     const { backupId, rebuildMachineId, rebuildInstallToken, clientCidr, tproxyPort, fwmark, routeTable } = state;
     requireThat(tokenMatches(TOKEN, machineId) && machineId.length === 32 && rebuildMachineId === machineId
@@ -1216,10 +1216,19 @@ async function observeOrdinaryScopedAuthority(run, machineId, nodeId, state, pre
     const network = removeNetwork({ clientCidr, tproxyPort, fwmark, routeTable }, invalid);
     requireThat(preimage === undefined || preimage && tokenMatches(PIN, preimage.sha256) &&
         typeof preimage.generation === 'string' && /^(?:0|[1-9][0-9]{0,24})(?::(?:0|[1-9][0-9]{0,24})){2}(?![\s\S])/.test(preimage.generation), invalid);
-    const { command, stdin } = directRequest('-k 4s 125s', JSON.stringify({ action: 'observe-ordinary-scoped-authority',
-        machineId, backupId, nodeId, network, ...(preimage && { preimage: { sha256: preimage.sha256, generation: preimage.generation } }) }));
-    const result = await run(command, { stdin, timeout: TIMEOUT, maxOutputBytes: 256 });
+    requireThat(opening === undefined || !preimage && opening && Reflect.ownKeys(opening).length === 4 &&
+        ['authority', 'receipt', 'completion'].every(k => tokenMatches(PIN, opening[k])) &&
+        typeof opening.generation === 'string' && /^(?:0|[1-9][0-9]{0,24})(?::(?:0|[1-9][0-9]{0,24})){2}(?![\s\S])/.test(opening.generation), invalid);
+    const { command, stdin } = directRequest('-k 4s 125s', JSON.stringify({
+        action: opening ? 'complete-ordinary-scoped-runtime' : 'observe-ordinary-scoped-authority',
+        machineId, backupId, nodeId, network, ...(preimage && { preimage: { sha256: preimage.sha256, generation: preimage.generation } }),
+        ...(opening && { opening }), ...(observation && { [observation]: true }) }));
+    const result = await run(command, { stdin, timeout: TIMEOUT, maxOutputBytes: observation === 'settledLegacy' ? 384 : 256 });
     if (runtimeIdentityFrame(result)) throw identityChanged();
+    if (result?.code === 70 && result.stdout === '' && result.stderr === 'DIRECT_XRAY_BUSCTL_FAILED\n')
+        throw fail('XRAY_BUSCTL_FAILED');
+    if (opening && result?.code === 70 && result.stdout === '' && result.stderr === 'DIRECT_SCOPED_RUNTIME_IO\n')
+        throw fail('SCOPED_RUNTIME_IO');
     if (preimage) {
         requireThat(result?.code === 0 && result.stderr === '' && typeof result.stdout === 'string' && result.stdout.length <= 256, invalid);
         const { sha256, generation, metadata } = JSON.parse(result.stdout);
@@ -1229,11 +1238,19 @@ async function observeOrdinaryScopedAuthority(run, machineId, nodeId, state, pre
         return { sha256, generation, metadata };
     }
     const match = result?.code === 0 && result.stderr === '' && typeof result.stdout === 'string'
-        && /^\{"authority":"([a-f0-9]{64})","receipt":"([a-f0-9]{64})","generation":"((?:0|[1-9][0-9]{0,24})(?::(?:0|[1-9][0-9]{0,24})){2})"\}\n(?![\s\S])/.exec(result.stdout);
+        && /^\{"authority":"([a-f0-9]{64})","receipt":"([a-f0-9]{64})","generation":"((?:0|[1-9][0-9]{0,24})(?::(?:0|[1-9][0-9]{0,24})){2})"(?:,"completion":"([a-f0-9]{64})")?\}\n(?![\s\S])/.exec(result.stdout);
     requireThat(match, invalid);
-    const [, authority, receipt, generation] = match;
-    return { authority, receipt, generation };
+    const [, authority, receipt, generation, completion] = match;
+    requireThat(!completion || observation === 'settledLegacy', invalid);
+    requireThat(!opening || authority === opening.authority && receipt === opening.completion &&
+        generation !== opening.generation, invalid);
+    return { authority, receipt, generation, ...(completion && { completion }) };
 }
+
+const observeOrdinaryScopedAuthority = (run, machineId, nodeId, state, preimage, observation) =>
+    scopedAuthorityRequest(run, machineId, nodeId, state, preimage, undefined, observation);
+const completeOrdinaryScopedRuntime = (run, machineId, nodeId, state, opening) =>
+    scopedAuthorityRequest(run, machineId, nodeId, state, undefined, opening);
 
 async function accountMapRequest(run, machineId, state, input, write) {
     const invalid = 'APPLY_NETWORK_REFUSED';
@@ -1307,6 +1324,12 @@ const accountProfileReceivers = new Map([
     // Preserve the enrolled L2TP policy across networkd restarts.
     ['45e9b9ad0a25ed819c4b905615a9ca626bca707ddd46426545662f91ec6f90f3',
         '32e61263dd9a9fbee44738c4a3129727ee4cd75594bc037dda446df851c23f44'],
+    // Complete a settled legacy DIRECT receipt before a reserve Apply.
+    ['6d7c84d58f76dac0498a456edc86c6fa4580b55a533523d5ff8e9e72446f89ef',
+        'a8b6cb6c948fedeb611860a9e0beea53af38fb20205a5eeb34b1668930c4e7aa'],
+    // Distinguish a failed busctl read from a missing completion reply.
+    ['273a95576058e8926ba72230d262b15704b9cf0107509f6f5cae7663af4116c9',
+        '38fd1beab4709ab32bcc000acb1c1d5e958237e5fab1dad174ac3fe2dcd657ac'],
 ]);
 function supportsAccountProfileApply() {
     try {
@@ -1322,5 +1345,5 @@ const applyAccountMap = (run, machineId, state, input) => accountMapRequest(run,
 
 module.exports = { createRelayDirect, applyRelayNetwork, installRecoveryWasNotSent, bundledMainFingerprintCommand,
     bundledMembershipReceiverCommand,
-    observeApplyAccountMap, applyAccountMap, supportsAccountProfileApply, observeOrdinaryScopedAuthority,
+    observeApplyAccountMap, applyAccountMap, supportsAccountProfileApply, observeOrdinaryScopedAuthority, completeOrdinaryScopedRuntime,
     bundledMainReceiverCommand, directRequest, directBundleSizes, ACCOUNT_EXIT_LAYOUT_LEGACY, projectSimpleForkDirectPair };
