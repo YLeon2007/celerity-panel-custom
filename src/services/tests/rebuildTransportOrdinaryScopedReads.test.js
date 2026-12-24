@@ -200,10 +200,30 @@ test('scoped DIRECT uses the original connection and accepts only an exact diges
     assert.equal(f.opens(), 1);
 });
 
+test('legacy DIRECT observation accepts only an exact busctl refusal frame', async t => {
+    const exact = { code: 70, stdout: '', stderr: 'DIRECT_XRAY_BUSCTL_FAILED\n' };
+    let result = exact;
+    let calls = 0;
+    const { transport, opens } = fixture(async (_, options, verify) => {
+        await verify();
+        assert.match(Buffer.from(options.stdin).toString(), /"settledLegacy":true/);
+        calls++;
+        return result;
+    }, true);
+    t.after(() => transport.close());
+    await transport.attest();
+    await assert.rejects(() => transport.readOrdinaryScopedDirectAuthority(true), { code: 'REBUILD_L2TP_XRAY_BUSCTL_FAILED' });
+    for (result of [{ ...exact, code: 75 }, { ...exact, stdout: 'private output' }, { ...exact, stderr: `${exact.stderr}extra` }]) {
+        await assert.rejects(() => transport.readOrdinaryScopedDirectAuthority(true), { code: 'REBUILD_L2TP_ORDINARY_SCOPED_AUTHORITY_UNPROVED' });
+    }
+    assert.equal(calls, 4);
+    assert.equal(opens(), 1);
+});
+
 test('legacy DIRECT completion sends once and needs exact fresh readback on the original transport', async t => {
     const previous = { authority: pin, receipt: 'e'.repeat(64), generation: '1:2:3', completion: 'f'.repeat(64) };
     const completed = { authority: pin, receipt: previous.completion, generation: '1:4:5' };
-    for (const fault of ['none', 'lost-before', 'lost-after', 'wrong-successor', 'host-io']) await t.test(fault, async t => {
+    for (const fault of ['none', 'lost-before', 'lost-after', 'wrong-successor', 'host-io', 'busctl-after']) await t.test(fault, async t => {
         let current = previous;
         const calls = [];
         const { transport, opens } = fixture(async (_, options, verify) => {
@@ -215,6 +235,7 @@ test('legacy DIRECT completion sends once and needs exact fresh readback on the 
                 if (fault === 'host-io') return { code: 70, stdout: '', stderr: 'DIRECT_SCOPED_RUNTIME_IO\n' };
                 if (fault === 'lost-before') throw new Error('fixture channel closed before replacement');
                 current = fault === 'wrong-successor' ? { ...completed, receipt: 'a'.repeat(64) } : completed;
+                if (fault === 'busctl-after') return { code: 70, stdout: '', stderr: 'DIRECT_XRAY_BUSCTL_FAILED\n' };
                 if (fault !== 'none') throw new Error('fixture channel closed after replacement');
                 return reply(`${JSON.stringify(current)}\n`);
             }
@@ -229,10 +250,11 @@ test('legacy DIRECT completion sends once and needs exact fresh readback on the 
             assert.equal(await transport.completeOrdinaryScopedRuntime(pin), true);
             assert.equal(await transport.completeOrdinaryScopedRuntime(pin), false);
         } else {
-            await assert.rejects(() => transport.completeOrdinaryScopedRuntime(pin));
+            await assert.rejects(() => transport.completeOrdinaryScopedRuntime(pin), fault === 'busctl-after'
+                ? { code: 'REBUILD_L2TP_XRAY_BUSCTL_FAILED' } : undefined);
             await assert.rejects(() => transport.completeOrdinaryScopedRuntime(pin));
         }
-        assert.deepEqual(calls, ['read', 'write', ...(fault === 'host-io' ? [] : ['readback'])]);
+        assert.deepEqual(calls, ['read', 'write', ...(['host-io', 'busctl-after'].includes(fault) ? [] : ['readback'])]);
         assert.equal(opens(), 1);
     });
 });

@@ -2564,6 +2564,7 @@
         "REBUILD_L2TP_APPLIED_LINK_UNPROVED": "无法验证 L2TP 中继上已应用的链路。",
         "REBUILD_L2TP_BASELINE_MISMATCH": "L2TP 中继的配置与预期基线不符。",
         "REBUILD_L2TP_DIRECT_RUNTIME_REATTEST_REQUIRED": "需要重新验证 L2TP 中继的运行配置。",
+        "REBUILD_L2TP_XRAY_BUSCTL_FAILED": "无法通过 busctl 读取 Xray 的启动时间。请检查 L2TP 中继上的 D-Bus 和 xray.service 服务。",
         "REBUILD_L2TP_INSTALL_RECOVERY_BLOCKED": "L2TP 安装结果未确认，无法进行此更改。请先检查安装结果。",
         "REBUILD_L2TP_MACHINE_ID_MISMATCH": "节点的 machine-id 与面板中保存的值不一致。请核对面板所连接的服务器。",
         "REBUILD_L2TP_SSH_CONNECT_FAILED": "无法验证到 L2TP 中继的 SSH 连接。请检查其 SSH 设置和身份。",

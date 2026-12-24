@@ -9,6 +9,7 @@ import subprocess
 import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 
 Fixture = runpy.run_path(str(Path(__file__).with_name('rebuildRelayDirectReattestHost.py')))['RuntimeReattest']
@@ -160,6 +161,44 @@ class LegacyAuthority(Fixture):
                 self.manifest['currentApply']['files'][name.lower()] = h['file_pin'](*h['apply_profile_read'](h[name]))
                 self.save_manifest()
 
+    def test_stock_legacy_busctl_failure_is_a_distinct_refusal_without_fallback(self):
+        self.settled_stock()
+        opening = self.preview()
+        h = self.h
+        native = h['command']
+        snapshot = self.image()
+        for fault in ('exit', 'missing', 'malformed', 'timeout'):
+            with self.subTest(fault=fault):
+                calls = []
+
+                def run(argv, **_):
+                    self.assertEqual(argv, ('/usr/bin/busctl', '--no-pager', 'get-property', 'org.freedesktop.systemd1',
+                                           '/org/freedesktop/systemd1/unit/xray_2eservice', 'org.freedesktop.systemd1.Service',
+                                           'ExecMainStartTimestamp', 'ExecMainStartTimestampMonotonic'))
+                    calls.append(argv[0])
+                    if fault == 'missing':
+                        raise FileNotFoundError(errno.ENOENT, 'private fixture detail')
+                    if fault == 'timeout':
+                        raise subprocess.TimeoutExpired(argv, 6)
+                    return SimpleNamespace(returncode=1 if fault == 'exit' else 0, stdout=b'private fixture detail')
+
+                def command(*args, **kw):
+                    if args[0] == '/usr/bin/busctl':
+                        with patch.object(subprocess, 'run', run):
+                            return self.native_command(*args, **kw)
+                    return native(*args, **kw)
+
+                h['command'] = command
+                for action, request in ((h['SCOPED_AUTHORITY_READ'], {'settledLegacy': True}),
+                                        (h['SCOPED_RUNTIME_COMPLETE'], {'opening': opening})):
+                    with self.subTest(action=action):
+                        calls.clear()
+                        expected = (75, '', '') if fault == 'timeout' else (70, '',
+                            'DIRECT_RUNTIME_UNPROVED\n' if fault == 'malformed' else 'DIRECT_XRAY_BUSCTL_FAILED\n')
+                        self.assertEqual(self.call(action, **request), expected)
+                        self.assertEqual(calls, ['/usr/bin/busctl'])
+                        self.assertEqual(self.image(), snapshot)
+
     def test_stock_legacy_completion_uses_one_atomic_metadata_write_and_requires_readback(self):
         for i, fault in enumerate(('none', 'before', 'io-after', 'after')):
             if i:
@@ -210,6 +249,46 @@ class LegacyAuthority(Fixture):
                 self.assertEqual(closing['receipt'], opening['completion'])
                 self.assertNotEqual(closing['generation'], opening['generation'])
                 self.assertEqual([key for key in before if before[key] != after[key]], [str(self.physical(path).relative_to(self.root))])
+
+    def test_stock_legacy_busctl_failure_after_metadata_publish_still_refuses(self):
+        self.settled_stock()
+        h = self.h
+        opening = self.preview()
+        before, units = self.image(), copy.deepcopy(self.units)
+        path = h['manifest_path'](self.token)
+        native, write = h['command'], h['write']
+        published = False
+        failures = []
+
+        def write_manifest(target, *args, **kw):
+            nonlocal published
+            result = write(target, *args, **kw)
+            self.assertEqual(target, path)
+            published = True
+            return result
+
+        def command(*args, **kw):
+            if published and args[0] == '/usr/bin/busctl':
+                failures.append(args[0])
+                with patch.object(subprocess, 'run', return_value=SimpleNamespace(returncode=1, stdout=b'private output')):
+                    return self.native_command(*args, **kw)
+            return native(*args, **kw)
+
+        h.update(command=command, write=write_manifest)
+        try:
+            response = self.call(h['SCOPED_RUNTIME_COMPLETE'], opening=opening)
+        finally:
+            h.update(command=native, write=write)
+        self.assertTrue(published)
+        self.assertEqual(response, (70, '', 'DIRECT_XRAY_BUSCTL_FAILED\n'))
+        self.assertEqual(failures, ['/usr/bin/busctl'])
+        after = self.image()
+        self.assertEqual(before.keys(), after.keys())
+        self.assertEqual([key for key in before if before[key] != after[key]], [str(self.physical(path).relative_to(self.root))])
+        self.assertEqual(self.units, units)
+        rc, wire, err = self.call(h['SCOPED_AUTHORITY_READ'], settledRuntimeReadback=True)
+        self.assertEqual((rc, err), (0, ''))
+        self.assertEqual(json.loads(wire)['receipt'], opening['completion'])
 
     def test_stock_legacy_completion_reports_io_error_reading_published_receipt(self):
         self.settled_stock()

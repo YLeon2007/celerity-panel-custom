@@ -400,10 +400,11 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
             recordFailure(cause);
             if (location?.stage === 'direct-runtime-completion' && !submitted &&
                 ['REBUILD_L2TP_ORDINARY_SCOPED_AUTHORITY_UNPROVED', 'REBUILD_MAIN_AUTHORITY_UNPROVED',
-                    'REBUILD_L2TP_SCOPED_RUNTIME_IO', 'REBUILD_PREVIEW_CHANGED'].includes(cause?.code)) {
+                    'REBUILD_L2TP_SCOPED_RUNTIME_IO', 'REBUILD_L2TP_XRAY_BUSCTL_FAILED', 'REBUILD_PREVIEW_CHANGED'].includes(cause?.code)) {
                 // The receipt write can have landed, but no profile or service
                 // change was dispatched. The outer lock must acknowledge handback.
-                return { status: 'not-dispatched', allowed: false, retryAllowed: false };
+                return { status: 'not-dispatched', allowed: false, retryAllowed: false,
+                    ...(cause.code === 'REBUILD_L2TP_XRAY_BUSCTL_FAILED' && { reason: cause.code }) };
             }
             if (!directEntered && !uncertain && !committing && changed.length) {
                 progress?.inverse?.(undefined, 1, 1);

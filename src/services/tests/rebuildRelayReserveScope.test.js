@@ -266,10 +266,14 @@ test('requires an exact applied dual group and a stock sibling with its own exit
 });
 
 test('Remove samples the sibling before writing and waits for both surviving carriers before settlement', async () => {
-    async function run({ initialReady, openingRefusal }, tracked) {
+    async function run({ initialReady, openingRefusal, busctlFailure }, tracked) {
         const input = fixture({ removing: true, dualPrimary: true, sharedPortal: true });
-        const result = plan(input);
+        const scope = plan(input);
+        const result = busctlFailure ? Object.create(scope, {
+            simple: { value: true }, directNodeId: { value: reserve }, snapshotTransition: { value: true },
+        }) : scope;
         const { roles } = relayReserveOpening(input);
+        const directAuthority = 'b'.repeat(64), code = 'REBUILD_L2TP_XRAY_BUSCTL_FAILED';
         const switchOrder = [];
         const checks = [], stages = [], plans = [], effects = [];
         const runtime = new Map(input.before.map(({ nodeId, profile, config }) => [slot({ nodeId, profile }), {
@@ -334,9 +338,27 @@ test('Remove samples the sibling before writing and waits for both surviving car
                 },
             }];
         }));
-        const observed = await readReserveProfilePins(transports, roles);
+        if (busctlFailure) {
+            // Exercise only the legacy completion branch of the activation
+            // coordinator, before any DIRECT/family profile writes.
+            Object.assign(transports.get(reserve), {
+                async readOrdinaryScopedDirectAuthority(allowLegacy) { assert.equal(allowLegacy, true); return directAuthority; },
+                async checkActivation(options) { assert.deepEqual(options, { readOnly: true }); return 'c'.repeat(64); },
+                async completeOrdinaryScopedRuntime(authority, verify) {
+                    assert.equal(authority, directAuthority);
+                    assert.equal(await verify(), true);
+                    effects.push(['complete-runtime']);
+                    throw Object.assign(new Error('private fixture detail'), { code });
+                },
+                stagePair() { assert.fail('profile staging after refusal'); },
+                prepareActivation() { assert.fail('activation after refusal'); },
+                putPair() { assert.fail('profile publication after refusal'); },
+            });
+        }
+        const observed = await readReserveProfilePins(transports, roles, { complete: !!busctlFailure });
         const failures = [];
         const prepare = () => prepareRelayReserveActivation({ plan: result, pins: observed, roles, transports, verify: async () => true,
+            ...(busctlFailure && { directAuthority }),
             recheck: async () => { effects.push(['recheck']); }, retain: () => assert.fail('unexpected retained operation'),
             progress: { reserveActivationFailure: failure => failures.push(failure),
                 ...(tracked && { advance: step => stages.push(step), plan: plan => plans.push(plan) }) },
@@ -358,6 +380,14 @@ test('Remove samples the sibling before writing and waits for both surviving car
         }
         const lane = await prepare();
         const outcome = await lane.activate();
+        if (busctlFailure) {
+            assert.deepEqual(outcome, { status: 'not-dispatched', allowed: false, retryAllowed: false, reason: code });
+            assert.deepEqual(failures, [{ stage: 'direct-runtime-completion', code, detail: undefined, controllerDiff: undefined }]);
+            assert.deepEqual(switchOrder, []);
+            assert.deepEqual(effects.filter(([step]) => ['complete-runtime', 'replace', 'controller-apply', 'settle', 'commit'].includes(step)),
+                [['complete-runtime']]);
+            return;
+        }
         assert.equal(outcome.status, initialReady ? 'applied' : 'not-dispatched');
         assert.deepEqual(switchOrder, initialReady ? result.startup.map(slot) : []);
         const planned = ['recheck', ...result.startup.map(() => 'publish'), 'verify',
@@ -371,6 +401,7 @@ test('Remove samples the sibling before writing and waits for both surviving car
     for (const input of [{ initialReady: false }, { initialReady: true }, { initialReady: true, openingRefusal: true }]) {
         assert.deepEqual(await run(input, true), await run(input, false));
     }
+    await run({ initialReady: true, busctlFailure: true }, true);
 });
 
 test('an installed DIRECT neighbor sharing the selected portal is not admitted', () => {

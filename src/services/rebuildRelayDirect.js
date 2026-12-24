@@ -1192,7 +1192,7 @@ async function applyRelayNetwork(run, machineId, state, action, proof, merged = 
     if (publishing && result?.code === 70 && result.stdout === '' && result.stderr === 'DIRECT_BRIDGE_PLACEHOLDER_UNPROVED\n') {
         throw fail('APPLY_BRIDGE_PLACEHOLDER_UNPROVED');
     }
-    if (result?.code === 70 && result.stdout === '' && /^DIRECT_(?:ROLLBACK_DRIFT|IDENTITY|PREREQUISITE|RUNTIME_UNPROVED|CANDIDATE_INVALID|COMMAND_FAILED)\n$(?![\s\S])/.test(result.stderr)) {
+    if (result?.code === 70 && result.stdout === '' && /^DIRECT_(?:ROLLBACK_DRIFT|IDENTITY|PREREQUISITE|RUNTIME_UNPROVED|XRAY_BUSCTL_FAILED|CANDIDATE_INVALID|COMMAND_FAILED)\n$(?![\s\S])/.test(result.stderr)) {
         if (finalizing) throw unknown();
         throw fail('APPLY_NETWORK_REFUSED');
     }
@@ -1225,6 +1225,8 @@ async function scopedAuthorityRequest(run, machineId, nodeId, state, preimage, o
         ...(opening && { opening }), ...(observation && { [observation]: true }) }));
     const result = await run(command, { stdin, timeout: TIMEOUT, maxOutputBytes: observation === 'settledLegacy' ? 384 : 256 });
     if (runtimeIdentityFrame(result)) throw identityChanged();
+    if (result?.code === 70 && result.stdout === '' && result.stderr === 'DIRECT_XRAY_BUSCTL_FAILED\n')
+        throw fail('XRAY_BUSCTL_FAILED');
     if (opening && result?.code === 70 && result.stdout === '' && result.stderr === 'DIRECT_SCOPED_RUNTIME_IO\n')
         throw fail('SCOPED_RUNTIME_IO');
     if (preimage) {
@@ -1325,6 +1327,9 @@ const accountProfileReceivers = new Map([
     // Complete a settled legacy DIRECT receipt before a reserve Apply.
     ['6d7c84d58f76dac0498a456edc86c6fa4580b55a533523d5ff8e9e72446f89ef',
         'a8b6cb6c948fedeb611860a9e0beea53af38fb20205a5eeb34b1668930c4e7aa'],
+    // Distinguish a failed busctl read from a missing completion reply.
+    ['273a95576058e8926ba72230d262b15704b9cf0107509f6f5cae7663af4116c9',
+        '38fd1beab4709ab32bcc000acb1c1d5e958237e5fab1dad174ac3fe2dcd657ac'],
 ]);
 function supportsAccountProfileApply() {
     try {

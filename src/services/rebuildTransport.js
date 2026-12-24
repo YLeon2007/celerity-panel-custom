@@ -1335,7 +1335,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             ack=await require('./rebuildRelayDirect').completeOrdinaryScopedRuntime(runOrdinaryScopedRead,
                 authority.machineId,String(node._id??''),authority.installation,opening);
         }catch(error){
-            if(error?.code==='REBUILD_L2TP_SCOPED_RUNTIME_IO'||isIdentityChanged(error))throw error;
+            if(error?.code==='REBUILD_L2TP_SCOPED_RUNTIME_IO'||error?.code==='REBUILD_L2TP_XRAY_BUSCTL_FAILED'||isIdentityChanged(error))throw error;
             // No second writer attempt. Only the exact live successor under
             // the original binding and a separately acquired read flock counts.
         }

@@ -2408,6 +2408,7 @@
         "REBUILD_L2TP_APPLIED_LINK_UNPROVED": "Could not verify the applied link on the L2TP relay.",
         "REBUILD_L2TP_BASELINE_MISMATCH": "The L2TP relay configuration does not match the expected baseline.",
         "REBUILD_L2TP_DIRECT_RUNTIME_REATTEST_REQUIRED": "The L2TP relay needs a fresh verification of its running configuration.",
+        "REBUILD_L2TP_XRAY_BUSCTL_FAILED": "Could not read the Xray start time through busctl. Check D-Bus and the xray.service unit on the L2TP relay.",
         "REBUILD_L2TP_INSTALL_RECOVERY_BLOCKED": "An unresolved L2TP installation blocks this change. Check its outcome first.",
         "REBUILD_L2TP_MACHINE_ID_MISMATCH": "The node’s machine-id differs from the value saved in the panel. Check which server the panel connects to.",
         "REBUILD_L2TP_SSH_CONNECT_FAILED": "Could not verify the SSH connection to the L2TP relay. Check its SSH settings and identity.",

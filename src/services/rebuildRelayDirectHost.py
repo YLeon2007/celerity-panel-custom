@@ -5671,7 +5671,9 @@ def complete_scoped_runtime(request, lock_fd, opening):
         reattest_runtime(scope_request, lock_fd, repair_witness=(record, generation, confirm), complete_legacy=True)
     except OSError as error:
         raise ScopedRuntimeIO from error
-    except (Refusal, subprocess.TimeoutExpired):
+    except (Refusal, subprocess.TimeoutExpired) as error:
+        if isinstance(error, Refusal) and str(error) == XRAY_BUSCTL_FAILED:
+            raise
         # The commit can be durable even when the writer has no acknowledgement.
         # The next and only action is exact readback under this same lock.
         pass
@@ -5735,7 +5737,7 @@ def reattest_runtime(request, lock_fd, *, repair_witness=None, complete_legacy=F
     except (BlockingIOError, subprocess.TimeoutExpired):
         raise
     except (Refusal, OSError, ValueError, KeyError, TypeError, IndexError) as error:
-        if REATTEST_ENTERED or str(error) in ('IDENTITY', 'IN_FLIGHT', OBSERVATION_REQUIRED):
+        if REATTEST_ENTERED or str(error) in ('IDENTITY', 'IN_FLIGHT', OBSERVATION_REQUIRED, XRAY_BUSCTL_FAILED):
             raise
         raise Refusal(bad) from None
     return {'ok': True, 'backupId': request['backupId']}
@@ -5880,12 +5882,20 @@ def repair_missing_rule(request):
     return {'ok': True, 'backupId': token, 'repaired': True}
 
 
+XRAY_BUSCTL_FAILED = 'XRAY_BUSCTL_FAILED'
+
+
 def main_loaded_after_file(x, ticks, generation):
     # Bound proc birth from both the live clocks and systemd's timestamp at
     # launch. A later forward clock step must not make an old process new.
-    stamp = command('/usr/bin/busctl', '--no-pager', 'get-property', 'org.freedesktop.systemd1',
-                    '/org/freedesktop/systemd1/unit/xray_2eservice', 'org.freedesktop.systemd1.Service',
-                    'ExecMainStartTimestamp', 'ExecMainStartTimestampMonotonic')
+    try:
+        stamp = command('/usr/bin/busctl', '--no-pager', 'get-property', 'org.freedesktop.systemd1',
+                        '/org/freedesktop/systemd1/unit/xray_2eservice', 'org.freedesktop.systemd1.Service',
+                        'ExecMainStartTimestamp', 'ExecMainStartTimestampMonotonic', refusal=XRAY_BUSCTL_FAILED)
+    except BlockingIOError:
+        raise
+    except OSError:
+        raise Refusal(XRAY_BUSCTL_FAILED) from None
     words = re.fullmatch(rb't ([1-9][0-9]{0,19})\nt ([1-9][0-9]{0,19})\n', stamp)
     hz = os.sysconf('SC_CLK_TCK')
     need(words is not None and hz > 0 and ticks > 0, 'RUNTIME_UNPROVED')
@@ -9944,6 +9954,11 @@ def main():
     except BlockingIOError:
         return unknown_rollback('UNPROVED')
     except Refusal as error:
+        if action == SCOPED_RUNTIME_COMPLETE and str(error) == XRAY_BUSCTL_FAILED:
+            # As with scoped I/O faults, even a published receipt does not
+            # clear the error. This action cannot write profiles or services.
+            print('DIRECT_' + XRAY_BUSCTL_FAILED, file=sys.stderr)
+            return 70
         if action == 'reattest-main':
             if REATTEST_ENTERED or type(error) is not MainReattestRefusal or time.monotonic() >= DEADLINE:
                 return 75
