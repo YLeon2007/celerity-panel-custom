@@ -35,6 +35,12 @@ async function fixture(test, lang, { desired, applied = null, split = true, repl
     });
     const { window } = new JSDOM(html, { url: origin, runScripts: 'outside-only' });
     const { document } = window;
+    // jsdom 24 lacks AbortSignal.any. Use Node's native signal/controller pair
+    // for the mocked fetch, which consumes only the web AbortSignal API.
+    if (typeof window.AbortSignal.any !== 'function') {
+        window.AbortSignal = AbortSignal;
+        window.AbortController = AbortController;
+    }
     const calls = [], unexpected = [];
     test.after(() => { window.close(); assert.deepEqual(unexpected, []); });
     // jsdom does not implement the native top layer. Keep the real element, DOM events and handlers.
