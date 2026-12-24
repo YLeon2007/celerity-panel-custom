@@ -59,11 +59,21 @@ function mongoFixture(t, classicNeighbor, topologyCut, cleanupConsent) {
     const { relay, bridge, link } = topology;
     const ssh = { port: 22, username: 'root', password };
     if (topologyCut === 'missing descriptor') delete link.rebuildApplied;
+    if (['one draft', 'two drafts', 'mKCP draft'].includes(topologyCut)) {
+        link.status = 'pending';
+        link.tunnelTransport = topologyCut === 'mKCP draft' ? 'kcp' : 'tcp';
+        link.rebuildApplied = null;
+        delete link.rebuildApplyEpoch;
+        delete link.rebuildAppliedMainSha256;
+    }
+    const links = topologyCut === 'absent link' ? [] : [link];
+    if (topologyCut === 'two drafts') links.push({ ...link, _id: new mongoose.Types.ObjectId('9'.repeat(24)),
+        tunnelPort: link.tunnelPort + 1 });
     const tables = new Map([
         ['settings', [{ _id: 'settings', deployment: { completed: true } }]],
         ['hynodes', [{ ...relay, ssh }, { ...relay, _id: new mongoose.Types.ObjectId(unusedId), ip: unusedHost,
             active: unusedId !== classicNeighbor, ssh }, bridge]],
-        ['cascadelinks', topologyCut === 'absent link' ? [] : [link]],
+        ['cascadelinks', links],
         ...[GRANTS, AUDIT, STATES, USERS, LOCK, DIRECTORY, ...(cleanupConsent ? [CONSENTS] : []), 'c3_rebuild_l2tp_retired_relays', operations, 'remoteadmissions',
             'nodeoperationlocks', 'servergroups'].map(name => [name, []]),
     ]);
@@ -865,7 +875,7 @@ test('guarded DB-only admission joins Install and refuses replay and installed r
     audit(f.mongo, [ok('probe'), ok('verify'), ok('grant'), ['confirm', 'denied', CHALLENGE], ['revoke', 'denied', CONFLICT]]);
 });
 
-for (const cut of ['absent link', 'missing descriptor', 'MAIN drift after check']) {
+for (const cut of ['one draft', 'two drafts', 'mKCP draft', 'absent link', 'missing descriptor', 'MAIN drift after check']) {
     test(`admitted Install refuses ${cut} before reserve`, async t => {
         const f = joined(t, { topologyCut: cut });
         await f.confirm((await f.verify((await f.probe()).challenge)).challenge);
@@ -874,7 +884,8 @@ for (const cut of ['absent link', 'missing descriptor', 'MAIN drift after check'
         f.remote.driftAfterCheck = drift;
         f.mongo.writes();
         assert.deepEqual(await f.send('install', {}, { expected: 409 }), {
-            error: { code: 'REBUILD_L2TP_TOPOLOGY_NOT_APPLIED', outcome: 'refused', check: 'REBUILD_LINKS_NOT_APPLIED' },
+            error: { code: 'REBUILD_L2TP_TOPOLOGY_NOT_APPLIED', outcome: 'refused', check: 'REBUILD_LINKS_NOT_APPLIED',
+                ...(cut === 'one draft' && { linkId }) },
         });
         assert.deepEqual(f.remote.mainProofs, drift ? [true, false] : []);
         assert.deepEqual(f.frames, drift ? ['preflight', 'preflight', 'prepare', 'check'].map(action => [nodeId, action]) : []);

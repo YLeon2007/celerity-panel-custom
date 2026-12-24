@@ -125,7 +125,7 @@ for (const [prior, next, nodeSelected] of [[undefined, EAST, false], [EAST, THIR
 for (const scenario of ['unique', 'unique non-anchor', 'ambiguous', 'drifted']) test(`mounted node Preview guidance: ${scenario} incident link`, async t => {
     const active = { _id: FIRST, portalNode: P, bridgeNode: R, active: true };
     const sibling = { _id: MIDDLE, portalNode: R, bridgeNode: EAST, active: true };
-    const links = [active, sibling];
+    let links = [active, sibling];
     let reads = 0;
     const noEffect = () => assert.fail('guidance must not dispatch');
     const service = { execute: input => runRebuild({
@@ -155,10 +155,16 @@ for (const scenario of ['unique', 'unique non-anchor', 'ambiguous', 'drifted']) 
         const next = await app.send(`${base}/rebuild/preview`, { method: 'POST', body: observation }).result;
         assert.equal(next.status, 200);
         assert.equal(next.body.previewId, undefined, 'advisory Preview cannot issue a confirmation ticket');
+        assert.equal(next.body.acceptClientChanges, undefined);
+        const foreign = await app.send(`${base}/rebuild/preview`, { method: 'POST', body: observation, session: 'other' }).result;
+        assert.equal(foreign.status, 403, 'the current session cannot reuse a former session’s CSRF');
         const changed = await app.send(`${base}/rebuild/preview`, { method: 'POST', body: { ...observation, linkId: GEO_EDGE } }).result;
         assert.deepEqual([changed.status, changed.body.error.code], [409, 'REBUILD_LINK_CHANGED']);
         const forgeApply = await app.send(`${base}/topology/deploy`, { method: 'POST', body: { ...observation, expectedPreview: 'a'.repeat(128) } }).result;
         assert.deepEqual([forgeApply.status, forgeApply.body.error.code], [400, 'REBUILD_INVALID_REQUEST']);
+        links = links.filter(row => row._id !== linkId);
+        const disappeared = await app.send(`${base}/rebuild/preview`, { method: 'POST', body: observation }).result;
+        assert.deepEqual([disappeared.status, disappeared.body.error.code], [409, 'REBUILD_LINK_CHANGED']);
     } else assert.equal(response.body.error.previewGuidance, undefined);
 });
 

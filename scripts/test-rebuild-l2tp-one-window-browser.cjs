@@ -23,6 +23,18 @@ const root = resolve(__dirname, '..');
 const page = '/panel/l2tp', reset = '/__fixture/reset';
 const nodeId = 'a'.repeat(24), name = 'Fixture relay <literal> & $&';
 const base = `/panel/rebuild/relays/${nodeId}/l2tp`;
+const previewPath = '/api/cascade/rebuild/preview', blockedLinkId = 'd'.repeat(24);
+const linkPreviewBody = { nodeId, linkId: blockedLinkId, intent: 'incident-link-observation' };
+const topologyRefusal = { error: { code: 'REBUILD_L2TP_TOPOLOGY_NOT_APPLIED', check: 'REBUILD_LINKS_NOT_APPLIED',
+    outcome: 'refused', linkId: blockedLinkId } };
+const linkPreviewReport = { allowed: true, nodes: [
+    { nodeId, role: 'relay', profiles: [
+        { profile: 'main', change: 'replace', protectedChanged: false, sections: ['outbounds', 'routing'] },
+    ] },
+    { nodeId: 'e'.repeat(24), role: 'bridge', profiles: [
+        { profile: 'bridge', change: 'create', protectedChanged: false, sections: ['inbounds'] },
+    ] },
+] };
 const pathFor = stage => `${base}/${stage === 'install' ? stage : `admission/${stage}`}`;
 const journalPath = id => `/api/cascade/rebuild/operations/${id}/journal`;
 const stages = ['probe', 'verify', 'confirm', 'install'];
@@ -51,8 +63,9 @@ const localized = {
     'zh-CN': ['安装 L2TP', 'L2TP 已安装。', '客户端 PPP 会话：未检查。', '已授权，尚未启动安装。'],
 };
 const assetPaths = ['/css/style.min.css', '/css/rebuild-progress.css', '/js/rebuild-operation-progress.js',
-    '/js/rebuild-l2tp-install-progress.js', '/js/rebuild-l2tp.js'];
-const assets = new Map(assetPaths.map(path => {
+    '/js/rebuild-l2tp-install-progress.js', '/js/rebuild-l2tp.js', '/js/rebuild-preview.js'];
+const documentAssetPaths = [...assetPaths, '/css/network-map.css'];
+const assets = new Map(documentAssetPaths.map(path => {
     const bytes = readFileSync(join(root, 'public', path));
     return [path, { bytes, sha: createHash('sha256').update(bytes).digest('hex') }];
 }));
@@ -88,7 +101,7 @@ async function render(locale, csrfToken, { bound = false, done = false } = {}) {
 
 function expectAssets(html) {
     const urls = Array.from(html.matchAll(/(?:src|href)="(\/(?:js|css)\/[^"\s]+)"/g), match => match[1]);
-    assert.deepEqual(urls.sort(), assetPaths.map(assetUrl).sort(), 'all emitted asset URLs, including the complete ?v= value');
+    assert.deepEqual(urls.sort(), documentAssetPaths.map(assetUrl).sort(), 'all emitted asset URLs, including the complete ?v= value');
 }
 
 async function preflight() {
@@ -115,10 +128,10 @@ function createFixture(origin) {
     let state;
     const failures = [];
     const all = [];
-    const activate = (locale, label, recipe, { bound = false } = {}) => {
+    const activate = (locale, label, recipe, { bound = false, linkPreview = false } = {}) => {
         const session = { authenticated: true };
         state = { locale, label, session, sessionID: `l2tp-one-window-${all.length}`,
-            csrf: issuePanelCsrfToken({ session }), recipe, bound, done: false,
+            csrf: issuePanelCsrfToken({ session }), recipe, bound, done: false, linkPreview,
             requests: [], posts: [], journals: new Map(), evidence: [], statusProof: null };
         all.push(state);
         return state;
@@ -155,6 +168,10 @@ function createFixture(origin) {
             }
             const html = await render(fixture.locale, fixture.csrf, fixture);
             expectAssets(html);
+            const inlineLabels = html.match(/<script>(\s*window\._networkRebuildPreviewI18n = [\s\S]*?)<\/script>/)?.[1];
+            assert.ok(inlineLabels);
+            const scriptHash = createHash('sha256').update(inlineLabels).digest('base64');
+            res.set('Content-Security-Policy', res.get('Content-Security-Policy').replace("script-src 'self'", `script-src 'self' 'sha256-${scriptHash}'`));
             res.type('html').send(html);
         } catch (error) { next(error); }
     });
@@ -203,6 +220,17 @@ function createFixture(origin) {
             return res.status(options.status ?? 200).json(reply);
         } catch (error) { next(error); }
     });
+    app.post(previewPath, express.json({ limit: '2kb' }), requirePanelCsrf, (req, res) => {
+        const fixture = req.fixtureState;
+        assert.ok(fixture.linkPreview && !fixture.previewSeen);
+        fixture.previewSeen = true;
+        assert.equal(req.originalUrl, previewPath);
+        assert.equal(req.get('origin'), origin());
+        assert.equal(req.get('x-csrf-token'), fixture.csrf);
+        assert.equal(req.get('x-rebuild-operation-id'), undefined);
+        assert.deepEqual(req.body, linkPreviewBody);
+        res.json(linkPreviewReport);
+    });
     app.use((req, res) => {
         failures.push(`unexpected ${req.method} ${req.originalUrl}`);
         res.sendStatus(404);
@@ -246,9 +274,10 @@ if (process.argv.includes('--assets-only')) {
     assert.equal(statSync(C3_BROWSER_EVIDENCE).mode & 0o077, 0, 'evidence root must be private');
     const f5 = process.env.C3_BROWSER_RELOAD === 'f5';
     const grantReadbackOnly = process.env.C3_BROWSER_SCENARIOS === 'grant-readback';
-    assert.ok(grantReadbackOnly || !process.env.C3_BROWSER_SCENARIOS, 'unknown Firefox scenario selection');
+    const linkPreviewOnly = process.env.C3_BROWSER_SCENARIOS === 'link-preview';
+    assert.ok(grantReadbackOnly || linkPreviewOnly || !process.env.C3_BROWSER_SCENARIOS, 'unknown Firefox scenario selection');
     assert.ok(f5 ? DISPLAY : (!DISPLAY && process.env.C3_BROWSER_RELOAD === 'bidi'), 'only explicit F5/X11 or BiDi reload mode');
-    const mode = f5 ? 'X11 literal F5' : 'BiDi reload (not F5)';
+    const mode = linkPreviewOnly ? 'no reload (link Preview only)' : f5 ? 'X11 literal F5' : 'BiDi reload (not F5)';
     const report = { checkout: C3_BROWSER_CHECKOUT, browserExecutable: C3_TEST_FIREFOX, reload: mode,
         boundary: 'Real Firefox, stock EJS/CSS/JS/CSRF/observation; HTTP outcomes modeled, no Mongo/SSH/relay/PPP',
         assets: await preflight(), browser: null, cases: [], screenshots: [], verdict: 'incomplete' };
@@ -353,11 +382,11 @@ if (process.argv.includes('--assets-only')) {
         assert.notEqual(localized[locale][1], localized[locale][2]);
         assert.equal(await marker(), null);
     };
-    const checkRoster = (state, recipe) => {
+    const checkRoster = (state, recipe, observations = []) => {
         assert.deepEqual(state.posts.map(p => [p.path, p.body, p.optIn]), recipe.map(([stage, body]) =>
             [pathFor(stage), body, stage === 'confirm' ? '1' : null]));
         assert.equal(new Set(state.posts.map(post => post.id)).size, state.posts.length);
-        assert.deepEqual(state.requests.filter(r => r.method === 'POST').map(r => r.path), state.posts.map(p => p.path));
+        assert.deepEqual(state.requests.filter(r => r.method === 'POST').map(r => r.path), [...state.posts.map(p => p.path), ...observations]);
         for (const req of state.requests.filter(r => r.path.endsWith('/journal'))) {
             assert.ok(state.posts.some(p => journalPath(p.id) === req.path), `unbound journal GET ${req.path}`);
         }
@@ -402,7 +431,35 @@ if (process.argv.includes('--assets-only')) {
         const { browserName, browserVersion } = ff.session.capabilities;
         assert.equal(browserName, 'firefox');
         report.browser = { name: browserName, version: browserVersion };
-        for (const locale of (grantReadbackOnly ? [] : Object.keys(localized))) await runCase(`${locale}: explicit consent, exact ticket, double click, positive close`, async () => {
+        for (const locale of (grantReadbackOnly ? [] : Object.keys(localized))) await runCase(`${locale}: one read-only link Preview from the blocked Install`, async () => {
+            const w = words(locale), recipe = model().slice(0, 3);
+            recipe.push(['install', installBody, topologyRefusal, { status: 409 }]);
+            const state = await start(locale, 'blocked-link', recipe, { linkPreview: true });
+            await reachConfirm(state, w);
+            await step(state, 'confirm');
+            const guide = `${modal} [data-l2tp-link-preview]`;
+            await expectText(guide, w.oneWindow.openLinkPreview);
+            await expectText(field('install-guide'), w.oneWindow.openNetwork);
+            assert.equal(state.requests.filter(r => r.path === previewPath).length, 0);
+            await snap(state, 'refusal');
+            await ff.click(guide);
+            const title = t('network.rebuildPreview.previewGuidance.linkPreviewTitle', locale);
+            await ff.wait(`${isOpen('#rebuildPreview')} && ${textIs('#rebuildPreviewTitle', title)}`);
+            assert.equal(await ff.evaluate(`${$('#rebuildPreviewApply')}.hidden`), true);
+            const details = await ff.evaluate(`${$('#rebuildPreviewDetails')}.textContent`);
+            const unknownNode = t('network.rebuildPreview.unknownNode', locale);
+            for (const [index, role] of [[1, 'relay'], [2, 'bridge']]) {
+                assert.ok(details.includes(`${unknownNode.replace('{number}', index)} — ${t(`network.rebuildPreview.${role}`, locale)}`));
+            }
+            await snap(state, 'preview');
+            await ff.click('#rebuildPreviewCancel');
+            await ff.wait(`${isOpen(modal)} && !${$('#rebuildPreview')}.open && !${visible(guide)}`);
+            assert.deepEqual(state.requests.filter(r => r.method !== 'GET').map(r => r.path), [...stages.map(pathFor), previewPath]);
+            assert.ok(state.previewSeen);
+            checkRoster(state, recipe, [previewPath]);
+            state.evidence.push('one paired Preview after the click; no Apply or repeated Install; original refusal remains');
+        });
+        for (const locale of (grantReadbackOnly || linkPreviewOnly ? [] : Object.keys(localized))) await runCase(`${locale}: explicit consent, exact ticket, double click, positive close`, async () => {
             const w = words(locale), recipe = model();
             const heldConfirm = Promise.withResolvers(), heldInstall = Promise.withResolvers();
             recipe[2].push({ hold: heldConfirm });
@@ -435,7 +492,7 @@ if (process.argv.includes('--assets-only')) {
                 state.evidence.push('stock modal closed; row acknowledged; install and PPP-not-checked are separate');
             } finally { pending(); pending = null; }
         });
-        for (const locale of Object.keys(localized)) for (const stage of (grantReadbackOnly ? ['confirm'] : stages)) await runCase(`${locale}: lost ${stage}, ${mode}, original GET only until explicit action`, async () => {
+        for (const locale of (linkPreviewOnly ? [] : Object.keys(localized))) for (const stage of (grantReadbackOnly ? ['confirm'] : stages)) await runCase(`${locale}: lost ${stage}, ${mode}, original GET only until explicit action`, async () => {
             const w = words(locale), recipe = model().slice(0, stages.indexOf(stage) + 1);
             recipe.at(-1).push({ loss: true, terminal: ['probe', 'verify'].includes(stage) ? 'unknown' : 'succeeded' });
             const state = await start(locale, `lost-${stage}`, recipe);
@@ -513,7 +570,7 @@ if (process.argv.includes('--assets-only')) {
                 state.evidence.push('only the explicit click starts stage 4; Install body is unchanged and ticketless');
             }
         });
-        if (!grantReadbackOnly) await runCase('EN: foreign config requires a separate explicit approval with no reused ticket', async () => {
+        if (!grantReadbackOnly && !linkPreviewOnly) await runCase('EN: foreign config requires a separate explicit approval with no reused ticket', async () => {
             const w = words('en'), recipe = model().slice(0, 3);
             recipe.push(['install', installBody, foreign, { status: 409 }], ['install', cleanupBody, installed]);
             const state = await start('en', 'foreign', recipe);
@@ -532,7 +589,7 @@ if (process.argv.includes('--assets-only')) {
             checkRoster(state, recipe);
             state.evidence.push('foreign cleanup POST follows separate approval and carries only the cleanup token');
         });
-        if (!grantReadbackOnly) await runCase('EN: wrong identity in otherwise successful confirm is not Install authority', async () => {
+        if (!grantReadbackOnly && !linkPreviewOnly) await runCase('EN: wrong identity in otherwise successful confirm is not Install authority', async () => {
             const w = words('en'), recipe = model().slice(0, 3);
             recipe[2][2] = wrongGrant;
             const state = await start('en', 'mismatched-confirm', recipe);
@@ -549,9 +606,9 @@ if (process.argv.includes('--assets-only')) {
         assert.deepEqual(ff.events.filter(e => e.method === 'log.entryAdded' && e.params.type === 'javascript'), []);
         assert.deepEqual(ff.events.filter(e => e.method === 'network.responseCompleted').map(e => e.params.request.url)
             .filter(url => /^https?:/.test(url) && new URL(url).origin !== origin), []);
-        assert.equal(fixture.all.length, grantReadbackOnly ? 3 : 17);
+        assert.equal(fixture.all.length, grantReadbackOnly || linkPreviewOnly ? 3 : 20);
         assert.ok(fixture.all.every(state => state.passed && state.posts.length === state.recipe.length));
-        assert.equal(report.screenshots.length, grantReadbackOnly ? 6 : 22);
+        assert.equal(report.screenshots.length, grantReadbackOnly || linkPreviewOnly ? 6 : 28);
     } catch (error) {
         failure = error;
         report.failure = error.message;
@@ -577,7 +634,7 @@ if (process.argv.includes('--assets-only')) {
             report.cases = fixture.all.map(({ locale, label, passed, requests, posts, evidence }) => ({ locale, label, passed: Boolean(passed), requests,
                 posts: posts.map(({ body, ...post }) => ({ ...post, bodyKeys: Object.keys(body || {}) })), evidence }));
             report.fixtureErrors = fixture.failures;
-            report.verdict = failure ? 'failed' : f5 ? 'passed-x11-f5' : 'passed-bidi-reload-only';
+            report.verdict = failure ? 'failed' : linkPreviewOnly ? 'passed-link-preview' : f5 ? 'passed-x11-f5' : 'passed-bidi-reload-only';
             save('receipt.json', JSON.stringify(report, null, 2) + '\n');
         }
     }

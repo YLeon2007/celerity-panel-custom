@@ -184,6 +184,12 @@ function withInstallCheck(error, check) {
 }
 const checkedInstallId = error => checkedIds.get(error);
 
+const unappliedInstallLinks = new WeakMap();
+function withUnappliedInstallLink(error, linkId) {
+    if (error.code === 'REBUILD_L2TP_TOPOLOGY_NOT_APPLIED' && typeof linkId === 'string'
+        && /^[a-f0-9]{24}(?![\s\S])/.test(linkId)) unappliedInstallLinks.set(error, linkId);
+}
+
 const failures = new WeakSet();
 function installFailure(code, outcome, check, { retryAllowed, conflict } = {}) {
     if (!codeOutcomes.has(code) || !outcomes.has(outcome)) {
@@ -205,8 +211,12 @@ function classifyInstallFailure(error) {
     const outcome = (conflict || !conflictCodes.has(code)) ? codeOutcomes.get(code) : undefined;
     const retryAllowed = error?.retryAllowed === false ? false : undefined;
     const check = conflict?.check ?? checkedInstallId(error) ?? profileChecks.get(code);
-    return installFailure(outcome ? code : failed,
+    const classified = installFailure(outcome ? code : failed,
         error?.outcome === 'unknown' ? 'unknown' : outcome ?? 'unknown', check, { retryAllowed, conflict });
+    if (classified.outcome === 'refused' && classified.retryAllowed !== false && check === 'REBUILD_LINKS_NOT_APPLIED') {
+        withUnappliedInstallLink(classified, unappliedInstallLinks.get(error));
+    }
+    return classified;
 }
 
 function publicInstallFailure(error) {
@@ -214,10 +224,12 @@ function publicInstallFailure(error) {
     const { code, outcome, check, retryAllowed } = classified;
     const keys = freshConflict(classified)?.keys;
     const challenge = outcome === 'refused' && cleanupChallenge(classified);
+    const linkId = outcome === 'refused' && retryAllowed !== false && check === 'REBUILD_LINKS_NOT_APPLIED'
+        && unappliedInstallLinks.get(classified);
     return { code, outcome, ...(check !== undefined && { check }), ...(keys && { keys }), ...(challenge || {}),
-        ...(retryAllowed === false && { retryAllowed }) };
+        ...(linkId && { linkId }), ...(retryAllowed === false && { retryAllowed }) };
 }
 
 module.exports = { installCheckIds, isInstallStage, specificHostRefusal, packageWriteCheck, prerequisiteCheck, hasNativePreparation, hasPackagePreparation, requireInstallHostReady,
     withInstallCheck, checkedInstallId, freshConflictFromFrame, freshConflict, withFreshConflict,
-    installFailure, classifyInstallFailure, publicInstallFailure, conflictCode, setCleanupChallenge };
+    installFailure, classifyInstallFailure, publicInstallFailure, conflictCode, setCleanupChallenge, withUnappliedInstallLink };

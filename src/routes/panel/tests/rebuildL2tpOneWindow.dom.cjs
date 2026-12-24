@@ -90,9 +90,15 @@ async function launch(context, server = state(), { lang = 'en', storage = {}, re
         const next = server.replies.shift();
         assert.ok(next, `unexpected POST ${path}`);
         const [status, data] = typeof next === 'function' ? await next(call) : next;
-        return { status, ok: status >= 200 && status < 300, json: async () => data };
+        return { status, ok: status >= 200 && status < 300, url: `${origin}${path}`,
+            headers: new Headers({ 'content-type': 'application/json' }), json: async () => data };
     };
     w.eval(asset('rebuild-operation-progress.js'));
+    const previewLabels = [...w.document.scripts].find(script => script.textContent.includes('window._networkRebuildPreviewI18n ='));
+    if (previewLabels) {
+        w.eval(previewLabels.textContent);
+        w.eval(asset('rebuild-preview.js'));
+    }
     w.eval(asset('rebuild-l2tp.js'));
     function button(selector) {
         const button = $(selector);
@@ -385,6 +391,100 @@ for (const [code, check] of [
     assert.equal(f.$('[data-admission-install-guide]').getAttribute('href'), '/panel/network');
     assert.doesNotMatch(f.$(modal).textContent, /<raw>/);
     assert.equal(server.posts.length, 4);
+});
+
+const blockedLink = 'd'.repeat(24);
+const topologyRefusal = { code: 'REBUILD_L2TP_TOPOLOGY_NOT_APPLIED', check: 'REBUILD_LINKS_NOT_APPLIED', outcome: 'refused' };
+const l2tpPreviewPath = '/api/cascade/rebuild/preview';
+const previewButton = '[data-l2tp-link-preview]';
+const previewReport = { allowed: true, nodes: [{ nodeId: id, name, role: 'relay', profiles: [
+    { profile: 'main', change: 'replace', protectedChanged: false, sections: ['routing'] },
+] }] };
+
+for (const [label, error, map] of [
+    ['ambiguous component', topologyRefusal, true],
+    ['array instead of ID', { ...topologyRefusal, linkId: [blockedLink] }, true],
+    ['mKCP', { code: 'REBUILD_L2TP_KCP_LISTENER_UNSUPPORTED', check: 'KCP_LISTENER_UNSUPPORTED', outcome: 'refused', linkId: blockedLink }, true],
+    ['unknown', { ...topologyRefusal, outcome: 'unknown', linkId: blockedLink }, false],
+]) test(`Install ${label} never selects a Preview target`, async context => {
+    const server = state();
+    server.replies.push([200, probe], [200, verify], [200, grant], [409, { error }]);
+    const f = await launch(context, server);
+    await reachConfirm(f);
+    f.click(f.approve('confirm'));
+    const expected = map ? f.words.installChecks[error.check] : f.words.messages.uncertain;
+    await until(() => f.$('[data-admission-status]').textContent.includes(expected), 'expected Install status');
+    await flush();
+    assert.equal(f.$(`${modal} ${previewButton}`).hidden, true);
+    assert.equal(f.$('[data-admission-install-guide]').hidden, !map);
+    assert.deepEqual(server.posts.map(call => call.path), ['probe', 'verify', 'confirm', 'install'].map(expectedPath));
+});
+
+for (const mode of ['one window', 'already granted']) test(`an exact Install refusal opens one stock read-only Preview on click (${mode})`, async context => {
+    const server = state();
+    server.grant = mode === 'already granted';
+    if (!server.grant) server.replies.push([200, probe], [200, verify], () => {
+        server.grant = true;
+        return [200, grant];
+    });
+    server.replies.push([409, { error: { ...topologyRefusal, linkId: blockedLink } }], [200, previewReport]);
+    const f = await launch(context, server);
+    if (mode === 'one window') {
+        await reachConfirm(f);
+        f.click(f.approve('confirm'));
+    } else f.click('[data-install-url]');
+    const selector = `${mode === 'one window' ? modal : `#relay-${id}`} ${previewButton}`;
+    await until(() => f.$(selector)?.hidden === false, 'bound Preview action');
+    assert.equal(server.posts.filter(call => call.path.endsWith('/install')).length, 1);
+    assert.equal(server.posts.filter(call => call.path === l2tpPreviewPath).length, 0);
+    f.click(selector);
+    f.$(selector).click();
+    await until(() => f.$('#rebuildPreview')?.open, 'stock Preview dialog');
+    const [preview] = server.posts.filter(call => call.path === l2tpPreviewPath);
+    assert.deepEqual(preview.body, { nodeId: id, linkId: blockedLink, intent: 'incident-link-observation' });
+    assert.equal(preview.csrf, 'fixture');
+    assert.equal(preview.journalId, null);
+    assert.equal(f.$('#rebuildPreviewApply').hidden, true);
+    assert.equal(f.$('#rebuildPreviewTitle').textContent, t('network.rebuildPreview.previewGuidance.linkPreviewTitle', 'en'));
+    f.click('#rebuildPreviewCancel');
+    await flush();
+    assert.deepEqual(server.posts.map(call => call.path), [...(mode === 'one window' ? ['probe', 'verify', 'confirm'].map(expectedPath) : []),
+        expectedPath('install'), l2tpPreviewPath]);
+});
+
+for (const scenario of ['gone', 'foreign CSRF before click', 'session changes during Preview', 'server refuses foreign CSRF']) test(`an exact link handoff fails closed: ${scenario}`, async context => {
+    const server = state();
+    server.grant = true;
+    const hold = Promise.withResolvers();
+    const csrfError = { error: 'CSRF validation failed', code: 'CSRF_TOKEN_INVALID' };
+    const reply = scenario === 'gone' ? [409, { error: { code: 'REBUILD_LINK_CHANGED' } }] :
+        scenario === 'server refuses foreign CSRF' ? [403, csrfError] : () => hold.promise;
+    server.replies.push([409, { error: { ...topologyRefusal, linkId: blockedLink } }], reply);
+    const f = await launch(context, server);
+    f.click('[data-install-url]');
+    const selector = `#relay-${id} ${previewButton}`, csrfRoot = f.$('#rebuild-l2tp');
+    await until(() => f.$(selector)?.hidden === false, 'bound Preview action');
+    if (scenario === 'foreign CSRF before click') csrfRoot.dataset.csrf = 'foreign';
+    f.click(selector);
+    if (scenario === 'session changes during Preview') {
+        await until(() => server.posts.at(-1).path === l2tpPreviewPath, 'Preview in flight');
+        csrfRoot.dataset.csrf = 'foreign';
+        hold.resolve([200, previewReport]);
+    }
+    const showsError = scenario === 'gone' || scenario === 'server refuses foreign CSRF';
+    if (showsError) {
+        await until(() => f.$('#rebuildPreview').open, 'stock refusal');
+        const expected = scenario === 'gone' ? 'network.rebuildPreview.previewGuidance.chooseLink' : 'network.rebuildPreview.clientChanges.sessionChanged';
+        assert.equal(f.$('#rebuildPreviewWarning').textContent, t(expected, 'en'));
+        f.click('#rebuildPreviewCancel');
+    }
+    await flush();
+    assert.equal(f.$('#rebuildPreview').open, false);
+    assert.equal(f.$('#rebuildPreviewApply').hidden, true);
+    assert.equal(f.$(selector).hidden, true);
+    assert.equal(f.$(`#relay-${id} [data-l2tp-link-map]`).hidden, false);
+    assert.deepEqual(server.posts.map(call => call.path), [expectedPath('install'),
+        ...(scenario === 'foreign CSRF before click' ? [] : [l2tpPreviewPath])]);
 });
 
 test('an already granted relay uses the unchanged ticketless request', async context => {

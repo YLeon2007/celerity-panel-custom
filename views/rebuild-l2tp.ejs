@@ -220,6 +220,10 @@ function secretControl(kind, url, index, login) {
                                      <% } %>
                                      <% if (validId(relay.id)) { %><small id="relay-refresh-<%= relay.id %>" data-relay-refresh-reason role="status" hidden><%= l('messages.refreshRequired') %></small><% } %>
                                     <p data-relay-action-status role="status" hidden></p>
+                                    <% if (actionable && !changed && status === 'not_installed' && relay.canInstall === true) { %>
+                                        <a class="btn btn-sm btn-secondary" href="/panel/network" data-l2tp-link-map hidden><%= l('oneWindow.openNetwork') %></a>
+                                        <button type="button" class="btn btn-sm btn-secondary" data-l2tp-link-preview hidden><%= l('oneWindow.openLinkPreview') %></button>
+                                    <% } %>
                                     <small data-relay-action-timer aria-hidden="true" hidden></small>
                                 </td>
                             </tr>
@@ -356,6 +360,7 @@ function secretControl(kind, url, index, login) {
             <p data-admission-install-ppp hidden><%= l('oneWindow.pppNotChecked') %></p>
             <div class="l2tp-admission-actions">
                 <a class="btn btn-secondary" href="/panel/network" data-admission-install-guide hidden><%= l('oneWindow.openNetwork') %></a>
+                <button type="button" class="btn btn-secondary" data-l2tp-link-preview hidden><%= l('oneWindow.openLinkPreview') %></button>
                 <% for (const [action, key] of [['verify', 'approveKey'], ['confirm', 'confirmGrant'], ['revoke', 'confirmRevoke']]) { %>
                     <button type="button" class="btn btn-primary" data-admission-approve="<%= action %>" data-standalone-label="<%= l(`admission.${key}`) %>" hidden><%= l(`admission.${key}`) %></button>
                 <% } %>
@@ -387,6 +392,10 @@ function secretControl(kind, url, index, login) {
         </div>
     </dialog>
 </div>
-<%- include('partials/rebuild-operation-progress') %>
+<% if (actionableOverview) { %>
+    <%- include('partials/rebuild-preview', { rebuildPreviewObservationOnly: true }) %>
+<% } else { %>
+    <%- include('partials/rebuild-operation-progress') %>
+<% } %>
 <script src="/js/rebuild-l2tp-install-progress.js?v=11922b9bcc61bfce4" defer></script>
 <script src="/js/rebuild-l2tp.js?v=<%= rebuildL2tpScriptVersion %>" defer></script>

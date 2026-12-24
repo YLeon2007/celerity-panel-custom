@@ -1296,7 +1296,8 @@
         } catch (_) { /* Storage unavailable; only the in-page guard is available. */ }
     }
     const restoredKind = ['reserve-preparation', 'apply', 'delete'].find(kind => storedApplyId(kind));
-    const restoredId = storedApplyId(restoredKind);
+    const observationOnly = document.getElementById?.('rebuildPreview')?.hasAttribute?.('data-observation-only');
+    const restoredId = observationOnly ? null : storedApplyId(restoredKind);
     let applyAttempt = restoredId ? { id: restoredId, kind: restoredKind, unknown: true } : undefined;
     const applyPending = currentId => !!applyAttempt && (applyAttempt.unknown === true || currentId !== applyAttempt.id);
 
@@ -2274,6 +2275,34 @@
         return message ? { message, title: labels?.operationErrorTitle } : null;
     }
 
+    async function openIncidentLinkPreview({ nodeId, linkId, csrf, lookupNode = () => null, current }) {
+        const labels = window._networkRebuildPreviewI18n, copy = labels?.previewGuidance;
+        if (!copy || !publicId(nodeId) || !publicId(linkId) || !csrf || current && !current() ||
+            previewDialogPending || document.getElementById('rebuildPreview')?.open) return false;
+        if (!current && csrf !== window._networkCsrfToken) { await showRefusal(labels.clientChanges.sessionChanged); return false; }
+        if (applyAttempt) { await showApplyUnknown(); return true; }
+        try {
+            const reply = await previewDeadline(signal => cascadeJson('/rebuild/preview', {
+                method: 'POST', csrf, body: { nodeId, linkId, intent: 'incident-link-observation' }, signal, timeout: null,
+            }), {});
+            if (current && !current()) return false;
+            if ((!current && csrf !== window._networkCsrfToken) || csrfRejected(reply.status, reply.data)) {
+                await showRefusal(labels.clientChanges.sessionChanged);
+            } else if (reply.status === 200 && validReportShape(reply.data) && !Object.hasOwn(reply.data, 'error') &&
+                reply.data.nodes.length > 0 && !Object.hasOwn(reply.data, 'previewId') &&
+                (!current || reply.data.nodes.some(node => node.nodeId === nodeId))) {
+                await confirmPreview({ report: reply.data, removing: false, lookupNode, readOnly: true });
+            } else {
+                const failure = describePreviewFailure(reply.status, reply.data?.error);
+                const stale = reply.status === 409 && reply.data?.error?.code === 'REBUILD_LINK_CHANGED';
+                await showRefusal(failure?.message || (stale ? copy.chooseLink : labels.unavailable), failure?.title);
+            }
+        } catch (error) {
+            if (!current || current()) await showRefusal(previewTimeoutMessage(error) || labels.unavailable);
+        }
+        return true;
+    }
+
     async function showNodePreviewRefusal(status, error, nodeId, csrf, lookupNode) {
         const labels = window._networkRebuildPreviewI18n, copy = labels?.previewGuidance;
         const hint = error?.previewGuidance;
@@ -2283,24 +2312,7 @@
         const linkId = hint.linkId;
         const chosen = await showRebuildPreview({ title: labels.operationErrorTitle, warning: copy.incidentLink,
             details: '', allowed: false, followupLabel: copy.openLink.replace('{id}', linkId) }, labels);
-        if (!chosen) return true;
-        if (csrf !== window._networkCsrfToken) { await showRefusal(labels.clientChanges.sessionChanged); return true; }
-        if (applyAttempt) { await showApplyUnknown(); return true; }
-        try {
-            const reply = await previewDeadline(signal => cascadeJson('/rebuild/preview', {
-                method: 'POST', csrf, body: { nodeId, linkId, intent: 'incident-link-observation' }, signal, timeout: null,
-            }), {});
-            if (csrf !== window._networkCsrfToken || csrfRejected(reply.status, reply.data)) {
-                await showRefusal(labels.clientChanges.sessionChanged);
-            } else if (reply.status === 200 && validReportShape(reply.data) && !Object.hasOwn(reply.data, 'error') &&
-                reply.data.nodes.length > 0 && !Object.hasOwn(reply.data, 'previewId')) {
-                await confirmPreview({ report: reply.data, removing: false, lookupNode, readOnly: true });
-            } else {
-                const failure = describePreviewFailure(reply.status, reply.data?.error);
-                const stale = reply.status === 409 && reply.data?.error?.code === 'REBUILD_LINK_CHANGED';
-                await showRefusal(failure?.message || (stale ? copy.chooseLink : labels.unavailable), failure?.title);
-            }
-        } catch (error) { await showRefusal(previewTimeoutMessage(error) || labels.unavailable); }
+        if (chosen) await openIncidentLinkPreview({ nodeId, linkId, csrf, lookupNode });
         return true;
     }
 
@@ -2747,11 +2759,11 @@
         allPortalRelayReserve: true,
         openChainRelayReserve: (...args) => openChainRelayReserve?.(...args) ?? false,
         publicationDraft, publicationSettings, publicationRouteId,
-        observeRequest, withPreviewRequest, previewTimeoutMessage, describePreviewFailure,
+        observeRequest, withPreviewRequest, previewTimeoutMessage, describePreviewFailure, openIncidentLinkPreview,
         beginApply, finishApply, applyRefused, applySucceeded, applyReceipt, deleteReceipt, showApplyUnknown, applyPending,
         defaultExitHint, adjustedPriorityText, pathStatusControl, relayReserveControls,
         removeUnreachable, onRemoveReadback, isRemovingUnreachable: () => removingUnreachable });
-    if (typeof document.querySelectorAll === 'function') {
+    if (!observationOnly && typeof document.querySelectorAll === 'function') {
         const copy = window._networkRebuildPreviewI18n?.clientChanges;
         if (copy) installRelayReserve(installCardApplyButtons(copy));
         if (removalCopy()) installRemovalCards();

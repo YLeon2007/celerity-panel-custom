@@ -273,7 +273,8 @@
       "notFresh": "此中继不是全新环境。请检查是否已安装 L2TP，或选择未使用的中继。",
       "pppNotChecked": "客户端 PPP 会话：未检查。",
       "checkResult": "检查结果",
-      "openNetwork": "打开网络拓扑图检查中继链路"
+      "openNetwork": "打开网络拓扑图检查中继链路",
+      "openLinkPreview": "预览链路"
     },
     "accountExit": {
       "label": "账号出口",

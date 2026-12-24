@@ -3528,7 +3528,8 @@
       "notFresh": "This relay is not fresh. Check for an existing L2TP installation or choose an unused relay.",
       "pppNotChecked": "Client PPP session: not checked.",
       "checkResult": "Check result",
-      "openNetwork": "Open the network map to review the relay links"
+      "openNetwork": "Open the network map to review the relay links",
+      "openLinkPreview": "Preview the link"
     },
     "accountExit": {
       "label": "Account exit",

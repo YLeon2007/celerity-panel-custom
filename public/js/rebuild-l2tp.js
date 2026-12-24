@@ -599,6 +599,36 @@
         ['REBUILD_L2TP_ACCOUNTS_PRE_EFFECT_BLOCKED', 'accountPreEffectBlocked'],
     ]);
     const isCurrent = element => active && page.contains(element);
+    const topologyBlocked = error => error?.code === 'REBUILD_L2TP_TOPOLOGY_NOT_APPLIED' && error.check === 'REBUILD_LINKS_NOT_APPLIED';
+    const installMapGuide = error => topologyBlocked(error) ||
+        (error?.code === 'REBUILD_L2TP_KCP_LISTENER_UNSUPPORTED' && error.check === 'KCP_LISTENER_UNSUPPORTED');
+    const linkPreviewControl = '[data-l2tp-link-preview]';
+
+    function clearLinkPreview(button) {
+        if (!button) return;
+        button.hidden = true;
+        button.onclick = null;
+    }
+
+    function offerLinkPreview(container, response, data, nodeId, csrf, stillSelected) {
+        const button = container?.querySelector(linkPreviewControl);
+        const open = window.C3RebuildPreview?.openIncidentLinkPreview;
+        const { linkId, outcome } = data?.error ?? {};
+        const current = () => isCurrent(button) && page.dataset.csrf === csrf && stillSelected();
+        if (!button || !csrf || !hex(nodeId, 24) || !hex(linkId, 24) || typeof open !== 'function' ||
+            response.status !== 409 || outcome !== 'refused' || noRetry(data) || !topologyBlocked(data.error) || !current()) return;
+        button.hidden = false;
+        button.onclick = async () => {
+            if (busy || requireRefresh || windowPointer) return;
+            clearLinkPreview(button);
+            if (!current()) return;
+            busy = true;
+            updateMutations();
+            try { await open({ nodeId, linkId, csrf, current }); }
+            finally { busy = false; updateMutations(); }
+        };
+    }
+
     function conflictNote(conflict) {
         const { field, sources } = conflict ?? {};
         const labels = admissionWords.conflictFields;
@@ -696,6 +726,8 @@
 
     function lockForAction() {
         busy = true;
+        for (const button of page.querySelectorAll(linkPreviewControl)) clearLinkPreview(button);
+        for (const link of page.querySelectorAll('[data-l2tp-link-map]')) link.hidden = true;
         clearSecrets();
         updateMutations();
     }
@@ -779,6 +811,7 @@
             notice.textContent = '';
             copyStatus.textContent = '';
             consoleCheck.hidden = true;
+            clearLinkPreview(dialog.querySelector(linkPreviewControl));
             if (oneWindow) {
                 installMeter.hidden = manualInstall.hidden = checkResult.hidden = true;
                 field('install-guide').hidden = field('install-ppp').hidden = true;
@@ -932,12 +965,12 @@
                 }
                 if (response.status === 409 && !noRetry(data) && ['refused', 'busy', 'rolled_back'].includes(outcome)) {
                     const reason = installCheckNote(code, check);
-                    const guide = (code === 'REBUILD_L2TP_TOPOLOGY_NOT_APPLIED' && check === 'REBUILD_LINKS_NOT_APPLIED')
-                        || (code === 'REBUILD_L2TP_KCP_LISTENER_UNSUPPORTED' && check === 'KCP_LISTENER_UNSUPPORTED');
-                    field('install-guide').hidden = !guide;
+                    field('install-guide').hidden = !installMapGuide(data.error);
                     const label = code === 'REBUILD_L2TP_IDENTITY_CHANGED' && outcome === 'refused'
                         ? admissionWords.identityChanged : words[installOutcomes.get(outcome)];
-                    return settleWindow(current, label + reason, false, pointer);
+                    await settleWindow(current, label + reason, false, pointer);
+                    if (!requireRefresh) offerLinkPreview(dialog, response, data, current.nodeId, current.csrf, () => alive(current));
+                    return;
                 }
                 if (!ambiguous(response, data) && !noRetry(data) && knownRefusal(response, data)) {
                     return settleWindow(current, words[response.status === 429 ? 'rateLimited' : 'requestFailed'], false, pointer);
@@ -1451,6 +1484,12 @@
                     && (check === undefined || (typeof check === 'string' && Object.hasOwn(installChecks, check)))) {
                     result = installOutcomes.get(outcome);
                     note = installCheckNote(code, check);
+                    if (outcome === 'refused' && !blocked && installMapGuide(data.error) && isCurrent(installButton)) {
+                        const row = installButton.closest('tr');
+                        const guide = row?.querySelector('[data-l2tp-link-map]');
+                        if (guide) guide.hidden = false;
+                        offerLinkPreview(row, response, data, nodeId, csrf, () => !flow && isCurrent(installButton));
+                    }
                     const keys = data.error.keys;
                     if ([foreignCode, changedForeignCode].includes(code) && outcome === 'refused' && check === 'L2TP_FOREIGN_CONFIG'
                         && Array.isArray(keys) && keys.length > 0 && keys.length <= 24 && new Set(keys).size === keys.length

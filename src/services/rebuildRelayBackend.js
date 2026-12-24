@@ -5,7 +5,8 @@ const { isDeepStrictEqual: equal } = require('node:util');
 const { appliedLink } = require('./rebuildAppliedLink');
 const hex = (value, size) => typeof value === 'string' && value.length === size && /^[a-f0-9]+$/.test(value);
 const { withNode, installOwner } = require('./rebuildLocks');
-const { componentFor, fingerprintLinks } = require('./rebuildCoordinator');
+const { componentFor, fingerprintLinks, uniqueIncidentLink, unappliedDraft } = require('./rebuildCoordinator');
+const { withUnappliedInstallLink } = require('./rebuildRelayInstallDiagnostics');
 const { readRelayAuthority, captureRelayEffect, isIdentityChanged, isGrantAuthorityError } = require('./rebuildRelayEffectAuthority');
 const { validateRebuildMode } = require('./rebuildMode');
 const { runFreshRelayInstall } = require('./rebuildRelayInstall');
@@ -21,7 +22,7 @@ const fail = code => Object.assign(new Error(code), { code });
 const eligible = (node, id, listMode) => String(node?._id) === id && node.type === 'xray'
     && node.active === true && node.cascadeRole === 'relay' && !node.useCustomConfig && (listMode || !!isIP(node.ip));
 
-async function readTopology(Node, Link, node, panelDomain, { requireSettled = false } = {}) {
+async function readTopology(Node, Link, node, panelDomain, { requireSettled = false, installLinkHint = false } = {}) {
     const id = String(node._id);
     const filter = { $or: [{ active: true }, { rebuildDelete: true }] };
     // The reattestation witness uses the same private row image as Preview,
@@ -36,7 +37,16 @@ async function readTopology(Node, Link, node, panelDomain, { requireSettled = fa
     const ids = new Set(componentFor(links, [id]));
     const scoped = links.filter(link => ids.has(String(link.portalNode)) && ids.has(String(link.bridgeNode)));
     // This is a graph inventory, not evidence that the data plane works.
-    if (scoped.some(link => !applied(link))) throw notApplied();
+    if (scoped.some(link => !applied(link))) {
+        const [link] = scoped, error = notApplied();
+        // Only the original, pre-I/O inventory refusal can name a draft.
+        // A partial receipt, a MAIN mismatch or a later drift proves no target.
+        if (installLinkHint && scoped.length === 1 && link.status === 'pending' && link.tunnelTransport === 'tcp'
+            && String(link.portalNode) === id && uniqueIncidentLink(links, id) === link && unappliedDraft(link)) {
+            withUnappliedInstallLink(error, String(link._id));
+        }
+        throw error;
+    }
     if (requireSettled && scoped.some(link => {
         const { source, target, portalNode, bridgeNode, rebuildDesiredEdited: edited } = link;
         // The compiler accepts endpoint aliases; Apply stamps MAIN against
@@ -200,7 +210,7 @@ function createRebuildRelayBackend({ Node, Link, State, L2tpUser, locks, env, re
                 store = createStore(State, L2tpUser ?? require('../modules/relay-l2tp/models/l2tpUserModel'), fence.listMode);
                 const snapshot = await store.snapshot(id);
                 if (!snapshot.pristine) return snapshot;
-                const topology = await readTopology(Node, Link, node, env.PANEL_DOMAIN);
+                const topology = await readTopology(Node, Link, node, env.PANEL_DOMAIN, { installLinkHint: true });
                 const sourceSnapshot = await store.sourceRows(id);
                 const key = env.ENCRYPTION_KEY;
                 const sourceInventory = await resolveAccountSources({ nodeId: id, rows: sourceSnapshot, env, relayGrantStore,

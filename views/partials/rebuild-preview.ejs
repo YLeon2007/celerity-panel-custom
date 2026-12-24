@@ -16,6 +16,7 @@ const previewKeys = [
     'resolveManualWarning', 'resolveManualConfirm', 'resolveManualCleared',
 ];
 const previewLabels = Object.fromEntries(previewKeys.map(key => [key, t('network.rebuildPreview.' + key)]));
+const observationOnly = locals.rebuildPreviewObservationOnly === true;
 previewLabels.previewGraph = Object.fromEntries([
     'removeLinkTitle', 'removeReserveTitle', 'retainedNode', 'changedNode', 'removedNode',
     'retainedEdge', 'removedEdge', 'reserveRemovedEdge',
@@ -252,7 +253,7 @@ if (locals.canEditRelayReserve) {
     #rebuildRelayReserve [aria-disabled="true"] { opacity: .55; }
 </style>
 <div id="rebuildPreviewWaiting" role="status" hidden><%= t('network.rebuildPreview.waiting') %></div>
-<dialog id="rebuildPreview" aria-labelledby="rebuildPreviewTitle" aria-describedby="rebuildPreviewWarning">
+<dialog id="rebuildPreview" aria-labelledby="rebuildPreviewTitle" aria-describedby="rebuildPreviewWarning"<% if (observationOnly) { %> data-observation-only<% } %>>
     <h2 id="rebuildPreviewTitle"></h2>
     <div id="rebuildPreviewBody" tabindex="0" role="region" aria-labelledby="rebuildPreviewTitle">
         <p id="rebuildPreviewWarning" hidden></p>
@@ -269,6 +270,7 @@ if (locals.canEditRelayReserve) {
         <button type="button" class="btn btn-primary" id="rebuildPreviewFollowup" hidden></button>
     </div>
 </dialog>
+<% if (!observationOnly) { %>
 <dialog class="rebuild-editor" id="rebuildPathGroup" aria-labelledby="rebuildPathGroupTitle">
     <h2 id="rebuildPathGroupTitle"></h2>
     <form id="rebuildPathGroupForm" hidden>
@@ -323,6 +325,7 @@ if (locals.canEditRelayReserve) {
     </template>
 </dialog>
 <% } %>
+<% } %>
 <script>
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
@@ -330,4 +333,4 @@ window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/<
 <% if (locals.modernMap !== true) { %>
 <template id="rebuildPreviewGraphStyles"><link rel="stylesheet" href="/css/network-map.css?v=a03a8e454aab1a46"></template>
 <% } %>
-<script src="/js/rebuild-preview.js?v=6626c9bba3306b1c"></script>
+<script src="/js/rebuild-preview.js?v=dbd4d4345977e3fb"></script>

@@ -6,6 +6,7 @@
 # extracted Debian Firefox ESR package root (no package install or download here).
 # C3_FIREFOX_FONTS can point to a local CJK font directory if system fonts lack zh-CN.
 # C3_BROWSER_SCENARIOS=grant-readback selects only the three grant readback cases.
+# C3_BROWSER_SCENARIOS=link-preview selects only the three blocked Install cases.
 # Evidence is always a fresh private directory under C3_BROWSER_EVIDENCE_ROOT or TMPDIR.
 set -euo pipefail
 umask 077
