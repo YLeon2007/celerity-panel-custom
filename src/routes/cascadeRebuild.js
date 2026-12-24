@@ -523,9 +523,16 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         outcome.flight?.finish(outcome.uncertain===true);
     }
  };
+ const installLinkIntent='l2tp-install-link-observation';
+ const rejectInstallLinkIntent=wrap(()=>{throw fail('REBUILD_INVALID_REQUEST');});
+ // Reject before any route starts a journal, checks a lock or reads topology.
+ router.use((req,res,next)=>{
+    if(req.body?.intent!==installLinkIntent||(req.method==='POST'&&req.path==='/rebuild/preview'))return next();
+    return rejectInstallLinkIntent(req,res);
+ });
  const run=async(req,preview=false,remove=false,allowNode=false,allowConsent=false,outcome)=>{
   const body=req.body, expectedPreview=body?.expectedPreview;
-  if(['reserve-add-observation','reserve-add-preview','reserve-first-apply-preview','l2tp-install-link-observation'].includes(body?.intent))throw fail('REBUILD_INVALID_REQUEST');
+  if(['reserve-add-observation','reserve-add-preview','reserve-first-apply-preview',installLinkIntent].includes(body?.intent))throw fail('REBUILD_INVALID_REQUEST');
   const startingApply=lateKcpCheck=>{
     if(outcome&&!preview){outcome.applyStarted=true;outcome.lateKcpCheck=lateKcpCheck;}
   };
@@ -863,7 +870,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
  router.post('/rebuild/preview',...write,wrap(async(req,outcome)=>{
     outcome.preview=true;
     const body=req.body;
-    const installLinkObservation=body?.intent==='l2tp-install-link-observation';
+    const installLinkObservation=body?.intent===installLinkIntent;
     const incident=installLinkObservation||body?.intent==='incident-link-observation';
     if(!incident)watch(req,outcome,'preview',req.get('X-Rebuild-Operation-Id'));
     const remove=req.body?.remove;

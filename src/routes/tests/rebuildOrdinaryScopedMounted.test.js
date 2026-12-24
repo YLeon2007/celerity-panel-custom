@@ -217,6 +217,45 @@ for (const change of ['none', 'disjoint reserve', 'second link', 'same link appl
     });
 }
 
+test('mounted L2TP Install link Preview rejects its intent on writers before any work', async t => {
+    const touched = [], journal = persistence();
+    const stop = name => () => { touched.push(name); throw Error('unexpected work'); };
+    const service = {
+        execute: stop('execute'), prepareAppliedProfileSnapshot: stop('snapshot'),
+        locks: { unlock: stop('unlock'), status: stop('lock status') }, deleteLink: stop('delete'),
+    };
+    const operations = { ...journal.operations, track: stop('operation journal') };
+    const links = { find: stop('find'), findById: stop('findById'), create: stop('create') };
+    const app = await mount(t, service, operations, links, {
+        C3_REBUILD_ENABLED: 'true', C3_REBUILD_RELAY_RESERVE: '1', C3_REBUILD_REMOVE_UNREACHABLE: '1',
+    });
+    const body = { intent: 'l2tp-install-link-observation', token: 'fixture-unlock',
+        linkId: FIRST, expectedPreview: 'a'.repeat(128) };
+    const writers = [
+        ['POST', '/topology/deploy'], ['POST', `/links/${FIRST}/deploy`], ['POST', '/chain/deploy'],
+        ['DELETE', `/links/${FIRST}`], ['POST', '/links'], ['PUT', `/links/${FIRST}`],
+        ['POST', '/rebuild/unlock'], ['POST', '/rebuild/applied-profile-snapshot'],
+        ['POST', '/rebuild/release-cutover'], ['POST', `/rebuild/operations/${randomUUID()}/resolve`],
+        ['PUT', `/rebuild/relay-reserve/${FIRST}`, { nodeId: R }],
+        ['POST', '/topology/deploy', { linkId: FIRST, expectedPreview: 'a'.repeat(128), acceptPortalRestart: 'b'.repeat(64) }],
+        ['POST', '/rebuild/chain-drafts'], ['DELETE', `/rebuild/chain-drafts/${randomUUID()}`],
+        ['PUT', `/rebuild/portals/${P}/publication`],
+        ['POST', `/rebuild/links/${FIRST}/remove-unreachable/preview`],
+        ['POST', `/rebuild/links/${FIRST}/remove-unreachable/confirm`],
+        ['GET', '/rebuild/lock'], ['PUT', '/rebuild/preview'],
+    ];
+    const ledger = [];
+    for (const [method, path, payload] of writers) {
+        const submitted = payload ? { ...payload, intent: body.intent } : body;
+        const res = await app.send(base + path, { method, body: submitted, id: randomUUID() }).result;
+        ledger.push([method, path, res.status, res.body.error?.code, res.body.operationId]);
+    }
+    assert.deepEqual({ ledger, touched, journalWrites: journal.commands.length + journal.writes.length }, {
+        ledger: writers.map(([method, path]) => [method, path, 400, 'REBUILD_INVALID_REQUEST', undefined]),
+        touched: [], journalWrites: 0,
+    });
+});
+
 for (const drift of [false, true]) test(`mounted scoped Preview guidance: ${drift ? 'profile drift' : 'unchanged profiles'}`, async t => {
     const f = stockFixture(EAST, EAST);
     const candidates = f.target.map(({ nodeId, profile, bytes }) => ({ nodeId, profile, config: JSON.parse(bytes) }));
