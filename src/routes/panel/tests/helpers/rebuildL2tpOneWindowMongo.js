@@ -319,7 +319,7 @@ function ssh(t, { main, rows }) {
     return remote;
 }
 
-async function mounted(t, env) {
+async function mounted(t, env, { cascade = false } = {}) {
     const { db, panel, redis } = env;
     for (const coll of Object.values(names)) await db.collection(coll).deleteMany({}, write);
     panel.l2tpRateLimiter.resetKey('127.0.0.1');
@@ -383,6 +383,8 @@ async function mounted(t, env) {
     assert.ok(after.startsWith('app.use(') && after.includes(afterSanitizer));
     new Function('app', 'require', after.slice(0, after.indexOf(afterSanitizer)))(app, createRequire(entry));
     app.use('/panel', panel.createPanelRouter());
+    if (cascade) app.use('/api/cascade', require('../../../../middleware/auth'),
+        require('../../../cascadeRebuild').routerForRebuild());
     const server = http.createServer(app);
     const port = await listen(server);
     t.after(() => close(server));

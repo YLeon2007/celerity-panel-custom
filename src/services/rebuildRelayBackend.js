@@ -5,7 +5,7 @@ const { isDeepStrictEqual: equal } = require('node:util');
 const { appliedLink } = require('./rebuildAppliedLink');
 const hex = (value, size) => typeof value === 'string' && value.length === size && /^[a-f0-9]+$/.test(value);
 const { withNode, installOwner } = require('./rebuildLocks');
-const { componentFor, fingerprintLinks, uniqueIncidentLink, unappliedDraft } = require('./rebuildCoordinator');
+const { componentFor, fingerprintLinks, installDraftLink, installDraftEndpoints } = require('./rebuildCoordinator');
 const { withUnappliedInstallLink } = require('./rebuildRelayInstallDiagnostics');
 const { readRelayAuthority, captureRelayEffect, isIdentityChanged, isGrantAuthorityError } = require('./rebuildRelayEffectAuthority');
 const { validateRebuildMode } = require('./rebuildMode');
@@ -41,9 +41,22 @@ async function readTopology(Node, Link, node, panelDomain, { requireSettled = fa
         const [link] = scoped, error = notApplied();
         // Only the original, pre-I/O inventory refusal can name a draft.
         // A partial receipt, a MAIN mismatch or a later drift proves no target.
-        if (installLinkHint && scoped.length === 1 && link.status === 'pending' && link.tunnelTransport === 'tcp'
-            && String(link.portalNode) === id && uniqueIncidentLink(links, id) === link && unappliedDraft(link)) {
-            withUnappliedInstallLink(error, String(link._id));
+        if (installLinkHint && scoped.length === 1 && installDraftLink(links, id) === link) {
+            try {
+                // Keep the original refusal on any incomplete advisory read.
+                // Bounded projection includes foreign reserve owners and hidden receipts.
+                const rows = await read(Link.find({}, null, { schemaLevelProjections: false }).select(
+                    `portalNode bridgeNode source target active rebuildDelete lifecycle status tunnelTransport rebuildApplied rebuildApplyEpoch rebuildAppliedMainSha256 rebuildKcpApplied rebuildAppliedExit rebuildAppliedPathGroup ${reserveFields}`)
+                    .maxTimeMS(5000));
+                const draft = installDraftLink(rows, id);
+                if (draft && String(draft._id) === String(link._id)) {
+                    const target = String(draft.bridgeNode);
+                    await assertRelayReserveFree(Link, { nodeIds: [id, target], rows, code: error.code });
+                    const peers = await read(Node.find({ _id: { $in: [id, target] } })
+                        .select('type active useCustomConfig cascadeRole').maxTimeMS(5000));
+                    if (installDraftEndpoints(draft, peers)) withUnappliedInstallLink(error, String(draft._id));
+                }
+            } catch { /* The topology refusal needs no advisory target. */ }
         }
         throw error;
     }

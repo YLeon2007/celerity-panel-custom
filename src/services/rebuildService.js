@@ -1610,8 +1610,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         return result;
                     }};
             } }),
+            ...(req.installLinkObservation && { readInstallDraftEndpoints: ids => Node.find({_id:{$in:ids}})
+                .select('type active useCustomConfig cascadeRole').read('primary').readConcern('majority').maxTimeMS(5000).lean() }),
             links:retire?observedLinks:(session,ipv6,capture)=>{
-                if(reserveEnabled||reserveConfirmation){
+                if(reserveEnabled||reserveConfirmation||req.installLinkObservation){
                     const query=Link.find({},null,{schemaLevelProjections:false}).read('primary');
                     return (session?query.session(session):query.readConcern('majority')).lean();
                 }

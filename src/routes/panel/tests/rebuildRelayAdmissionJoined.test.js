@@ -59,16 +59,25 @@ function mongoFixture(t, classicNeighbor, topologyCut, cleanupConsent) {
     const { relay, bridge, link } = topology;
     const ssh = { port: 22, username: 'root', password };
     if (topologyCut === 'missing descriptor') delete link.rebuildApplied;
-    if (['one draft', 'two drafts', 'mKCP draft'].includes(topologyCut)) {
+    if (['one draft', 'two drafts', 'mKCP draft', 'non-bridge draft', 'draft with leftover path receipt',
+        'draft on reserved R2', 'draft on R2 with inactive applied reserve'].includes(topologyCut)) {
         link.status = 'pending';
         link.tunnelTransport = topologyCut === 'mKCP draft' ? 'kcp' : 'tcp';
         link.rebuildApplied = null;
         delete link.rebuildApplyEpoch;
         delete link.rebuildAppliedMainSha256;
     }
+    if (topologyCut === 'non-bridge draft') bridge.cascadeRole = 'relay';
+    if (topologyCut === 'draft with leftover path receipt') link.rebuildAppliedPathGroup = { version: 1 };
     const links = topologyCut === 'absent link' ? [] : [link];
     if (topologyCut === 'two drafts') links.push({ ...link, _id: new mongoose.Types.ObjectId('9'.repeat(24)),
         tunnelPort: link.tunnelPort + 1 });
+    if (['draft on reserved R2', 'draft on R2 with inactive applied reserve'].includes(topologyCut)) {
+        const active = topologyCut === 'draft on reserved R2';
+        links.push({ ...link, _id: new mongoose.Types.ObjectId('8'.repeat(24)),
+            portalNode: new mongoose.Types.ObjectId(unusedId), active, status: 'deployed',
+            [active ? 'rebuildRelayReserve' : 'rebuildAppliedRelayReserve']: { nodeId: relay._id } });
+    }
     const tables = new Map([
         ['settings', [{ _id: 'settings', deployment: { completed: true } }]],
         ['hynodes', [{ ...relay, ssh }, { ...relay, _id: new mongoose.Types.ObjectId(unusedId), ip: unusedHost,
@@ -875,7 +884,8 @@ test('guarded DB-only admission joins Install and refuses replay and installed r
     audit(f.mongo, [ok('probe'), ok('verify'), ok('grant'), ['confirm', 'denied', CHALLENGE], ['revoke', 'denied', CONFLICT]]);
 });
 
-for (const cut of ['one draft', 'two drafts', 'mKCP draft', 'absent link', 'missing descriptor', 'MAIN drift after check']) {
+for (const cut of ['one draft', 'two drafts', 'mKCP draft', 'absent link', 'missing descriptor', 'MAIN drift after check',
+    'non-bridge draft', 'draft with leftover path receipt', 'draft on reserved R2', 'draft on R2 with inactive applied reserve']) {
     test(`admitted Install refuses ${cut} before reserve`, async t => {
         const f = joined(t, { topologyCut: cut });
         await f.confirm((await f.verify((await f.probe()).challenge)).challenge);

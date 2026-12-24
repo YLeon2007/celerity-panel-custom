@@ -630,7 +630,7 @@
             if (!current()) return;
             busy = true;
             updateMutations();
-            try { await open({ nodeId, linkId, csrf, current }); }
+            try { await open({ nodeId, linkId, csrf, current, installRefusal: true }); }
             finally { busy = false; updateMutations(); }
         };
     }

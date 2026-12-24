@@ -525,7 +525,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
  };
  const run=async(req,preview=false,remove=false,allowNode=false,allowConsent=false,outcome)=>{
   const body=req.body, expectedPreview=body?.expectedPreview;
-  if(['reserve-add-observation','reserve-add-preview','reserve-first-apply-preview'].includes(body?.intent))throw fail('REBUILD_INVALID_REQUEST');
+  if(['reserve-add-observation','reserve-add-preview','reserve-first-apply-preview','l2tp-install-link-observation'].includes(body?.intent))throw fail('REBUILD_INVALID_REQUEST');
   const startingApply=lateKcpCheck=>{
     if(outcome&&!preview){outcome.applyStarted=true;outcome.lateKcpCheck=lateKcpCheck;}
   };
@@ -863,7 +863,8 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
  router.post('/rebuild/preview',...write,wrap(async(req,outcome)=>{
     outcome.preview=true;
     const body=req.body;
-    const incident=body?.intent==='incident-link-observation';
+    const installLinkObservation=body?.intent==='l2tp-install-link-observation';
+    const incident=installLinkObservation||body?.intent==='incident-link-observation';
     if(!incident)watch(req,outcome,'preview',req.get('X-Rebuild-Operation-Id'));
     const remove=req.body?.remove;
     outcome.removal=remove===true;
@@ -890,7 +891,8 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         // only this explicit read-only intent may carry both IDs.
         if(!req.is('application/json')||Object.getPrototypeOf(body)!==Object.prototype||Object.keys(body).length!==3||
             !objectId(body.nodeId)||!objectId(body.linkId))throw fail('REBUILD_INVALID_REQUEST');
-        result=await timed(outcome,()=>service.execute({linkId:body.linkId.toLowerCase(),incidentNodeId:body.nodeId.toLowerCase(),preview:true}));
+        result=await timed(outcome,()=>service.execute({linkId:body.linkId.toLowerCase(),incidentNodeId:body.nodeId.toLowerCase(),
+            preview:true,...(installLinkObservation&&{installLinkObservation:true})}));
     }else if(outcome.removal){
         const input=removalInput(req,true);
         outcome.removalLinkId=input.linkId;

@@ -108,6 +108,22 @@ const idleBridge = {log:{loglevel:'warning',access:'none'},inbounds:[],outbounds
     routing:{domainStrategy:'IPIfNonMatch',rules:[]}};
 const unappliedDraft = row => row.rebuildApplied===null && !row.lifecycle && !row.rebuildDelete &&
     !row.rebuildApplyEpoch && !row.rebuildAppliedMainSha256 && !row.rebuildKcpApplied && !row.rebuildAppliedExit;
+function installDraftLink(rows, nodeId) {
+    const link = uniqueIncidentLink(rows, nodeId);
+    if (!link || link.status !== 'pending' || link.tunnelTransport !== 'tcp' || !unappliedDraft(link) ||
+        link.rebuildAppliedPathGroup != null || id(link.portalNode) !== nodeId ||
+        (link.source != null && id(link.source) !== nodeId) ||
+        (link.target != null && id(link.target) !== id(link.bridgeNode))) return;
+    const scope = new Set(componentFor(rows, [nodeId]));
+    if (scope.size !== 2 || rows.some(row => row !== link && (row.active !== false || row.rebuildDelete) &&
+        ends(row).every(node => scope.has(node)))) return;
+    return link;
+}
+function installDraftEndpoints(link, nodes) {
+    return nodes.length === 2 && ['portalNode', 'bridgeNode'].every((key, index) => nodes.some(node =>
+        id(node) === id(link[key]) && node.type === 'xray' && node.active === true && !node.useCustomConfig &&
+        node.cascadeRole === (index ? 'bridge' : 'relay')));
+}
 function fingerprintLinks(links) {
     const digest=createHmac('sha256',previewKey).update('rebuild-link-rows\0');
     for(const row of [...links].sort((a,b)=>id(a).localeCompare(id(b)))) {
@@ -333,15 +349,24 @@ async function runGraph(d, req, retire = false) {
     const ownLinkNodeId=req.ownLinkNodeId;
     if(ownLinkNodeId!==undefined&&(req.preview!==true||retire||req.remove||nodeSelected||!req.linkId))
         throw fail('REBUILD_INVALID_REQUEST');
-    const checkIncident = rows => {
+    const installLinkObservation = req.installLinkObservation === true;
+    if(installLinkObservation && incidentNodeId===undefined)throw fail('REBUILD_INVALID_REQUEST');
+    const checkIncident = async rows => {
         if(ownLinkNodeId!==undefined){
             const own=rows.find(row=>id(row)===req.linkId);
             if(!own||id(own.portalNode)!==ownLinkNodeId||!own.rebuildApplied||own.rebuildDesiredEdited===true||
                 !require('./rebuildRelayReserveDraft').isStockReserveEdge(own))throw fail('REBUILD_LINK_CHANGED');
         }
         if(incidentNodeId===undefined)return;
-        const link=uniqueIncidentLink(rows,incidentNodeId);
+        const link=installLinkObservation?installDraftLink(rows,incidentNodeId):uniqueIncidentLink(rows,incidentNodeId);
         if(!link||id(link)!==req.linkId)throw fail('REBUILD_LINK_CHANGED');
+        if(installLinkObservation){
+            // Include foreign/inactive owner rows, not just the incident component.
+            await require('./rebuildRelayReserveAdmission').assertRelayReserveFree(null,{
+                nodeIds:ends(link), rows, code:'REBUILD_LINK_CHANGED',
+            });
+            if(!installDraftEndpoints(link,await d.readInstallDraftEndpoints(ends(link))))throw fail('REBUILD_LINK_CHANGED');
+        }
     };
     if(nodeSelected&&(!req.nodeId||req.linkId!==undefined||req.remove))throw fail('REBUILD_INVALID_REQUEST');
     if(nodeSelected&&!req.preview&&req.expectedPreview?.length!==128)throw fail('REBUILD_PREVIEW_REQUIRED');
@@ -361,7 +386,7 @@ async function runGraph(d, req, retire = false) {
             throw fail('REBUILD_INVALID_REQUEST');
         const inventory=proposed?await d.proposeRelayReserve(original,req.linkId,req.reserveProposal):original;
         const explicitAnchor=inventory.find(row=>id(row)===req.linkId);
-        checkIncident(inventory);
+        if(incidentNodeId!==undefined||ownLinkNodeId!==undefined)await checkIncident(inventory);
         const reserve = await reserveSelection(d, req, inventory, explicitAnchor, verify, retire, proposed?original:undefined);
         if (reserve !== undefined) return reserve;
         if(proposed)throw fail('REBUILD_SHORT_LINK_SCOPE_UNPROVED');
@@ -853,7 +878,7 @@ async function runGraph(d, req, retire = false) {
             if(d.nodeRole&&!scopedNoOp&&(req.preview||!result.allowed||stale))addExitImpacts(report,links,observedMain,candidates,d.nodeRole,d.nodeName,!!req.remove,transit);
             async function checkGraphSnapshot(session, capture=false){
                 const fresh=await d.links(session,needsIpv6,capture);
-                checkIncident(fresh);
+                if(incidentNodeId!==undefined||ownLinkNodeId!==undefined)await checkIncident(fresh);
                 if(idleRelayProof&&fresh.some(row=>mentionsRelay(row,req.nodeId)))throw fail('REBUILD_LINK_CHANGED');
                 checkInactive(fresh,capture);
                 const freshRetirement=retire?retirementScope(fresh,req.nodeId):null;
@@ -1206,4 +1231,4 @@ async function runGraph(d, req, retire = false) {
         throw beforeDeleteDispatch(error);
     }
 }
-module.exports={runRebuild,runRetireGraph,retirementScope,fingerprintLinks,componentFor,profilePreview,hasProtectedClientInbound,previewForError,deleteRefusedBeforeDispatch,defaultExitRefusedBeforeDispatch,exactRemovalRequest,liveScopedTransitionUnavailable,guardedTransitRefusal,portalIdentityRequired,peerIdentityRequired,isOrdinaryMembershipConsent,isOrdinaryScopedPreview,isCascadePublicationPreview,isRelayReservePreview,incidentLinkHintForError,exactScopedPreview,uniqueIncidentLink,unappliedDraft};
+module.exports={runRebuild,runRetireGraph,retirementScope,fingerprintLinks,componentFor,profilePreview,hasProtectedClientInbound,previewForError,deleteRefusedBeforeDispatch,defaultExitRefusedBeforeDispatch,exactRemovalRequest,liveScopedTransitionUnavailable,guardedTransitRefusal,portalIdentityRequired,peerIdentityRequired,isOrdinaryMembershipConsent,isOrdinaryScopedPreview,isCascadePublicationPreview,isRelayReservePreview,incidentLinkHintForError,exactScopedPreview,uniqueIncidentLink,unappliedDraft,installDraftLink,installDraftEndpoints};
