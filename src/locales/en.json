@@ -3106,6 +3106,7 @@
         "draftSaved": "Draft saved. Deployment was not confirmed.",
         "applied": "Rebuild changes applied.",
         "removed": "Link removed.",
+        "removeResultTitle": "Link removal",
         "healthStatus": "Current link status: {status}",
         "healthStaged": "Staged",
         "healthUnavailable": "Could not check the link status."

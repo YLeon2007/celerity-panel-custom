@@ -301,7 +301,12 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
         const stock = q('#rebuildPreview'), apply = q('#rebuildPreviewApply'), again = '#rebuildPreviewFollowup';
         const { chainPreview, standardLink, reasons } = getLocale('en').deleteWindow;
         assert.ok(chainPreview?.includes('{link}') && standardLink && reasons['operation-unknown']);
-        const stockResult = lang => browser.wait(`${stock}.open && ${apply}.hidden && ${q('#rebuildPreviewWarning')}.textContent === ${wrap(t('network.map.rebuild.removed', lang))}`);
+        const stockResult = async lang => {
+            await browser.wait(`${stock}.open && ${apply}.hidden && ${q('#rebuildPreviewWarning')}.textContent === ${wrap(t('network.map.rebuild.removed', lang))}`);
+            assert.equal(await browser.evaluate(`${q('#rebuildPreviewTitle')}.textContent`), t('network.map.rebuild.removeResultTitle', lang));
+            assert.equal(await browser.evaluate(`getComputedStyle(${q('#rebuildPreviewWarning')}).backgroundColor`),
+                mode === 'acknowledged' ? 'rgb(20, 83, 45)' : 'rgb(127, 29, 29)');
+        };
         const chainFor = label => browser.wait(`${modal}.open && ${q(chain)}?.textContent === ${wrap(chainPreview.replace('{link}', label))}`);
         mode = 'preview-refused';
         await page('en', true); await chooseLink('en', tail);

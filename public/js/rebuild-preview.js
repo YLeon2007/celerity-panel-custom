@@ -396,7 +396,7 @@
     }
 
     async function showRebuildPreview({ title, warning, details, allowed, applyLabel = '', followupLabel,
-        explicit, lookup, resolution, onCancel, progressWaiting, previewGraph }, labels) {
+        explicit, lookup, resolution, onCancel, progressWaiting, previewGraph, success = false }, labels) {
         const dialog = document.getElementById('rebuildPreview');
         // Never replace a pending question with a different Preview.
         if (previewDialogPending || dialog?.open) return false;
@@ -449,6 +449,7 @@
         get('Title').textContent = title;
         get('Details').textContent = details;
         warningElement.textContent = warning;
+        warningElement.className = success ? 'rebuild-preview-success' : '';
         warningElement.hidden = !warning;
         apply.textContent = applyLabel;
         apply.hidden = !allowed;
@@ -1592,6 +1593,7 @@
         ...(operationId && { operationId }) });
 
     async function removeOrdinary(linkId, csrf, lookupNode, copy, onStepReceipt) {
+        copy = { ...copy, title: copy.ordinaryTitle };
         let result = ordinaryDeleteResult(linkId, 'refused');
         try {
             const { status, data: report } = await requestPreview({ linkId, remove: true }, csrf);
@@ -1640,8 +1642,8 @@
             }
             finishApply(operationId);
             if (refusal) await Promise.all([refreshRemovedLink(linkId), showRefusal(refusal.message, refusal.title)]);
-            else await showRemovalResult(linkId, key, copy, undefined,
-                result.status === 'succeeded' ? onStepReceipt?.(result) : undefined);
+            else await showRemovalResult(linkId, key, copy, { success: result.status === 'succeeded',
+                recheck: result.status === 'succeeded' ? onStepReceipt?.(result) : undefined });
         } catch (error) {
             const timeout = previewTimeoutMessage(error);
             await showRefusal(timeout || copy.refused, timeout ? window._networkRebuildPreviewI18n?.operationErrorTitle : undefined);
@@ -1649,15 +1651,15 @@
         return result;
     }
 
-    async function showRemovalResult(linkId, key, copy, code, recheck) {
+    async function showRemovalResult(linkId, key, copy, { code, recheck, success = false } = {}) {
         const warning = removalWarning(copy, key, code);
-        if (!['ordinaryStale', 'confirmRefused'].includes(key)) removalResults.set(linkId, warning);
+        const result = { title: copy.title, warning, allowed: false, success };
+        if (!['ordinaryStale', 'confirmRefused'].includes(key)) removalResults.set(linkId, result);
         // Readback cannot certify the mutation or hide the result if it fails.
         const labels = window._networkRebuildPreviewI18n;
-        const [, selected] = await Promise.all([refreshRemovedLink(linkId), recheck
-            ? showRebuildPreview({ title: copy.title, warning, details: recheck.absent || recheck.target,
-                allowed: false, followupLabel: recheck.label }, labels)
-            : showRefusal(warning, copy.title)]);
+        const [, selected] = await Promise.all([refreshRemovedLink(linkId),
+            showRebuildPreview({ ...result, details: recheck?.absent || recheck?.target || '',
+                followupLabel: recheck?.label }, labels)]);
         if (selected) recheck?.open?.();
     }
 
@@ -1716,7 +1718,8 @@
 
     async function showOneSideResult(linkId, plan, csrf, lookupNode, labels, copy) {
         const deleted = plan.text(copy.oneSideDeleted);
-        removalResults.set(linkId, deleted);
+        const remember = warning => removalResults.set(linkId, { title: copy.title, warning, allowed: false });
+        remember(deleted);
         const readback = refreshRemovedLink(linkId);
         try {
             const followup = await showRebuildPreview({ title: copy.title, warning: deleted,
@@ -1726,13 +1729,13 @@
             if (result === null) return;
             if (result?.operationId) {
                 const warning = `${copy.followupLinkDeleted} ${plan.text(copy.followupUnconfirmed)}`;
-                removalResults.set(linkId, warning);
+                remember(warning);
                 await Promise.all([refreshRemovedLink(linkId),
                     showApplyUnknown(result.operationId, warning, () => refreshRemovedLink(linkId), { afterRemoval: true })]);
                 return;
             }
             const message = `${copy.followupLinkDeleted} ${result?.denial || plan.text(copy[result])}`;
-            removalResults.set(linkId, message);
+            remember(message);
             await Promise.all([result === 'followupApplied' && refreshRemovedLink(linkId), showRefusal(message, copy.title)]);
         } finally {
             await readback;
@@ -1754,7 +1757,7 @@
         try {
             const csrf = window._networkCsrfToken;
             if (removalResults.has(linkId)) {
-                await showRefusal(removalResults.get(linkId), copy.title);
+                await showRebuildPreview({ ...removalResults.get(linkId), details: '' }, labels);
                 return refused;
             }
             if (!panelToken(csrf)) {
@@ -1807,7 +1810,8 @@
                     'REBUILD_UNREACHABLE_IN_USE', 'REBUILD_UNREACHABLE_DISABLED', 'REBUILD_DISABLED', 'REBUILD_BUSY'].includes(code)) key = 'confirmRefused';
             } catch (_) { /* A lost or unusable Confirm reply is also uncertain. */ }
             if (oneSide && key === 'panelOnlyDeleted') await showOneSideResult(linkId, plan, csrf, lookupNode, labels, copy);
-            else await showRemovalResult(linkId, key, copy, key === 'confirmRefused' ? code : undefined);
+            else await showRemovalResult(linkId, key, copy, { code: key === 'confirmRefused' ? code : undefined,
+                success: key === 'panelOnlyDeleted' });
         } finally {
             removingUnreachable = false;
         }

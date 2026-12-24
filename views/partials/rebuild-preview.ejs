@@ -101,6 +101,7 @@ if (locals.canRemoveUnreachable === true) {
         'followupPeerUnavailable',
     ].map(key => [key, t('network.removeUnreachable.' + key)]));
     previewLabels.removeUnreachable.ordinaryDeleted = t('network.map.rebuild.removed');
+    previewLabels.removeUnreachable.ordinaryTitle = t('network.map.rebuild.removeResultTitle');
     previewLabels.removeUnreachable.nodeDeleteTitle = t('nodes.confirmDelete');
     previewLabels.removeUnreachable.nodeBlocked = t('nodes.rebuildNodeDependenciesInUse');
     previewLabels.removeUnreachable.nodeRefused = t('nodes.rebuildNodeProofUnavailable');
@@ -115,6 +116,7 @@ if (locals.canRemoveUnreachable === true) {
         'title', 'refused', 'confirmRefused', 'sessionChanged', 'ordinaryStale', 'confirmUnknown',
     ].map(key => [key, t('network.removeUnreachable.' + key)]));
     previewLabels.ordinaryRemove.ordinaryDeleted = t('network.map.rebuild.removed');
+    previewLabels.ordinaryRemove.ordinaryTitle = t('network.map.rebuild.removeResultTitle');
 }
 previewLabels.deleteUnknownWarning = t('network.rebuildProgress.deleteUnknownWarning');
 previewLabels.deleteConfirmed = t('network.rebuildProgress.deleteConfirmed');
@@ -176,6 +178,10 @@ if (locals.canEditRelayReserve) {
         font-size: 1.25rem;
         font-weight: 700;
         line-height: 1.4;
+    }
+    #rebuildPreviewWarning.rebuild-preview-success {
+        background: #14532d;
+        border-color: #86efac;
     }
     #rebuildPreviewWarning, #rebuildPreviewDetails { white-space: pre-wrap; }
     #rebuildPreviewResolution:empty { margin: 0; }
@@ -324,4 +330,4 @@ window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/<
 <% if (locals.modernMap !== true) { %>
 <template id="rebuildPreviewGraphStyles"><link rel="stylesheet" href="/css/network-map.css?v=a03a8e454aab1a46"></template>
 <% } %>
-<script src="/js/rebuild-preview.js?v=87e7a029cb41e19f"></script>
+<script src="/js/rebuild-preview.js?v=6626c9bba3306b1c"></script>

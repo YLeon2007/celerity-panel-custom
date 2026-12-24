@@ -3200,6 +3200,7 @@
         "draftSaved": "草稿已保存。部署尚未确认。",
         "applied": "Rebuild 更改已应用。",
         "removed": "连接已删除。",
+        "removeResultTitle": "删除连接",
         "healthStatus": "当前连接状态：{status}",
         "healthStaged": "等待部署",
         "healthUnavailable": "无法检查连接状态。"

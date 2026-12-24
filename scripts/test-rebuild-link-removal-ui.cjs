@@ -153,11 +153,16 @@ for (const [entry, outcome] of [
     assert.equal(ui.part('Apply').hidden, true);
     assert.equal(ui.part('Followup').hidden, !proved);
     if (proved) {
+        assert.equal(ui.part('Title').textContent, 'Link removal');
+        assert.equal(ui.part('Warning').className, 'rebuild-preview-success');
         assert.equal(ui.part('Followup').textContent, 'Check again');
         assert.equal(ui.part('Details').textContent, 'Original link');
         assert.equal(receipt.operationId, ui.calls[1].operationId);
         assert.equal(receipt.status, 'succeeded');
-    } else assert.equal(receipt, undefined);
+    } else {
+        assert.notEqual(ui.part('Warning').className, 'rebuild-preview-success');
+        assert.equal(receipt, undefined);
+    }
     ui.part(outcome === 'succeeded' ? 'Followup' : 'Cancel').click();
     await result;
     ui.part('Followup').click();
@@ -277,6 +282,8 @@ for (const lang of ['ru', 'en']) for (const path of ['original', 'modern', 'ordi
         hold.resolve(); await flush();
         if (path === 'ordinaryOnly') {
             assert.equal(ui.part('Warning').textContent, ui.labels.ordinaryRemove.ordinaryDeleted);
+            assert.equal(ui.part('Title').textContent, lang === 'ru' ? 'Удаление связи' : 'Link removal');
+            assert.equal(ui.part('Warning').className, 'rebuild-preview-success');
             cancel.click();
         } else {
             assert.equal(ui.dialog.open, false);
@@ -408,6 +415,8 @@ test('a refused unreachable plan never falls through to ordinary removal or unre
     const pending = ui.remove(); await flush();
     assert.equal(ui.part('Apply').hidden, true);
     assert.match(ui.part('Warning').textContent, /Other resources still depend on this link/);
+    assert.equal(ui.part('Title').textContent, ui.labels.removeUnreachable.title);
+    assert.notEqual(ui.part('Warning').className, 'rebuild-preview-success');
     assert.ok(!ui.part('Warning').textContent.includes(privateText));
     ui.part('Apply').click(); ui.part('Cancel').click(); await pending;
     assert.deepEqual(ui.calls, [{ method: 'POST', path, body: {} }]);
