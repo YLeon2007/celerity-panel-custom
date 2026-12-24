@@ -171,7 +171,10 @@ for (const scenario of ['unique', 'unique non-anchor', 'ambiguous', 'drifted']) 
 for (const change of ['none', 'disjoint reserve', 'second link', 'same link applied', 'inactive reserve owner',
     'reserve during readback', 'inactive owner by link ID', 'owner by link ID during readback', 'detached probe by link ID',
     'draft with detached probe', 'foreign source alias to bridge', 'foreign target alias to bridge',
-    'inactive applied listener on bridge', 'inactive applied exit on bridge', 'draft with desired exit']) {
+    'inactive applied listener on bridge', 'inactive applied exit on bridge', 'draft with desired exit',
+    'clean inactive bridge neighbor', 'inactive bridge neighbor during readback', 'inactive source alias to bridge',
+    'foreign desired exit node', 'foreign applied path source', 'foreign applied path gateway', 'foreign applied path group ID',
+    'foreign applied path hop during readback', 'foreign desired path hop', 'disjoint path receipt']) {
     test(`mounted L2TP Install link Preview: ${change}`, async t => {
         const draft = { _id: FIRST, portalNode: R, bridgeNode: EAST, active: true,
             status: 'pending', tunnelTransport: 'tcp', rebuildApplied: null };
@@ -179,6 +182,12 @@ for (const change of ['none', 'disjoint reserve', 'second link', 'same link appl
             rebuildAppliedRelayReserve: { nodeId: R } };
         const foreign = { _id: GEO_EDGE, portalNode: P, bridgeNode: MIDDLE, active: false, rebuildApplied: null };
         const ownerById = { ...foreign, rebuildRelayReserveFor: FIRST };
+        const inactiveNeighbor = { ...foreign, bridgeNode: EAST };
+        const pathGroup = (groupId = GEO_EDGE, sourceNodeId = P, gatewayNodeId = MIDDLE, hop = GEO_EDGE) => ({
+            version: 1, groupId, sourceNodeId, gatewayNodeId,
+            paths: [6, 4].map((family, priority) => ({ pathId: `v${family}`, priority, hops: [{ family, linkId: hop }] })),
+        });
+        const pathRow = (...args) => ({ ...foreign, rebuildAppliedPathGroup: { ...pathGroup(...args), returnDelaySec: 20 } });
         const rows = [draft];
         if (change === 'second link') rows.push({ ...draft, _id: MIDDLE, portalNode: P });
         if (change === 'same link applied') rows[0] = { ...draft, status: 'deployed', rebuildApplied: {} };
@@ -192,7 +201,17 @@ for (const change of ['none', 'disjoint reserve', 'second link', 'same link appl
         if (change === 'inactive applied listener on bridge') rows.push({ ...foreign, rebuildApplied: { listener: EAST } });
         if (change === 'inactive applied exit on bridge') rows.push({ ...foreign, rebuildApplied: { listener: P }, rebuildAppliedExit: { nodeId: EAST } });
         if (change === 'draft with desired exit') rows[0] = { ...draft, rebuildExit: { nodeId: EAST } };
-        const late = change === 'reserve during readback' ? owner : change === 'owner by link ID during readback' ? ownerById : null;
+        if (change === 'clean inactive bridge neighbor') rows.push(inactiveNeighbor);
+        if (change === 'inactive source alias to bridge') rows.push({ ...foreign, source: EAST });
+        if (change === 'foreign desired exit node') rows.push({ ...foreign, rebuildExit: { nodeId: EAST } });
+        if (change === 'foreign applied path source') rows.push(pathRow(GEO_EDGE, R));
+        if (change === 'foreign applied path gateway') rows.push(pathRow(GEO_EDGE, P, EAST));
+        if (change === 'foreign applied path group ID') rows.push(pathRow(FIRST));
+        if (change === 'foreign desired path hop') rows.push({ ...foreign, pathGroup: pathGroup(GEO_EDGE, P, MIDDLE, FIRST) });
+        if (change === 'disjoint path receipt') rows.push(pathRow());
+        const late = { 'reserve during readback': owner, 'owner by link ID during readback': ownerById,
+            'inactive bridge neighbor during readback': inactiveNeighbor,
+            'foreign applied path hop during readback': pathRow(GEO_EDGE, P, MIDDLE, FIRST) }[change];
         let reads = 0, builds = 0;
         const noEffect = () => assert.fail('Install guidance must not dispatch');
         const service = { execute: input => runRebuild({
@@ -214,7 +233,7 @@ for (const change of ['none', 'disjoint reserve', 'second link', 'same link appl
         const app = await mount(t, service, persistence().operations, {}, { C3_REBUILD_ENABLED: 'true' });
         const body = { nodeId: R, linkId: FIRST, intent: 'l2tp-install-link-observation' };
         const reply = await app.send(`${base}/rebuild/preview`, { method: 'POST', body }).result;
-        if (!['none', 'disjoint reserve'].includes(change)) {
+        if (!['none', 'disjoint reserve', 'disjoint path receipt'].includes(change)) {
             assert.deepEqual([reply.status, reply.body.error?.code], [409, 'REBUILD_LINK_CHANGED']);
             assert.equal(builds, late ? 1 : 0);
             assert.equal(reads, late ? 2 : 1);
@@ -270,6 +289,27 @@ test('mounted L2TP Install link Preview rejects its intent on writers before any
         touched: [], journalWrites: 0,
     });
 });
+
+for (const intent of ['reserve-add-observation', 'reserve-add-preview', 'reserve-first-apply-preview']) {
+    test(`mounted ${intent} rejects writers before journal, locks or reads`, async t => {
+        const journal = persistence(), touched = [];
+        const stop = name => () => { touched.push(name); throw Error('unexpected work'); };
+        const service = { execute: stop('execute'), locks: { unlock: stop('unlock'), status: stop('status') } };
+        const app = await mount(t, service, { ...journal.operations, track: stop('journal') },
+            { find: stop('find'), findById: stop('findById') }, { C3_REBUILD_ENABLED: 'true', C3_REBUILD_RELAY_RESERVE: '1' });
+        const routes = [['POST', '/topology/deploy'], ['POST', `/links/${FIRST}/deploy`], ['POST', '/chain/deploy'],
+            ['POST', '/rebuild/unlock'], ['GET', '/rebuild/lock'], ['PUT', `/rebuild/relay-reserve/${FIRST}`], ['PUT', '/rebuild/preview']];
+        const replies = [];
+        for (const [method, path] of routes) {
+            const response = await app.send(base + path, { method, id: randomUUID(), body: { intent,
+                linkId: FIRST, nodeId: R, reserveNodeId: R, token: 'fixture-unlock', expectedPreview: 'a'.repeat(128) } }).result;
+            replies.push([response.status, response.body.error?.code, response.body.operationId]);
+        }
+        assert.deepEqual({ replies, touched, persisted: journal.commands.length + journal.writes.length }, {
+            replies: routes.map(() => [400, 'REBUILD_INVALID_REQUEST', undefined]), touched: [], persisted: 0,
+        });
+    });
+}
 
 for (const drift of [false, true]) test(`mounted scoped Preview guidance: ${drift ? 'profile drift' : 'unchanged profiles'}`, async t => {
     const f = stockFixture(EAST, EAST);

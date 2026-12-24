@@ -46,7 +46,7 @@ async function readTopology(Node, Link, node, panelDomain, { requireSettled = fa
                 // Keep the original refusal on any incomplete advisory read.
                 // Bounded projection includes foreign reserve owners and hidden receipts.
                 const rows = await read(Link.find({}, null, { schemaLevelProjections: false }).select(
-                    `portalNode bridgeNode source target active rebuildDelete lifecycle status tunnelTransport rebuildApplied rebuildApplyEpoch rebuildAppliedMainSha256 rebuildKcpApplied rebuildExit rebuildAppliedExit rebuildAppliedPathGroup rebuildRelayPrimaryProbe ${reserveFields}`)
+                    `portalNode bridgeNode source target active rebuildDelete lifecycle status tunnelTransport rebuildApplied rebuildApplyEpoch rebuildAppliedMainSha256 rebuildKcpApplied rebuildExit rebuildAppliedExit pathGroup rebuildAppliedPathGroup rebuildRelayPrimaryProbe ${reserveFields}`)
                     .maxTimeMS(5000));
                 const draft = installDraftLink(rows, id);
                 if (draft && String(draft._id) === String(link._id)) {

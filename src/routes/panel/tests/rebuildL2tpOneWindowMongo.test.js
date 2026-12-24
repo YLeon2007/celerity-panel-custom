@@ -476,4 +476,49 @@ test('mounted one-window L2TP over real Mongo and stock panel', {
         assert.deepEqual(f.commands.slice(mark).filter(row => writes.has(row.name) && row.coll === 'cascadelinks'), []);
         await emptyInstall(f);
     });
+
+    await t.test('mounted Install and link Preview refuse inactive neighbors and detached path receipts from Mongo', { timeout: 20_000 }, async child => {
+        const { createRebuildService } = require('../../../services/rebuildService');
+        let profileReads = 0;
+        const connect = async () => ({ attest: async () => {}, close: async () => {}, requireSupportedCore: async () => '26.3.27',
+            read: async () => { profileReads++; return { inbounds: [], outbounds: [], routing: { rules: [] } }; } });
+        const f = await mounted(child, env, { cascade: true,
+            cascadeService: createRebuildService({ connect, connectBoundRelay: connect }) });
+        f.json(await f.admission('confirm', { challenge: await f.freshChallenge() }), 200);
+        const oid = digit => new f.mongoose.Types.ObjectId(digit.repeat(24));
+        const links = f.db.collection('cascadelinks'), draft = { _id: oid('d') }, foreign = { _id: oid('6') };
+        const applied = await links.findOne(draft), linkId = String(draft._id);
+        assert.ok(applied?.rebuildApplied);
+        child.after(async () => { await links.deleteOne(foreign, write); await links.replaceOne(draft, applied, write); });
+        assert.equal((await links.updateOne(draft, { $set: { status: 'pending', tunnelTransport: 'tcp', rebuildApplied: null },
+            $unset: { rebuildApplyEpoch: '', rebuildAppliedMainSha256: '' } }, write)).modifiedCount, 1);
+        const row = { ...foreign, portalNode: oid('7'), bridgeNode: oid('8'), active: false, status: 'pending', rebuildApplied: null };
+        const path = hop => ({ version: 1, returnDelaySec: 20, groupId: String(row._id), sourceNodeId: String(row.portalNode),
+            gatewayNodeId: String(row.bridgeNode), paths: [6, 4].map((family, priority) => ({ pathId: `v${family}`, priority,
+                hops: [{ family, linkId: hop }] })) });
+        const installRefusal = async () => f.json(await f.post(install, '{}'), 409).error;
+        const observe = () => f.post('/api/cascade/rebuild/preview', { nodeId, linkId, intent: 'l2tp-install-link-observation' });
+        const contacts = f.remote.contacts.slice();
+        assert.equal((await links.insertOne({ ...row, rebuildAppliedPathGroup: path(String(row._id)) }, write)).acknowledged, true);
+        assert.equal((await installRefusal()).linkId, linkId);
+        assert.equal(f.json(await observe(), 200).previewId, undefined);
+        assert.ok(profileReads > 0);
+        const results = [];
+        for (const [kind, stored] of [['clean inactive neighbor', { ...row, bridgeNode: applied.bridgeNode }],
+            ['detached path hop', { ...row, rebuildAppliedPathGroup: path(linkId) }]]) {
+            assert.equal((await links.replaceOne(foreign, stored, write)).modifiedCount, 1);
+            const before = await links.find({}).sort({ _id: 1 }).toArray();
+            assert.deepEqual(await links.findOne(foreign), stored);
+            const mark = f.commands.length, reads = profileReads;
+            const refusal = await installRefusal(), reply = await observe(), preview = JSON.parse(reply.body);
+            results.push([kind, refusal.code, refusal.outcome, refusal.linkId, reply.status, preview.error?.code, profileReads - reads]);
+            assert.equal(preview.previewId, undefined);
+            assert.deepEqual(await links.find({}).sort({ _id: 1 }).toArray(), before);
+            assert.deepEqual(f.commands.slice(mark).filter(row => writes.has(row.name) && row.coll === 'cascadelinks'), []);
+        }
+        assert.deepEqual(results, ['clean inactive neighbor', 'detached path hop'].map(kind =>
+            [kind, 'REBUILD_L2TP_TOPOLOGY_NOT_APPLIED', 'refused', undefined, 409, 'REBUILD_LINK_CHANGED', 0]));
+        assert.deepEqual(f.remote.contacts, contacts);
+        await emptyInstall(f);
+    });
 });

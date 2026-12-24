@@ -108,6 +108,12 @@ const idleBridge = {log:{loglevel:'warning',access:'none'},inbounds:[],outbounds
     routing:{domainStrategy:'IPIfNonMatch',rules:[]}};
 const unappliedDraft = row => row.rebuildApplied===null && !row.lifecycle && !row.rebuildDelete &&
     !row.rebuildApplyEpoch && !row.rebuildAppliedMainSha256 && !row.rebuildKcpApplied && !row.rebuildAppliedExit;
+function pathGroupReferencesDraft(group, nodeIds, linkId) {
+    if (!group) return false;
+    return nodeIds.includes(id(group.sourceNodeId)) || nodeIds.includes(id(group.gatewayNodeId)) ||
+        id(group.groupId) === linkId || (Array.isArray(group.paths) && group.paths.some(path =>
+            Array.isArray(path?.hops) && path.hops.some(hop => id(hop?.linkId) === linkId)));
+}
 function installDraftLink(rows, nodeId) {
     const link = uniqueIncidentLink(rows, nodeId);
     if (!link || link.status !== 'pending' || link.tunnelTransport !== 'tcp' || !unappliedDraft(link) ||
@@ -115,11 +121,12 @@ function installDraftLink(rows, nodeId) {
         id(link.portalNode) !== nodeId ||
         (link.source != null && id(link.source) !== nodeId) ||
         (link.target != null && id(link.target) !== id(link.bridgeNode))) return;
-    const target = id(link.bridgeNode), linkId = id(link);
+    const target = id(link.bridgeNode), linkId = id(link), nodeIds = [nodeId, target];
     if (componentFor(rows, [nodeId]).length !== 2 || rows.some(row => row !== link && (
-        // The ordinary graph omits private probe pins, endpoint aliases and inactive applied rows.
-        id(row.rebuildRelayPrimaryProbe) === linkId || [nodeId, target].includes(id(row.rebuildAppliedExit?.nodeId)) ||
-        ((row.active !== false || !unappliedDraft(row)) && incidentTo(row, target))))) return;
+        incidentTo(row, target) || id(row.rebuildRelayPrimaryProbe) === linkId ||
+        // Stored selectors and receipts can refer outside the row's own endpoints.
+        nodeIds.includes(id(row.rebuildExit?.nodeId)) || nodeIds.includes(id(row.rebuildAppliedExit?.nodeId)) ||
+        [row.pathGroup, row.rebuildAppliedPathGroup].some(group => pathGroupReferencesDraft(group, nodeIds, linkId))))) return;
     return link;
 }
 function installDraftEndpoints(link, nodes) {

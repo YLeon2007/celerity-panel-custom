@@ -524,15 +524,18 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     }
  };
  const installLinkIntent='l2tp-install-link-observation';
- const rejectInstallLinkIntent=wrap(()=>{throw fail('REBUILD_INVALID_REQUEST');});
+ const reserveAddIntents=['reserve-add-observation','reserve-add-preview'];
+ const reserveFirstApplyIntent='reserve-first-apply-preview';
+ const previewOnlyIntents=[installLinkIntent,...reserveAddIntents,reserveFirstApplyIntent];
+ const rejectPreviewOnlyIntent=wrap(()=>{throw fail('REBUILD_INVALID_REQUEST');});
  // Reject before any route starts a journal, checks a lock or reads topology.
  router.use((req,res,next)=>{
-    if(req.body?.intent!==installLinkIntent||(req.method==='POST'&&req.path==='/rebuild/preview'))return next();
-    return rejectInstallLinkIntent(req,res);
+    if(!previewOnlyIntents.includes(req.body?.intent)||(req.method==='POST'&&req.path==='/rebuild/preview'))return next();
+    return rejectPreviewOnlyIntent(req,res);
  });
  const run=async(req,preview=false,remove=false,allowNode=false,allowConsent=false,outcome)=>{
   const body=req.body, expectedPreview=body?.expectedPreview;
-  if(['reserve-add-observation','reserve-add-preview','reserve-first-apply-preview',installLinkIntent].includes(body?.intent))throw fail('REBUILD_INVALID_REQUEST');
+  if(previewOnlyIntents.includes(body?.intent))throw fail('REBUILD_INVALID_REQUEST');
   const startingApply=lateKcpCheck=>{
     if(outcome&&!preview){outcome.applyStarted=true;outcome.lateKcpCheck=lateKcpCheck;}
   };
@@ -878,7 +881,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     if(req.get('Content-Type')&&!req.is('application/json'))throw fail('REBUILD_INVALID_REQUEST');
     if(remove!==undefined&&typeof remove!=='boolean')throw fail('REBUILD_INVALID_REQUEST');
     let result;
-    if(['reserve-add-observation','reserve-add-preview'].includes(body?.intent)){
+    if(reserveAddIntents.includes(body?.intent)){
         if(!isRelayReserveEnabled(env)||!applySession(req)||!req.is('application/json')||
             Object.getPrototypeOf(body)!==Object.prototype||Object.keys(body).length!==3||
             !objectId(body.linkId)||!objectId(body.reserveNodeId))throw fail('REBUILD_INVALID_REQUEST');
@@ -887,7 +890,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
             preview:true,...(outcome.progress&&{progress:outcome.progress})};
         outcome.previewInput=input;
         result=await timed(outcome,()=>service.execute(input));
-    }else if(body?.intent==='reserve-first-apply-preview'){
+    }else if(body?.intent===reserveFirstApplyIntent){
         if(!isRelayReserveEnabled(env)||!applySession(req)||!req.is('application/json')||
             Object.getPrototypeOf(body)!==Object.prototype||Object.keys(body).length!==3||
             !objectId(body.linkId)||!objectId(body.nodeId))throw fail('REBUILD_INVALID_REQUEST');
