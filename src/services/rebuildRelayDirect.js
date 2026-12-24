@@ -1332,6 +1332,9 @@ const accountProfileReceivers = new Map([
     // Distinguish a failed busctl read from a missing completion reply.
     ['273a95576058e8926ba72230d262b15704b9cf0107509f6f5cae7663af4116c9',
         '38fd1beab4709ab32bcc000acb1c1d5e958237e5fab1dad174ac3fe2dcd657ac'],
+    // DIRECT with exact legacy runtime completion acknowledgement.
+    ['88e5b0f5d150caae6e53ce871545cab3c70a82fe302f14b6c1bbf201fd8096b9',
+        '9f2b2deed7bf6f7d5e336980c0adf35017a191e9042f26d847696311af33ce35'],
 ]);
 function supportsAccountProfileApply() {
     try {
