@@ -1,5 +1,28 @@
 # Changelog
 
+## v1.6.95 · Действия после удаления и отказа L2TP / Follow-up after deletion and L2TP refusal
+
+### RU
+
+- После подтверждённого удаления связи кнопка «Проверить снова» запускает новую проверку без повторного удаления. Обычное удаление получило заголовок «Удаление связи», подтверждённый успех выделен зелёным.
+- Если установку L2TP остановила одна точно определённая неприменённая связь, её можно открыть в штатном предпросмотре без применения. Когда связь определить нельзя, остаётся переход на карту.
+- Уведомление о ходе установки отличает подтверждённый отказ от неизвестного исхода. При отказе процент не показывается, надпись «Журнал» не разрывается.
+- Auto Setup больше не отклоняет настройку узла с уже закреплённой идентификацией, если изменилось лишь время обновления записи. Проверки параметров подключения и идентификации сохранены.
+
+### EN
+
+- After confirmed link removal, Check again runs a fresh check without repeating the deletion. Ordinary removal uses the Link removal title and shows confirmed success in green.
+- When L2TP installation is blocked by one positively identified unapplied link, you can open its standard Preview without applying it. If the link cannot be identified, the map remains available.
+- The installation progress notice distinguishes a confirmed refusal from an unknown outcome. It hides the percentage on refusal and keeps the Journal label on one line.
+- Auto Setup no longer refuses a node with an already pinned identity just because its record timestamp changed. Connection and identity checks are unchanged.
+
+### zh-CN
+
+- 确认链路已删除后，点击“重新检查”可重新核对，不会再次删除。普通删除使用“删除链路”标题，确认成功时显示绿色提示。
+- 如果 L2TP 安装因一条能够明确识别的未应用链路而被拒绝，可以打开该链路的标准预览，不会应用配置。无法确定链路时，仍可前往拓扑图。
+- 安装进度提示会区分已确认的拒绝和结果未知。确认被拒绝时不显示百分比，“日志”按钮的文字保持在一行。
+- 对于已固定身份的节点，仅记录更新时间变化不再导致自动设置被拒绝。连接参数和身份校验保持不变。
+
 ## v1.6.94 · Проверка перед удалением / Delete precheck
 
 ### RU
