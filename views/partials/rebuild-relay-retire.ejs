@@ -5,6 +5,8 @@ const retireKeys = ['loading', 'onlineZero', 'onlineForce', 'offlineSince', 'off
     'outcomeUnconfirmed', 'newPreviewRequired', 'forceRequired', 'deleting'];
 const retireMessages = Object.fromEntries(retireKeys.map(key => [key, t(`nodes.retireRelay.${key}`)]));
 retireMessages.accountExitAssigned = t('rebuildL2tp.messages.accountExitAssigned');
+retireMessages.targetAbsent = t('deleteWindow.absent');
+retireMessages.close = t('common.close');
 %>
 <style>
     /* The global reset (* { margin: 0 }) removes the browser's centering margin of a modal dialog. */
@@ -31,4 +33,4 @@ retireMessages.accountExitAssigned = t('rebuildL2tp.messages.accountExitAssigned
         <button type="button" class="btn btn-danger" data-retire-confirm hidden disabled></button>
     </div>
 </dialog>
-<script src="/js/rebuild-relay-retire.js?v=cd947fe6156dc41a" defer></script>
+<script src="/js/rebuild-relay-retire.js?v=1515cbd62dda4779" defer></script>

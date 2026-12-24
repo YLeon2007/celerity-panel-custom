@@ -41,6 +41,7 @@ function fixture(lang = 'en', { realGraph = false, importGraph } = {}) {
     const requests = [], graphs = [], destroyed = [];
     const window = new EventTarget();
     window.location = { origin: 'https://fixture.invalid' };
+    window._networkCsrfToken = 'A'.repeat(43);
     const elements = new Map();
     let stockModal = null;
     const document = {
@@ -121,6 +122,7 @@ function fixture(lang = 'en', { realGraph = false, importGraph } = {}) {
     return { open: options => window.C3DeleteWindow.open(options),
         previewRefused: (...args) => window.C3DeleteWindow.previewRefused?.(...args), part, dialog, copy, requests, graphs, destroyed,
         trigger, document, action, showStock: () => { stockModal = { open: true }; }, hideStock: () => { stockModal = null; },
+        changeSession: () => { window._networkCsrfToken = 'B'.repeat(43); }, pagehide: () => window.dispatchEvent(new Event('pagehide')),
         cancel: () => dialog.dispatchEvent(new Event('cancel', { cancelable: true })),
         read: async (index, body, status) => { requests[index].reply(body, status); await tick(); },
     };
@@ -387,6 +389,102 @@ test('explicit reopening obeys the new server order and cannot show old steps wh
     assert.equal(ui.action('chain'), undefined);
     assert.equal(ui.action('standard'), undefined);
     assert.ok(ui.requests.every(row => row.method === 'GET' && row.url === `/panel/delete-precheck/node/${node}`));
+});
+
+test('a proven step offers a single explicit GET for the original object and renders the new order', async () => {
+    const ui = fixture('ru');
+    const pending = Promise.withResolvers();
+    const calls = [];
+    let followup;
+    ui.open({ kind: 'node', id: node, chainStep: (id, fromReceipt) => {
+        calls.push(id);
+        followup = fromReceipt?.(receiptFor(id));
+        return pending.promise;
+    } });
+    await ui.read(0, ordered);
+    ui.action('chain').click();
+    assert.equal(followup?.label, 'Проверить снова');
+    assert.equal(followup.target, ordered.target.label);
+    assert.equal(ui.dialog.open, false);
+    assert.equal(ui.requests.length, 1);
+    followup.open();
+    followup.open();
+    pending.resolve();
+    await tick();
+    assert.deepEqual(ui.requests.map(({ method, url }) => [method, url]),
+        Array(2).fill(['GET', `/panel/delete-precheck/node/${node}`]));
+    assert.equal(ui.action('chain'), undefined, 'do not reuse the old plan while reading');
+    await ui.read(1, { ...ordered, links: [links[1]], chain: { state: 'ordered', steps: [second] } });
+    assert.match(ui.action('chain').textContent, /Hop 2/);
+    assert.deepEqual(calls, [first]);
+});
+
+test('a proved deletion of the original link has the stock absence text and no follow-up', async () => {
+    const ui = fixture();
+    let followup;
+    ui.open({ kind: 'link', id: first, chainStep: (id, fromReceipt) => { followup = fromReceipt?.(receiptFor(id)); } });
+    await ui.read(0, { ...ordered, target: report('link', first).target });
+    ui.action('chain').click();
+    await tick();
+    assert.deepEqual({ ...followup }, { absent: ui.copy.absent });
+    assert.equal(ui.dialog.open, false);
+    assert.equal(ui.requests.length, 1);
+});
+
+test('an independently removed original or a session change during recheck cannot show another action', async () => {
+    for (const changed of [false, true]) {
+        const ui = fixture();
+        let followup;
+        ui.open({ kind: 'link', id: second, chainStep: (id, receive) => {
+            followup = receive(receiptFor(id));
+            if (followup) followup.open();
+        } });
+        await ui.read(0, { ...ordered, target: report('link', second).target });
+        ui.action('chain').click();
+        assert.equal(ui.requests.length, 2);
+        assert.equal(ui.requests[1].url, `/panel/delete-precheck/link/${second}`);
+        if (changed) ui.changeSession();
+        await ui.read(1, changed ? report('link', second) : absent(second));
+        assert.equal(ui.dialog.open, !changed);
+        if (!changed) assert.equal(ui.part('Status').textContent, ui.copy.absent);
+        assert.equal(ui.part('Actions').childElementCount, 0);
+    }
+});
+
+test('wrong, missing or ambiguous receipts and stale choices never grant a recheck', async () => {
+    for (const [mode, receipt] of [
+        ['unknown', { ...receiptFor(first), status: 'unknown' }],
+        ['refused', { ...receiptFor(first), status: 'refused' }],
+        ['lost', undefined], ['wrong link', receiptFor(second)], ['no operation', receiptFor(first, null)],
+        ['closed', receiptFor(first)], ['switched object', receiptFor(first)], ['reopened', receiptFor(first)],
+        ['different session', receiptFor(first)], ['page left', receiptFor(first)],
+    ]) {
+        const ui = fixture();
+        const stock = Promise.withResolvers();
+        let receive;
+        const options = { kind: 'node', id: node, chainStep: (_id, fromReceipt) => { receive = fromReceipt; return stock.promise; } };
+        ui.open(options);
+        await ui.read(0, ordered);
+        ui.action('chain').click();
+        const followup = receive?.(receipt);
+        if (['closed', 'switched object', 'reopened', 'different session', 'page left'].includes(mode)) {
+            assert.ok(followup?.open, mode);
+            if (mode === 'switched object') ui.open({ ...options, id: peer });
+            if (mode === 'reopened') ui.open(options);
+            if (mode === 'different session') ui.changeSession();
+            if (mode === 'page left') ui.pagehide();
+            if (mode === 'closed') { stock.resolve(); await tick(); }
+            const n = ui.requests.length;
+            followup.open();
+            assert.equal(ui.requests.length, n, mode);
+            if (n === 2) await ui.read(1, report('node', mode === 'switched object' ? peer : node));
+        } else {
+            assert.equal(followup, undefined, mode);
+            assert.equal(ui.requests.length, 1, mode);
+        }
+        stock.resolve();
+        await tick();
+    }
 });
 
 test('an absent target reports row absence without treating it as the original settlement', async () => {

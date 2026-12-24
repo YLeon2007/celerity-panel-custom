@@ -48,6 +48,7 @@ async function fixture(t, lang, path, respond, { canRemoveUnreachable = false, r
     });
     const parts = new Map();
     function get(id) {
+        if (id === 'btnDelete' && path === 'classicChain') return { disabled: false, getAttribute: () => `window._cascadeDelete('${linkId}')` };
         if (id === 'nodeInfoBody' || !id.startsWith('rebuildPreview')) return null;
         if (!parts.has(id)) parts.set(id, {
             open: false, hidden: true, textContent: '',
@@ -99,7 +100,7 @@ async function fixture(t, lang, path, respond, { canRemoveUnreachable = false, r
         setTimeout: (_, ms) => deadlines.push(ms), clearTimeout() {}, console: { error() {} } });
     vm.runInContext(shared, context);
     let remove;
-    if (path === 'original') {
+    if (path === 'original' || path === 'classicChain') {
         vm.runInContext(original, context);
         remove = () => window._cascadeDelete(linkId);
     } else if (path === 'modern') {
@@ -117,6 +118,53 @@ async function fixture(t, lang, path, respond, { canRemoveUnreachable = false, r
     t.after(() => assert.deepEqual(errors, []));
     return { window, labels, calls, deadlines, remove, toasts, dialog: get('rebuildPreview'), part: key => get(`rebuildPreview${key}`) };
 }
+
+for (const [entry, outcome] of [
+    ['modern', 'succeeded'], ['classicChain', 'succeeded'], ['modern', 'closed'],
+    ['classicChain', 'lost'], ['modern', 'journal-only'], ['modern', 'refused'],
+]) test(`${entry} chain: ${outcome} binds the check-again choice to the original DELETE reply`, async t => {
+    const proved = outcome === 'succeeded' || outcome === 'closed';
+    const report = deletionReport();
+    const ui = await fixture(t, 'en', entry, call => {
+        if (call.method === 'POST') return { data: report };
+        assert.equal(call.path, deletePath);
+        if (outcome === 'lost' || outcome === 'journal-only') throw Error('reply lost');
+        if (outcome === 'refused') return { status: 404, data: { operationId: call.operationId, kind: 'delete',
+            deleteOutcome: 'not-dispatched', error: { code: 'REBUILD_LINK_NOT_FOUND' } } };
+        return { data: { operationId: call.operationId, kind: 'delete', executionMode: 'rebuild', allowed: true,
+            deleted: linkId, previewId: call.body.expectedPreview, deleteOutcome: 'applied' } };
+    });
+    if (outcome === 'journal-only') ui.window.C3RebuildProgress = {
+        async track(_id, _kind, send) { try { return { value: await send() }; } catch { return { recovered: true }; } },
+    };
+    let opening;
+    ui.window.C3DeleteWindow = { open: options => { opening = options; } };
+    await ui.remove();
+    assert.equal(opening?.id, linkId);
+    let receipt, selected = 0;
+    const result = opening.chainStep(linkId, value => {
+        receipt = value;
+        return { label: 'Check again', target: 'Original link', open: () => { selected++; } };
+    });
+    await flush();
+    ui.part('Apply').click(); await flush();
+    ui.part('Apply').click(); await flush();
+    assert.deepEqual(ui.calls.map(({ method, path }) => [method, path]), [['POST', previewPath], ['DELETE', deletePath]]);
+    assert.equal(ui.part('Apply').hidden, true);
+    assert.equal(ui.part('Followup').hidden, !proved);
+    if (proved) {
+        assert.equal(ui.part('Followup').textContent, 'Check again');
+        assert.equal(ui.part('Details').textContent, 'Original link');
+        assert.equal(receipt.operationId, ui.calls[1].operationId);
+        assert.equal(receipt.status, 'succeeded');
+    } else assert.equal(receipt, undefined);
+    ui.part(outcome === 'succeeded' ? 'Followup' : 'Cancel').click();
+    await result;
+    ui.part('Followup').click();
+    assert.equal(ui.part('Followup').hidden, true);
+    assert.equal(selected, outcome === 'succeeded' ? 1 : 0);
+    assert.equal(ui.calls.length, 2);
+});
 
 test('the templates reference the exact shared and original script bytes', () => {
     const hash = script => createHash('sha256').update(script).digest('hex').slice(0, 16);

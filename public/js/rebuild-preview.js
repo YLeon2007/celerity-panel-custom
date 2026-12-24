@@ -1591,7 +1591,7 @@
     const ordinaryDeleteResult = (linkId, status, operationId) => ({ kind: 'delete', linkId, status,
         ...(operationId && { operationId }) });
 
-    async function removeOrdinary(linkId, csrf, lookupNode, copy) {
+    async function removeOrdinary(linkId, csrf, lookupNode, copy, onStepReceipt) {
         let result = ordinaryDeleteResult(linkId, 'refused');
         try {
             const { status, data: report } = await requestPreview({ linkId, remove: true }, csrf);
@@ -1640,7 +1640,8 @@
             }
             finishApply(operationId);
             if (refusal) await Promise.all([refreshRemovedLink(linkId), showRefusal(refusal.message, refusal.title)]);
-            else await showRemovalResult(linkId, key, copy);
+            else await showRemovalResult(linkId, key, copy, undefined,
+                result.status === 'succeeded' ? onStepReceipt?.(result) : undefined);
         } catch (error) {
             const timeout = previewTimeoutMessage(error);
             await showRefusal(timeout || copy.refused, timeout ? window._networkRebuildPreviewI18n?.operationErrorTitle : undefined);
@@ -1648,11 +1649,16 @@
         return result;
     }
 
-    async function showRemovalResult(linkId, key, copy, code) {
+    async function showRemovalResult(linkId, key, copy, code, recheck) {
         const warning = removalWarning(copy, key, code);
         if (!['ordinaryStale', 'confirmRefused'].includes(key)) removalResults.set(linkId, warning);
         // Readback cannot certify the mutation or hide the result if it fails.
-        await Promise.all([refreshRemovedLink(linkId), showRefusal(warning, copy.title)]);
+        const labels = window._networkRebuildPreviewI18n;
+        const [, selected] = await Promise.all([refreshRemovedLink(linkId), recheck
+            ? showRebuildPreview({ title: copy.title, warning, details: recheck.absent || recheck.target,
+                allowed: false, followupLabel: recheck.label }, labels)
+            : showRefusal(warning, copy.title)]);
+        if (selected) recheck?.open?.();
     }
 
     async function applyReachableNode({ applyNodeId: nodeId, reachableLabel, skippedNodeId }, csrf, lookupNode, labels) {
@@ -1735,7 +1741,7 @@
 
     // The plan is server-owned: never infer reachability from telemetry, and
     // never reinterpret a refusal as permission to run normal or panel-only Remove.
-    async function removeUnreachable({ linkId, ordinaryOnly = false, lookupNode = () => null }) {
+    async function removeUnreachable({ linkId, ordinaryOnly = false, lookupNode = () => null, onStepReceipt }) {
         const labels = window._networkRebuildPreviewI18n;
         const copy = removalCopy() || (ordinaryOnly ? labels?.ordinaryRemove : null);
         const refused = ordinaryOnly ? ordinaryDeleteResult(linkId, 'refused') : undefined;
@@ -1755,7 +1761,7 @@
                 await showRefusal(copy.sessionChanged);
                 return refused;
             }
-            if (ordinaryOnly) return await removeOrdinary(linkId, csrf, lookupNode, copy);
+            if (ordinaryOnly) return await removeOrdinary(linkId, csrf, lookupNode, copy, onStepReceipt);
             const path = `/rebuild/links/${linkId}/remove-unreachable`;
             let plan, refusal;
             try {
@@ -1812,7 +1818,7 @@
         if (typeof deleteWindow?.open !== 'function') return removeUnreachable({ linkId, ordinaryOnly, lookupNode });
         if (!publicId(linkId) || !panelToken(window._networkCsrfToken) || removingUnreachable ||
             previewDialogPending || document.getElementById('rebuildPreview')?.open) return;
-        const chainStep = id => removeUnreachable({ linkId: id, lookupNode, ordinaryOnly: true });
+        const chainStep = (id, onStepReceipt) => removeUnreachable({ linkId: id, lookupNode, ordinaryOnly: true, onStepReceipt });
         const proceed = () => chainStep(linkId);
         const unreachable = !ordinaryOnly && removalCopy() ? () => removeUnreachable({ linkId, lookupNode }) : undefined;
         return deleteWindow.open({ kind: 'link', id: linkId, proceed, unreachable, chainStep });
@@ -1960,7 +1966,7 @@
             if (applyAttempt) return showApplyUnknown();
             if (!panelToken(window._networkCsrfToken)) return showRefusal(copy.sessionChanged, copy.nodeDeleteTitle);
             return deleteWindow.open({ kind: 'node', id: nodeId, proceed,
-                chainStep: linkId => removeUnreachable({ linkId, ordinaryOnly: true }) });
+                chainStep: (linkId, onStepReceipt) => removeUnreachable({ linkId, ordinaryOnly: true, onStepReceipt }) });
         }));
     }
 

@@ -13,7 +13,7 @@
     const buttons = [...document.querySelectorAll('[data-retire-node]')];
     const validCount = n => Number.isSafeInteger(n) && n >= 0;
     const put = (key, name, value) => copy[key].replace(`{${name}}`, () => value);
-    let selected = null, approval = null, submitting = false;
+    let selected = null, approval = null, submitting = false, reloadOnClose = false;
 
     function hideApproval() {
         approval = null;
@@ -156,9 +156,9 @@
         for (const button of buttons) if (button.dataset.retireNode === id) button.disabled = true;
     }
 
-    async function previewRetirement(button, id) {
+    async function previewRetirement(button, id, fromPrecheck = false) {
         if (button.disabled || selected || submitting) return;
-        const context = Object.freeze({ id });
+        const context = Object.freeze({ id, fromPrecheck });
         selected = context;
         hideApproval();
         target.textContent = `${button.dataset.retireName} (${context.id})`;
@@ -184,15 +184,14 @@
         if (!/^[a-f0-9]{24}(?![\s\S])/.test(id)) continue;
         button.addEventListener('click', () => {
             if (button.disabled || selected || submitting) return;
-            const proceed = () => previewRetirement(button, id);
             const deleteWindow = window.C3DeleteWindow;
             if (typeof deleteWindow?.open === 'function') {
                 const preview = window.C3RebuildPreview;
                 const chainStep = typeof preview?.removeUnreachable === 'function'
-                    ? linkId => preview.removeUnreachable({ linkId, ordinaryOnly: true }) : undefined;
-                return deleteWindow.open({ kind: 'node', id, proceed, chainStep });
+                    ? (linkId, onStepReceipt) => preview.removeUnreachable({ linkId, ordinaryOnly: true, onStepReceipt }) : undefined;
+                return deleteWindow.open({ kind: 'node', id, proceed: () => previewRetirement(button, id, true), chainStep });
             }
-            return proceed();
+            return previewRetirement(button, id);
         });
         button.disabled = false;
     }
@@ -210,7 +209,13 @@
             const { response, data } = await post(context, 'confirm', { ticket, decision });
             if (response.ok && data?.nodeId === context.id && data.status === 'deleted') {
                 lockTarget(context.id);
-                location.reload();
+                if (context.fromPrecheck && dialog.open) {
+                    // Retire deletes the original node, so no next step exists.
+                    // Show its absence before the stock reload; persist nothing.
+                    status.textContent = copy.targetAbsent;
+                    close.textContent = copy.close;
+                    reloadOnClose = true;
+                } else location.reload();
                 return;
             }
             if (showNeighborRefusal(response, data?.error)) return;
@@ -239,5 +244,6 @@
         if (dialog.open) return;
         selected = null;
         hideApproval();
+        if (reloadOnClose) { reloadOnClose = false; location.reload(); }
     });
 })();

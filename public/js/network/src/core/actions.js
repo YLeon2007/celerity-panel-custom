@@ -350,7 +350,7 @@ export function createActions(store) {
             try { createRebuildClient(); } catch (_) { return false; }
             const unreachable = canRemoveUnreachable ? () => run(() => preview.removeUnreachable({ linkId, lookupNode }), false) : undefined;
             const chainStep = typeof preview?.removeUnreachable === 'function'
-                ? id => run(() => preview.removeUnreachable({ linkId: id, lookupNode, ordinaryOnly: true }), false) : undefined;
+                ? (id, onStepReceipt) => run(() => preview.removeUnreachable({ linkId: id, lookupNode, ordinaryOnly: true, onStepReceipt }), false) : undefined;
             return deleteWindow.open({ kind: 'link', id: linkId, proceed, unreachable, chainStep });
         }
         return proceed();

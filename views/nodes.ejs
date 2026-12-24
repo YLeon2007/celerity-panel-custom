@@ -9,7 +9,7 @@ const canApplySettings = node => canRebuildLinks && node._id && node.type === 'x
 const canEditReserve = node => locals.c3RelayReserve === true && canApplySettings(node) && node.cascadeRole === 'relay';
 const canRemoveUnreachable = canRebuildLinks && locals.c3RemoveUnreachable === true;
 const canManageLinks = modernMap && canRebuildLinks;
-const mapAssetRevision = '1b6d3dd7cd11bbf6';
+const mapAssetRevision = 'c32c88b44dd3449b';
 const nodeMetaLabels = {
     transportTitle: t('nodes.nodeMetaTransport'),
     securityTitle: t('nodes.nodeMetaSecurity'),
@@ -1216,7 +1216,7 @@ async function deleteNode(id) {
     if (typeof window.C3DeleteWindow?.open === 'function') {
         const preview = window.C3RebuildPreview;
         const chainStep = <%= canRebuildLinks ? 'true' : 'false' %> && typeof preview?.removeUnreachable === 'function'
-            ? linkId => preview.removeUnreachable({ linkId, ordinaryOnly: true }) : undefined;
+            ? (linkId, onStepReceipt) => preview.removeUnreachable({ linkId, ordinaryOnly: true, onStepReceipt }) : undefined;
         return window.C3DeleteWindow.open({ kind: 'node', id, proceed, chainStep });
     }
     <% } %>
@@ -1464,7 +1464,7 @@ function loadNetworkScripts() {
         'https://cdnjs.cloudflare.com/ajax/libs/dagre/0.8.5/dagre.min.js',
         'https://cdn.jsdelivr.net/npm/cytoscape-dagre@2.5.0/cytoscape-dagre.min.js',
         '/js/network-link-state.js?v=ae9d2386a5fd06e3',
-        window._c3Rebuild ? '/js/network.js?v=affb3053f4bddeff' : '/js/network.min.js?v=6c884281f57bbcce'
+        window._c3Rebuild ? '/js/network.js?v=bf956e3c871ef87d' : '/js/network.min.js?v=6c884281f57bbcce'
     ];
 
     let idx = 0;

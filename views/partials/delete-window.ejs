@@ -4,7 +4,7 @@ const deleteCopy = Object.fromEntries([
     'dependencies', 'dependencyUnknown', 'hosts', 'links', 'blockers', 'details', 'unnamed', 'unknownRole',
     'clientImpact', 'impactUnknown', 'impactAssignments', 'impactTraffic', 'impactCount',
     'standardNode', 'standardLink', 'unreachable', 'retire', 'chainTitle', 'chainOrdered', 'chainAmbiguous',
-    'chainPreview', 'chainOperationStatus', 'firstLink', 'exitPortal', 'graphBlockingLink',
+    'chainPreview', 'checkAgain', 'chainOperationStatus', 'firstLink', 'exitPortal', 'graphBlockingLink',
     'reasonUnknown', 'graphNodeTitle', 'graphLinkTitle', 'graphSelectedNode', 'graphSelectedLink',
     'graphOtherNode', 'graphOtherLink', 'graphUnavailable',
 ].map(key => [key, t('deleteWindow.' + key)]));
@@ -125,4 +125,4 @@ deleteCopy.graph.roles.relay = t('deleteWindow.relayRole');
     </footer>
 </dialog>
 <script type="application/json" id="deleteWindowCopy"><%- JSON.stringify(deleteCopy).replace(/</g, '\\u003c') %></script>
-<script src="/js/delete-window.js?v=c1e37f54f04562d7" defer></script>
+<script src="/js/delete-window.js?v=cad11d3618ccf8ad" defer></script>

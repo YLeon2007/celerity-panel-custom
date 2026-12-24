@@ -2570,7 +2570,7 @@
             link && !link.isInternetEdge && !link.isCdnEdge
             ? () => dialog.removeUnreachable({ linkId, lookupNode: id => _allNodes.get(id) }) : undefined;
         const chainStep = rebuild && typeof dialog?.removeUnreachable === 'function'
-            ? id => dialog.removeUnreachable({ linkId: id, lookupNode: key => _allNodes.get(key), ordinaryOnly: true }) : undefined;
+            ? (id, onStepReceipt) => dialog.removeUnreachable({ linkId: id, lookupNode: key => _allNodes.get(key), ordinaryOnly: true, onStepReceipt }) : undefined;
         return deleteWindow.open({ kind: 'link', id: linkId, proceed: () => deleteLinkOrdinarily(linkId), unreachable, chainStep });
     };
 

@@ -289,7 +289,7 @@
             list(body, copy.chainTitle, steps.map(step => display(step.label, step.id)), 'ol');
             if (!state.refusal && typeof state.chainStep === 'function') {
                 button(state, 'chain', fmt(copy.chainPreview, { link: display(first.label, first.id) }),
-                    () => handoff(() => state.chainStep(first.id), first.id));
+                    () => handoff(receive => state.chainStep(first.id, receive), first.id, true));
             }
         } else {
             if (report.chain.state !== 'none') body.append(text('p', copy.chainAmbiguous));
@@ -319,13 +319,31 @@
     }
 
     let pendingPreview;
-    function handoff(callback, linkId) {
+    function handoff(callback, linkId, chain = false) {
         const state = active;
         dismiss();
         // The selected stock entry point owns every confirmation and any mutation.
-        // The advisory never treats a return value or a lost reply as proof.
+        // Only its original operation-bound success may offer a fresh check.
         const pending = linkId && { state, linkId };
         pendingPreview = pending;
+        const current = () => pendingPreview === pending && !!state.session && window._networkCsrfToken === state.session;
+        const receive = receipt => {
+            if (!current() || receipt?.kind !== 'delete' || receipt.linkId !== linkId || receipt.status !== 'succeeded' ||
+                !operationIdOk(receipt.operationId)) return;
+            if (state.kind === 'link' && state.id === linkId) return { absent: copy.absent };
+            return {
+                label: copy.checkAgain,
+                target: display(state.report.target.label, state.id),
+                open() {
+                    if (!current() || active || document.querySelector('dialog[open]')) return;
+                    const { kind, id, proceed, unreachable, chainStep, trigger, session } = state;
+                    pendingPreview = undefined;
+                    active = { kind, id, proceed, unreachable, chainStep, trigger, session, recheck: true };
+                    dialog.showModal();
+                    void load(active);
+                },
+            };
+        };
         const settled = () => {
             if (pendingPreview !== pending || !pending) return;
             pendingPreview = undefined;
@@ -334,7 +352,7 @@
             dialog.showModal();
             void load(active);
         };
-        try { void Promise.resolve(callback()).then(settled, settled); }
+        try { void Promise.resolve(callback(chain ? receive : undefined)).then(settled, settled); }
         catch { settled(); }
     }
 
@@ -346,6 +364,7 @@
         render(state);
         const report = await read(state, state.kind, state.id);
         if (active !== state || !dialog.open) return;
+        if (state.recheck && window._networkCsrfToken !== state.session) { dismiss(); return; }
         state.report = report;
         state.phase = report ? 'ready' : 'unavailable';
         render(state);
@@ -366,7 +385,7 @@
         pendingPreview = undefined;
         const trigger = active?.trigger && dialog.open ? active.trigger : document.activeElement;
         active?.request?.abort();
-        active = { kind, id, proceed, unreachable, chainStep, trigger, phase: 'loading' };
+        active = { kind, id, proceed, unreachable, chainStep, trigger, session: window._networkCsrfToken, phase: 'loading' };
         if (!dialog.open) {
             dialog.showModal();
             close.focus({ preventScroll: true });
