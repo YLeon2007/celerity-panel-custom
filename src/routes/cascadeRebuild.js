@@ -322,10 +322,12 @@ function formatTransitRefusal(req,res,error,code,{noDispatchConfirmed,activation
     const reserveReason=outcome==='not-dispatched'&&ownValue(error,'reason');
     const unavailable=reserveReason==='REBUILD_PATHS_UNAVAILABLE';
     const busctlFailed=reserveReason==='REBUILD_L2TP_XRAY_BUSCTL_FAILED';
+    const reserveReceiptStopped=outcome==='not-dispatched'&&ownValue(error,'reserveReceiptStopped')===true;
     return {code,outcome,retryAllowed:false,...(outcome==='not-dispatched'&&{handbackConfirmed:true}),...(fencePredicate&&{fencePredicate}),
+        ...(reserveReceiptStopped&&{reserveReceiptStopped:true}),
         ...((unavailable||busctlFailed)&&{reason:reserveReason}),
         failure:runtimeFailure||{phase,reason,...(checks&&{checks}),...(checkId&&{checkId}),...(sshNodeId&&{sshNodeId})},
-        message:[copy(label),outcome==='unknown'&&phase&&copy(`phase.${phase}`),reason&&copy(`reason.${reason}`),
+        message:[copy(reserveReceiptStopped?'reserveReceiptStopped':label),outcome==='unknown'&&phase&&copy(`phase.${phase}`),reason&&copy(`reason.${reason}`),
             checks&&`(${checks.join(', ')})`,sshNodeId&&`${copy('scopedSshUnavailable')} #${sshNodeId}`,
             unavailable&&copy('reservePrimaryUnavailable'),busctlFailed&&operationErrorMessage(reserveReason,lang)].filter(Boolean).join(' ')};
 }
@@ -948,7 +950,8 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         const reserveReason=outcome.noDispatchConfirmed&&
             ['REBUILD_PATHS_UNAVAILABLE','REBUILD_L2TP_XRAY_BUSCTL_FAILED'].includes(result.reason)&&result.reason;
         throw Object.assign(fail(result.status==='rolled-back'?'REBUILD_MAIN_CUTOVER_ROLLED_BACK':'REBUILD_MAIN_CUTOVER_NOT_DISPATCHED'),
-            {failure:result.failure,...(fencePredicate&&{fencePredicate}),...(reserveReason&&{reason:reserveReason})});
+            {failure:result.failure,...(fencePredicate&&{fencePredicate}),...(reserveReason&&{reason:reserveReason}),
+                ...(outcome.noDispatchConfirmed&&result.reserveReceiptStopped===true&&{reserveReceiptStopped:true})});
     }
     const reply={executionMode:'rebuild',status:'succeeded',...result};
     const applied=reply.executionMode==='rebuild'&&reply.status==='succeeded'&&reply.allowed===true

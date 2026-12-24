@@ -10,7 +10,8 @@ const { compileRebuildGraph } = require('../../modules/relay-l2tp/domain/rebuild
 const { relayReserveOpening } = require('../rebuildRelayReserveScope');
 const { createAppliedLinkScopeSnapshot, createLinkScopeSnapshotStore, COLLECTION } = require('../rebuildShortLinkScope');
 const { transactOnce } = require('../rebuildRelayInstallTransaction');
-const { settleRelayReserve } = require('../rebuildRelayReserveSettlement');
+const { captureBusyReserveSnapshots, matchesBusyReserveBeforeDispatch, settleRelayReserve } = require('../rebuildRelayReserveSettlement');
+const { applyWriterVerifier, makeLocks, withNodes, REBUILD_LOCK_COLLECTION } = require('../rebuildLocks');
 const { appliedLink } = require('../rebuildAppliedLink');
 
 const sid = n => n.toString(16).padStart(24, '0');
@@ -105,11 +106,16 @@ test('busy DIRECT snapshots merge and split in the same real transaction as rese
         assert.match(generation, /^[a-f0-9]{32}$/);
         assert.deepEqual(profileEvidence, expected);
     }
+    const verify = () => {};
+    const capture = (plan, snapshot) => captureBusyReserveSnapshots({ Link, snapshot,
+        additionalPredecessor: plan.snapshotTransition.additionalPredecessor, verify });
     const settle = async (plan, snapshot, observed, extra) => settleRelayReserve({ Link, Node, plan, snapshot,
-        rows: await readRows(), observed, verify() {}, readScope: readRows, ...extra });
+        snapshotCapture: Object.hasOwn(extra ?? {}, 'snapshotCapture') ? extra.snapshotCapture : await capture(plan, snapshot),
+        rows: await readRows(), observed, verify, readScope: readRows, ...extra });
     const initialRows = await readRows(), initialSnaps = await readSnaps();
     const add = stock.plan('add', originalPrimary, originalSecondary);
-    const selectedAdd = () => settle(add, originalPrimary, stock.attachedObserved);
+    const snapshotCapture = await capture(add, originalPrimary);
+    const selectedAdd = () => settle(add, originalPrimary, stock.attachedObserved, { snapshotCapture });
     // A third record at the canonical new key may not be adopted or overwritten.
     await snapshots.insertOne({ _id: RI, alien: 'fixture' }, write);
     await assert.rejects(selectedAdd, codes.refused);
@@ -246,3 +252,101 @@ test('reserve opening keeps idle R2 and identifies both disjoint busy DIRECT pre
     const graph = compileRebuildGraph({ nodes: stock.nodes, links: stock.rows, allowSimpleFork: true, refuseAmbiguousDefault: true });
     assert.deepEqual(graph.relayReserves.get(PA).own.edges.map(row => row.id), [OWN]);
 });
+
+for (const direction of ['add', 'remove']) {
+    test(`busy ${direction}: held raw snapshot fences dispatch and settlement`, { timeout: 75_000 }, async t => {
+        const mongo = fixture();
+        t.after(() => mongo.stop());
+        await mongo.start();
+        const { CascadeLink: Link, HyNode: Node } = mongo.models;
+        const snapshots = Link.db.collection(COLLECTION);
+        const readRows = session => Link.collection.find({}, session ? { session } : read).sort({ _id: 1 }).toArray();
+        const locks = Link.db.collection(REBUILD_LOCK_COLLECTION);
+        const lock = makeLocks(locks);
+        const stock = build();
+        const adding = direction === 'add';
+        const observe = adding ? stock.attachedObserved : stock.detachedObserved;
+        const roster = stock.nodes.map(row => text(row._id));
+        const generation = '2'.repeat(32);
+        const bsonType = 'followRelayStates.0.secretRevision';
+        await Node.collection.insertMany(stock.nodes, write);
+        await Link.collection.insertMany(stock.rows, write);
+        await snapshots.insertMany([stock.primary, stock.secondary].map(row => ({ ...row, generation })), write);
+        if (!adding) {
+            await lock.run(() => withNodes(roster, async () => {
+                const primary = { ...stock.primary, generation }, secondary = { ...stock.secondary, generation };
+                const verify = applyWriterVerifier(Link.db);
+                const snapshotCapture = await captureBusyReserveSnapshots({ Link, snapshot: primary, additionalPredecessor: secondary, verify });
+                return settleRelayReserve({ Link, Node, plan: stock.plan('add', primary, secondary), snapshot: primary,
+                    snapshotCapture, rows: stock.rows, observed: stock.attachedObserved, verify, readScope: readRows });
+            }), { allowStaleUnlock: false });
+            await Link.collection.updateOne({ _id: new ObjectId(PA) }, { $unset: { rebuildRelayReserve: '' } }, write);
+        }
+        const target = adding ? OWN : RI;
+        const collision = adding ? RI : OWN;
+        const readRaw = _id => snapshots.findOne({ _id }, { ...read, raw: true });
+        const readType = async () => (await snapshots.findOne({ _id: target }, { ...read, promoteValues: false }))
+            .followRelayStates[0].secretRevision._bsontype;
+        const typeSet = async Type => {
+            const ack = await snapshots.updateOne({ _id: target }, { $set: { [bsonType]: new Type(1) } }, write);
+            assert.equal(ack.matchedCount, 1);
+            assert.equal(await readType(), new Type(1)._bsontype);
+        };
+        const openingRows = await readRows();
+        const openingRecords = await snapshots.find({}, read).toArray();
+        for (const fault of ['Int32 to Double', 'Double to Int32', 'foreign successor', 'new generation', 'unchanged Double']) {
+            const first = fault.startsWith('Double') || fault === 'unchanged Double' ? BSON.Double : BSON.Int32;
+            const effect = async (phase, work) => t.test(`${phase}: ${fault}`, async () => {
+                await lock.run(() => withNodes(roster, async () => {
+                    const verify = applyWriterVerifier(Link.db);
+                    // Independent disposable opening for every assertion. A
+                    // baseline that wrongly commits must not poison later cases.
+                    await Link.collection.deleteMany({}, write);
+                    await snapshots.deleteMany({}, write);
+                    await Link.collection.insertMany(openingRows, write);
+                    await snapshots.insertMany(openingRecords, write);
+                    await typeSet(first);
+                    const rows = await readRows();
+                    const snapshot = await snapshots.findOne({ _id: adding ? PA : RI }, read);
+                    const additional = adding ? await snapshots.findOne({ _id: OWN }, read) : undefined;
+                    const plan = stock.plan(direction, snapshot, additional);
+                    const snapshotCapture = await captureBusyReserveSnapshots({ Link, snapshot, additionalPredecessor: additional, verify });
+                    assert.ok(snapshotCapture, 'planner view corresponds to original bytes under the owner');
+                    const initial = await readRaw(target), plain = await snapshots.findOne({ _id: target }, read);
+                    assert.equal(await readRaw(collision), null);
+                    const owner = await locks.findOne({ _id: 'apply' }, read);
+                    assert.equal(owner.allowStaleUnlock, false);
+                    if (fault === 'Int32 to Double') await typeSet(BSON.Double);
+                    if (fault === 'Double to Int32') await typeSet(BSON.Int32);
+                    if (fault === 'foreign successor') await snapshots.insertOne({ _id: collision, foreign: true }, write);
+                    if (fault === 'new generation') {
+                        const next = await snapshots.updateOne({ _id: target }, { $set: { generation: 'f'.repeat(32) } }, write);
+                        assert.equal(next.modifiedCount, 1);
+                    }
+                    const drifted = await readRaw(target), foreign = await readRaw(collision);
+                    if (fault.includes(' to ')) {
+                        assert.equal(initial.equals(drifted), false);
+                        assert.deepEqual(await snapshots.findOne({ _id: target }, read), plain, 'BSON substitution is invisible in the promoted view');
+                    }
+                    if (fault === 'new generation') {
+                        assert.equal(await captureBusyReserveSnapshots({ Link, snapshot, additionalPredecessor: additional, verify }), null,
+                            'a fresh raw read cannot be captured against a stale planner view');
+                    }
+                    const from = mongo.commands.length;
+                    await work({ Link, Node, plan, snapshot, snapshotCapture, rows, ownLinks: stock.own, observed: observe, verify, readScope: readRows });
+                    if (fault !== 'unchanged Double' || phase === 'dispatch') {
+                        assert.deepEqual(await readRows(), rows);
+                        assert.deepEqual(await readRaw(target), drifted);
+                        assert.deepEqual(await readRaw(collision), foreign);
+                        assert.ok(mongo.commands.slice(from).every(call => !['insert', 'update', 'delete', 'commitTransaction'].includes(call.name)));
+                    }
+                    assert.equal((await locks.findOne({ _id: 'apply' }, read)).token, owner.token);
+                }), { allowStaleUnlock: false });
+                assert.equal(await locks.findOne({ _id: 'apply' }, read), null);
+            });
+            await effect('dispatch', async args => assert.equal(await matchesBusyReserveBeforeDispatch(args), fault === 'unchanged Double'));
+            await effect('transaction', args => fault === 'unchanged Double' ? settleRelayReserve(args)
+                : assert.rejects(settleRelayReserve(args), codes.refused));
+        }
+    });
+}

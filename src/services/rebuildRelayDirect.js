@@ -1229,6 +1229,8 @@ async function scopedAuthorityRequest(run, machineId, nodeId, state, preimage, o
         throw fail('XRAY_BUSCTL_FAILED');
     if (opening && result?.code === 70 && result.stdout === '' && result.stderr === 'DIRECT_SCOPED_RUNTIME_IO\n')
         throw fail('SCOPED_RUNTIME_IO');
+    if (opening && result?.code === 70 && result.stdout === '' && result.stderr === 'DIRECT_SCOPED_RUNTIME_OBSERVATION_REFUSED\n')
+        throw fail('SCOPED_RUNTIME_OBSERVATION_REFUSED');
     if (preimage) {
         requireThat(result?.code === 0 && result.stderr === '' && typeof result.stdout === 'string' && result.stdout.length <= 256, invalid);
         const { sha256, generation, metadata } = JSON.parse(result.stdout);

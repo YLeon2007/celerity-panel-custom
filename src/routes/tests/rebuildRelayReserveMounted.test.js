@@ -546,7 +546,13 @@ test('reserve preparation observation refuses a non-stock or active existing BRI
     });
 });
 
-const laterReserve = 'R2 с L2TP или собственной цепочкой как резерв будет поддержан в следующей версии';
+const busyReserve = 'R2 не свободен: его нельзя использовать как резерв для этой цепочки.';
+const grantCode = 'REBUILD_RELAY_RESERVE_L2TP_GRANT_PRESENT';
+const grantedReserve = {
+    en: 'An L2TP grant on a participating node blocks this reserve preview. A grant is allowed only on R2 with a supported L2TP DIRECT/follow-relay installation.',
+    ru: 'Предпросмотр резерва заблокирован разрешением L2TP на одном из задействованных узлов. Разрешение допустимо только на R2 с поддерживаемой установкой L2TP DIRECT/follow-relay.',
+    'zh-CN': '参与节点上的 L2TP 授权阻止了此次备用中继预览。只有采用受支持的 L2TP DIRECT/follow-relay 安装方式的 R2 才可持有此授权。',
+};
 
 test('new reserve flow explains the refusal for an existing L2TP state or own chain', async t => {
     for (const reason of ['L2TP state', 'own chain', 'saved selector with L2TP state', 'leftover state row without BRIDGE']) await t.test(reason, async t => {
@@ -560,7 +566,7 @@ test('new reserve flow explains the refusal for an existing L2TP state or own ch
         }
         const before = reserveEstate(f);
         const reply = await f.send('/rebuild/preview', saved ? boundAdd : observation, undefined, { headers:{'accept-language':'ru'} });
-        assert.deepEqual(reply, { status:409, body:{ error:{ code:'REBUILD_RELAY_RESERVE_R2_NOT_IDLE', message:laterReserve } } });
+        assert.deepEqual(reply, { status:409, body:{ error:{ code:'REBUILD_RELAY_RESERVE_R2_NOT_IDLE', message:busyReserve } } });
         assert.deepEqual(reserveEstate(f),before);
         assert.deepEqual([f.effects,f.dispatches,f.publications,f.store.commits],[[],[],[],[]]);
         if (!leftover) assert.deepEqual(f.contacts,[]);
@@ -606,8 +612,8 @@ test('reserve preparation observation refuses a grant and a link added during it
         if (!grant) fault.onPinRead = node => { if (node === R) restoreDraft(); };
         const result = await f.send('/rebuild/preview', observation, undefined, {headers:{'accept-language':'ru'}});
         assert.equal(result.status,409);
-        assert.equal(result.body.error?.code,grant ? 'REBUILD_RELAY_RESERVE_L2TP_GRANT_PRESENT' : 'REBUILD_PREVIEW_CHANGED');
-        if (grant) assert.equal(result.body.error.message,laterReserve);
+        assert.equal(result.body.error?.code,grant ? grantCode : 'REBUILD_PREVIEW_CHANGED');
+        if (grant) assert.equal(result.body.error.message,grantedReserve.ru);
         const after = reserveEstate(f);
         assert.deepEqual(after,{ ...before, ...(!grant && {links:after.links}) });
         assert.deepEqual([f.effects,f.dispatches,f.publications,f.store.commits],[[],[],[],[]]);
@@ -1609,9 +1615,9 @@ async function openReservePreviewDialog(f, lang) {
     return { get, dialog, action, requests, result:replies[1] };
 }
 
-for (const [label, fault, code, russian] of [
-    ['a valid L2TP grant', { reserveGrant:true }, 'REBUILD_RELAY_RESERVE_L2TP_GRANT_PRESENT', new RegExp(`^${laterReserve}$`)],
-    ['a missing reserve BRIDGE', { pinReadFailure:'profile-pins-bridge-missing' }, 'REBUILD_RELAY_RESERVE_BRIDGE_MISSING', /свободный релей.*черновик/],
+for (const [label, fault, code] of [
+    ['an L2TP grant without an eligible DIRECT installation', { reserveGrant:true }, grantCode],
+    ['a missing reserve BRIDGE', { pinReadFailure:'profile-pins-bridge-missing' }, 'REBUILD_RELAY_RESERVE_BRIDGE_MISSING'],
 ]) test(`mounted reserve Preview gives manual guidance for ${label}`, async t => {
     const f = await fixture(t, fault);
     const before = reserveEstate(f);
@@ -1627,7 +1633,8 @@ for (const [label, fault, code, russian] of [
         assert.equal(result.status,409);
         assert.equal(result.body.error?.code, code);
         assert.ok(message);
-        if (lang === 'ru') assert.match(message, russian);
+        if (code === grantCode) assert.equal(message, grantedReserve[lang]);
+        else if (lang === 'ru') assert.match(message, /свободный релей.*черновик/);
         assert.deepEqual(result.body, { error:{ code, message } });
         assert.deepEqual(displayed, { text:message, hidden:false, applyHidden:true });
         assert.equal(stillOpen, true);

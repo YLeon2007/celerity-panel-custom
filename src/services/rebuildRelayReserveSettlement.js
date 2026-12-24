@@ -16,6 +16,68 @@ const match = (rows, expected) => equal(rows.slice().sort((a, b) => id(a).locale
     expected.slice().sort((a, b) => id(a).localeCompare(id(b))).map(row => [linkSnapshotBytes(row), badge(row)]));
 const bySlot = (a, b) => a.nodeId.localeCompare(b.nodeId) || a.profile.localeCompare(b.profile);
 const exactBson = raw => BSON.deserialize(raw, { promoteValues: false });
+const busySnapshotCaptures = new WeakMap();
+
+async function captureBusyReserveSnapshots({ Link, snapshot, additionalPredecessor, verify }) {
+    const records = additionalPredecessor === undefined ? [snapshot] : [snapshot, additionalPredecessor];
+    const store = Link.db.collection(COLLECTION);
+    const images = new Map();
+    await verify();
+    for (const record of records) {
+        need(typeof record?._id === 'string' && /^[a-f0-9]{24}$/.test(record._id) && !images.has(record._id));
+        const raw = await store.findOne({ _id: record._id }, { ...readOptions, raw: true });
+        // Only the planner uses the promoted view. Pin the bytes returned by
+        // Mongo, not a new encoding of that (potentially lossy) JS view.
+        if (!Buffer.isBuffer(raw) || !equal(BSON.deserialize(raw), record)) break;
+        images.set(record._id, Buffer.from(raw));
+    }
+    await verify();
+    if (images.size !== records.length) return null;
+    const capture = Object.freeze({});
+    busySnapshotCaptures.set(capture, { db: Link.db, verify, images });
+    return capture;
+}
+
+function busySnapshotPreimages(Link, plan, snapshot, capture, verify) {
+    const adding = plan.direction === 'add';
+    const { additionalPredecessor } = plan.snapshotTransition;
+    need(plan.simple === true && snapshot._id === plan.snapshotId &&
+        (adding ? additionalPredecessor && additionalPredecessor._id !== snapshot._id :
+            plan.direction === 'remove' && additionalPredecessor === undefined));
+    const held = busySnapshotCaptures.get(capture);
+    const records = adding ? [snapshot, additionalPredecessor] : [snapshot];
+    need(held?.db === Link.db && held.verify === verify && held.images.size === records.length && records.every(record => {
+        const bytes = held.images.get(record._id);
+        return bytes !== undefined && equal(BSON.deserialize(bytes), record);
+    }));
+    return held.images;
+}
+
+async function sameRawSnapshots(store, images, keys, opts) {
+    for (const _id of keys) {
+        const bytes = images.get(_id);
+        const raw = await store.findOne({ _id }, { ...opts, raw: true });
+        if (bytes === undefined ? raw !== null : !Buffer.isBuffer(raw) || !raw.equals(bytes)) return false;
+    }
+    return true;
+}
+
+async function matchesBusyReserveBeforeDispatch({ Link, plan, snapshot, snapshotCapture, rows, ownLinks, verify }) {
+    const expected = busySnapshotPreimages(Link, plan, snapshot, snapshotCapture, verify);
+    // The stock snapshot constructor keys each component by its smallest
+    // link ID. Use the planner's already-proven disjoint own component;
+    // successor key calculation needs no simulated post-write observation.
+    const scopeKey = links => links.map(id).sort()[0];
+    const excluded = new Set([...plan.ownedLinkIds, ...ownLinks.map(id)]);
+    const successors = plan.direction === 'add' ? [scopeKey(rows)] : [scopeKey(rows.filter(row => !excluded.has(id(row)))), scopeKey(ownLinks)];
+    need(successors.every(key => typeof key === 'string' && /^[a-f0-9]{24}$/.test(key)) &&
+        new Set(successors).size === successors.length);
+    const store = Link.db.collection(COLLECTION);
+    await verify();
+    const matches = await sameRawSnapshots(store, expected, new Set([...expected.keys(), ...successors]), readOptions);
+    await verify();
+    return matches;
+}
 
 function busySnapshotImages(plan, snapshot, rows, expected, observed) {
     const { nodes, additionalPredecessor, successors } = plan.snapshotTransition;
@@ -43,13 +105,14 @@ function busySnapshotImages(plan, snapshot, rows, expected, observed) {
     return structuredClone([opening, closing]);
 }
 
-async function settleRelayReserve({ Link, Node, plan, snapshot, rows, observed, verify, readScope, beforeCommit, checkBeforeCommit }) {
+async function settleRelayReserve({ Link, Node, plan, snapshot, snapshotCapture, rows, observed, verify, readScope, beforeCommit, checkBeforeCommit }) {
     const anchors = new Set([plan.linkId, ...plan.ownedLinkIds]);
     const settled = new Map();
     const removed = [];
     const epoch = randomBytes(16).toString('hex');
     const optionsFor = session => session ? { session, timeoutMS: 5000 } : readOptions;
     const busy = plan.snapshotTransition !== undefined;
+    const oldBytes = busy && busySnapshotPreimages(Link, plan, snapshot, snapshotCapture, verify);
     for (const row of rows.filter(row => anchors.has(id(row)))) {
         if (plan.direction === 'remove' && id(row) !== plan.linkId) {
             removed.push(row);
@@ -119,7 +182,9 @@ async function settleRelayReserve({ Link, Node, plan, snapshot, rows, observed, 
         await verify();
         const options = optionsFor(session);
         need(match(await readScope(session), rows), 'REBUILD_LINK_CHANGED');
-        await checkSnapshots(old, new Set([...old.keys(), ...next.keys()]), options);
+        const openingKeys = new Set([...old.keys(), ...next.keys()]);
+        if (busy) need(await sameRawSnapshots(store, oldBytes, openingKeys, options));
+        else await checkSnapshots(old, openingKeys, options);
         for (const { row, update, unset } of settled.values()) {
             await verify();
             const result = await Link.collection.updateOne({ _id: row._id }, { $set: update, $unset: unset }, options);
@@ -155,4 +220,4 @@ async function settleRelayReserve({ Link, Node, plan, snapshot, rows, observed, 
     return expected;
 }
 
-module.exports = { settleRelayReserve, sameReserveLinkRows: match };
+module.exports = { captureBusyReserveSnapshots, matchesBusyReserveBeforeDispatch, settleRelayReserve, sameReserveLinkRows: match };

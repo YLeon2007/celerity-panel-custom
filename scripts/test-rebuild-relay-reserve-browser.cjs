@@ -420,7 +420,7 @@ test('Firefox requires separate R2 preparation and reserve Add approvals', { tim
     const bridgeMissing = 'REBUILD_RELAY_RESERVE_BRIDGE_MISSING';
     const missingCopy = t(`network.rebuildPreview.operationErrors.${bridgeMissing}`, lang);
     const notIdle = 'REBUILD_RELAY_RESERVE_R2_NOT_IDLE';
-    const futureCopy = t(`network.rebuildPreview.operationErrors.${notIdle}`, lang);
+    const notIdleCopy = t(`network.rebuildPreview.operationErrors.${notIdle}`, lang);
     const journalPrefix = '/api/cascade/rebuild/operations/';
     const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
     const errors = [], journals = new Map(), polls = [], actions = [];
@@ -566,7 +566,7 @@ test('Firefox requires separate R2 preparation and reserve Add approvals', { tim
                 await browser.evaluate(`window.fixtureReserve = ${valueOf(reserveDialog)}`);
                 await click(primaryButton);
                 await browser.wait(`${valueOf(select)}?.options.length === 2`);
-                assert.equal(await browser.evaluate(textOf('[data-reserve-future-support]')), futureCopy);
+                assert.equal(await browser.evaluate(`Boolean(${valueOf('[data-reserve-future-support]')})`), false);
                 await browser.evaluate(`(() => {
                     const input = ${valueOf(select)};
                     input.addEventListener('change', event => { window.fixtureTrustedSelect = event.isTrusted; }, { once: true });
@@ -578,7 +578,7 @@ test('Firefox requires separate R2 preparation and reserve Add approvals', { tim
                 assert.deepEqual(wire(), [get]);
                 await click(save);
                 if (mode === 'occupied') {
-                    await waitText(status, futureCopy);
+                    await waitText(status, notIdleCopy);
                     assert.deepEqual(wire(), [get, post(previewPath, proposal)]);
                     assert.equal(await visible(consent), false);
                     assert.equal(await storage(), null);

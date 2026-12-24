@@ -480,7 +480,7 @@ test('mounted one-window L2TP over real Mongo and stock panel', {
     await t.test('mounted Install and link Preview refuse inactive neighbors and detached path receipts from Mongo', { timeout: 20_000 }, async child => {
         const { createRebuildService } = require('../../../services/rebuildService');
         let profileReads = 0;
-        const connect = async () => ({ attest: async () => {}, close: async () => {}, requireSupportedCore: async () => '26.3.27',
+        const connect = () => ({ attest: async () => {}, close: async () => {}, requireSupportedCore: async () => '26.3.27',
             read: async () => { profileReads++; return { inbounds: [], outbounds: [], routing: { rules: [] } }; } });
         const f = await mounted(child, env, { cascade: true,
             cascadeService: createRebuildService({ connect, connectBoundRelay: connect }) });
@@ -504,8 +504,10 @@ test('mounted one-window L2TP over real Mongo and stock panel', {
         assert.equal(f.json(await observe(), 200).previewId, undefined);
         assert.ok(profileReads > 0);
         const results = [];
+        const { returnDelaySec: _, ...desiredPath } = path(linkId);
         for (const [kind, stored] of [['clean inactive neighbor', { ...row, bridgeNode: applied.bridgeNode }],
-            ['detached path hop', { ...row, rebuildAppliedPathGroup: path(linkId) }]]) {
+            ['detached path hop', { ...row, rebuildAppliedPathGroup: path(linkId) }],
+            ['detached desired path hop', { ...row, pathGroup: desiredPath }]]) {
             assert.equal((await links.replaceOne(foreign, stored, write)).modifiedCount, 1);
             const before = await links.find({}).sort({ _id: 1 }).toArray();
             assert.deepEqual(await links.findOne(foreign), stored);
@@ -516,7 +518,7 @@ test('mounted one-window L2TP over real Mongo and stock panel', {
             assert.deepEqual(await links.find({}).sort({ _id: 1 }).toArray(), before);
             assert.deepEqual(f.commands.slice(mark).filter(row => writes.has(row.name) && row.coll === 'cascadelinks'), []);
         }
-        assert.deepEqual(results, ['clean inactive neighbor', 'detached path hop'].map(kind =>
+        assert.deepEqual(results, ['clean inactive neighbor', 'detached path hop', 'detached desired path hop'].map(kind =>
             [kind, 'REBUILD_L2TP_TOPOLOGY_NOT_APPLIED', 'refused', undefined, 409, 'REBUILD_LINK_CHANGED', 0]));
         assert.deepEqual(f.remote.contacts, contacts);
         await emptyInstall(f);

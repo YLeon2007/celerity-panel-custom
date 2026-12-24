@@ -1330,20 +1330,11 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         if(scopedCompletionUsed)throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
         scopedCompletionUsed=true;
         if(verify&&await verify()===false)throw fail('REBUILD_LOCK_LOST');
-        let ack;
-        try{
-            ack=await require('./rebuildRelayDirect').completeOrdinaryScopedRuntime(runOrdinaryScopedRead,
-                authority.machineId,String(node._id??''),authority.installation,opening);
-        }catch(error){
-            if(error?.code==='REBUILD_L2TP_SCOPED_RUNTIME_IO'||error?.code==='REBUILD_L2TP_XRAY_BUSCTL_FAILED'||isIdentityChanged(error))throw error;
-            // No second writer attempt. Only the exact live successor under
-            // the original binding and a separately acquired read flock counts.
-        }
-        const observed=await readScopedDirectRecord('settledRuntimeReadback');
-        if(observedDirect!==opening||observed.authority!==opening.authority||observed.receipt!==opening.completion||
-            observed.generation===opening.generation||ack&&observed.generation!==ack.generation)
+        const ack=await require('./rebuildRelayDirect').completeOrdinaryScopedRuntime(runOrdinaryScopedRead,
+            authority.machineId,String(node._id??''),authority.installation,opening);
+        if(observedDirect!==opening)
             throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
-        completedDirect=observedDirect=observed;
+        completedDirect=observedDirect=ack;
         return true;
     }
     const readOrdinaryScopedDirectPreimage=preimage=>require('./rebuildRelayDirect').observeOrdinaryScopedAuthority(

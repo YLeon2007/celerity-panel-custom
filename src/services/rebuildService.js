@@ -1216,7 +1216,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     busyReserveInstallOnlyLink, firstApplyRefusal } = require('./rebuildRelayReserveScope');
                 const { requireReserveAddress, reserveMarker } = require('./rebuildRelayReserveTopology');
                 const { readReserveProfilePins, prepareRelayReserveActivation } = require('./rebuildRelayReserveActivation');
-                const { settleRelayReserve, sameReserveLinkRows } = require('./rebuildRelayReserveSettlement');
+                const { captureBusyReserveSnapshots, matchesBusyReserveBeforeDispatch, settleRelayReserve, sameReserveLinkRows } =
+                    require('./rebuildRelayReserveSettlement');
                 const { linkScopeCompositionHints, reserveIdentityRefusal, UNPROVED } = require('./rebuildShortLinkScope');
                 const { withoutNodeTelemetry } = require('./rebuildMainPublicationEvidence');
                 const { mainCardIdentity } = require('./rebuildMainAuthority');
@@ -1331,6 +1332,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     if (Object.hasOwn(additionalPredecessor, 'coreIdentities')) await require('./rebuildCoreReattestation')
                         .verifyPublishedCoreSnapshot(additionalPredecessor, additionalInput.nodes, verifyOwner, Link.db);
                 }
+                const snapshotCapture = !req.preview && opening.busy ? await captureBusyReserveSnapshots({
+                    Link, snapshot, additionalPredecessor, verify: verifyOwner,
+                }) : undefined;
                 const hints = linkScopeCompositionHints(snapshot);
                 if (additionalPredecessor) {
                     const own = linkScopeCompositionHints(additionalPredecessor);
@@ -1481,11 +1485,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     checkDirectPins(paired);
                     return {state:directState,bytes,pins:paired,authority};
                 };
-                const checkSnapshots = async () => {
-                    requireProof(isDeepStrictEqual(await linkSnapshots.read(snapshotInput),snapshot) &&
-                        (!additionalInput || isDeepStrictEqual(await linkSnapshots.read(additionalInput),additionalPredecessor)),
-                        'REBUILD_PREVIEW_CHANGED');
-                };
+                const snapshotsUnchanged = async () => isDeepStrictEqual(await linkSnapshots.read(snapshotInput),snapshot) &&
+                    (!additionalInput || isDeepStrictEqual(await linkSnapshots.read(additionalInput),additionalPredecessor));
+                const checkSnapshots = async () => requireProof(await snapshotsUnchanged(),'REBUILD_PREVIEW_CHANGED');
                 if (req.preview === true && directBinding && opening.needsIdlePins) {
                     const ownLinkId = busyReserveInstallOnlyLink({ opening, composition, snapshot, additionalPredecessor,
                         pins, rosters, linkId:req.linkId });
@@ -1556,9 +1558,23 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     const result = await admission.probe(verifyOwner);
                     if (result.code) throw fail(result.code);
                 }
+                let snapshotChangedBeforeDispatch;
+                const snapshotChanged = () => (snapshotChangedBeforeDispatch ??= fail('REBUILD_PREVIEW_CHANGED'));
+                const snapshotRefusalResult = error => {
+                    if(!snapshotChangedBeforeDispatch || error!==snapshotChangedBeforeDispatch)throw error;
+                    // Return through the owning callback; only its
+                    // acknowledged lock release makes this public.
+                    return {status:'not-dispatched',allowed:false,retryAllowed:false};
+                };
                 const recheck = async () => {
                     requireProof(sameReserveLinkRows(await checkedRows(),rows),'REBUILD_PREVIEW_CHANGED');
-                    await checkSnapshots();
+                    if (snapshotCapture === null || !await snapshotsUnchanged()) {
+                        if (!req.preview && plan.snapshotTransition) {
+                            await verifyOwner();
+                            throw snapshotChanged();
+                        }
+                        throw fail('REBUILD_PREVIEW_CHANGED');
+                    }
                     const next = await prepareComposition(compositionInput);
                     const freshDirect = await readDirect();
                     requireProof(freshDirect?.authority===direct?.authority &&
@@ -1571,8 +1587,14 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const portalVersion = portalCore?.[1];
                 const lane = await prepareRelayReserveActivation({plan,pins,roles:opening.roles,transports,portalVersion,verify:verifyOwner,
                     directAuthority:direct?.authority, preview:req.preview,retain:retainApply,recheck,progress:req.progress,
+                    ...(!req.preview && plan.snapshotTransition && { async verifyBusySnapshotBeforeDispatch(){
+                        if(!await matchesBusyReserveBeforeDispatch({Link,plan,snapshot,snapshotCapture,rows,
+                            ownLinks:opening.busy.links,verify:verifyOwner})){
+                            throw snapshotChanged();
+                        }
+                    } }),
                     displayName:id=>nodes.find(node=>String(node._id)===id)?.name,async settle(observed,beforeCommit,checkBeforeCommit){
-                        await settleRelayReserve({Link,Node,plan,snapshot,rows,observed,verify:verifyOwner,readScope:checkedRows,
+                        await settleRelayReserve({Link,Node,plan,snapshot,snapshotCapture,rows,observed,verify:verifyOwner,readScope:checkedRows,
                             beforeCommit,checkBeforeCommit:directBinding || refreshedPortalVersion!==undefined ? async()=>{
                                 if (directBinding) await recheckReserveBindings();
                                 // Leave the fresh carrier check as the last remote witness before commit.
@@ -1583,7 +1605,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                             }});
                 req.progress?.advance?.('recheck');
                 if(req.preview)req.progress?.plan?.(['recheck','finish']);
-                await recheck();
+                // Preserve the normal Preview/consent validation before
+                // returning a proven preparation refusal from activate().
+                await recheck().catch(snapshotRefusalResult);
                 const reserveRestart = plan.simple ? { nodes:plan.startup.filter(row=>row.nodeId!==plan.controller.nodeId||lane.portalRestart)
                     .map(({nodeId,profile})=>({nodeId,profile,estimatedSeconds:[5,10],ppp:nodeId===plan.directNodeId})) } : undefined;
                 // The settled opening still contains the owned branch. The
@@ -1603,7 +1627,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                                 plan.simple&&step.nodeId===plan.controller.nodeId?plan.probeInbounds:undefined)]};
                     }),
                     async activate(){
-                        const result=await lane.activate();
+                        if(snapshotChangedBeforeDispatch)return snapshotRefusalResult(snapshotChangedBeforeDispatch);
+                        const result=await lane.activate().catch(snapshotRefusalResult);
                         if(result.status==='applied'){
                             reserveCommitted=true;
                             await cache.invalidateAllSubscriptions();

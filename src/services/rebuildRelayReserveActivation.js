@@ -32,7 +32,8 @@ async function readReserveProfilePins(transports, roles, { needsIdlePins = false
     return result;
 }
 
-async function prepareRelayReserveActivation({ plan, pins, roles, transports, portalVersion, verify, recheck, retain, settle, preview, progress, displayName, directAuthority }) {
+async function prepareRelayReserveActivation({ plan, pins, roles, transports, portalVersion, verify, recheck,
+    verifyBusySnapshotBeforeDispatch, retain, settle, preview, progress, displayName, directAuthority }) {
     const expected = new Map(pins.map(pin => [key(pin), pin]));
     const originals = new Map();
     const changed = [];
@@ -211,6 +212,7 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
         // Coordinator only calls activate after exact Preview + PPP consent.
         // stagePair writes private temporary files, not the installed pair.
         phase('direct-stage', step);
+        if (!submitted && verifyBusySnapshotBeforeDispatch) await verifyBusySnapshotBeforeDispatch();
         await directTransport.stagePair(pair);
         await attest();
         need(equal(await observeDirect(), operativeDirect), 'REBUILD_PREVIEW_CHANGED');
@@ -252,6 +254,7 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
         const direction = inverse ? inverseDirection : plan.direction;
         const role = roles.get(step.nodeId);
         const beforeDispatch = !inverse && direction === 'remove' && role === 'portal' ? requirePrimary : undefined;
+        if (!inverse && !submitted && verifyBusySnapshotBeforeDispatch) await verifyBusySnapshotBeforeDispatch();
         phase('profile-replace', step);
         try {
             reply = await transports.get(step.nodeId).replaceFamilyProfile({ profile: step.profile, before, after, generation, verify,
@@ -323,13 +326,16 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
             phase('sibling-before');
             if (plan.siblingCarrier) await requireCarriers([plan.siblingCarrier], false);
             if (allowLegacyDirect) {
+                if (verifyBusySnapshotBeforeDispatch) await verifyBusySnapshotBeforeDispatch();
                 phase('direct-runtime-completion');
                 if (await directTransport.completeOrdinaryScopedRuntime(originalDirect.authority, verify)) {
-                    // The stock network check hashes the raw manifest. Refresh
-                    // that proof for execution without replacing Preview consent.
-                    operativeDirect = await observeDirect();
-                    need(operativeDirect.authority === originalDirect.authority && operativeDirect.proof !== originalDirect.proof,
+                    // The exact ACK is required before this existing execution
+                    // check. Refresh the network proof, not Preview consent.
+                    const proof = await directTransport.checkActivation({ readOnly: true });
+                    need(typeof proof === 'string' && /^[a-f0-9]{64}(?![\s\S])/.test(proof) && proof !== originalDirect.proof,
                         'REBUILD_PREVIEW_CHANGED');
+                    await verify();
+                    operativeDirect = { authority: originalDirect.authority, proof };
                 }
             }
             let index = 0;
@@ -398,13 +404,11 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
             return { status: 'applied' };
         } catch (cause) {
             recordFailure(cause);
-            if (location?.stage === 'direct-runtime-completion' && !submitted &&
-                ['REBUILD_L2TP_ORDINARY_SCOPED_AUTHORITY_UNPROVED', 'REBUILD_MAIN_AUTHORITY_UNPROVED',
-                    'REBUILD_L2TP_SCOPED_RUNTIME_IO', 'REBUILD_L2TP_XRAY_BUSCTL_FAILED', 'REBUILD_PREVIEW_CHANGED'].includes(cause?.code)) {
+            if (location?.stage === 'direct-runtime-completion' && !submitted) {
                 // The receipt write can have landed, but no profile or service
                 // change was dispatched. The outer lock must acknowledge handback.
-                return { status: 'not-dispatched', allowed: false, retryAllowed: false,
-                    ...(cause.code === 'REBUILD_L2TP_XRAY_BUSCTL_FAILED' && { reason: cause.code }) };
+                return { status: 'not-dispatched', allowed: false, retryAllowed: false, reserveReceiptStopped: true,
+                    ...(cause?.code === 'REBUILD_L2TP_XRAY_BUSCTL_FAILED' && { reason: cause.code }) };
             }
             if (!directEntered && !uncertain && !committing && changed.length) {
                 progress?.inverse?.(undefined, 1, 1);

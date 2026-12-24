@@ -1,15 +1,17 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
 const { createHash, randomUUID } = require('node:crypto');
 const { once } = require('node:events');
 const { readFileSync } = require('node:fs');
 const { resolve } = require('node:path');
+const { createInterface } = require('node:readline');
 const test = require('node:test');
 const { createContext, runInContext, runInNewContext } = require('node:vm');
 const ejs = require('ejs');
 const express = require('express');
-const { Types: { ObjectId } } = require('mongoose');
+const { mongo: { BSON }, Types: { ObjectId } } = require('mongoose');
 const auth = require('../../middleware/auth');
 const { t: translate } = require('../../middleware/i18n');
 const { issuePanelCsrfToken } = require('../panel/csrf');
@@ -45,10 +47,31 @@ const managedState = { node: new ObjectId(R2), status: 'installed', desiredState
     installedAt: new Date('2026-11-01T00:00:00Z'), backupId: 'c'.repeat(32), rebuildMachineId: '3'.repeat(32),
     rebuildInstallToken: '129a0000-0000-4000-8000-000000000003' };
 
-// Model only the SSH executor. Production transport factories, stale
-// guards, byte codecs and controller handoffs stay in the request path. None
-// of the generated host commands is executed by this integration fixture.
-function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, coreProbe, ordinary, busy, installOnly, legacy }) {
+// Real receiver with synthetic observers, driven by the mounted route over
+// pipes. No generated SSH command is executed. Other host effects are modeled.
+function scopedRuntimeFixture(t, fault) {
+    const child = spawn('/usr/bin/python3', ['-B', resolve(root, 'src/services/tests/rebuildRelayDirectLegacyScopedHost.py'),
+        '--scoped-stdio', { 'lost-before': 'io-before', 'lost-after': 'none', 'damaged-ack': 'none' }[fault] ?? fault], {
+        cwd: process.env.TMPDIR, env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' }, stdio: ['pipe', 'pipe', 'inherit'],
+    });
+    const closed = once(child, 'close');
+    const replies = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    t.after(async () => {
+        child.stdin.end();
+        assert.deepEqual(await closed, [0, null]);
+    });
+    const frames = [];
+    return { frames, async send({ action, opening, settledLegacy }) {
+        child.stdin.write(line({ action, opening, settledLegacy }));
+        const row = await replies.next();
+        assert.equal(row.done, false, 'fixture returned no host reply');
+        const { published, ...reply } = JSON.parse(row.value);
+        frames.push([action, reply.code, published]);
+        return { published, reply };
+    } };
+}
+
+function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, coreProbe, ordinary, busy, installOnly, legacy, completionFault }) {
     const contacts = [], reads = [], attempts = [], effects = [], unexpected = [], authorityReads = [];
     const portalCold = () => coreProbe?.serial ? coreProbe.cold : coldPortal;
     const allowed = new Set(ordinary ? [P, B] : busy ? cards.map(row => String(row._id)) : simple ? [P, R2, A, B] : [P, R2, B]);
@@ -78,6 +101,7 @@ function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, co
     });
     t.mock.method(NodeSSH.prototype, 'disconnect', function () { active.delete(opened.get(this)); });
     let fault, revision = 1;
+    const nativeRuntime = completionFault && scopedRuntimeFixture(t, completionFault);
     const direct = [], proof = () => sha(`settled ${revision}`);
     const currentReceipt = () => ({ authority: sha('owned runtime'), receipt: proof(), generation: `1:3:${revision}`,
         ...(legacy && { completion: sha(`settled ${revision + 1}`) }) });
@@ -204,7 +228,7 @@ function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, co
                         assert.equal(pending, undefined);
                         authorityReads.push(nodeId);
                         if (installOnly) return { code: 70, stdout: '', stderr: 'ROLLBACK_DRIFT\n' };
-                        if (request.settledRuntimeReadback) direct.push('readback-runtime');
+                        if (nativeRuntime) return (await nativeRuntime.send(request)).reply;
                         if (legacy && request.settledLegacy !== true) return { code: 70, stdout: '', stderr: 'DIRECT_PREREQUISITE\n' };
                         return okay(line(currentReceipt()));
                     }
@@ -214,12 +238,21 @@ function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, co
                         assert.equal(legacy, true);
                         assert.equal(pending, undefined);
                         assert.equal(staged.size, 0);
-                        assert.deepEqual(request.opening, currentReceipt());
                         direct.push(action);
+                        if (nativeRuntime) {
+                            const { published, reply } = await nativeRuntime.send(request);
+                            if (published) { legacy = false; revision++; }
+                            if (nativeRuntime.frames.filter(([name]) => name === action).length === 1) {
+                                if (completionFault === 'lost-before' || completionFault === 'lost-after')
+                                    throw Object.assign(new Error('modeled SSH channel loss'), { code: 'ECONNRESET' });
+                                if (completionFault === 'damaged-ack') return { ...reply, stdout: reply.stdout + '\n' };
+                            }
+                            return reply;
+                        }
+                        assert.deepEqual(request.opening, currentReceipt());
                         if (fault === 'complete-lost-before') return { code: undefined, stdout: '', stderr: '' };
                         legacy = false;
                         revision++;
-                        if (fault === 'complete-lost-after') return { code: undefined, stdout: '', stderr: '' };
                         return okay(line(currentReceipt()));
                     }
                     direct.push(action);
@@ -336,10 +369,12 @@ function hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, co
         directAttestation.set(this, exec);
         return exec;
     });
-    return { contacts, reads, attempts, effects, unexpected, authorityReads, active, direct, setFault(value) { fault = value; }, setMarker(value) { marker = value; },
+    return { contacts, reads, attempts, effects, unexpected, authorityReads, active, direct, nativeRuntime,
+        setFault(value) { fault = value; }, setMarker(value) { marker = value; },
         // Only for compensation coverage: model an already-applied predecessor
         // whose physical receipt still needs the two runtime keys.
         modelLegacyRuntime() { assert.equal(legacy, false); legacy = true; revision++; },
+        markReceiptPublished() { if (legacy) { legacy = false; revision++; } },
         enableOwnPreviewTransport() { allowOwnPreviewTransport = true; },
         controller: () => structuredClone(controller) };
 }
@@ -419,7 +454,7 @@ async function mount(t, models, env, service, operations) {
     };
 }
 
-async function estate(t, { simple, coldPortal, managed, operations, coreProbe, ordinary, busy, installOnly, legacy }) {
+async function estate(t, { simple, coldPortal, managed, operations, coreProbe, ordinary, busy, installOnly, legacy, completionFault }) {
     assert.deepEqual(Object.keys(require('node:os').networkInterfaces()), ['lo']);
     const mongo = fixture();
     t.after(() => mongo.stop());
@@ -510,7 +545,7 @@ async function estate(t, { simple, coldPortal, managed, operations, coreProbe, o
             composition: { ...composition, nodes: installed }, observed: pins.filter(row => row.nodeId !== R2),
             candidates: candidates.filter(row => row.nodeId !== R2) }), write);
     }
-    const host = hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, coreProbe, ordinary, busy, installOnly, legacy });
+    const host = hostFixture(t, { simple, coldPortal, cards, runtime, locks, managed, coreProbe, ordinary, busy, installOnly, legacy, completionFault });
     const publications = [];
     if (!ordinary) {
         t.mock.method(require('../../services/cascadeService'), '_invalidateTopologyCache', () => publications.push('topology'));
@@ -1747,6 +1782,185 @@ test('real Mongo mounted busy R2 Install-only profiles advise first Apply before
     assert.deepEqual(f.host.unexpected, []);
 });
 
+for (const fault of ['busctl-before', 'busctl-after', 'confirm-after', 'deadline', 'io-after', 'lost-before',
+    'lost-after', 'damaged-ack', 'held-before', 'held-after']) test(`busy R2 real DIRECT completion: ${fault}`, labels, async t => {
+    const f = await estate(t, { simple: true, coldPortal: true, managed: true, busy: true, legacy: true, completionFault: fault });
+    assertReply(await f.save(R2), 'busy reserve draft');
+    f.host.setMarker(markerIds(getAnchor(await f.rows()).rebuildRelayReserve));
+    const preview = await f.preview();
+    assertReply(preview, 'legacy Add Preview');
+    assert.equal(preview.body.allowed, true);
+    const before = await f.readback();
+    const begin = f.mongo.commands.length;
+    const calls = f.host.nativeRuntime.frames;
+    const firstFrame = calls.length;
+    const result = await f.normalApply(preview.body.previewId, randomUUID(), preview.body.reserveRestart.consentToken);
+    const writer = 'complete-ordinary-scoped-runtime';
+    const held = fault.startsWith('held-');
+    let landed = !['busctl-before', 'lost-before', 'held-before'].includes(fault);
+    const exactHostAck = ['lost-after', 'damaged-ack'].includes(fault);
+    const index = calls.findIndex(([action], i) => i >= firstFrame && action === writer);
+    assert.notEqual(index, -1);
+    assert.deepEqual(calls.slice(index), [[writer, held ? null : exactHostAck ? 0 : 70, landed]], 'no recovery read or second receipt write');
+    assert.equal(await f.locks.findOne({ _id: 'apply' }, majority), null);
+    assertReply(result, 'completion without exact ACK', 409);
+    assert.equal(result.body.applyOutcome, 'not-dispatched');
+    assert.equal(result.body.error.handbackConfirmed, true);
+    assert.equal(result.body.error.reserveReceiptStopped, true);
+    assert.deepEqual(f.host.effects, []);
+    assert.deepEqual(f.host.attempts, []);
+    assert.deepEqual(f.host.direct.filter(item => item !== 'check-apply-network'), [writer]);
+    assert.deepEqual(await f.readback(), before);
+    assert.deepEqual(f.mongo.commands.slice(begin).filter(row => ['insert', 'update', 'delete', 'commitTransaction'].includes(row.name) &&
+        ['cascadelinks', COLLECTION, 'commitTransaction'].includes(row.coll ?? row.name)), []);
+    if (held) {
+        const blocked = calls.length;
+        assertReply(await f.preview(), 'fresh Preview while original helper still holds flock', 409);
+        assertReply(await f.normalApply(preview.body.previewId, randomUUID(), preview.body.reserveRestart.consentToken),
+            'Apply cannot pass fresh admission while original helper still holds flock', 409);
+        assert.deepEqual(calls.slice(blocked), Array(2).fill(['observe-ordinary-scoped-authority', 75, landed]));
+        assert.equal(await f.locks.findOne({ _id: 'apply' }, majority), null);
+        assert.deepEqual(f.host.effects, []);
+        assert.deepEqual(f.host.attempts, []);
+        assert.deepEqual(await f.readback(), before);
+        await f.host.nativeRuntime.send({ action: 'fixture-release-writer' });
+        landed = true;
+        f.host.markReceiptPublished();
+    }
+    const from = calls.length;
+    const fresh = await f.preview();
+    assertReply(fresh, 'fresh Preview after refusal');
+    assert.equal(fresh.body.allowed, true);
+    assert.ok(calls.length > from);
+    assert.ok(calls.slice(from).every(([action, code, published]) => action === 'observe-ordinary-scoped-authority' &&
+        code === 0 && published === landed));
+    if (['lost-before', 'lost-after'].includes(fault)) {
+        const applied = await f.normalApply(fresh.body.previewId, randomUUID(), fresh.body.reserveRestart.consentToken);
+        assertReply(applied, 'new consent after fresh Preview');
+        assert.deepEqual(calls.slice(from).filter(([action]) => action === writer), landed ? [] : [[writer, 0, true]]);
+        assert.ok(f.host.effects.some(([, target]) => target === 'controller'));
+    }
+    assert.deepEqual(f.host.unexpected, []);
+});
+
+for (const direction of ['add', 'remove']) for (const fault of ['BSON type drift', 'foreign successor key', 'predecessor generation drift']) {
+    test(`busy R2 pre-dispatch snapshot ${direction}: ${fault}`, labels, async t => {
+        const f = await estate(t, { simple: true, coldPortal: true, managed: true, busy: true, legacy: true });
+        const { CascadeLink: Link } = f.mongo.models;
+        const native = f.mongo.connection.db.collection(COLLECTION);
+        const store = f.mongo.connection.collection(COLLECTION);
+        const adding = direction === 'add';
+        const collision = fault === 'foreign successor key';
+        const generationDrift = fault === 'predecessor generation drift';
+        const newGeneration = 'f'.repeat(32);
+        const successorKey = adding ? id(9) : OP_R2;
+        const target = collision ? successorKey : adding ? OP_R2 : ANCHOR;
+        assertReply(await f.save(R2), 'busy reserve draft');
+        if (adding && collision) {
+            // The merged snapshot key is the minimum link ID. Model an
+            // ordinary saved pending branch whose ingress sorts below both
+            // existing snapshot keys; do not assume Add always reuses a key.
+            const { inboundLinkId } = getAnchor(await f.rows()).rebuildRelayReserve;
+            const branch = await Link.collection.findOne({ _id: inboundLinkId }, majority);
+            assert.equal(branch.status, 'pending');
+            assert.equal((await Link.collection.deleteOne({ _id: inboundLinkId }, write)).deletedCount, 1);
+            const replacement = new ObjectId(successorKey);
+            await Link.collection.insertOne({ ...branch, _id: replacement }, write);
+            assert.equal((await Link.collection.updateOne({ _id: new ObjectId(ANCHOR) },
+                { $set: { 'rebuildRelayReserve.inboundLinkId': replacement } }, write)).modifiedCount, 1);
+        }
+        f.host.setMarker(markerIds(getAnchor(await f.rows()).rebuildRelayReserve));
+        if (!adding) {
+            const add = await f.preview();
+            assertReply(add, 'Add Preview before Remove');
+            assertReply(await f.normalApply(add.body.previewId, randomUUID(), add.body.reserveRestart.consentToken), 'Add before Remove');
+            assertReply(await f.save(null), 'busy Remove draft');
+            f.host.modelLegacyRuntime();
+        }
+        const preview = await f.preview();
+        assertReply(preview, `${direction} Preview`);
+        assert.equal(preview.body.allowed, true);
+        const before = await f.readback();
+        const original = before.snapshots.find(row => row._id === target);
+        const readNative = options => native.findOne({ _id: target }, { ...majority, ...options });
+        assert.equal(collision, original === undefined);
+        const fields = { 'followRelayStates.0.secretRevision': new BSON.Double(1) };
+        const [attempts, effects, direct] = [f.host.attempts.length, f.host.effects.length, f.host.direct.length];
+        const commands = f.mongo.commands, from = commands.length;
+        let anchorReads = 0, injected, faultRange, owner;
+        const findOne = store.findOne.bind(store);
+        t.mock.method(store, 'findOne', async (query, options) => {
+            const row = await findOne(query, options);
+            // The first read selects the predecessor. Exercise plain drift
+            // visible at preparation's recheck (second read), or commit the
+            // other faults just after the activation recheck's original read.
+            if (query?._id !== ANCHOR || options?.raw || options?.session || ++anchorReads !== (generationDrift ? 2 : 3)) return row;
+            assert.deepEqual(row, before.snapshots.find(s => s._id === ANCHOR));
+            assert.deepEqual(f.host.attempts.slice(attempts), []);
+            assert.deepEqual(f.host.direct.slice(direct).filter(item => item !== 'check-apply-network'), []);
+            owner = await f.locks.findOne({ _id: 'apply' }, majority);
+            assert.equal(owner?.allowStaleUnlock, false);
+            assert.ok([P, R1, R2, A, B, OP, OB, OG].every(id => nodeLockVerifier(id)()));
+            const start = commands.length;
+            if (collision) {
+                assert.equal(await readNative(), null);
+                assert.equal((await native.insertOne({ _id: target, foreign: true }, write)).insertedId, target);
+            } else if (generationDrift) {
+                assert.equal((await native.updateOne({ _id: target }, { $set: { generation: newGeneration } }, write)).modifiedCount, 1);
+            } else {
+                const type = row => row.followRelayStates[0].secretRevision._bsontype;
+                assert.equal(type(await readNative({ promoteValues: false })), 'Int32');
+                assert.equal((await native.updateOne({ _id: target }, { $set: fields }, write)).matchedCount, 1);
+                assert.equal(type(await readNative({ promoteValues: false })), 'Double');
+                assert.deepEqual(await readNative(), original, 'promoted JS snapshot has not changed');
+            }
+            faultRange = [start, commands.length];
+            injected = await readNative({ raw: true });
+            return generationDrift ? findOne(query, options) : row;
+        });
+        const client = f.mongo.connection.getClient();
+        const deletions = new Map(), lockAcks = [];
+        const started = ({ commandName, requestId, command }) => {
+            if (commandName === 'delete' && command.delete === REBUILD_LOCK_COLLECTION && owner &&
+                command.deletes.length === 1 && command.deletes[0].q._id === 'apply' && command.deletes[0].q.token === owner.token) {
+                deletions.set(requestId, command.writeConcern?.w);
+            }
+        };
+        const succeeded = ({ requestId, reply }) => { if (deletions.has(requestId)) lockAcks.push([reply.ok, reply.n]); };
+        client.on('commandStarted', started);
+        client.on('commandSucceeded', succeeded);
+        let failed;
+        const operation = randomUUID();
+        try { failed = await f.normalApply(preview.body.previewId, operation, preview.body.reserveRestart.consentToken); }
+        finally { client.off('commandStarted', started); client.off('commandSucceeded', succeeded); }
+        assert.ok(Buffer.isBuffer(injected), 'real fault landed after snapshot selection and before any writer');
+        const attempted = f.host.attempts.slice(attempts), nonReads = f.host.direct.slice(direct).filter(item => item !== 'check-apply-network');
+        t.diagnostic(`held fault=${fault}; Apply=${failed.status}:${failed.body.applyOutcome}; ` +
+            `profile/controller calls=${attempted.length}; DIRECT writes=${nonReads.join(',') || 'none'}; exact lock delete ACKs=${lockAcks.length}`);
+        assertReply(failed, 'pre-dispatch snapshot refusal', 409);
+        assert.deepEqual([failed.body.error.code, failed.body.applyOutcome, failed.body.error.handbackConfirmed],
+            ['REBUILD_MAIN_CUTOVER_NOT_DISPATCHED', 'not-dispatched', true]);
+        assert.deepEqual(await f.status(operation), { status: 200, body: { operationId: operation, status: 'not-dispatched' } });
+        assert.deepEqual(attempted, []);
+        assert.deepEqual(nonReads, []);
+        assert.deepEqual(f.host.effects.slice(effects), []);
+        assert.deepEqual(f.host.unexpected, []);
+        assert.equal(f.host.active.size, 0);
+        const after = await f.readback();
+        assert.deepEqual({ ...after, snapshots: before.snapshots }, before);
+        assert.deepEqual(after.snapshots, collision
+            ? [...before.snapshots, { _id: target, foreign: true }].sort((a, b) => a._id.localeCompare(b._id))
+            : before.snapshots.map(row => generationDrift && row._id === target ? { ...row, generation: newGeneration } : row));
+        assert.deepEqual(await readNative({ raw: true }), injected);
+        const afterFault = [...commands.slice(from, faultRange[0]), ...commands.slice(faultRange[1])];
+        assert.deepEqual(afterFault.filter(cmd => cmd.collection !== REBUILD_LOCK_COLLECTION &&
+            ['insert', 'update', 'delete', 'findAndModify', 'commitTransaction', 'abortTransaction'].includes(cmd.name)), []);
+        assert.deepEqual([...deletions.values()], ['majority']);
+        assert.deepEqual(lockAcks, [[1, 1]]);
+        assert.equal(await f.locks.findOne({ _id: 'apply' }, majority), null);
+    });
+}
+
 for (const legacy of [false, true]) test(`real Mongo mounted busy DIRECT R2 adopts ${legacy ? 'legacy' : 'complete'} receipt, merges on Add and splits on Remove`, labels, async t => {
     const f = await estate(t, { simple: true, coldPortal: true, managed: true, busy: true, legacy });
     const opening = await f.readback();
@@ -1821,10 +2035,10 @@ for (const legacy of [false, true]) test(`real Mongo mounted busy DIRECT R2 adop
             const operation = randomUUID();
             f.host.setFault('complete-lost-before');
             const stopped = await f.normalApply(report.previewId, operation, report.reserveRestart.consentToken);
-            assertReply(stopped, 'no exact completed runtime readback', 409);
+            assertReply(stopped, 'no exact completion ACK', 409);
             assert.equal(stopped.body.applyOutcome, 'not-dispatched');
             assert.deepEqual(f.host.direct.slice(directStart).filter(item => item !== 'check-apply-network'),
-                ['complete-ordinary-scoped-runtime', 'readback-runtime']);
+                ['complete-ordinary-scoped-runtime']);
             assert.deepEqual(await f.readback(), before);
             assert.deepEqual(f.host.effects, []);
             assert.equal(await f.locks.findOne({ _id: 'apply' }, majority), null);
@@ -1832,7 +2046,7 @@ for (const legacy of [false, true]) test(`real Mongo mounted busy DIRECT R2 adop
             const next = await readPreview();
             assertReply(next, 'new legacy Add Preview');
             report = next.body;
-            f.host.setFault('complete-lost-after');
+            f.host.setFault(undefined);
         }
         if (rollbackLegacy) {
             const directStart = f.host.direct.length;
@@ -1842,7 +2056,7 @@ for (const legacy of [false, true]) test(`real Mongo mounted busy DIRECT R2 adop
             assertReply(rolled, 'compensation after metadata completion', 409);
             assert.equal(rolled.body.applyOutcome, 'rolled-back');
             assert.deepEqual(f.host.direct.slice(directStart).filter(item => item !== 'check-apply-network'),
-                ['complete-ordinary-scoped-runtime', 'readback-runtime']);
+                ['complete-ordinary-scoped-runtime']);
             assert.deepEqual(f.host.effects.slice(effectStart), [
                 ['remove', slot(P, 'main')], ['remove', slot(A, 'bridge')],
                 ['add', slot(A, 'bridge')], ['add', slot(P, 'main')],
@@ -1868,7 +2082,7 @@ for (const legacy of [false, true]) test(`real Mongo mounted busy DIRECT R2 adop
         const applied = await f.normalApply(report.previewId, randomUUID(), report.reserveRestart.consentToken);
         assert.equal(applied.status, 200, `${direction}: ${applied.body.error?.code}`);
         const nonReads = f.host.direct.slice(directStart).filter(item => item !== 'check-apply-network');
-        assert.deepEqual(nonReads, [...(legacy && add ? ['complete-ordinary-scoped-runtime', 'readback-runtime'] : []),
+        assert.deepEqual(nonReads, [...(legacy && add ? ['complete-ordinary-scoped-runtime'] : []),
             'stage:main', 'stage:bridge', 'prepare-apply-network', 'verify-apply-network', 'publish-apply-profiles',
             'restart-apply-network', 'finalize-apply-profiles']);
         f.host.setFault(undefined);

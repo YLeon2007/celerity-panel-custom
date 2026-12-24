@@ -5502,6 +5502,7 @@ def reattest_sample(request, backup, *, observe_main_tcp=None, observe_pinned_po
 
 SCOPED_AUTHORITY_READ = 'observe-ordinary-scoped-authority'
 SCOPED_RUNTIME_COMPLETE = 'complete-ordinary-scoped-runtime'
+SCOPED_RUNTIME_REFUSED = 'SCOPED_RUNTIME_OBSERVATION_REFUSED'
 
 
 class ScopedRuntimeIO(Exception):
@@ -5569,9 +5570,8 @@ def scoped_settled_runtime(backup, observed):
 def observe_ordinary_scoped_authority(request, lock_fd=None):
     bad = 'ROLLBACK_DRIFT'
     fields = {'action', 'machineId', 'backupId', 'nodeId', 'network'}
-    need(set(request) in (fields, fields | {'preimage'}, fields | {'settledLegacy'},
-                          fields | {'settledRuntimeReadback'})
-         and all(request[k] is True for k in ('settledLegacy', 'settledRuntimeReadback') if k in request)
+    need(set(request) in (fields, fields | {'preimage'}, fields | {'settledLegacy'})
+         and ('settledLegacy' not in request or request['settledLegacy'] is True)
          and all(type(request[key]) is str and re.fullmatch(pattern, request[key])
                  for key, pattern in (('machineId', r'[a-f0-9]{32}'), ('backupId', r'[a-f0-9]{32}'),
                                       ('nodeId', r'[a-f0-9]{24}'))), 'CANDIDATE_INVALID')
@@ -5579,9 +5579,8 @@ def observe_ordinary_scoped_authority(request, lock_fd=None):
     if 'preimage' in request:
         return scoped_preimage_metadata(request, request['preimage'])
 
-    # A held MAIN receiver already owns this directory's exclusive flock.
-    # Fence two settled physical samples without taking another flock. The
-    # caller and held receiver own writer exclusion and MAIN's exact CAS.
+    # Ordinary MAIN may already hold the exclusive lock. Only the busy
+    # reserve admission must exclude an unfinished legacy receipt writer.
     def sample(system):
         require_machine(request['machineId'])
         foreign_no_pending()
@@ -5639,9 +5638,7 @@ def observe_ordinary_scoped_authority(request, lock_fd=None):
         return stable_pin, generation, digest(raw(manifest)), epoch['invocations'][0], processes[x['MainPID']], completion
 
     with (directory(SYSTEM) if lock_fd is None else contextlib.nullcontext(lock_fd)) as system:
-        if request.get('settledRuntimeReadback') is True:
-            # A lost response does not establish that the metadata writer
-            # has closed. Never infer completion from an in-progress rename.
+        if lock_fd is None and request.get('settledLegacy') is True:
             fcntl.flock(system, fcntl.LOCK_SH | fcntl.LOCK_NB)
         first = sample(system)
         need(first == sample(system) and time.monotonic() < DEADLINE, bad)
@@ -5667,17 +5664,8 @@ def complete_scoped_runtime(request, lock_fd, opening):
         runtime = scoped_settled_runtime(backup, first)
         need(digest(encode({**backup, 'runtime': {**runtime, **first[0]}})) == opening['completion'], bad)
 
-    try:
-        reattest_runtime(scope_request, lock_fd, repair_witness=(record, generation, confirm), complete_legacy=True)
-    except OSError as error:
-        raise ScopedRuntimeIO from error
-    except (Refusal, subprocess.TimeoutExpired) as error:
-        if isinstance(error, Refusal) and str(error) == XRAY_BUSCTL_FAILED:
-            raise
-        # The commit can be durable even when the writer has no acknowledgement.
-        # The next and only action is exact readback under this same lock.
-        pass
-    closing = observe_ordinary_scoped_authority(request, lock_fd)
+    reattest_runtime(scope_request, lock_fd, repair_witness=(record, generation, confirm), complete_legacy=True)
+    closing = observe_ordinary_scoped_authority({k: v for k, v in scope_request.items() if k != 'settledLegacy'}, lock_fd)
     need(set(closing) == {'authority', 'receipt', 'generation'} and closing['authority'] == opening['authority']
          and closing['receipt'] == opening['completion'] and closing['generation'] != opening['generation'], bad)
     return closing
@@ -9695,8 +9683,7 @@ def dispatch(request: dict[str, Any]):
         except BlockingIOError:
             raise
         except OSError as error:
-            # A positive successor read cannot clear a reported host I/O
-            # fault, including one during the final observation after rename.
+            # Even after rename, EIO cannot acknowledge this action.
             raise ScopedRuntimeIO from error
     if action in ACCOUNT_MAP_ACTIONS:
         return account_map_wire(request)
@@ -9944,20 +9931,27 @@ def main():
         result = dispatch(request)
         if action in ACCOUNT_MAP_ACTIONS:
             need(time.monotonic() < DEADLINE, 'IN_FLIGHT')
-        if action in ('prepare-packages', 'reconcile-install', 'reattest-runtime', 'reattest-main') or action == 'preflight' and 'packagePreparation' in result:
+        if action in ('prepare-packages', 'reconcile-install', 'reattest-runtime', 'reattest-main', SCOPED_RUNTIME_COMPLETE) or action == 'preflight' and 'packagePreparation' in result:
             need(time.monotonic() < DEADLINE, 'IN_FLIGHT')
     except ScopedRuntimeIO:
         print('DIRECT_SCOPED_RUNTIME_IO', file=sys.stderr)
         return 70
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as error:
+        if action == SCOPED_RUNTIME_COMPLETE:
+            why = XRAY_BUSCTL_FAILED if isinstance(error.cmd, (list, tuple)) and error.cmd[:1] in (
+                ['/usr/bin/busctl'], ('/usr/bin/busctl',)) else SCOPED_RUNTIME_REFUSED
+            print('DIRECT_' + why, file=sys.stderr)
+            return 70
         return unknown_rollback('TIMEOUT')
     except BlockingIOError:
+        if action == SCOPED_RUNTIME_COMPLETE:
+            print('DIRECT_' + SCOPED_RUNTIME_REFUSED, file=sys.stderr)
+            return 70
         return unknown_rollback('UNPROVED')
     except Refusal as error:
-        if action == SCOPED_RUNTIME_COMPLETE and str(error) == XRAY_BUSCTL_FAILED:
-            # As with scoped I/O faults, even a published receipt does not
-            # clear the error. This action cannot write profiles or services.
-            print('DIRECT_' + XRAY_BUSCTL_FAILED, file=sys.stderr)
+        if action == SCOPED_RUNTIME_COMPLETE:
+            why = str(error) if str(error) in ('IDENTITY', XRAY_BUSCTL_FAILED) else SCOPED_RUNTIME_REFUSED
+            print('DIRECT_' + why, file=sys.stderr)
             return 70
         if action == 'reattest-main':
             if REATTEST_ENTERED or type(error) is not MainReattestRefusal or time.monotonic() >= DEADLINE:

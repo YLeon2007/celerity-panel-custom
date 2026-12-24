@@ -381,7 +381,8 @@ test('Remove samples the sibling before writing and waits for both surviving car
         const lane = await prepare();
         const outcome = await lane.activate();
         if (busctlFailure) {
-            assert.deepEqual(outcome, { status: 'not-dispatched', allowed: false, retryAllowed: false, reason: code });
+            assert.deepEqual(outcome, { status: 'not-dispatched', allowed: false, retryAllowed: false,
+                reserveReceiptStopped: true, reason: code });
             assert.deepEqual(failures, [{ stage: 'direct-runtime-completion', code, detail: undefined, controllerDiff: undefined }]);
             assert.deepEqual(switchOrder, []);
             assert.deepEqual(effects.filter(([step]) => ['complete-runtime', 'replace', 'controller-apply', 'settle', 'commit'].includes(step)),

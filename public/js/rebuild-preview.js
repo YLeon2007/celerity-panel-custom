@@ -814,7 +814,8 @@
         const lookup = (map, key) => map && typeof key === 'string' && Object.hasOwn(map, key) ? map[key] : '';
         const noDispatch = error?.code === mainNotDispatchedCode;
         const settled = error?.code === 'REBUILD_MAIN_CUTOVER_ROLLED_BACK' && error.outcome === 'rolled-back' ? copy.rolledBack
-            : confirmedMainRefusal(status, error) ? copy.notDispatched : null;
+            : confirmedMainRefusal(status, error) ?
+                (error.reserveReceiptStopped === true && copy.reserveReceiptStopped || copy.notDispatched) : null;
         const sshNodeId = error?.failure?.sshNodeId;
         const ssh = noDispatch && publicId(sshNodeId) && copy.scopedSshUnavailable && `${copy.scopedSshUnavailable} #${sshNodeId}`;
         const busctl = noDispatch && error.reason === 'REBUILD_L2TP_XRAY_BUSCTL_FAILED' &&
@@ -2498,10 +2499,15 @@
             }
 
             async function offerFirstApply(row, nodeId, ownLinkId, sameChoice) {
+                // A saved Add joins both chains; the own-link planner refuses
+                // that Preview until the operator clears the unapplied draft.
+                if (row.chain.reserveNodeId === nodeId) {
+                    setStatus(copy.firstApplyDraft);
+                    return showRefusal(copy.firstApplyDraft, labels.operationErrorTitle);
+                }
                 setStatus(copy.firstApplyRequired);
                 const selected = await showRebuildPreview({ title: labels.operationErrorTitle, warning: copy.firstApplyRequired,
-                    details: row.chain.reserveNodeId === nodeId ? copy.firstApplyDraft : '',
-                    allowed: false, followupLabel: copy.openOwnLinkPreview }, labels);
+                    details: '', allowed: false, followupLabel: copy.openOwnLinkPreview }, labels);
                 if (!selected) return;
                 if (!sameSession()) return setStatus(labels.clientChanges.sessionChanged);
                 if (!sameChoice()) return;

@@ -2,6 +2,7 @@
 
 const stages = Object.freeze([
     'recheck', 'controller-inspect-before', 'sibling-before', 'direct-runtime-completion', 'profile-attest-before',
+    'direct-attest-before', 'direct-stage', 'direct-publish', 'direct-readback',
     'profile-replace', 'profile-readback', 'profile-inspect-read', 'profile-inspect-runtime',
     'profile-attest-after', 'profiles-attest', 'controller-inspect-after', 'controller-apply',
     'controller-ready', 'carriers-ready', 'final-attest', 'settle',

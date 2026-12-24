@@ -5,7 +5,7 @@
 ### RU
 
 - Релей со своей применённой цепочкой и L2TP в режиме DIRECT/follow-relay можно добавить как резерв IPv4 к другой цепочке и затем снять, сохранив собственную цепочку. IPv6 для такого резерва пока не поддерживается.
-- Предпросмотр проверяет старую квитанцию L2TP без записи. После подтверждения панель дополняет её до изменения профилей. При потере ответа панель сверяет квитанцию и не повторяет запись вслепую.
+- Предпросмотр проверяет старую квитанцию L2TP без записи. После подтверждения панель дополняет её до изменения профилей. Если ответ потерян, панель останавливается до изменения профилей и просит открыть новый предпросмотр.
 - Панель читает ранее сохранённые незашифрованные учётные данные без попытки расшифровки. Зашифрованные значения читаются как раньше.
 - Если на стороне bridge есть другая связь или сохранённая ссылка на узел либо черновик, после отказа установки L2TP панель предлагает карту вместо предпросмотра связи.
 - При сбое чтения состояния Xray через `busctl` панель показывает причину отказа отдельно от недоступности путей.
@@ -13,7 +13,7 @@
 ### EN
 
 - A relay with its own applied cascade and L2TP in DIRECT/follow-relay mode can be added as IPv4 reserve to a separate cascade and withdrawn while retaining its own cascade. IPv6 reserve is not supported for this configuration.
-- Preview checks the legacy L2TP receipt without writing it. After confirmation, the panel completes the receipt before changing profiles. If the reply is lost, the panel reads the receipt back rather than blindly retrying the write.
+- Preview checks the legacy L2TP receipt without writing it. After confirmation, the panel completes the receipt before changing profiles. If the reply is lost, the panel stops before changing profiles and asks for a new Preview.
 - The panel reads legacy plaintext credentials without trying to decrypt them. Encrypted values are read as before.
 - After an L2TP installation refusal, the panel offers the map instead of link Preview if the bridge has another link or a stored reference points to either endpoint or the draft.
 - If reading Xray state through `busctl` fails, the panel reports that reason separately from unavailable paths.
@@ -21,7 +21,7 @@
 ### zh-CN
 
 - 已应用自身级联且以 DIRECT/follow-relay 模式运行 L2TP 的中继，可作为另一条级联的 IPv4 备用节点；撤下备用节点时保留其自身级联。此配置暂不支持 IPv6 备用。
-- 预览只检查旧版 L2TP 凭据，不写入。确认后，面板先补全凭据，再修改配置。若响应丢失，面板会回读凭据，不会盲目重试写入。
+- 预览只检查旧版 L2TP 凭据，不写入。确认后，面板先补全凭据，再修改配置。若响应丢失，面板会在修改配置前停止，并提示重新预览。
 - 面板直接读取旧版明文凭据，不再尝试解密。加密值的读取方式保持不变。
 - 如果网桥还有其他链路，或已保存的记录引用任一端节点或草稿，L2TP 安装被拒绝后，面板会提供前往拓扑图的入口，而不是打开链路预览。
 - 通过 `busctl` 读取 Xray 状态失败时，面板会单独报告该原因，并与路径不可用区分。
