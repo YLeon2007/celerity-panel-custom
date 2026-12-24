@@ -459,7 +459,7 @@ for (const mode of ['one window', 'already granted']) test(`an exact Install ref
     f.$(selector).click();
     await until(() => f.$('#rebuildPreview')?.open, 'stock Preview dialog');
     const [preview] = server.posts.filter(call => call.path === l2tpPreviewPath);
-    assert.deepEqual(preview.body, { nodeId: id, linkId: blockedLink, intent: 'incident-link-observation' });
+    assert.deepEqual(preview.body, { nodeId: id, linkId: blockedLink, intent: 'l2tp-install-link-observation' });
     assert.equal(preview.csrf, 'fixture');
     assert.equal(preview.journalId, null);
     assert.equal(f.$('#rebuildPreviewApply').hidden, true);

@@ -168,6 +168,83 @@ for (const scenario of ['unique', 'unique non-anchor', 'ambiguous', 'drifted']) 
     } else assert.equal(response.body.error.previewGuidance, undefined);
 });
 
+for (const change of ['none', 'disjoint reserve', 'second link', 'same link applied', 'inactive reserve owner', 'reserve during readback']) {
+    test(`mounted L2TP Install link Preview: ${change}`, async t => {
+        const draft = { _id: FIRST, portalNode: R, bridgeNode: EAST, active: true,
+            status: 'pending', tunnelTransport: 'tcp', rebuildApplied: null };
+        const owner = { _id: GEO_EDGE, portalNode: P, bridgeNode: MIDDLE, active: false,
+            rebuildAppliedRelayReserve: { nodeId: R } };
+        const rows = [draft];
+        if (change === 'second link') rows.push({ ...draft, _id: MIDDLE, portalNode: P });
+        if (change === 'same link applied') rows[0] = { ...draft, status: 'deployed', rebuildApplied: {} };
+        if (change === 'inactive reserve owner') rows.push(owner);
+        if (change === 'disjoint reserve') rows.push({ ...owner, rebuildAppliedRelayReserve: { nodeId: THIRD } });
+        let reads = 0, builds = 0;
+        const noEffect = () => assert.fail('Install guidance must not dispatch');
+        const service = { execute: input => runRebuild({
+            global: fn => fn(async () => true), withNodes: (_ids, fn) => fn(),
+            async links() { return change === 'reserve during readback' && ++reads > 1 ? [...rows, owner] : rows; },
+            readInstallDraftEndpoints: async () => [
+                { _id: R, type: 'xray', active: true, cascadeRole: 'relay' },
+                { _id: EAST, type: 'xray', active: true, cascadeRole: 'bridge' },
+            ],
+            async build(ids) {
+                builds++;
+                return { candidates: ids.flatMap(nodeId => ['main', 'bridge'].map(profile => ({
+                    nodeId, profile, config: { inbounds: [], outbounds: [], routing: { rules: [] } },
+                }))) };
+            },
+            read: async () => ({ inbounds: [], outbounds: [], routing: { rules: [] } }),
+            stagePair: noEffect, putPair: noEffect, persistKeys: noEffect, finish: noEffect, relayReserve: noEffect,
+        }, input) };
+        const app = await mount(t, service, persistence().operations, {}, { C3_REBUILD_ENABLED: 'true' });
+        const body = { nodeId: R, linkId: FIRST, intent: 'l2tp-install-link-observation' };
+        const reply = await app.send(`${base}/rebuild/preview`, { method: 'POST', body }).result;
+        if (!['none', 'disjoint reserve'].includes(change)) {
+            assert.deepEqual([reply.status, reply.body.error?.code], [409, 'REBUILD_LINK_CHANGED']);
+            assert.equal(builds, change === 'reserve during readback' ? 1 : 0);
+            return;
+        }
+        assert.equal(reply.status, 200, reply.body.error?.code);
+        assert.equal(builds, 1);
+        assert.equal(reply.body.previewId, undefined);
+        assert.equal(reply.body.acceptClientChanges, undefined);
+        assert.deepEqual(new Set(reply.body.nodes.map(row => row.nodeId)), new Set([R, EAST]));
+        const writer = await app.send(`${base}/links/${FIRST}/deploy`, { method: 'POST',
+            body: { intent: body.intent, expectedPreview: 'a'.repeat(128) } }).result;
+        assert.deepEqual([writer.status, writer.body.error?.code], [400, 'REBUILD_INVALID_REQUEST']);
+        assert.equal(builds, 1);
+    });
+}
+
+test('mounted L2TP Install link Preview rejects its intent on writers before any work', async t => {
+    const touched = [], journal = persistence();
+    const stop = name => () => { touched.push(name); throw Error('unexpected work'); };
+    const service = {
+        execute: stop('execute'), prepareAppliedProfileSnapshot: stop('snapshot'),
+        locks: { unlock: stop('unlock') }, deleteLink: stop('delete'),
+    };
+    const links = { find: stop('find'), findById: stop('findById'), create: stop('create') };
+    const app = await mount(t, service, journal.operations, links, { C3_REBUILD_ENABLED: 'true' });
+    const body = { intent: 'l2tp-install-link-observation', token: 'fixture-unlock',
+        linkId: FIRST, expectedPreview: 'a'.repeat(128) };
+    const writers = [
+        ['POST', '/topology/deploy'], ['POST', `/links/${FIRST}/deploy`], ['POST', '/chain/deploy'],
+        ['DELETE', `/links/${FIRST}`], ['POST', '/links'], ['PUT', `/links/${FIRST}`],
+        ['POST', '/rebuild/unlock'], ['POST', '/rebuild/applied-profile-snapshot'],
+        ['POST', '/rebuild/release-cutover'], ['POST', `/rebuild/operations/${randomUUID()}/resolve`],
+    ];
+    const ledger = [];
+    for (const [method, path] of writers) {
+        const res = await app.send(base + path, { method, body, id: randomUUID() }).result;
+        ledger.push([method, path, res.status, res.body.error?.code]);
+    }
+    assert.deepEqual({ ledger, touched, journalWrites: journal.commands.length + journal.writes.length }, {
+        ledger: writers.map(([method, path]) => [method, path, 400, 'REBUILD_INVALID_REQUEST']),
+        touched: [], journalWrites: 0,
+    });
+});
+
 for (const drift of [false, true]) test(`mounted scoped Preview guidance: ${drift ? 'profile drift' : 'unchanged profiles'}`, async t => {
     const f = stockFixture(EAST, EAST);
     const candidates = f.target.map(({ nodeId, profile, bytes }) => ({ nodeId, profile, config: JSON.parse(bytes) }));

@@ -1016,6 +1016,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         return runGraph({nodeId,mode,preview,expectedPreview,finish,beforeEffects,onEffect,onCommit},heldVerify,true);
     }
     async function runGraph(req,alreadyHeld,retire=false,settledRelay){
+        if(req.installLinkObservation===true && (req.preview!==true||retire||req.remove||req.nodeSelection||
+            !req.linkId||req.incidentNodeId===undefined))throw fail('REBUILD_INVALID_REQUEST');
         gate();const transports=new Map(), bindings=new Map(), roles=new Map();let prepared,states,verifyLock,verifyBinding,settlementSession,retainApply;
         const reserveEnabled = env.C3_REBUILD_RELAY_RESERVE === '1';
         const reserveConfirmation = isRelayReservePreview(req);
@@ -1535,8 +1537,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         return result;
                     }};
             } }),
+            ...(req.installLinkObservation && { readInstallDraftEndpoints: ids => Node.find({_id:{$in:ids}})
+                .select('type active useCustomConfig cascadeRole').read('primary').readConcern('majority').maxTimeMS(5000).lean() }),
             links:retire?observedLinks:(session,ipv6,capture)=>{
-                if(reserveEnabled||reserveConfirmation){
+                if(reserveEnabled||reserveConfirmation||req.installLinkObservation){
                     const query=Link.find({},null,{schemaLevelProjections:false}).read('primary');
                     return (session?query.session(session):query.readConcern('majority')).lean();
                 }

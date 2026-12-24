@@ -379,4 +379,43 @@ test('mounted one-window L2TP over real Mongo and stock panel', {
         await installed(f, true);
         assert.ok(!f.remote.frames.includes('rollback'));
     });
+
+    await t.test('mounted Install and link Preview include inactive reserve owners from real Mongo', { timeout: 20_000 }, async child => {
+        const f = await mounted(child, env, { cascade: true });
+        f.json(await f.admission('confirm', { challenge: await f.freshChallenge() }), 200);
+        const { ObjectId } = f.mongoose.Types;
+        const links = f.db.collection('cascadelinks');
+        const linkId = 'd'.repeat(24), doc = { _id: new ObjectId(linkId) };
+        const applied = await links.findOne(doc);
+        assert.ok(applied?.rebuildApplied);
+        const ownerId = new ObjectId('6'.repeat(24));
+        child.after(async () => {
+            await links.deleteOne({ _id: ownerId }, write);
+            await links.replaceOne(doc, applied, write);
+        });
+        assert.equal((await links.updateOne(doc, { $set: { status: 'pending', tunnelTransport: 'tcp', rebuildApplied: null },
+            $unset: { rebuildApplyEpoch: '', rebuildAppliedMainSha256: '' } }, write)).modifiedCount, 1);
+        // Start with a disjoint inactive claim. Only its reserve-node reference changes.
+        await links.insertOne({ _id: ownerId, portalNode: new ObjectId('7'.repeat(24)), bridgeNode: new ObjectId('8'.repeat(24)),
+            active: false, status: 'deployed', rebuildAppliedRelayReserve: { nodeId: new ObjectId('9'.repeat(24)) } }, write);
+        const contacts = f.remote.contacts.slice();
+        const installRefusal = async () => f.json(await f.post(install, '{}'), 409).error;
+        const first = await installRefusal();
+        assert.deepEqual([first.code, first.outcome, first.linkId], ['REBUILD_L2TP_TOPOLOGY_NOT_APPLIED', 'refused', linkId]);
+
+        assert.equal((await links.updateOne({ _id: ownerId }, { $set: {
+            'rebuildAppliedRelayReserve.nodeId': new ObjectId(nodeId),
+        } }, write)).modifiedCount, 1);
+        const before = await links.find({}).sort({ _id: 1 }).toArray();
+        const mark = f.commands.length;
+        const blocked = await installRefusal();
+        assert.deepEqual([blocked.code, blocked.outcome, blocked.linkId], ['REBUILD_L2TP_TOPOLOGY_NOT_APPLIED', 'refused', undefined]);
+        const preview = f.json(await f.post('/api/cascade/rebuild/preview', { nodeId, linkId, intent: 'l2tp-install-link-observation' }), 409);
+        assert.equal(preview.error.code, 'REBUILD_LINK_CHANGED');
+        assert.equal(preview.preview, undefined);
+        assert.deepEqual(f.remote.contacts, contacts);
+        assert.deepEqual(await links.find({}).sort({ _id: 1 }).toArray(), before);
+        assert.deepEqual(f.commands.slice(mark).filter(row => writes.has(row.name) && row.coll === 'cascadelinks'), []);
+        await emptyInstall(f);
+    });
 });

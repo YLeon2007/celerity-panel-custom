@@ -2275,15 +2275,16 @@
         return message ? { message, title: labels?.operationErrorTitle } : null;
     }
 
-    async function openIncidentLinkPreview({ nodeId, linkId, csrf, lookupNode = () => null, current }) {
+    async function openIncidentLinkPreview({ nodeId, linkId, csrf, lookupNode = () => null, current, installRefusal = false }) {
         const labels = window._networkRebuildPreviewI18n, copy = labels?.previewGuidance;
         if (!copy || !publicId(nodeId) || !publicId(linkId) || !csrf || current && !current() ||
             previewDialogPending || document.getElementById('rebuildPreview')?.open) return false;
         if (!current && csrf !== window._networkCsrfToken) { await showRefusal(labels.clientChanges.sessionChanged); return false; }
         if (applyAttempt) { await showApplyUnknown(); return true; }
         try {
+            const intent = installRefusal ? 'l2tp-install-link-observation' : 'incident-link-observation';
             const reply = await previewDeadline(signal => cascadeJson('/rebuild/preview', {
-                method: 'POST', csrf, body: { nodeId, linkId, intent: 'incident-link-observation' }, signal, timeout: null,
+                method: 'POST', csrf, body: { nodeId, linkId, intent }, signal, timeout: null,
             }), {});
             if (current && !current()) return false;
             if ((!current && csrf !== window._networkCsrfToken) || csrfRejected(reply.status, reply.data)) {

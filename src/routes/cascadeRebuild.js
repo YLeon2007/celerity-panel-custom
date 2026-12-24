@@ -514,6 +514,13 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         outcome.flight?.finish(outcome.uncertain===true);
     }
  };
+ const installLinkIntent='l2tp-install-link-observation';
+ const rejectInstallLinkIntent=wrap(()=>{throw fail('REBUILD_INVALID_REQUEST');});
+ // Reject before any route starts a journal, checks a lock or reads topology.
+ router.use((req,res,next)=>{
+    if(req.body?.intent!==installLinkIntent||(req.method==='POST'&&req.path==='/rebuild/preview'))return next();
+    return rejectInstallLinkIntent(req,res);
+ });
  const run=async(req,preview=false,remove=false,allowNode=false,allowConsent=false,outcome)=>{
   const body=req.body, expectedPreview=body?.expectedPreview;
   if(['reserve-add-observation','reserve-add-preview'].includes(body?.intent))throw fail('REBUILD_INVALID_REQUEST');
@@ -853,7 +860,8 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
  router.post('/rebuild/preview',...write,wrap(async(req,outcome)=>{
     outcome.preview=true;
     const body=req.body;
-    const incident=body?.intent==='incident-link-observation';
+    const installLinkObservation=body?.intent===installLinkIntent;
+    const incident=installLinkObservation||body?.intent==='incident-link-observation';
     if(!incident)watch(req,outcome,'preview',req.get('X-Rebuild-Operation-Id'));
     const remove=req.body?.remove;
     outcome.removal=remove===true;
@@ -872,7 +880,8 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         // only this explicit read-only intent may carry both IDs.
         if(!req.is('application/json')||Object.getPrototypeOf(body)!==Object.prototype||Object.keys(body).length!==3||
             !objectId(body.nodeId)||!objectId(body.linkId))throw fail('REBUILD_INVALID_REQUEST');
-        result=await timed(outcome,()=>service.execute({linkId:body.linkId.toLowerCase(),incidentNodeId:body.nodeId.toLowerCase(),preview:true}));
+        result=await timed(outcome,()=>service.execute({linkId:body.linkId.toLowerCase(),incidentNodeId:body.nodeId.toLowerCase(),
+            preview:true,...(installLinkObservation&&{installLinkObservation:true})}));
     }else if(outcome.removal){
         const input=removalInput(req,true);
         outcome.removalLinkId=input.linkId;

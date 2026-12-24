@@ -24,7 +24,7 @@ const page = '/panel/l2tp', reset = '/__fixture/reset';
 const nodeId = 'a'.repeat(24), name = 'Fixture relay <literal> & $&';
 const base = `/panel/rebuild/relays/${nodeId}/l2tp`;
 const previewPath = '/api/cascade/rebuild/preview', blockedLinkId = 'd'.repeat(24);
-const linkPreviewBody = { nodeId, linkId: blockedLinkId, intent: 'incident-link-observation' };
+const linkPreviewBody = { nodeId, linkId: blockedLinkId, intent: 'l2tp-install-link-observation' };
 const topologyRefusal = { error: { code: 'REBUILD_L2TP_TOPOLOGY_NOT_APPLIED', check: 'REBUILD_LINKS_NOT_APPLIED',
     outcome: 'refused', linkId: blockedLinkId } };
 const linkPreviewReport = { allowed: true, nodes: [
