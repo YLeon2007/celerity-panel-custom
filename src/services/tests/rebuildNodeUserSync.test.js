@@ -2,9 +2,18 @@
 const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { compileFunction } = require('node:vm');
-const { test } = require('node:test');
+const { after, test } = require('node:test');
 const locks = require('../rebuildLocks');
 const { withNode, withNodes } = locks;
+
+const unexpectedMainDriftCalls = [];
+after(() => assert.deepEqual(unexpectedMainDriftCalls, [], 'user-only sync must not call MAIN drift helpers'));
+function forbidMainDrift(method) {
+    return () => {
+        unexpectedMainDriftCalls.push(method);
+        assert.fail(`user-only sync must not call mainDrift.${method}`);
+    };
+}
 
 const sourcePath = require.resolve('../syncService');
 const source = readFileSync(sourcePath, 'utf8');
@@ -61,6 +70,12 @@ function fixture() {
             });
         } },
         './rebuildMode': { isRebuildEnabled: () => state.mode },
+        './mainDrift': {
+            beginMainWrite: forbidMainDrift('beginMainWrite'),
+            confirmMainWrite: forbidMainDrift('confirmMainWrite'),
+            readMainForDrift: forbidMainDrift('readMainForDrift'),
+            isMainDriftEnabled: () => state.mode,
+        },
         './rebuildLocks': { ...locks, withClassicAgentWriter(id, fn, token) {
                 state.lockEntries.push(id);
                 return locks.withClassicAgentWriter(id, fn, token);

@@ -3234,13 +3234,13 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         },req);
         // Return normally through transport disposal, any membership journal,
         // and the original lock callback. The owning lock may still fail release.
-        if(mainMarkRefusal&&result.status==='not-dispatched'){
+        if(mainMarkRefusal&&result?.status==='not-dispatched'){
             pendingMainMarkRefusals.set(result,{request:req,error:mainMarkRefusal});
             if(alreadyHeld===undefined)throw mainMarkRefusalAfterHandback(result,req);
         }
         // A borrowed serial owner still has to return normally through its
         // outer lock callback. Let that caller settle the typed no-dispatch result.
-        if(alreadyHeld===undefined&&result.status==='not-dispatched'&&result.failure?.reason===MARK_UNCONFIRMED)
+        if(alreadyHeld===undefined&&result?.status==='not-dispatched'&&result.failure?.reason===MARK_UNCONFIRMED)
             throw fail(MARK_UNCONFIRMED);
         if(!incidentPreview&&completedPreviewRoute&&result.transitBlocked!==true&&(result.allowed===true||result.clientChangesConfirmable===true)&&
             isOrdinaryScopedPreview({...req,expectedPreview:result.previewId},completedPreviewRoute.naming)){
