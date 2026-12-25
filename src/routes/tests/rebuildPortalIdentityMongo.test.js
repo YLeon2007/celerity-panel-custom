@@ -326,6 +326,40 @@ test('mounted portal identity with disposable MongoDB and real SSH keys', {
         sessions: before.sessions + 1, commands: [...before.commands, machineCommand], stdin: 0,
     });
 
+    await t.test('mounted IPv6 Detect leaves the saved BSON card and database unchanged', async t => {
+        await seed(first);
+        const ipv6 = '2001:db8::1', other = '2001:db8::2';
+        await update({ ipv6 });
+        const NodeSSH = require('../../services/nodeSSH');
+        let observed, calls = 0;
+        const output = value => ({ code: 0, stdout: value ? `2: eth0 inet6 ${value}/64 scope global\n` : '' });
+        t.mock.method(NodeSSH.prototype, 'connectObserverOnce', async function (allow) {
+            assert.equal(await allow(), true);
+            return async command => {
+                calls++;
+                assert.match(command, /ip -6 -o addr show scope global/);
+                return observed;
+            };
+        });
+        t.mock.method(NodeSSH.prototype, 'disconnect', () => {});
+        const bytes = await rawBytes(), start = native.commands.length;
+        const probe = () => fixture.call({ method: 'POST', path: `${cardPath}/detect-ipv6`, body: {} });
+        for (const value of [ipv6, other, '']) {
+            observed = output(value);
+            const reply = await probe();
+            status(reply, 200);
+            assert.deepEqual(reply.body, { success: true, addresses: value ? [value] : [], toolMissing: false });
+            assert.deepEqual(await rawBytes(), bytes);
+        }
+        observed = { code: 1, stdout: '', stderr: 'private fixture detail' };
+        const reply = await probe();
+        status(reply, 502);
+        assert.equal(JSON.stringify(reply.body).includes(observed.stderr), false);
+        assert.equal(calls, 4);
+        assert.deepEqual(await rawBytes(), bytes);
+        assert.deepEqual(mutations(start), []);
+    });
+
     await t.test('manual fingerprint still performs one verified machine read and writes exactly two fields', async () => {
         await seed();
         const tag = await assertUnbound();

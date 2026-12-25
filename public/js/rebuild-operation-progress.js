@@ -65,7 +65,7 @@
     // Both callers supply fixed panel paths built from validated identifiers.
     // The browser reconnects transient failures with Last-Event-ID. The same-ID
     // GET loop stays active independently, including after a fatal HTTP refusal.
-    function setupEvents(path, receive, onClosed) {
+    function setupEvents(path, receive, onClosed, onInterrupted, onOpen) {
         let source;
         try {
             const url = new URL(path, location.origin);
@@ -77,14 +77,17 @@
             source = undefined;
             window.removeEventListener?.('pagehide', close);
         };
-        source?.addEventListener('setup-progress', event => {
+        if (onOpen) source.addEventListener('open', () => { if (source) onOpen(); });
+        source.addEventListener('setup-progress', event => {
             if (!source || event.origin !== location.origin || typeof event.data !== 'string' || event.data.length > 512 * 1024) return;
             let detail;
             try { detail = JSON.parse(event.data); } catch { return; }
             receive(detail);
         });
         source?.addEventListener('error', () => {
-            if (source?.readyState === EventSource.CLOSED) {
+            if (!source) return;
+            onInterrupted?.();
+            if (source.readyState === EventSource.CLOSED) {
                 close();
                 onClosed?.();
             }
@@ -97,6 +100,10 @@
         'l2tp-packages', 'l2tp-install', 'l2tp-restart', 'l2tp-verify', 'l2tp-remove', 'l2tp-recover']);
     const statusText = status => words.status[status] ?? words.status.running;
     const format = (template, values) => template?.replace(/\{(\w+)\}/g, (_, key) => String(values[key] ?? '')) ?? '';
+    const setupObservation = root.querySelector('[data-setup-observation]');
+    function paintSetupObservation(message = '') {
+        if (setupObservation && setupObservation.textContent !== message) setupObservation.textContent = message;
+    }
     const workPercent = detail => detail?.work ? detail.work.percent : detail?.total > 0 ? detail.percent : null;
     const newId = () => {
         try {
@@ -113,6 +120,7 @@
 
     function render(status, detail, setupScope = detail?.kind === 'onboarding-wizard' ? detail.operationId : undefined) {
         root.hidden = false;
+        paintSetupObservation();
         renderSetupLog(setupScope, detail?.setupLog);
         lastDetail = detail;
         clearTimeout(waitingTimer);
@@ -263,7 +271,17 @@
         const show = (status, detail) => { if (epoch === generation) render(status, detail, id); };
         const deadline = performance.now() + 15 * 60 * 1000;
         const missingDeadline = performance.now() + 15_000;
-        let done = false, seen = false, stopStream, last, revision = 0;
+        let done = false, seen = false, streamAvailable = false, journalAvailable = false;
+        let stopStream, last, lastSeenAt, revision = 0;
+        const interrupted = () => {
+            if (done || epoch !== generation) return;
+            clearTimeout(waitingTimer);
+            const wait = root.querySelector('[data-progress-wait]');
+            if (wait) wait.textContent = '';
+            const when = lastSeenAt === undefined ? words.observationNotSeen
+                : format(words.observationLast, { time: dateFormat.format(lastSeenAt) });
+            paintSetupObservation([words.observationInterrupted, when].filter(Boolean).join(' · '));
+        };
         const settle = (status, detail) => {
             if (done) return;
             done = true;
@@ -281,11 +299,16 @@
                 const before = revision;
                 const detail = await lookup();
                 if (done) return;
+                journalAvailable = Boolean(detail);
                 if (detail) {
                     seen = true;
                     if (detail.status === 'failed' || (detail.status === 'succeeded' && !sending())) return settle(detail.status, detail);
-                    if (detail.status !== 'running') stopStream?.();
+                    if (detail.status !== 'running') {
+                        streamAvailable = false;
+                        stopStream?.();
+                    }
                     if (before === revision || detail.status !== 'running') {
+                        lastSeenAt = Date.now();
                         last = detail;
                         show(detail.status === 'succeeded' ? 'running' : detail.status, detail);
                     }
@@ -294,15 +317,32 @@
                     if (!stopStream && detail.status === 'running' && epoch === generation) {
                         stopStream = stopSetupStream = setupEvents(`/panel/nodes/${nodeId}/setup/${id}/events`, update => {
                             if (done || epoch !== generation || update?.status !== 'running' || !matchesSetup(update, id, nodeId)) return;
+                            streamAvailable = true;
                             revision++;
+                            lastSeenAt = Date.now();
                             last = update;
                             show('running', update);
-                        }, () => { stopStream = undefined; });
+                        }, () => { stopStream = undefined; }, () => {
+                            streamAvailable = false;
+                            if (!journalAvailable) interrupted();
+                        }, () => {
+                            if (done || epoch !== generation) return;
+                            // The scoped stream opens after authorization and may
+                            // omit an unchanged snapshot. No new stage was received.
+                            streamAvailable = true;
+                            paintSetupObservation();
+                        });
                     }
-                } else if (!seen && performance.now() >= missingDeadline) break;
+                } else {
+                    // A live scoped stream still observes this operation
+                    // when the independent journal read is unavailable.
+                    if (!streamAvailable && before === revision && (seen || !sending())) interrupted();
+                    if (!seen && performance.now() >= missingDeadline) break;
+                }
                 await pause();
             }
             stopStream?.();
+            interrupted();
         })();
         return () => {
             if (done) return;

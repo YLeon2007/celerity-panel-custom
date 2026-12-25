@@ -2,6 +2,7 @@
 const l = key => t('network.rebuildProgress.' + key);
 const maintenanceMode = typeof maintenance !== 'undefined' && maintenance === true;
 const progressWords = { unknownStage: l('unknownStage'), position: l('position'), ordinal: l('ordinal'), wait: l('wait') };
+for (const key of ['observationInterrupted', 'observationLast', 'observationNotSeen']) progressWords[key] = l(key);
 for (const [group, keys] of Object.entries({
     status: ['running', 'succeeded', 'failed', 'refused', 'unknown', 'rolled-back', 'waiting'],
     stage: ['snapshot', 'applied-profile-snapshot', 'servers', 'prepare', 'keys', 'publish', 'account-activation', 'verify', 'finish', 'agent-stop', 'main-publication', 'xray-restart', 'agent-start', 'agent-reconcile', 'rollback', 'resolve-prepare', 'resolve-observe', 'resolve-rollback', 'resolve-final', 'recheck', 'profiles', 'controller', 'wait-paths', 'traffic', 'settle', 'draft-save', 'probe-endpoints', 'ssh-connect', 'identity', 'core-install', 'node-config', 'service-start', 'agent-install', 'l2tp-preflight', 'l2tp-reserve', 'l2tp-packages', 'l2tp-prepare', 'l2tp-install', 'l2tp-cleanup', 'l2tp-restart', 'l2tp-verify', 'l2tp-remove', 'l2tp-recover', 'l2tp-accounts', 'l2tp-admission', 'l2tp-retire'],
@@ -36,6 +37,7 @@ if (maintenanceMode) {
         <button class="btn btn-sm btn-outline" type="button" aria-haspopup="dialog"><%= l('journal') %></button>
     </div>
     <%- include('rebuild-progress-meter', { stageLabel: '', progressLabel: l('title'), percent: null }) %>
+    <div data-setup-observation role="status"></div>
     <details data-setup-live-log hidden>
         <summary><%= t('nodes.setupLiveLog.title') %></summary>
         <p data-setup-live-empty><%= t('nodes.setupLiveLog.empty') %></p>
@@ -53,4 +55,4 @@ if (maintenanceMode) {
     </div>
     <form method="dialog"><button class="btn btn-outline" type="submit"><%= t('common.close') %></button></form>
 </dialog>
-<script src="/js/rebuild-operation-progress.js?v=d52ccddc32ae6a87"></script>
+<script src="/js/rebuild-operation-progress.js?v=46e192de16202eb7"></script>

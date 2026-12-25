@@ -313,6 +313,8 @@ test('the rendered card requires choosing a detection result and explicitly savi
     const locals = { node: { _id: id, type: 'xray', ipv6: old }, groups: [], t: key => key, c3Rebuild: true, csrfToken: csrf };
     const html = await ejs.renderFile(file, locals);
     assert.match(html, /id="nodeIpv6"/);
+    assert.match(html, /data-saved-address[^>]*>2001:db8::1<\/bdi>/);
+    assert.match(html, /data-detect-source[^>]*>nodes\.rebuildIpv6Source</);
     assert.doesNotMatch(html, /name="(?:ipv6|expectedIpv6)"/);
     for (const override of [{ c3Rebuild: false }, { node: { type: 'xray' } }, { node: { _id: id, type: 'hysteria' } }]) {
         assert.doesNotMatch(await ejs.renderFile(file, { ...locals, ...override }), /id="nodeIpv6"/);
@@ -325,24 +327,29 @@ test('the rendered card requires choosing a detection result and explicitly savi
         replaceChildren() { this.children = []; },
     });
     const input = Object.assign(element(), { value: old });
-    const detect = element(), save = element(), status = element(), choices = element();
-    const editor = { dataset: { nodeId: id, csrf, checking: 'checking', choose: 'choose', saved: 'saved' },
-        querySelector: selector => ({ input, '[data-detect]': detect, '[data-save]': save, '[role=status]': status, '[data-choices]': choices })[selector] };
+    const detect = element(), save = element(), status = element(), choices = element(), source = element(), savedAddress = element();
+    const editor = { dataset: { nodeId: id, csrf, checking: 'checking', choose: 'choose', saved: 'saved',
+        none: 'no address', noTool: 'no tool', detectFailed: 'probe failed', detectedMatch: 'matches saved', notSet: 'not set' },
+        querySelector: selector => ({ input, '[data-detect]': detect, '[data-save]': save, '[role=status]': status,
+            '[data-choices]': choices, '[data-detect-source]': source, '[data-saved-address]': savedAddress })[selector] };
     const calls = [];
+    let addresses = [old, next], toolMissing = false, failed = false;
     runInNewContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], {
-        AbortSignal,
+        AbortSignal, URL,
         document: { getElementById: () => editor, createElement: element },
         async fetch(path, options) {
             calls.push({ path, method: options.method, csrf: options.headers['X-CSRF-Token'], body: JSON.parse(options.body) });
-            const payload = path.endsWith('/detect-ipv6') ? { addresses: [next] } : { ipv6: next };
+            if (path.endsWith('/detect-ipv6') && failed) return { ok: false, status: 502, json: async () => ({ success: false }) };
+            const payload = path.endsWith('/detect-ipv6') ? { addresses, toolMissing } : { ipv6: next };
             return { ok: true, json: async () => ({ success: true, ...payload }) };
         },
     });
     await detect.handlers.click();
     assert.equal(input.value, old);
     assert.equal(calls.length, 1);
-    assert.equal(choices.children[0].textContent, next);
-    choices.children[0].handlers.click();
+    assert.deepEqual(choices.children.map(c => c.textContent), [`${old} · matches saved`, next]);
+    assert.equal(source.hidden, false);
+    choices.children[1].handlers.click();
     assert.equal(calls.length, 1);
     await save.handlers.click();
     assert.deepEqual(calls, [
@@ -350,5 +357,18 @@ test('the rendered card requires choosing a detection result and explicitly savi
         { path: `${panelPath}/ipv6`, method: 'POST', csrf, body: { ipv6: next, expectedIpv6: old } },
     ]);
     assert.equal(status.textContent, 'saved');
+    assert.equal(savedAddress.textContent, next);
+    assert.equal(source.hidden, true);
     assert.equal(save.disabled, true);
+    for (const [reply, missingTool, error, expected] of [[[], false, false, 'no address'], [[], true, false, 'no tool'],
+        [[], false, true, 'probe failed']]) {
+        addresses = reply; toolMissing = missingTool; failed = error;
+        await detect.handlers.click();
+        assert.equal(status.textContent, expected);
+        assert.equal(source.hidden, true);
+        assert.deepEqual(choices.children, []);
+        assert.equal(savedAddress.textContent, next);
+        assert.equal(input.value, next);
+    }
+    assert.equal(calls.filter(c => c.path.endsWith('/ipv6')).length, 1);
 });

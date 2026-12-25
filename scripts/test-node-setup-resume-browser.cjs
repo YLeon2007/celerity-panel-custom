@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const { createHash, createHmac, randomUUID } = require('node:crypto');
 const { once } = require('node:events');
-const { mkdtempSync, readFileSync, rmSync } = require('node:fs');
+const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
 const { createServer } = require('node:http');
 const { networkInterfaces } = require('node:os');
 const { join } = require('node:path');
@@ -31,6 +31,8 @@ const identityVersion = createHash('sha256').update(identityCode).digest('hex').
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const $ = s => `document.querySelector(${JSON.stringify(s)})`;
 const meter = $('#rebuildOperationProgress'), button = $('#btnSetup');
+const notice = $('[data-setup-observation]');
+const ipv6Path = '/fixture-ipv6', savedV6 = '2001:db8::9', detectedV6 = '2001:db8::1234:5678:abcd:edff:1234';
 const log = $('[data-setup-live-log]'), logItems = $('[data-setup-live-log] ol');
 const visible = status => `!${meter}.hidden && ${meter}.dataset.status === '${status}'`;
 const setupDialog = $('#setupIdentityDialog'), submit = '#setupIdentityStart', cancel = '#setupIdentityCancel';
@@ -46,7 +48,7 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
     const scratch = mkdtempSync(join(process.env.TMPDIR, 'setup-browser-'));
     const browser = new Firefox(), errors = [];
     let state;
-    const server = createServer(async (req, res) => {
+    const makeServer = () => createServer(async (req, res) => {
         const { pathname, search } = new URL(req.url, 'http://fixture.invalid');
         const who = /(?:^|; )fixture=foreign(?:;|$)/.test(req.headers.cookie ?? '') ? 'foreign' : 'owner';
         const send = (status, body, type = 'application/json') => {
@@ -54,6 +56,24 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
             res.end(type === 'application/json' && typeof body !== 'string' ? JSON.stringify(body) : body);
         };
         try {
+            if (req.method === 'GET' && pathname === ipv6Path) {
+                const { lang } = state;
+                const card = await ejs.renderFile(join(root, 'views/partials/node-form/basic.ejs'), {
+                    t: key => t(key, lang), groups: [], node: { _id: nodeId, type: 'xray', ipv6: savedV6 },
+                    c3Rebuild: true, csrfToken: csrf,
+                });
+                return send(200, `<!doctype html><html lang="${lang}"><meta name="viewport" content="width=device-width"><link rel="stylesheet" href="/css/style.min.css"><main>${card}</main>`, 'text/html; charset=utf-8');
+            }
+            if (req.method === 'POST' && pathname === `${pathFor(nodeId)}/detect-ipv6`) {
+                assert.equal(who, 'owner');
+                assert.equal(req.headers['x-csrf-token'], csrf);
+                const chunks = [];
+                for await (const chunk of req) chunks.push(chunk);
+                assert.equal(Buffer.concat(chunks).toString(), '{}');
+                state.detects.push(state.detection);
+                if (state.detection === 'error') return send(502, { success: false });
+                return send(200, { success: true, toolMissing: false, addresses: state.detection === 'empty' ? [] : [savedV6, detectedV6] });
+            }
             if (req.method === 'GET' && [pathFor(nodeId), pathFor(peer)].includes(pathname)) {
                 const selected = pathname.slice(-24), { lang } = state;
                 const html = await ejs.renderFile(join(root, 'views/node-form.ejs'), {
@@ -131,16 +151,29 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
                 assert.equal(req.headers.accept, 'text/event-stream');
                 if (!state.live) return send(503, {});
                 const reconnect = state.eventReads.length === 2;
-                assert.equal(req.headers['last-event-id'], reconnect ? 'first-setup-snapshot' : undefined);
+                assert.equal(req.headers['last-event-id'], reconnect ? state.firstEventId : undefined);
+                if (reconnect) await state.reconnect.promise;
+                if (res.destroyed) return;
                 state.reply = 'missing'; // The 45% stage and first log cannot come from the JSON journal.
                 res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
+                if (reconnect) {
+                    // Stock SSE suppresses an unchanged Last-Event-ID snapshot and sends a heartbeat instead.
+                    res.write(': heartbeat\n\n');
+                    await state.reconnectFrame.promise;
+                    if (res.destroyed) return;
+                }
                 const code = reconnect ? 'core-xray-prepare' : 'ssh-ready';
-                res.write(`retry: 150\nid: ${reconnect ? 'second' : 'first'}-setup-snapshot\nevent: setup-progress\ndata: ${JSON.stringify({ operationId: state.id, nodeId, kind: 'node-setup',
+                const snapshot = JSON.stringify({ operationId: state.id, nodeId, kind: 'node-setup',
                     status: 'running', percent: reconnect ? 46 : 45, completed: 2, total: 5,
                     current: { step: 'core-install', index: 1, count: 1 }, events: [],
                     setupLog: [...(reconnect ? [{ at, code: 'ssh-ready' }] : []), { at, code, stdout: hiddenLine }, { at, code: hiddenLine }],
-                })}\n\n`);
-                if (!reconnect) state.dropEvents = () => res.end();
+                });
+                const eventId = createHash('sha256').update(snapshot).digest('hex');
+                res.write(`retry: 150\nid: ${eventId}\nevent: setup-progress\ndata: ${snapshot}\n\n`);
+                if (!reconnect) {
+                    state.firstEventId = eventId;
+                    state.dropEvents = () => res.end();
+                }
                 return; // Keep this response open until the test cuts it or F5 closes it.
             }
             if (req.method === 'GET' && pathname.startsWith(base)) {
@@ -165,12 +198,48 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
             return send(404, {});
         } catch (err) { errors.push(err.message); if (!res.headersSent) send(500, {}); else res.destroy(); }
     });
+    let server = makeServer();
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
-    const origin = `http://127.0.0.1:${server.address().port}`;
+    const { port } = server.address();
+    const origin = `http://127.0.0.1:${port}`;
     const page = origin + pathFor(nodeId);
     const fresh = (lang, identity = 'unbound') => ({ lang, identity, reply: 'running', gate: Promise.withResolvers(),
-        posts: [], intents: [], reads: [], eventReads: [], identityReads: [], pages: [] });
+        reconnect: Promise.withResolvers(), reconnectFrame: Promise.withResolvers(),
+        posts: [], intents: [], reads: [], eventReads: [], identityReads: [], pages: [], detects: [] });
+    const setViewport = (width, height) => browser.send('browsingContext.setViewport', {
+        context: browser.context, viewport: { width, height }, devicePixelRatio: 1,
+    });
+    const variants = async (kind, lang, selector) => {
+        for (const width of [390, 1440]) for (const theme of ['light', 'dark']) {
+            await setViewport(width, width === 390 ? 820 : 1000);
+            const info = await browser.evaluate(`(() => {
+                const style = document.documentElement.style;
+                style.colorScheme = ${JSON.stringify(theme)};
+                // The shipped panel defaults to dark. Exercise a light surface
+                // using its palette variables, without changing component layout.
+                for (const [name, value] of Object.entries({
+                    'bg-primary': '#f8fafc', 'bg-secondary': '#fff', 'bg-tertiary': '#f1f5f9',
+                    'bg-elevated': '#fff', 'bg-hover': '#e2e8f0', 'text-primary': '#111827',
+                    'text-secondary': '#334155', 'text-muted': '#475569', 'border': '#cbd5e1', 'border-light': '#94a3b8',
+                })) {
+                    if (style.colorScheme === 'light') style.setProperty('--' + name, value);
+                    else style.removeProperty('--' + name);
+                }
+                const item = document.querySelector(${JSON.stringify(selector)});
+                item.scrollIntoView({ block: 'center', behavior: 'instant' });
+                const rect = item.getBoundingClientRect();
+                return { width: innerWidth, theme: getComputedStyle(document.documentElement).colorScheme,
+                    visible: item.checkVisibility() && rect.left >= 0 && rect.right <= innerWidth && item.scrollWidth <= item.clientWidth };
+            })()`);
+            assert.deepEqual(info, { width, theme, visible: true }, `${kind} ${lang} ${width} ${theme}`);
+            const output = process.env.C3_OPERATOR_WINDOW_SCREENSHOTS;
+            if (output) {
+                const { data } = await browser.send('browsingContext.captureScreenshot', { context: browser.context });
+                writeFileSync(join(output, `${kind}-${lang}-${theme}-${width}.png`), Buffer.from(data, 'base64'), { flag: 'wx' });
+            }
+        }
+    };
     const openSetup = async status => {
         await browser.click('#btnSetup');
         await browser.wait(`${setupDialog}?.open && ${setupDialog}.dataset.status === '${status}'`, 4000);
@@ -210,9 +279,12 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
     try {
         await browser.start(scratch, { headless: !useF5 });
         for (const lang of ['en', 'ru', 'zh-CN']) await suite.test(lang, async () => {
+            // Dispose the previous document before swapping the fixture journal.
+            // Its second Setup may still have a scheduled status read.
+            await browser.navigate('about:blank');
             state = fresh(lang);
             try {
-                await browser.navigate(page);
+                await browser.navigate(origin + ipv6Path); // Same origin, no Setup watcher before clearing storage.
                 await browser.evaluate(`(document.cookie = 'fixture=owner;path=/', sessionStorage.clear(), true)`);
                 await browser.navigate(page);
                 await browser.evaluate('(window.confirm = () => false, true)');
@@ -244,14 +316,51 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
                 assert.equal(await browser.evaluate(`${logItems}.childElementCount`), 1);
                 assert.equal(await browser.evaluate(`${log}.textContent.includes(${JSON.stringify(hiddenLine)})`), false);
                 state.dropEvents();
+                const interrupted = JSON.stringify(t('network.rebuildProgress.observationInterrupted', lang));
+                await browser.wait(`${notice}.textContent.includes(${interrupted}) && ${meter}.innerText.includes('45%')`);
+                assert.ok(await browser.evaluate(`/\\d/u.test(${notice}.textContent)`));
+                await blocked(id);
+                await variants('setup', lang, '#rebuildOperationProgress');
+                await setViewport(1440, 1000);
+                state.reconnect.resolve();
+                await browser.wait(`${notice}.textContent === '' && ${meter}.innerText.includes('45%')`);
+                await waitRead('missing', state.reads.length);
+                assert.equal(await browser.evaluate(`${notice}.textContent`), '');
+                assert.equal(await browser.evaluate(`${logItems}.childElementCount`), 1);
+                await blocked(id);
+                state.reconnectFrame.resolve();
                 await browser.wait(`${meter}.innerText.includes('46%') && ${logItems}.innerText.includes(${JSON.stringify(t('nodes.setupLiveLog.core-xray-prepare', lang))})`, 6500);
+                await waitRead('missing', state.reads.length);
+                assert.equal(await browser.evaluate(`${notice}.textContent`), '');
                 assert.equal(await browser.evaluate(`${logItems}.childElementCount`), 2);
                 await browser.click('[data-setup-live-log] summary');
                 await browser.wait(`!${log}.open`);
                 state.live = false;
-                state.reply = 'running';
+                state.reply = 'unavailable';
+                const closing = new Promise(resolve => server.close(resolve));
+                server.closeAllConnections();
+                await closing;
+                server = makeServer(); // New HTTP instance, original operation journal retained by the fixture.
+                server.listen(port, '127.0.0.1');
+                await once(server, 'listening');
                 await reload();
                 state.gate.resolve();
+                await browser.wait(`${notice}.textContent.includes(${interrupted}) && ${notice}.textContent.includes(${JSON.stringify(t('network.rebuildProgress.observationNotSeen', lang))})`);
+                await blocked(id);
+                const firstTab = browser.context;
+                const { context: secondTab } = await browser.send('browsingContext.create', { type: 'tab', background: true });
+                try {
+                    browser.context = secondTab;
+                    await browser.navigate(page);
+                    assert.equal(await browser.evaluate(`sessionStorage.getItem(${JSON.stringify(ownerKey)})`), null);
+                    assert.equal(await browser.evaluate(`${meter}.hidden`), true);
+                    assert.deepEqual(state.posts, [id]);
+                } finally {
+                    browser.context = firstTab;
+                    await browser.send('browsingContext.close', { context: secondTab });
+                    await browser.send('browsingContext.activate', { context: firstTab });
+                }
+                state.reply = 'running';
                 const stage = t('network.rebuildProgress.stage.identity', lang);
                 assert.notEqual(stage, 'network.rebuildProgress.stage.identity');
                 await browser.wait(`${visible('running')} && ${meter}.innerText.includes('40%') && ${meter}.innerText.includes(${JSON.stringify(stage)})`, 4000);
@@ -274,10 +383,14 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
                 await browser.wait(visible('unknown'));
                 await blocked(id);
                 assert.equal(await browser.evaluate(cardStatus('pinned')), false);
+                state.reply = 'unavailable';
+                await browser.wait(`${notice}.textContent.includes(${interrupted})`);
+                await blocked(id);
                 state.reply = 'success';
                 await browser.wait(`${visible('succeeded')} && !${button}.disabled`);
+                assert.equal(await browser.evaluate(`${notice}.textContent`), '');
                 assert.equal(await browser.evaluate(`sessionStorage.getItem(${JSON.stringify(ownerKey)})`), null);
-                assert.ok(state.reads.every(([who, got]) => who === 'owner' && got === id));
+                assert.deepEqual([...new Set(state.reads.map(([who, got]) => `${who}:${got}`))], [`owner:${id}`]);
                 console.log(JSON.stringify({ lang, operationId: id, initialPosts: state.posts.length,
                     readModes: state.reads.map(([, , mode]) => mode), reload: useF5 ? 'F5' : 'BiDi', assetVersion: version }));
 
@@ -311,10 +424,31 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
                 assert.equal(await browser.evaluate(`(await fetch(${JSON.stringify(base + id + '/journal')})).status`), 404);
                 assert.equal(await browser.evaluate(`(await fetch(${JSON.stringify(eventsFor(id))}, {headers: {Accept: 'text/event-stream'}})).status`), 404);
                 assert.deepEqual(state.posts, [id, secondId]);
+                await browser.evaluate(`(document.cookie = 'fixture=owner;path=/', sessionStorage.clear(), true)`);
+                await browser.navigate(origin + ipv6Path);
+                const status = $('#nodeIpv6 [role=status]'), source = $('#nodeIpv6 [data-detect-source]');
+                for (const [result, key] of [['found', 'Choose'], ['empty', 'None'], ['error', 'DetectFailed']]) {
+                    state.detection = result;
+                    await browser.click('#nodeIpv6 [data-detect]');
+                    await browser.wait(`${status}.textContent === ${JSON.stringify(t(`nodes.rebuildIpv6${key}`, lang))}`);
+                    assert.equal(await browser.evaluate(`${$('#nodeIpv6Address')}.value`), savedV6);
+                    assert.equal(await browser.evaluate(`${$('[data-saved-address]')}.textContent`), savedV6);
+                    if (result === 'found') {
+                        assert.equal(await browser.evaluate(`${source}.textContent`), t('nodes.rebuildIpv6Source', lang));
+                        const choices = await browser.evaluate(`Array.from(document.querySelectorAll('#nodeIpv6 [data-choices] button'), el => el.textContent)`);
+                        assert.deepEqual(choices, [`${savedV6} · ${t('nodes.rebuildIpv6DetectedMatch', lang)}`, detectedV6]);
+                        await variants('detect-ipv6', lang, '#nodeIpv6');
+                        await setViewport(1440, 1000);
+                    } else {
+                        assert.equal(await browser.evaluate(`${source}.hidden`), true);
+                        assert.equal(await browser.evaluate(`${$('[data-choices]')}.childElementCount`), 0);
+                    }
+                }
+                assert.deepEqual(state.detects, ['found', 'empty', 'error']);
                 assert.deepEqual(errors, []);
                 console.log(JSON.stringify({ lang, finalPosts: state.posts.length, foreignSessionStatus: 404,
                     otherCardReads: 0, staleStatusOnReopen: false }));
-            } finally { state.gate.resolve(); }
+            } finally { state.gate.resolve(); state.reconnect.resolve(); }
         });
         await suite.test('stale consent and independent fingerprint', async () => {
             state = fresh('en');

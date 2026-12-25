@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.6.99 · Наблюдение за Setup и поиск IPv6 / Setup observation and IPv6 detection
+
+### RU
+
+- При обрыве наблюдения окно Auto Setup сохраняет последний подтверждённый этап и показывает время его подтверждения. Окно сверяет только исходную операцию, не повторяет установку и не снимает блокировку из-за обрыва.
+- Detect IPv6 показывает найденные адреса рядом с сохранённым и указывает источник: локальные адреса узла, прочитанные по SSH. Доступность извне не проверяется. Адрес сохраняется только отдельной кнопкой.
+
+### EN
+
+- If observation is interrupted, Auto Setup keeps the last confirmed stage visible and shows when it was confirmed. The panel checks only the original operation. Losing the connection does not repeat Setup or unlock the button.
+- Detect IPv6 shows discovered addresses next to the saved address and identifies the source: the node’s local addresses read via SSH. It does not check external reachability or save an address. Saving is a separate action.
+
+### zh-CN
+
+- 观察中断时，自动配置窗口会保留最后确认的阶段，并显示确认时间。面板只查询原操作，不会因连接中断而重新安装或解除按钮锁定。
+- IPv6 检测会在已保存地址旁显示找到的地址，并说明来源是通过 SSH 读取的节点本地地址。检测不会检查外部可达性，也不会保存地址，保存需另行操作。
+
 ## v1.6.98 · Граф изменений в Preview / Preview topology changes
 
 ### RU

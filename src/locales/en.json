@@ -257,6 +257,10 @@
     "rebuildIpv6Save": "Save IPv6",
     "rebuildIpv6Checking": "Looking for IPv6 on the saved node…",
     "rebuildIpv6Choose": "Choose an address and select Save IPv6.",
+    "rebuildIpv6SavedAddress": "Saved IPv6:",
+    "rebuildIpv6NotSet": "Not set",
+    "rebuildIpv6DetectedMatch": "matches saved address",
+    "rebuildIpv6Source": "Found in the node’s local Linux addresses via SSH. External reachability was not checked.",
     "rebuildIpv6None": "No stable global IPv6 addresses found.",
     "rebuildIpv6NoTool": "The node does not have the ip command from iproute2.",
     "rebuildIpv6Saving": "Saving IPv6…",
@@ -2029,6 +2033,9 @@
       "complete-onboarding": "Finish onboarding"
     },
     "rebuildProgress": {
+      "observationInterrupted": "Observation interrupted",
+      "observationLast": "Last confirmed at {time}",
+      "observationNotSeen": "No confirmed status in this tab yet",
       "title": "Operation progress",
       "journal": "Journal",
       "empty": "No steps have been recorded for this operation.",

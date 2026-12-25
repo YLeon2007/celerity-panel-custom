@@ -460,6 +460,10 @@
     "rebuildIpv6Save": "保存 IPv6",
     "rebuildIpv6Checking": "正在查找已保存节点的 IPv6 地址…",
     "rebuildIpv6Choose": "选择一个地址，然后点击“保存 IPv6”。",
+    "rebuildIpv6SavedAddress": "已保存的 IPv6：",
+    "rebuildIpv6NotSet": "未设置",
+    "rebuildIpv6DetectedMatch": "与已保存地址相同",
+    "rebuildIpv6Source": "通过 SSH 从节点的 Linux 本地地址列表中发现。未检查外部可达性。",
     "rebuildIpv6None": "未找到稳定的全局 IPv6 地址。",
     "rebuildIpv6NoTool": "节点缺少 iproute2 软件包中的 ip 命令。",
     "rebuildIpv6Saving": "正在保存 IPv6…",
@@ -2195,6 +2199,9 @@
       "complete-onboarding": "完成首次设置"
     },
     "rebuildProgress": {
+      "observationInterrupted": "观察已中断",
+      "observationLast": "最后确认时间：{time}",
+      "observationNotSeen": "此标签页尚未取得已确认的状态",
       "title": "操作进度",
       "journal": "日志",
       "empty": "此操作尚无步骤记录。",

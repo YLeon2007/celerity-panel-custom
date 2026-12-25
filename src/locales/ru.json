@@ -257,6 +257,10 @@
     "rebuildIpv6Save": "Сохранить IPv6",
     "rebuildIpv6Checking": "Поиск IPv6 на сохранённом узле…",
     "rebuildIpv6Choose": "Выберите адрес и нажмите «Сохранить IPv6».",
+    "rebuildIpv6SavedAddress": "Сохранённый IPv6:",
+    "rebuildIpv6NotSet": "Не задан",
+    "rebuildIpv6DetectedMatch": "совпадает с сохранённым",
+    "rebuildIpv6Source": "Найдено через SSH в списке локальных адресов Linux. Доступность извне не проверялась.",
     "rebuildIpv6None": "Стабильные глобальные IPv6-адреса не найдены.",
     "rebuildIpv6NoTool": "На узле не найдена команда ip из пакета iproute2.",
     "rebuildIpv6Saving": "Сохранение IPv6…",
@@ -2029,6 +2033,9 @@
       "complete-onboarding": "Завершение первого запуска"
     },
     "rebuildProgress": {
+      "observationInterrupted": "Наблюдение прервано",
+      "observationLast": "Последнее подтверждение: {time}",
+      "observationNotSeen": "В этой вкладке ещё нет подтверждённого состояния",
       "title": "Ход операции",
       "journal": "Журнал",
       "empty": "Для этой операции пока нет записей.",

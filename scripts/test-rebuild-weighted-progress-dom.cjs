@@ -24,11 +24,13 @@ async function setup(lang = 'ru') {
     const raw = html.match(/data-words="([^"]+)"/)[1];
     const element = () => ({ dataset: {}, addEventListener() {}, removeAttribute(k) { delete this[k]; } });
     const bar = element(), status = element(), stage = element(), percent = element(), wait = element();
+    const observation = { ...element(), textContent: '' };
     const logRows = { replaceChildren(...items) { this.items = items; } };
     const log = { ...element(), querySelector: k => k === 'ol' ? logRows : element() };
     const meter = { ...element(), lang, dataset: { words: raw.replace(/&#34;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&') },
         querySelector: k => ({ progress: bar, '[data-operation-status]': status, '[data-progress-text]': stage,
-            '[data-progress-percent]': percent, '[data-progress-wait]': wait, '[data-setup-live-log]': log })[k] ?? element() };
+            '[data-progress-percent]': percent, '[data-progress-wait]': wait, '[data-setup-live-log]': log,
+            '[data-setup-observation]': observation })[k] ?? element() };
     const journal = { querySelector: k => k === 'tbody' ? { replaceChildren() {}, closest: () => element() } : element() };
     const window = { crypto: { randomUUID } }, urls = [], timers = new Map(), streams = [];
     class FixtureEventSource {
@@ -39,11 +41,14 @@ async function setup(lang = 'ru') {
         constructor(url) { this.url = url; this.listeners = new Map(); streams.push(this); }
         addEventListener(name, receive) { this.listeners.set(name, receive); }
         message(detail) { this.listeners.get('setup-progress')?.({ origin: 'http://fixture.invalid', data: JSON.stringify(detail) }); }
+        open() { this.readyState = FixtureEventSource.OPEN; this.listeners.get('open')?.(); }
         error(state) { this.readyState = state; this.listeners.get('error')(); }
         close() { this.readyState = FixtureEventSource.CLOSED; this.closed = true; }
     }
     let detail, responseStatus, unreadable, elapsed = 0, next = 0;
-    const sandbox = { window, AbortSignal, EventSource: FixtureEventSource, URL, performance: { now: () => elapsed }, location: { origin: 'http://fixture.invalid' },
+    const started = Date.now();
+    class FixtureDate extends Date { static now() { return started + elapsed; } }
+    const sandbox = { window, AbortSignal, EventSource: FixtureEventSource, Date: FixtureDate, URL, performance: { now: () => elapsed }, location: { origin: 'http://fixture.invalid' },
         setTimeout: (fn, ms) => { const id = ++next; timers.set(id, { fn, ms }); return id; },
         clearTimeout: id => timers.delete(id),
         document: { getElementById: k => k === 'rebuildOperationProgress' ? meter : journal, createElement: element },
@@ -70,8 +75,103 @@ async function setup(lang = 'ru') {
         await tick();
     };
     const respond = (body, status, badJson = false) => { detail = body; responseStatus = status; unreadable = badJson; };
-    return { meter, bar, status, stage, percent, wait, log, logRows, progress, state, advance, respond, urls, streams };
+    return { html, meter, bar, status, stage, percent, wait, observation, log, logRows, progress, state, advance, respond, urls, streams };
 }
+
+test('Setup interruption is distinct from the last confirmed stage and never settles on an SSE frame', async () => {
+    for (const lang of ['ru', 'en', 'zh-CN']) {
+        const p = await setup(lang), id = randomUUID(), nodeId = 'a'.repeat(24), settled = [];
+        const current = { step: 'core-install', index: 1, count: 1 };
+        const detail = { operationId: id, kind: 'node-setup', nodeId, status: 'running', percent: 40,
+            completed: 2, total: 5, current, events: [] };
+        p.respond(detail);
+        p.progress.watchSetup(id, nodeId, value => settled.push(value));
+        await tick();
+        const [stream] = p.streams;
+        stream.open();
+        p.respond(undefined, 503);
+        await p.advance();
+        stream.error(stream.constructor.CONNECTING);
+        assert.match(p.html, /data-setup-observation[^>]*role="status"/);
+        const { observationInterrupted, observationLast } = require(`../src/locales/${lang}.json`).network.rebuildProgress;
+        assert.ok(observationInterrupted && observationLast);
+        assert.ok(p.observation.textContent.includes(observationInterrupted));
+        assert.ok(p.observation.textContent.includes(observationLast.split('{time}')[0]));
+        assert.match(p.observation.textContent, /\d/u);
+        const interrupted = p.observation.textContent;
+        assert.equal(p.meter.dataset.status, 'running');
+        assert.equal(p.percent.textContent, '40%');
+        const success = { ...detail, status: 'succeeded', percent: 100, completed: 5,
+            current: { step: 'finish', index: 1, count: 1 } };
+        stream.message(success);
+        stream.message({ ...detail, operationId: randomUUID() });
+        await p.advance();
+        assert.equal(p.observation.textContent, interrupted);
+        assert.deepEqual(settled, []);
+        stream.open(); // Last-Event-ID can suppress the first snapshot on reconnect.
+        assert.equal(p.observation.textContent, '');
+        await p.advance(2000);
+        assert.equal(p.observation.textContent, '');
+        assert.equal(p.percent.textContent, '40%');
+        stream.error(stream.constructor.CONNECTING);
+        assert.equal(p.observation.textContent, interrupted); // Opening the stream did not confirm a new stage or time.
+        stream.open();
+        stream.message({ ...detail, percent: 60 });
+        assert.equal(p.observation.textContent, '');
+        assert.equal(p.percent.textContent, '60%');
+        await p.advance(); // A failing fallback GET is not an outage after a matching SSE frame.
+        assert.equal(p.observation.textContent, '');
+        assert.equal(p.percent.textContent, '60%');
+        stream.error(stream.constructor.CLOSED);
+        assert.ok(p.observation.textContent);
+        p.respond(success);
+        await p.advance();
+        assert.deepEqual(settled, ['succeeded']);
+        assert.equal(p.meter.dataset.status, 'succeeded');
+        assert.equal(p.observation.textContent, '');
+        assert.ok(p.urls.every(url => url.endsWith(`/${id}/journal`)));
+    }
+});
+
+test('Wizard keeps the exported positional SSE observer contract', async () => {
+    const p = await setup('en'), id = randomUUID(), received = [], errors = [];
+    const close = p.progress.setupEvents(`/panel/wizard/progress/${id}/events`, detail => received.push(detail),
+        () => errors.push('closed'));
+    const [stream] = p.streams;
+    stream.open();
+    const frame = { operationId: id, kind: 'onboarding-wizard', status: 'running' };
+    stream.message(frame);
+    assert.deepEqual(JSON.parse(JSON.stringify(received)), [frame]);
+    stream.error(stream.constructor.CONNECTING);
+    assert.deepEqual(errors, []);
+    stream.error(stream.constructor.CLOSED);
+    assert.deepEqual(errors, ['closed']);
+    stream.message(frame);
+    assert.equal(received.length, 1);
+    close();
+});
+
+test('Setup does not show an outage while matching journal reads continue', async () => {
+    const p = await setup('en'), id = randomUUID(), nodeId = 'a'.repeat(24), settled = [];
+    p.respond({ operationId: id, kind: 'node-setup', nodeId, status: 'running', percent: 40, completed: 2, total: 5,
+        current: { step: 'core-install', index: 1, count: 1 }, events: [] });
+    p.progress.watchSetup(id, nodeId, value => settled.push(value));
+    await tick();
+    for (let i = 0; i < 2; i++) {
+        const stream = p.streams[i];
+        stream.error(stream.constructor.CLOSED);
+        assert.equal(p.observation.textContent, '');
+        await p.advance();
+        assert.equal(p.observation.textContent, '');
+        assert.equal(p.percent.textContent, '40%');
+    }
+    p.respond(undefined, 503);
+    p.streams[2].error(p.streams[2].constructor.CLOSED);
+    await p.advance();
+    assert.ok(p.observation.textContent);
+    assert.deepEqual(settled, []);
+    assert.ok(p.urls.every(url => url.endsWith(`/${id}/journal`)));
+});
 
 test('Setup paints only matching advisory SSE and falls back to the original GET without trusting raw log data', async () => {
     const p = await setup('en'), nodeId = 'a'.repeat(24), id = randomUUID(), next = randomUUID();

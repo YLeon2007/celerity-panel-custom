@@ -2,7 +2,8 @@
      data-checking="<%= t('nodes.rebuildIpv6Checking') %>" data-choose="<%= t('nodes.rebuildIpv6Choose') %>"
      data-none="<%= t('nodes.rebuildIpv6None') %>" data-no-tool="<%= t('nodes.rebuildIpv6NoTool') %>"
      data-saving="<%= t('nodes.rebuildIpv6Saving') %>" data-saved="<%= t('nodes.rebuildIpv6Saved') %>"
-     data-detect-failed="<%= t('nodes.rebuildIpv6DetectFailed') %>" data-save-unknown="<%= t('nodes.rebuildIpv6SaveUnknown') %>">
+     data-detect-failed="<%= t('nodes.rebuildIpv6DetectFailed') %>" data-save-unknown="<%= t('nodes.rebuildIpv6SaveUnknown') %>"
+     data-not-set="<%= t('nodes.rebuildIpv6NotSet') %>" data-detected-match="<%= t('nodes.rebuildIpv6DetectedMatch') %>">
     <label for="nodeIpv6Address"><%= t('nodes.rebuildIpv6Address') %></label>
     <%# The main card form must never submit this value as a side effect. %>
     <div class="input-with-button">
@@ -12,7 +13,9 @@
         <button type="button" class="btn btn-sm btn-primary" data-save disabled><%= t('nodes.rebuildIpv6Save') %></button>
     </div>
     <small><%= t('nodes.rebuildIpv6Hint') %></small>
+    <div><%= t('nodes.rebuildIpv6SavedAddress') %> <bdi data-saved-address><%= node.ipv6 || t('nodes.rebuildIpv6NotSet') %></bdi></div>
     <div role="status" aria-live="polite"></div>
+    <div data-detect-source hidden><%= t('nodes.rebuildIpv6Source') %></div>
     <div data-choices style="display:flex;flex-wrap:wrap;gap:6px"></div>
 </div>
 <script>
@@ -23,10 +26,16 @@
     const save = editor.querySelector('[data-save]');
     const status = editor.querySelector('[role=status]');
     const choices = editor.querySelector('[data-choices]');
+    const savedAddress = editor.querySelector('[data-saved-address]');
+    const source = editor.querySelector('[data-detect-source]');
     const labels = editor.dataset;
     let saved = input.value;
     let busy = false;
     let refreshRequired = false;
+    const canonical = value => {
+        if (typeof value !== 'string' || !/^[a-f0-9:]{2,39}$/i.test(value)) return '';
+        try { return new URL(`http://[${value}]/`).hostname; } catch { return ''; }
+    };
     const updateButtons = () => {
         detect.disabled = busy;
         save.disabled = busy || refreshRequired || input.value.trim() === saved;
@@ -41,6 +50,7 @@
     async function post(action, body, fallback) {
         status.textContent = action === 'ipv6' ? labels.saving : labels.checking;
         choices.replaceChildren();
+        source.hidden = true;
         busy = true;
         input.readOnly = action === 'ipv6';
         updateButtons();
@@ -74,16 +84,22 @@
         if (busy) return;
         const result = await post('detect-ipv6', {}, labels.detectFailed);
         if (!result) return;
+        if (!Array.isArray(result.addresses) || result.addresses.length > 16 || result.addresses.some(value => !canonical(value))) {
+            status.textContent = labels.detectFailed;
+            return;
+        }
         if (result.toolMissing || !result.addresses.length) {
             status.textContent = result.toolMissing ? labels.noTool : labels.none;
             return;
         }
         status.textContent = labels.choose;
+        source.hidden = false;
+        const savedCanonical = canonical(saved);
         for (const address of result.addresses) {
             const choice = document.createElement('button');
             choice.type = 'button';
             choice.className = 'btn btn-sm';
-            choice.textContent = address;
+            choice.textContent = canonical(address) === savedCanonical ? `${address} · ${labels.detectedMatch}` : address;
             choice.addEventListener('click', () => {
                 input.value = address;
                 updateButtons();
@@ -96,6 +112,7 @@
         const result = await post('ipv6', { ipv6: input.value, expectedIpv6: saved }, labels.saveUnknown);
         if (!result) return;
         saved = input.value = result.ipv6;
+        savedAddress.textContent = saved || labels.notSet;
         status.textContent = labels.saved;
         updateButtons();
     });
