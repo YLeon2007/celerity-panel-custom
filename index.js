@@ -694,16 +694,13 @@ async function startServer() {
 
         const { configureMainDrift, resetMainDrift } = require('./src/services/mainDrift');
         const db = mongoose.connection.db;
-        // An OFF boot must not admit untracked writers while old comparisons
-        // might survive into the next ON boot. Fail startup on an unknown reset
-        // rather than imposing a per-writer refusal in disabled mode.
+        configureMainDrift(db, { enabled: rebuildEnabled });
+        // Wait only for the first bounded attempt. OFF writers never depend on
+        // the reset ACK, and subsequent attempts do not gate startup.
         if (!rebuildEnabled) {
-            mainDriftModeReset = resetMainDrift(db, 'mode-disabled');
-            try { await mainDriftModeReset; }
-            finally { mainDriftModeReset = undefined; }
+            await resetDisabledMainDrift(() => resetMainDrift(db, 'mode-disabled'));
         }
         if (shutdownPromise !== undefined) return;
-        configureMainDrift(db, { enabled: rebuildEnabled });
 
         await l2tpRootLifecycle.startAfterDatabase();
         if (classicSettings || rebuildEnabled) {
@@ -1459,13 +1456,43 @@ const activeServers = [];
 // never a successful restart or evidence that remote writers have stopped.
 const HTTP_CLOSE_GRACE_MS = 10000;
 const SHUTDOWN_DEADLINE_MS = 30 * 60 * 1000;
+const MAIN_DRIFT_MODE_RETRY_MS = 30_000;
 
 let shutdownPromise;
 let shutdownExitCode = 0;
 let mainDriftModeReset;
+let mainDriftModeRetry;
+
+async function resetDisabledMainDrift(reset) {
+    if (shutdownPromise !== undefined) return;
+    // Register the admitted attempt before invoking the DB and make its
+    // uncertain outcome advisory even when shutdown is already joining it.
+    mainDriftModeReset = Promise.resolve().then(async () => {
+        if (shutdownPromise !== undefined) return true;
+        try {
+            await reset();
+            return true;
+        } catch {
+            logger.warn('[MainDrift] Disabled-mode reset not confirmed (C3_MAIN_DRIFT_MARK_UNCONFIRMED)');
+            return false;
+        }
+    });
+    const confirmed = await mainDriftModeReset;
+    mainDriftModeReset = undefined;
+    if (!confirmed && shutdownPromise === undefined) {
+        mainDriftModeRetry = setTimeout(() => {
+            mainDriftModeRetry = undefined;
+            void resetDisabledMainDrift(reset);
+        }, MAIN_DRIFT_MODE_RETRY_MS);
+        mainDriftModeRetry.unref();
+    }
+}
+
 function shutdown(signal) {
     if (signal === 'uncaughtException' || signal === 'startupFailure') shutdownExitCode = 1;
     if (shutdownPromise !== undefined) return shutdownPromise;
+    clearTimeout(mainDriftModeRetry);
+    mainDriftModeRetry = undefined;
     // A bootstrap signal can arrive during route-import yields, before the
     // lifecycle starts. Join the same admitted automatic DDL on this path too.
     const admittedInits = Object.values(mongoose.models).map(model => model.$init).filter(Boolean);

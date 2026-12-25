@@ -22,6 +22,15 @@ function mainDriftWriterFixture(t, { beforeMark, loseMarkAck = false } = {}) {
         },
         async updateMany(filter, update, options) {
             assert.deepEqual(options.writeConcern, { w: 'majority' });
+            if (Object.keys(filter).length === 0) {
+                assert.equal(options.upsert, false);
+                for (const row of rows.values()) {
+                    Object.assign(row, update.$set);
+                    for (const key of Object.keys(update.$unset || {})) delete row[key];
+                }
+                return { acknowledged: true, matchedCount: rows.size, modifiedCount: rows.size,
+                    upsertedCount: 0, upsertedId: null };
+            }
             const id = filter._id;
             const kind = Object.hasOwn(update.$unset ?? {}, 'expected') ? 'mark'
                 : Object.hasOwn(update.$set, 'expected') ? 'confirm' : 'status';
@@ -46,12 +55,13 @@ function mainDriftWriterFixture(t, { beforeMark, loseMarkAck = false } = {}) {
                 upsertedCount: Number(upserted), upsertedId: upserted ? id : null };
         },
     };
-    drift.configureMainDrift({ collection(name) {
+    const db = { collection(name) {
         assert.equal(name, drift.MAIN_DRIFT_COLLECTION);
         return collection;
-    } }, { enabled: true });
+    } };
+    drift.configureMainDrift(db, { enabled: true });
     t.after(() => drift.configureMainDrift(undefined, { enabled: false }));
-    return { drift, events, rows };
+    return { db, drift, events, rows };
 }
 
 module.exports = { mainDriftWriterFixture };

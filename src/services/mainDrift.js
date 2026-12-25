@@ -31,8 +31,8 @@ const insertOnly = _id => ({ _id, revision: { $in: [] } });
 const tickets = new WeakMap();
 let binding;
 
-// No model registration, DDL or I/O at import. The bootstrap owns mode changes
-// and must await resetMainDrift before allowing untracked writers after disable.
+// No model registration, DDL or I/O at import. The bootstrap owns the mode
+// and retries advisory disabled-mode resets independently of OFF writers.
 function configureMainDrift(db, { enabled } = {}) {
     binding = enabled === true ? { db } : undefined;
 }
@@ -227,9 +227,9 @@ async function readMainForDrift(nodeId, readFn, select = identity) {
     return value;
 }
 
-// Explicit maintenance operation; not gated on the feature being enabled.
-// The restore/disable caller must sequence this before resuming writers and,
-// for restore, after any import that could recreate the diagnostics collection.
+// Not gated on the feature being enabled. Restore requires an ACK before
+// import and excludes this collection from the archive. OFF startup treats
+// the same bounded attempt as advisory; the caller owns its retry lifecycle.
 async function resetMainDrift(db, source) {
     try {
         if (source !== 'restore' && source !== 'mode-disabled') throw refusal();

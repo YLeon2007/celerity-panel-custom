@@ -17,7 +17,7 @@ function harness({ httpPending = false, httpError = null, realPool = false, env 
     const timers = new Set();
     let now = 0;
     const timer = {
-        setTimeout(fn, delay) { const handle = { fn, at: now + delay, unref() { return this; } }; timers.add(handle); return handle; },
+        setTimeout(fn, delay) { const handle = { fn, at: now + delay, unref() { this.unreferenced = true; return this; } }; timers.add(handle); return handle; },
         clearTimeout(handle) { timers.delete(handle); },
     };
     const process = new EventEmitter();
@@ -44,7 +44,7 @@ function harness({ httpPending = false, httpError = null, realPool = false, env 
         sshPool: poolModule.exports,
         require: createRequire(path.join(root, 'index.js')),
         process, setTimeout: timer.setTimeout, clearTimeout: timer.clearTimeout,
-        logger: { info() {}, debug() {}, error(...args) { calls.push(`error:${args.join(' ')}`); }, warn() {} },
+        logger: { info() {}, debug() {}, error(...args) { calls.push(`error:${args.join(' ')}`); }, warn(...args) { calls.push(`warn:${args.join(' ')}`); } },
         l2tpRootLifecycle: { stop() { calls.push('worker-stop'); return drain.promise; } },
         backupService: { async stopRestoreWrites() {} },
         cacheService: { isConnected: () => true, redis: { async quit() { calls.push('redis-quit'); } } },
@@ -138,17 +138,178 @@ test('no secondary MAIN flag can bypass the majority reset when Rebuild is disab
     assert.ok(h.calls.includes('runtime-start'));
 });
 
-test('failed disabled-mode reset keeps startup closed', async () => {
-    const h = harness();
+function serveMode(db, { enabled = false, reset } = {}) {
+    const h = harness({ env: { C3_REBUILD_ENABLED: String(enabled), USE_CADDY: 'true' } });
+    const originalRequire = h.context.require;
+    const listener = { listen(_port, ...args) { h.calls.push('http-listen'); args.at(-1)(); }, close(done) { done(); } };
+    const modules = {
+        http: { createServer(app) { assert.equal(app, h.context.app); return listener; } },
+        './src/models/settingsModel': { get: async () => ({ deployment: { completed: true } }) },
+        './src/models/userDeviceModel': {},
+        './src/services/accessLogs/processService': { start() {} },
+        './src/services/accessLogs/clickhouseService': { isConfigured: async () => false },
+    };
+    Object.assign(h.context, {
+        app: {}, config: {}, classicSettings: enabled ? undefined : { listenAddress: '127.0.0.1' },
+        classicStartupComplete: false, setupWebSocketServer(server) { assert.equal(server, listener); },
+        require(name) { return Object.hasOwn(modules, name) ? modules[name] : originalRequire(name); },
+        setupCronJobs() {}, initSessionMiddleware() {}, async reloadSettings() {},
+        homepageService: { async init() {} }, expireScheduler: { async init() {} },
+        HyUser: { find: () => ({ select: async () => [] }), updateMany: async () => ({ modifiedCount: 0 }) },
+        HyNode: { updateMany: async () => ({ modifiedCount: 0 }) },
+    });
     h.context.connectMongo = async () => {};
-    h.context.mongoose.connection = { db: { collection() { return { updateMany() { return { acknowledged: false }; } }; } } };
+    h.context.mongoose.connection = { db: { collection(name) {
+        const rows = db.collection(name);
+        return { ...rows, updateMany(filter, update, options) {
+            const apply = () => rows.updateMany(filter, update, options);
+            if (Object.keys(filter).length !== 0) return apply();
+            assert.equal(update.$set.source, 'mode-disabled');
+            assert.equal(options.timeoutMS, 2000);
+            assert.equal(options.writeConcern.w, 'majority');
+            h.calls.push('reset');
+            return reset ? reset(apply) : apply();
+        } };
+    } }, collection: () => ({ async dropIndex() {}, indexes: async () => [] }) };
     h.context.l2tpRootLifecycle.startAfterDatabase = async () => h.calls.push('runtime-start');
-    h.context.cacheService.connect = async () => h.calls.push('http-prepare');
-    h.drain.resolve(); await h.start();
-    assert.ok(h.calls.some(call => call.includes('C3_MAIN_DRIFT_MARK_UNCONFIRMED')));
-    assert.equal(h.calls.includes('runtime-start'), false);
-    assert.equal(h.calls.includes('http-prepare'), false);
-    assert.equal(h.calls.at(-1), 'exit:1');
+    h.context.cacheService.connect = async () => {};
+    return h;
+}
+const modeFixture = t => require('../src/services/tests/helpers/mainDriftWriterFixture').mainDriftWriterFixture(t);
+const modeRoute = tag => ({ routing: { rules: [{ type: 'field', outboundTag: tag }] } });
+async function seedModeBaseline(drift, id = 'node') {
+    const image = modeRoute('original');
+    const ticket = await drift.beginMainWrite([id], { operationId: 'mode-test-publish' });
+    assert.ok(ticket);
+    await drift.confirmMainWrite(ticket, id, image);
+    return image;
+}
+const modeWarnings = h => h.calls.filter(call => call.startsWith('warn:') && call.includes('C3_MAIN_DRIFT_MARK_UNCONFIRMED'));
+const modeAttempts = h => h.calls.filter(call => call === 'reset').length;
+const retryTimers = h => [...h.timers].filter(timer => timer.unreferenced);
+async function stopMode(h) { h.process.emit('SIGTERM'); h.drain.resolve(); await flush(); }
+
+test('failed disabled-mode reset warns and admits HTTP and a Classic writer without waiting for the retry', async t => {
+    const { db, drift, events } = modeFixture(t);
+    const pending = deferred();
+    let attempts = 0;
+    const h = serveMode(db, { reset() {
+        if (++attempts === 1) throw new Error('private-mongo-fixture-detail');
+        return pending.promise;
+    } });
+    try {
+        h.drain.resolve();
+        await h.start();
+        assert.equal(modeWarnings(h).length, 1);
+        assert.equal(h.calls.some(call => call.includes('private-mongo-fixture-detail')), false);
+        assert.deepEqual(h.calls.filter(call => !call.startsWith('warn:')), ['reset', 'runtime-start', 'http-listen']);
+        assert.equal(h.context.classicStartupComplete, true);
+        assert.equal(retryTimers(h).length, 1);
+        await h.advance(retryTimers(h)[0].at);
+        assert.equal(modeAttempts(h), 2);
+        assert.equal(retryTimers(h).length, 0, 'do not schedule another retry until the in-flight one settles');
+        const { fixture, MAIN } = require('../src/services/tests/cascadeLegacyWriterFixture');
+        const f = fixture(), node = f.nodes[0];
+        const key = f.key(node._id, MAIN), prior = f.files.get(key);
+        assert.equal(await f.sync.updateXrayNodeConfig(node), true);
+        assert.notEqual(f.files.get(key), prior);
+        assert.ok(f.events.some(event => event.kind === 'upload' && event.file === MAIN));
+        assert.equal(f.locks.size, 0);
+        assert.equal(drift.isMainDriftEnabled(), false);
+        assert.deepEqual(events, []);
+    } finally { pending.resolve({ acknowledged: false }); await stopMode(h); }
+});
+
+test('lost disabled-mode reset ACK retries once after the pause and stops after a confirmed reset', async t => {
+    const { db, drift, rows } = modeFixture(t);
+    await seedModeBaseline(drift);
+    let attempts = 0;
+    const h = serveMode(db, { async reset(apply) {
+        const ack = await apply();
+        if (++attempts === 1) throw new Error('fixture ACK lost after application');
+        return ack;
+    } });
+    h.drain.resolve();
+    await h.start();
+    try {
+        assert.equal(modeWarnings(h).length, 1);
+        assert.equal(rows.get('node').status, 'unknown');
+        assert.equal(Object.hasOwn(rows.get('node'), 'expected'), false);
+        const first = rows.get('node').revision;
+        const [timer] = retryTimers(h);
+        assert.ok(timer.at > 0);
+        await h.advance(timer.at - 1);
+        assert.equal(modeAttempts(h), 1);
+        await h.advance(1);
+        assert.equal(modeAttempts(h), 2);
+        assert.notEqual(rows.get('node').revision, first);
+        assert.equal(rows.get('node').status, 'unknown');
+        assert.equal(modeWarnings(h).length, 1);
+        assert.deepEqual(retryTimers(h), []);
+        await h.advance(10 * timer.at);
+        assert.equal(modeAttempts(h), 2);
+    } finally { await stopMode(h); }
+});
+
+for (const during of ['pause', 'retry']) test(`shutdown during disabled-mode reset ${during} stops admission and drains only running work`, async t => {
+    const { db } = modeFixture(t), retry = deferred();
+    let attempts = 0;
+    const h = serveMode(db, { reset() { return ++attempts === 1 ? { acknowledged: false } : retry.promise; } });
+    h.drain.resolve();
+    await h.start();
+    const [timer] = retryTimers(h);
+    if (during === 'retry') await h.advance(timer.at);
+    try {
+        await stopMode(h);
+        assert.equal(h.timers.has(timer), false);
+        if (during === 'pause') {
+            timer.fn(); // Simulate a callback already dequeued when the signal arrived.
+            assert.equal(h.calls.at(-1), 'exit:0');
+        } else {
+            assert.equal(h.calls.includes('mongo-disconnect'), false);
+            assert.equal(h.calls.some(call => call.startsWith('exit:')), false);
+        }
+    } finally { retry.resolve({ acknowledged: false }); await flush(); }
+    await h.advance(2 * timer.at);
+    assert.equal(modeAttempts(h), during === 'retry' ? 2 : 1);
+    assert.deepEqual(retryTimers(h), []);
+    assert.deepEqual(h.calls.slice(-2), ['mongo-disconnect', 'exit:0']);
+});
+
+for (const viaOff of [false, true]) test(`MAIN baseline ${viaOff ? 'is invalidated across ON → OFF → ON' : 'survives ON restart and detects an external route change'}`, async t => {
+    const { db, drift, rows } = modeFixture(t);
+    const old = serveMode(db, { enabled: true });
+    old.drain.resolve();
+    await old.start();
+    const original = await seedModeBaseline(drift);
+    const published = structuredClone(rows.get('node'));
+    await stopMode(old);
+    assert.equal(modeAttempts(old), 0);
+    if (viaOff) {
+        const off = serveMode(db);
+        off.drain.resolve();
+        await off.start();
+        assert.equal(modeAttempts(off), 1);
+        assert.equal(drift.isMainDriftEnabled(), false);
+        assert.equal(rows.get('node').status, 'unknown');
+        assert.equal(Object.hasOwn(rows.get('node'), 'expected'), false);
+        await stopMode(off);
+    }
+    drift.configureMainDrift(undefined, { enabled: false }); // Drop only process-local state.
+    const on = serveMode(db, { enabled: true });
+    on.drain.resolve();
+    try {
+        await on.start();
+        assert.equal(modeAttempts(on), 0);
+        if (!viaOff) {
+            assert.deepEqual(rows.get('node'), published);
+            await drift.readMainForDrift('node', async () => original);
+            assert.equal((await drift.listMainDrift(['node']))[0].status, 'matched');
+        }
+        const changed = modeRoute('changed-off-panel');
+        assert.equal(await drift.readMainForDrift('node', async () => changed), changed);
+        assert.equal((await drift.listMainDrift(['node']))[0].status, viaOff ? 'unknown' : 'drift');
+    } finally { await stopMode(on); }
 });
 
 test('the validated stock Rebuild flag preserves the prior MAIN baseline on restart', async () => {
