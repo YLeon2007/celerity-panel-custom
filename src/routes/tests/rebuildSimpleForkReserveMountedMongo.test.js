@@ -1400,7 +1400,19 @@ test('real Mongo mounted simple fork: consented Add and Remove use four stock tr
                     edge(branch.inboundLinkId,P,R2,'reserve-removed'), edge(branch.geoOutboundLinkId,R2,A,'reserve-removed'),
                     edge(branch.outboundLinkId,R2,B,'reserve-removed')].sort((a, b) => a.id.localeCompare(b.id)),
             });
-        } else assert.equal(preview.body.previewGraph, undefined);
+        } else {
+            const nodeState = id => order.includes(slot(id, 'main')) ? 'restarting'
+                : order.includes(slot(id, 'bridge')) ? 'updated' : 'retained';
+            const edge = (id, source, target, state = 'retained') => ({ id, source, target, state });
+            assert.deepEqual(preview.body.previewGraph, {
+                version: 1, kind: 'add-reserve',
+                nodes: [P,R1,R2,A,B].map((id, i) => ({ id, label: `Fixture ${roles.get(id)} ${i+1}`,
+                    state: nodeState(id), role: roles.get(id), flag: '', status: 'unknown' })),
+                edges: [edge(ANCHOR,P,R1), edge(PA,R1,A), edge(PB,R1,B),
+                    edge(branch.inboundLinkId,P,R2,'reserve-added'), edge(branch.geoOutboundLinkId,R2,A,'reserve-added'),
+                    edge(branch.outboundLinkId,R2,B,'reserve-added')].sort((a, b) => a.id.localeCompare(b.id)),
+            });
+        }
         const contacted = f.host.contacts.length, appliedFrom = f.mongo.commands.length;
         const operation = randomUUID();
         const applied = await f.normalApply(previewId, operation, reserveRestart.consentToken);
