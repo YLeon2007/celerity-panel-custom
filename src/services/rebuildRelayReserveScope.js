@@ -651,6 +651,7 @@ function planSimpleForkScope(input, shape) {
         },
     }) });
     Object.defineProperties(plan, { controller: { value: controller }, probeInbounds: { value: Object.freeze(probeInbounds) },
+        addGraphLinks: { value: adding ? attached.links : undefined },
         changedProfileBytes: { value(nodeId, profile) {
             const key = slot({ nodeId, profile });
             need(changed.has(key));
@@ -823,7 +824,8 @@ function planRelayReserveScope(input) {
             desired = { ...detached, dialerVersions };
             exactComposition(newIndex, composeRebuildProfiles(desired), nodes);
         }
-        Object.defineProperties(plan, { changedProfileBytes: { value(nodeId, profile) {
+        Object.defineProperties(plan, { addGraphLinks: { value: adding ? desired.links : undefined },
+            changedProfileBytes: { value(nodeId, profile) {
             const key = slot({ nodeId, profile });
             if (!changed.has(key)) throw refusal();
             return { before: Buffer.from(json(oldIndex.get(key))), after: Buffer.from(json(newIndex.get(key))) };

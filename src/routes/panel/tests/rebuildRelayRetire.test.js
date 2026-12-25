@@ -98,6 +98,28 @@ function checked(response, status) {
 }
 
 const getPreview = async (f, nodeId = id) => checked(await f.send(url('preview', nodeId)), 200).preview;
+
+test('retirement graph is a read-only projection for delete and abandon, never force or refusal', async t => {
+    const f = mount(t);
+    const previewGraph = { version: 1, kind: 'retire-node', nodes: [
+        { id, label: 'Retiring relay', state: 'removed', role: 'relay', flag: '', status: 'offline' },
+    ], edges: [] };
+    f.state.extra = { previewGraph };
+    const enabled = await getPreview(f);
+    assert.deepEqual(enabled.previewGraph, previewGraph);
+    f.state.activeClients = 1;
+    assert.equal((await getPreview(f)).previewGraph, undefined);
+    f.state.mode = 'abandon';
+    f.state.activeClients = null;
+    const abandon = await getPreview(f);
+    assert.deepEqual(abandon.previewGraph, previewGraph);
+    assert.notEqual(abandon.ticket, enabled.ticket);
+    f.state.allowed = false;
+    const refused = await getPreview(f);
+    assert.equal(refused.previewGraph, undefined);
+    assert.equal(refused.ticket, undefined);
+    assert.ok(f.calls.every(call => call.action === 'preview'));
+});
 const submit = (f, ticket, decision, opts) => f.send(url('confirm'), { body: { ticket, decision }, ...opts });
 
 test('the mounted node list renders a CSRF-bound relay action but does not preview on page load', async t => {

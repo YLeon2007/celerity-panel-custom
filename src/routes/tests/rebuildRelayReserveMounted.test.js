@@ -1148,6 +1148,17 @@ test('mounted restart-only shared portal binds separate consent to Add and Remov
         const before=reserveEstate(f), seen=f.dispatches.length;
         const preview=await f.preview();
         const expectedPreview=allowed(preview);
+        if (!removing) {
+            const { previewGraph: graph } = preview.body;
+            assert.equal(graph?.kind, 'add-reserve');
+            assert.deepEqual(graph.nodes.map(({id,state})=>[id,state]), [
+                [P,'restarting'],[M,'retained'],[R,'restarting'],[G,'updated'],[S,'retained'],[T,'retained'],
+            ]);
+            assert.deepEqual(graph.edges.map(({id,state})=>[id,state]),[
+                [INGRESS,'reserve-added'],[EGRESS,'reserve-added'],[ANCHOR,'retained'],[EXIT,'retained'],
+                [SIBLING,'retained'],[SIBLING_EXIT,'retained'],
+            ]);
+        }
         const {portalRestart}=preview.body;
         assert.deepEqual(portalRestart,{nodeId:P,version:'26.3.27',consentToken:portalRestart?.consentToken});
         assert.match(portalRestart.consentToken,/^[a-f0-9]{64}$/);
@@ -1161,6 +1172,13 @@ test('mounted restart-only shared portal binds separate consent to Add and Remov
         const stale=await send(expectedPreview,portalRestart.consentToken);
         assert.equal(stale.status,409,JSON.stringify(stale));
         assert.equal(stale.body.error.code,'REBUILD_PREVIEW_CHANGED');
+        assert.equal(stale.body.previewGraph,undefined);
+        if (!removing) {
+            const hot=await f.preview();
+            assert.notEqual(allowed(hot),expectedPreview);
+            assert.equal(hot.body.previewGraph.nodes.find(node=>node.id===P).state,'updated');
+            assert.deepEqual(hot.body.previewGraph.edges,preview.body.previewGraph.edges);
+        }
         fault.portalMode='restart';
         assert.equal(f.dispatches.length,seen);
         assert.deepEqual(reserveEstate(f),before);
@@ -1210,6 +1228,7 @@ test('mounted unknown portal binary reports the observed version without dispatc
     const refused=await f.preview();
     assert.equal(refused.status,409,JSON.stringify(refused));
     assert.equal(refused.body.error.code,'REBUILD_RELAY_RESERVE_PORTAL_CORE_UNSUPPORTED');
+    assert.equal(refused.body.previewGraph,undefined);
     assert.match(refused.body.error.message,/26\.3\.27/);
     assert.deepEqual(f.dispatches,[]);
     assert.deepEqual(reserveEstate(f),before);

@@ -257,7 +257,10 @@ function createRebuildRelayRetire({ Link, Node, State, L2tpUser, env, sync, rela
             if (!equal(await image(nodeId), data.before)) throw changed();
             await verifyLinks(nodeId, graph.previewId);
             await verify();
+            // Online L2TP removal changes the target profile before Retire can
+            // prove its final execution plan. The opening graph is incomplete.
             const estimate = Object.freeze({ nodeId, mode, allowed, accountCount, activeClients, unavailableSince,
+                ...(allowed && (mode === 'abandon' || !data.installed) && graph.previewGraph && { previewGraph: graph.previewGraph }),
                 ...(!graph.allowed && { code: 'REBUILD_RETIRE_PROTECTED_CHANGE' }) });
             return { estimate, resume: allowed && (until => apply(estimate, data, graph, l2tp, until)) };
         });

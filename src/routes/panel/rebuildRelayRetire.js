@@ -61,7 +61,7 @@ async function freshPreview(req, nodeId) {
     const ticket = randomBytes(32).toString('hex');
     tickets.set(ticket, { sessionId: req.sessionID, actor: req.session.adminUsername, nodeId,
         expires: now + ttl, estimate, decision, activeClients });
-    return { ...preview, ticket };
+    return { ...preview, ticket, ...(decision !== 'force' && estimate.previewGraph && { previewGraph: estimate.previewGraph }) };
 }
 
 function safeRefusal(error) {

@@ -19,7 +19,8 @@ const previewLabels = Object.fromEntries(previewKeys.map(key => [key, t('network
 const observationOnly = locals.rebuildPreviewObservationOnly === true;
 previewLabels.previewGraph = Object.fromEntries([
     'removeLinkTitle', 'removeReserveTitle', 'retainedNode', 'changedNode', 'removedNode',
-    'retainedEdge', 'removedEdge', 'reserveRemovedEdge',
+    'retainedEdge', 'removedEdge', 'reserveRemovedEdge', 'applyTitle', 'addReserveTitle', 'retireNodeTitle',
+    'updatedNode', 'restartingNode', 'removedRestartingNode', 'addedEdge', 'reserveAddedEdge',
 ].map(key => [key, t('network.rebuildPreview.previewGraph.' + key)]));
 previewLabels.previewGraph.roles = Object.fromEntries(['portal', 'relay', 'bridge', 'standalone', 'cdn']
     .map(key => [key, t('network.map.role.' + key)]));
@@ -187,8 +188,8 @@ if (locals.canEditRelayReserve) {
     }
     #rebuildPreviewWarning, #rebuildPreviewDetails { white-space: pre-wrap; }
     #rebuildPreviewResolution:empty { margin: 0; }
-    #rebuildPreviewGraph { margin-top: 1rem; }
-    #rebuildPreviewGraph h3 { margin: 0 0 .5rem; font-size: 1rem; }
+    :is(#rebuildPreviewGraph, #relayRetireGraph) { margin-top: 1rem; }
+    :is(#rebuildPreviewGraph, #relayRetireGraph) h3 { margin: 0 0 .5rem; font-size: 1rem; }
     .rebuild-graph-viewport { max-height: min(38vh, 23rem); overflow: auto; background: var(--nm-stage);
         border: 1px solid #475569; border-radius: .5rem; }
     @media (max-width: 660px) { .rebuild-graph-viewport { max-height: none; } }
@@ -196,17 +197,28 @@ if (locals.canEditRelayReserve) {
         font: 13px 'Twemoji Country Flags', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
     .rebuild-graph-plane { position: absolute; inset: 0 auto auto 0; transform-origin: top left; }
     .rebuild-graph-lines { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
-    #rebuildPreviewGraph .nmg-card { box-sizing: border-box; padding-right: 24px; }
-    #rebuildPreviewGraph .nmg-card .nm { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+    :is(#rebuildPreviewGraph, #relayRetireGraph) .nmg-card { box-sizing: border-box; padding-right: 24px; }
+    :is(#rebuildPreviewGraph, #relayRetireGraph) .nmg-card .nm { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
         line-height: 14px; white-space: normal; overflow-wrap: anywhere; }
     #rebuildPreviewGraph .nmg-card.preview-changed { opacity: 1; outline: 2px solid #facc15; }
-    #rebuildPreviewGraph .nmg-card.preview-removed { outline: 2px solid #f87171; }
-    #rebuildPreviewGraph .nm-conn.preview-removed { stroke: #f87171; stroke-width: 3; stroke-dasharray: none; }
+    :is(#rebuildPreviewGraph, #relayRetireGraph) .nmg-card.preview-removed { outline: 2px solid #f87171; }
+    :is(#rebuildPreviewGraph, #relayRetireGraph) .nmg-card.preview-restarting { opacity: 1; outline: 2px solid #facc15; }
+    #relayRetireGraph .nmg-card.preview-removed-restarting { opacity: 1; outline: 2px solid #f87171; border-color: #facc15; }
+    #relayRetireGraph .rebuild-graph-node-cross,
+    :is(#rebuildPreviewGraph, #relayRetireGraph) .rebuild-graph-node-mark {
+        position: absolute; right: 4px; bottom: 1px; font: 700 13px sans-serif; color: #94a3b8;
+    }
+    #relayRetireGraph .rebuild-graph-node-cross { color: #f87171; }
+    :is(#rebuildPreviewGraph, #relayRetireGraph) :is(.preview-restarting, .preview-removed-restarting) .rebuild-graph-node-mark { color: #facc15; }
+    :is(#rebuildPreviewGraph, #relayRetireGraph) .nm-conn.preview-removed { stroke: #f87171; stroke-width: 3; stroke-dasharray: none; }
     #rebuildPreviewGraph .nm-conn.preview-reserve-removed { stroke: #f9a8d4; stroke-width: 3; stroke-dasharray: 6 5; }
-    #rebuildPreviewGraph .nm-conn.preview-retained { stroke: #94a3b8; stroke-dasharray: none; }
+    :is(#rebuildPreviewGraph, #relayRetireGraph) .nm-conn.preview-retained { stroke: #94a3b8; stroke-dasharray: none; }
+    #rebuildPreviewGraph .nm-conn:is(.preview-added, .preview-reserve-added) { stroke: #4ade80; stroke-width: 3; }
+    #rebuildPreviewGraph .nm-conn.preview-reserve-added { stroke-dasharray: 6 5; }
     .rebuild-graph-cross { fill: #f87171; stroke: var(--nm-stage); stroke-width: 5; paint-order: stroke;
         font: 700 24px sans-serif; dominant-baseline: central; text-anchor: middle; }
     .rebuild-graph-cross.reserve-removed { fill: #f9a8d4; }
+    .rebuild-graph-cross:is(.added, .reserve-added) { fill: #4ade80; }
     .rebuild-graph-legend { display: flex; flex-wrap: wrap; gap: .35rem 1rem; margin: .5rem 0 0;
         padding: 0; list-style: none; font-size: .875rem; }
     .rebuild-graph-legend li { display: flex; align-items: center; gap: .4rem; }
@@ -216,7 +228,7 @@ if (locals.canEditRelayReserve) {
     .rebuild-graph-icon.edge::before { content: ''; position: absolute; inset: 50% 0 auto;
         border-top: 2px solid currentColor; z-index: -1; }
     .rebuild-graph-icon.edge { isolation: isolate; }
-    .rebuild-graph-icon.reserve-removed::before { border-top-style: dashed; }
+    .rebuild-graph-icon:is(.reserve-removed, .reserve-added)::before { border-top-style: dashed; }
     .rebuild-preview-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: .5rem; margin-top: 1rem; }
     .rebuild-preview-actions button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
     /* Link path editor: same modal look as the Rebuild preview. */
@@ -331,6 +343,6 @@ window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/<
 </script>
 <%- include('rebuild-operation-progress') %>
 <% if (locals.modernMap !== true) { %>
-<template id="rebuildPreviewGraphStyles"><link rel="stylesheet" href="/css/network-map.css?v=a03a8e454aab1a46"></template>
+<template id="rebuildPreviewGraphStyles"><link rel="stylesheet" href="/css/network-map.css?v=ea2d673928648a78"></template>
 <% } %>
-<script src="/js/rebuild-preview.js?v=302f5929e29ca97d"></script>
+<script src="/js/rebuild-preview.js?v=544390588e862a3a"></script>

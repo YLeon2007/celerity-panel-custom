@@ -323,7 +323,11 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
             await requireCarriers([plan.siblingCarrier, ...(restoredPrimary ? [restoredPrimary] : [])], true);
         }
     };
-    return { binding, portalRestart, async activate() {
+    const previewMainRestarts = preview && plan.direction === 'add'
+        ? plan.startup.filter(({ nodeId, profile }) => nodeId === directNodeId ||
+            profile === 'main' && !replacementScope(roles.get(nodeId), plan.direction, nodeId).hotPortal).map(row => row.nodeId)
+        : undefined;
+    return { binding, portalRestart, previewMainRestarts, async activate() {
         need(!preview && typeof retain === 'function', 'REBUILD_LOCK_LOST');
         const operationId = randomUUID();
         try {

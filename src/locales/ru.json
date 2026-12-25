@@ -2276,12 +2276,20 @@
       "previewGraph": {
         "removeLinkTitle": "Топология после удаления",
         "removeReserveTitle": "Топология после отключения резерва",
+        "applyTitle": "Изменения топологии при применении",
+        "addReserveTitle": "Топология после добавления резерва",
+        "retireNodeTitle": "Изменения топологии при выводе узла",
         "retainedNode": "Сохранённый узел",
         "changedNode": "Изменённый узел",
         "removedNode": "Удаляемый узел",
         "retainedEdge": "Сохранённая связь",
         "removedEdge": "Удаляемая связь",
-        "reserveRemovedEdge": "Отключаемая резервная связь"
+        "reserveRemovedEdge": "Отключаемая резервная связь",
+        "updatedNode": "Узел с изменениями",
+        "restartingNode": "Перезапуск MAIN",
+        "removedRestartingNode": "Удаляемый узел с перезапуском MAIN",
+        "addedEdge": "Добавляемая связь",
+        "reserveAddedEdge": "Добавляемая резервная связь"
       },
       "linkRemoval": {
         "fallbackTitle": "Дополнительные инбаунды, которые перейдут на маршрут по умолчанию",

@@ -2276,12 +2276,20 @@
       "previewGraph": {
         "removeLinkTitle": "Topology after removal",
         "removeReserveTitle": "Topology after reserve withdrawal",
+        "applyTitle": "Topology changes on Apply",
+        "addReserveTitle": "Topology after adding the reserve",
+        "retireNodeTitle": "Topology changes on node retirement",
         "retainedNode": "Retained node",
         "changedNode": "Changed node",
         "removedNode": "Removed node",
         "retainedEdge": "Retained link",
         "removedEdge": "Removed link",
-        "reserveRemovedEdge": "Withdrawn reserve link"
+        "reserveRemovedEdge": "Withdrawn reserve link",
+        "updatedNode": "Node with changes",
+        "restartingNode": "MAIN restart",
+        "removedRestartingNode": "Removed node with a MAIN restart",
+        "addedEdge": "Added link",
+        "reserveAddedEdge": "Added reserve link"
       },
       "linkRemoval": {
         "fallbackTitle": "Extra inbounds that will switch to the default route",

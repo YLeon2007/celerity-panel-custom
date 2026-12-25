@@ -1,4 +1,4 @@
-// Standalone renderer for the server's removal Preview, not the map store.
+// Standalone renderer for the server's Preview, not the map store.
 import cytoscape from 'cytoscape';
 import cytoscapeDagre from 'cytoscape-dagre';
 import { h, svg } from '../ui/dom.js';
@@ -8,16 +8,20 @@ import { edgeLanes } from './edge-lanes.js';
 cytoscape.use(cytoscapeDagre);
 
 const nodeStates = { retained: ['retainedNode', '#94a3b8'], changed: ['changedNode', '#facc15'],
-    removed: ['removedNode', '#f87171'] };
+    removed: ['removedNode', '#f87171'], updated: ['updatedNode', '#94a3b8', '~'],
+    restarting: ['restartingNode', '#facc15', '↻'], 'removed-restarting': ['removedRestartingNode', '#facc15', '×↻'] };
 const edgeStates = { retained: ['retainedEdge', '#94a3b8'], removed: ['removedEdge', '#f87171', '×'],
-    'reserve-removed': ['reserveRemovedEdge', '#f9a8d4', '×'], blocking: ['blockingEdge', '#fbbf24', '!'] };
+    'reserve-removed': ['reserveRemovedEdge', '#f9a8d4', '×'], blocking: ['blockingEdge', '#fbbf24', '!'],
+    added: ['addedEdge', '#4ade80', '+'], 'reserve-added': ['reserveAddedEdge', '#4ade80', '+'] };
+const titles = { 'remove-node': 'removeNodeTitle', 'retire-node': 'retireNodeTitle', 'remove-link': 'removeLinkTitle',
+    'remove-reserve': 'removeReserveTitle', apply: 'applyTitle', 'add-reserve': 'addReserveTitle' };
 const PADDING = 16;
 
 export function mount(container, graph, copy, onFailure) {
     const plot = h('div.rebuild-graph-plot', { role: 'img' });
     const viewport = h('div.rebuild-graph-viewport', { tabindex: '0' }, plot);
-    const nodeRemoval = graph.kind === 'remove-node';
-    const title = h('h3', null, copy[nodeRemoval ? 'removeNodeTitle' : graph.kind === 'remove-link' ? 'removeLinkTitle' : 'removeReserveTitle']);
+    const nodeRemoval = graph.kind === 'remove-node' || graph.kind === 'retire-node';
+    const title = h('h3', null, copy[titles[graph.kind]]);
     const legend = h('ul.rebuild-graph-legend');
     const plane = h('div.rebuild-graph-plane');
     const lines = svg('svg', { class: 'rebuild-graph-lines', 'aria-hidden': 'true' });
@@ -58,6 +62,8 @@ export function mount(container, graph, copy, onFailure) {
         card.classList.add(`preview-${node.state}`);
         if (nodeRemoval && node.state === 'removed') {
             card.append(h('span.rebuild-graph-node-cross', { 'aria-hidden': 'true' }, '×'));
+        } else if (nodeStates[node.state][2]) {
+            card.append(h('span.rebuild-graph-node-mark', { 'aria-hidden': 'true' }, nodeStates[node.state][2]));
         }
         visuals.set(node.key, card);
         plane.append(card);

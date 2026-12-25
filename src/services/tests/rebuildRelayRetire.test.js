@@ -518,7 +518,14 @@ test('both network refusals permit abandon; only survivors are observed by the g
     const observed = Date.parse(estimate.unavailableSince);
     assert.ok(observed >= started && observed <= Date.now());
     assert.deepEqual(estimate, { nodeId: id, mode: 'abandon', activeClients: null, accountCount: 1, allowed: true,
-        unavailableSince: new Date(observed).toISOString() });
+        unavailableSince: new Date(observed).toISOString(), previewGraph: { version: 1, kind: 'retire-node', nodes: [
+            { id, label: 'relay', role: 'relay', state: 'removed', flag: '', status: 'unknown' },
+            { id: portal, label: 'portal', role: 'portal', state: 'restarting', flag: '', status: 'unknown' },
+            { id: exit, label: 'bridge', role: 'bridge', state: 'restarting', flag: '', status: 'unknown' },
+        ], edges: [
+            { id: '1'.repeat(24), source: portal, target: id, state: 'removed' },
+            { id: '2'.repeat(24), source: id, target: exit, state: 'removed' },
+        ] } });
     f.trace.length = 0;
     assert.deepEqual(await f.confirm(estimate, 'abandon'), { nodeId: id, status: 'deleted' });
     noTarget(f);
@@ -745,6 +752,18 @@ for (const queueOnly of [false, true]) test(`real SSH one-shot ${queueOnly ? 'qu
     if (!queueOnly) { assert.equal(estimate.mode, 'abandon'); assert.equal(estimate.activeClients, null); }
     assert.equal(destroys, queueOnly ? 0 : 1);
     assert.equal(NodeSSH._waitQueue.length, 0);
+});
+
+test('an online retirement that first removes L2TP does not publish its opening graph', async t => {
+    const f = fixture(t);
+    const graph = await f.first.locks.run(verify => f.first.retireGraph({ nodeId: id, mode: 'online', preview: true }, verify));
+    assert.equal(graph.previewGraph?.kind, 'retire-node');
+    const estimate = await f.preview();
+    assert.equal(estimate.mode, 'online');
+    assert.equal(estimate.activeClients, 0);
+    assert.equal(estimate.allowed, true);
+    assert.equal(estimate.previewGraph, undefined);
+    noEffects(f);
 });
 
 test('outage time uses bounded observations across factories, not lastSync or status flags', async t => {

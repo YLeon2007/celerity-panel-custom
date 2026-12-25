@@ -182,6 +182,11 @@ test('abandon rebuilds both disconnected halves and inactive/tombstone neighbors
     const preview = await f.run({ preview: true });
     assert.equal(preview.allowed, true);
     assert.deepEqual(preview.nodes.map(n => n.nodeId), [portal, exit, upstream, retiredPeer]);
+    assert.deepEqual(preview.previewGraph?.nodes.map(({id,state})=>[id,state]), [
+        [portal,'restarting'], [relay,'removed'], [exit,'restarting'], [upstream,'restarting'], [retiredPeer,'restarting'],
+    ]);
+    assert.deepEqual(preview.previewGraph.edges.map(({id,state})=>[id,state]), f.links.slice(0,4)
+        .map(({_id},i)=>[_id,i===3?'retained':'removed']));
     noWrite(f);
     f.trace.length = 0;
     const before = structuredClone(f.links);
@@ -217,11 +222,13 @@ test('online cleans target MAIN and BRIDGE after a fresh preview; ordinary L2TP 
     const f = fixture(t, { offline: false, onlineL2tp: true });
     const original = await f.run({ preview: true });
     assert.equal(original.allowed, true);
+    assert.equal(original.previewGraph?.nodes.find(node=>node.id===relay)?.state,'removed-restarting');
     await assert.rejects(f.run({ preview: false, expectedPreview: original.previewId }), { code: 'REBUILD_L2TP_STATE_TRANSITION' });
     f.removeL2tp();
     const fresh = await f.run({ preview: true });
     assert.notEqual(original.previewId, fresh.previewId);
     assert.equal(original.survivorPreview, fresh.survivorPreview);
+    assert.deepEqual(original.previewGraph,fresh.previewGraph);
     await assert.rejects(f.run({ preview: false, expectedPreview: original.previewId }), { code: 'REBUILD_PREVIEW_CHANGED' });
     noWrite(f);
     await f.run({ preview: false, expectedPreview: fresh.previewId });

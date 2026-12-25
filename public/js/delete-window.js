@@ -9,7 +9,7 @@
     const title = part('Title'), subject = part('Target'), status = part('Status'), body = part('Body');
     const details = part('Details'), codes = part('Codes'), graphArea = part('Graph'), graphFallback = part('GraphFallback');
     const actions = part('Actions'), close = part('Close');
-    const graphUrl = '/js/network/dist/preview-graph.js?v=10de1268eadc4d29';
+    const graphUrl = '/js/network/dist/preview-graph.js?v=9640072fd55205bd';
     const MAX_ROWS = 128, MAX_BYTES = 256 * 1024, READ_MS = 7500;
     const kinds = ['node', 'link'];
     const roles = ['portal', 'relay', 'bridge', 'standalone', 'cdn'];

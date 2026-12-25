@@ -8,14 +8,17 @@
     const target = dialog.querySelector('[data-retire-target]');
     const message = dialog.querySelector('[data-retire-message]');
     const status = dialog.querySelector('[data-retire-status]');
+    const graph = dialog.querySelector('[data-retire-graph]');
     const approve = dialog.querySelector('[data-retire-confirm]');
     const close = dialog.querySelector('[data-retire-close]');
     const buttons = [...document.querySelectorAll('[data-retire-node]')];
     const validCount = n => Number.isSafeInteger(n) && n >= 0;
     const put = (key, name, value) => copy[key].replace(`{${name}}`, () => value);
-    let selected = null, approval = null, submitting = false, reloadOnClose = false;
+    let selected = null, approval = null, submitting = false, reloadOnClose = false, clearGraph;
 
     function hideApproval() {
+        clearGraph?.();
+        clearGraph = undefined;
         approval = null;
         approve.hidden = true;
         approve.disabled = true;
@@ -57,6 +60,10 @@
         approve.textContent = label;
         approve.disabled = false;
         approve.hidden = false;
+        if (decision !== 'force') {
+            try { clearGraph = window.C3RebuildPreview?.showRetireGraph(graph, dialog, preview.previewGraph, context.id); }
+            catch { /* The confirmation above does not depend on the graph. */ }
+        }
         return true;
     }
 

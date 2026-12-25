@@ -13,7 +13,9 @@ retireMessages.close = t('common.close');
     #relay-retire-dialog { position: fixed; inset: 0; margin: auto; height: fit-content; max-height: calc(100% - 2rem);
         box-sizing: border-box; padding: 1.25rem; color: inherit; background: var(--bg-elevated, #1f1f23);
         width: min(36rem, calc(100% - 2rem)); overflow: auto; }
-    #relay-retire-dialog h3 { margin: 0 0 .75rem; }
+    #relay-retire-title { margin: 0 0 .75rem; }
+    #relay-retire-dialog:has(#relayRetireGraph:not([hidden])) { width: min(68rem, calc(100% - 2rem)); }
+    #relayRetireGraph .rebuild-graph-plot { color: #f8fafc; }
     #relay-retire-dialog p { margin: 0 0 .5rem; }
     #relay-retire-dialog .form-actions { margin-top: 1rem; }
     #relay-retire-dialog::backdrop { background: rgb(0 0 0 / 70%); }
@@ -28,9 +30,10 @@ retireMessages.close = t('common.close');
     <p data-retire-target></p>
     <p id="relay-retire-message" data-retire-message></p>
     <p role="status" data-retire-status></p>
+    <div id="relayRetireGraph" data-retire-graph hidden></div>
     <div class="form-actions">
         <button type="button" class="btn" data-retire-close autofocus><%= t('common.cancel') %></button>
         <button type="button" class="btn btn-danger" data-retire-confirm hidden disabled></button>
     </div>
 </dialog>
-<script src="/js/rebuild-relay-retire.js?v=1515cbd62dda4779" defer></script>
+<script src="/js/rebuild-relay-retire.js?v=59b87afd160d90b7" defer></script>

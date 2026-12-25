@@ -3,7 +3,7 @@ const {isDeepStrictEqual}=require('node:util');
 const {isRebuildEnabled,scopedMode,scopedModeIssue}=require('./rebuildMode');
 const {runRebuild,runRetireGraph,retirementScope,componentFor,fingerprintLinks,hasProtectedClientInbound,profilePreview,
     isOrdinaryMembershipConsent,isOrdinaryScopedPreview,isCascadePublicationPreview,exactRemovalRequest,isRelayReservePreview}=require('./rebuildCoordinator');
-const {removalPreviewGraph}=require('./rebuildRemovalPreviewGraph');
+const { removalPreviewGraph, plannedPreviewGraph } = require('./rebuildRemovalPreviewGraph');
 const {cascadePublicationField,configuredForPublication,captureCascadePublication,preflightCascadePublication,
     settleCascadePublication,verifyCascadePublication}=require('./rebuildCascadePublicationSettlement');
 const {ordinaryScopedReasons:scopedReason,portalIdentityRequired,peerIdentityRequired,pythonStdlibMissing,activationNotDispatched,scopeFailureDetail,verifyScopedConnection}=require('./rebuildOrdinaryScopedRefusals');
@@ -1129,7 +1129,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         // Full Sync path or a new global stale-unlock policy.
         const accountAuthority=alreadyHeld===undefined&&!retire&&!nodeSelected&&!req.remove&&!settledRelay&&hasAccountMapReceiver()&&
             Boolean(State.schema?.path(accountMapField))&&(req.preview===true||req.expectedPreview?.length===128);
-        const baseline=new Map(), inventoryNames=new Map();
+        const baseline=new Map(), inventoryNames=new Map(), previewCards=new Map();
         let kcpAdmission;
         const keyRoot=retire||exactRemoval?env.ENCRYPTION_KEY:undefined;
         // Keep the existing preparation/validation and envelope format. Join
@@ -1636,9 +1636,13 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 // The settled opening still contains the owned branch. The
                 // startup roster alone omits untouched primary and sibling nodes.
                 const cardFor = id=>nodes.find(node=>String(node._id)===id);
-                const previewGraph = req.preview && plan.direction==='remove' ? removalPreviewGraph({kind:'remove-reserve',
-                    nodes:opening.snapshotNodes.map(row=>String(row._id)),links:opening.snapshotLinks,removedIds:plan.ownedLinkIds,
-                    changedIds:plan.changedProfiles.map(row=>row.nodeId),nameFor:id=>cardFor(id)?.name,cardFor}) : undefined;
+                const changedIds = plan.changedProfiles.map(row=>row.nodeId);
+                const nameFor = id=>cardFor(id)?.name;
+                const previewGraph = !req.preview ? undefined : plan.direction==='remove'
+                    ? removalPreviewGraph({kind:'remove-reserve',nodes:opening.snapshotNodes.map(row=>String(row._id)),
+                        links:opening.snapshotLinks,removedIds:plan.ownedLinkIds,changedIds,nameFor,cardFor})
+                    : plannedPreviewGraph({kind:'add-reserve',nodes:nodes.map(row=>String(row._id)),links:plan.addGraphLinks,
+                        affectedIds:plan.ownedLinkIds,restartIds:lane.previewMainRestarts,changedIds,nameFor,cardFor});
                 return {binding:scopedDigest(linkSnapshotBytes({wire:lane.binding,cores,states:rawStates,reserveRestart,
                     ...(directBinding && { directBinding:relayBindingIdentity(directBinding) })})),
                     portalRestart:plan.simple?undefined:lane.portalRestart,reserveRestart,previewGraph,
@@ -1758,15 +1762,23 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         },
                     };
                 }
-                for(const node of nodes)inventoryNames.set(String(node._id),node.name);
+                for(const node of nodes){
+                    const id=String(node._id);
+                    inventoryNames.set(id,node.name);
+                    if(req.preview)previewCards.set(id,node);
+                }
                 if(retire){
                     // Abandon only reads the target card identity/role. No
                     // target credentials, state, binding or profiles are needed.
                     const target=req.mode==='online'?nodes.find(n=>String(n._id)===req.nodeId):
-                        (await Node.find({_id:{$in:[req.nodeId]}}).select('_id type active cascadeRole role useCustomConfig ip').lean())[0];
+                        (await Node.find({_id:{$in:[req.nodeId]}}).select(`_id type active cascadeRole role useCustomConfig ip${req.preview?' name flag status':''}`).lean())[0];
                     if(String(target?._id)!==req.nodeId||target.type!=='xray'||target.cascadeRole!=='relay'
                         ||(target.role??'relay')!=='relay'||target.useCustomConfig)throw fail('REBUILD_NODE_UNSUPPORTED');
                     const cards=new Map([...nodes,target].map(n=>[String(n._id),n]));
+                    if(req.preview){
+                        previewCards.set(req.nodeId,target);
+                        inventoryNames.set(req.nodeId,target.name);
+                    }
                     if(cards.size!==retirement.nodes.length||retirement.nodes.some(id=>!cards.has(id)))throw fail('REBUILD_NODE_UNSUPPORTED');
                     const addresses=[...cards.values()].filter(n=>typeof n.ip==='string'&&n.ip)
                         .map(n=>n.ip.toLowerCase().replace(/\.$/,''));
@@ -2920,6 +2932,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             },
             nodeRole:id=>roles.get(id),
             nodeName:id=>plainName(inventoryNames.get(id)),
+            plannedPreviewCard:id=>previewCards.get(id),
             removalPreviewCard:id=>removalCards?.find(card=>String(card._id)===id),
             observeIdleRelayPreparation:(id,main)=>observeIdleRelayPreparation?.(id,main),
             async checkIdleRelayBridgeInactive(id){

@@ -310,12 +310,17 @@
         return { details: details.join('\n\n'), warning: warnings.join('\n\n'), protectedChanged };
     }
 
-    function previewGraphFor(report, removing) {
-        const graph = report.previewGraph;
+    function previewGraphFor(graph, kinds, retireTarget) {
         if (!exactFields(graph, ['version', 'kind', 'nodes', 'edges']) || graph.version !== 1 ||
-            graph.kind !== (removing ? 'remove-link' : 'remove-reserve') ||
+            !kinds.includes(graph.kind) ||
             !Array.isArray(graph.nodes) || !graph.nodes.length || graph.nodes.length > 128 ||
             !Array.isArray(graph.edges) || graph.edges.length > 256) return;
+        const added = graph.kind === 'apply' ? 'added' : graph.kind === 'add-reserve' ? 'reserve-added' : undefined;
+        const newPlan = !!added || graph.kind === 'retire-node';
+        const nodeStates = newPlan ? ['retained', 'updated', 'restarting', 'removed', 'removed-restarting']
+            : ['retained', 'changed', 'removed'];
+        const edgeStates = added ? ['retained', added] : graph.kind === 'retire-node' ? ['retained', 'removed']
+            : ['retained', 'removed', 'reserve-removed'];
         const validId = id => typeof id === 'string' && id.length > 0 && id.length <= 128 &&
             !/[^\w.:-]/.test(id);
         const roles = ['portal', 'relay', 'bridge', 'standalone', 'cdn'];
@@ -330,7 +335,7 @@
                 !(node.flag === '' || typeof node.flag === 'string' && node.flag.length === 4 && countryFlag.test(node.flag)))) ||
                 !validId(node.id) || nodeIds.has(node.id) ||
                 typeof node.label !== 'string' || node.label.length > 160 ||
-                !['retained', 'changed', 'removed'].includes(node.state)) return;
+                !nodeStates.includes(node.state) || newPlan && node.state.startsWith('removed') !== (node.id === retireTarget)) return;
             const label = oneLine(node.label);
             if (!label) return;
             nodeIds.add(node.id);
@@ -340,10 +345,12 @@
         for (const edge of graph.edges) {
             if (!exactFields(edge, ['id', 'source', 'target', 'state']) || !validId(edge.id) || edgeIds.has(edge.id) ||
                 !nodeIds.has(edge.source) || !nodeIds.has(edge.target) ||
-                !['retained', 'removed', 'reserve-removed'].includes(edge.state)) return;
+                !edgeStates.includes(edge.state) || newPlan && edge.source === edge.target ||
+                retireTarget && (edge.state === 'removed') !== (edge.source === retireTarget || edge.target === retireTarget)) return;
             edgeIds.add(edge.id);
             edges.push({ id: edge.id, source: edge.source, target: edge.target, state: edge.state });
         }
+        if (retireTarget && !nodeIds.has(retireTarget) || added && !edges.some(edge => edge.state === added)) return;
         return { version: 1, kind: graph.kind, nodes, edges };
     }
 
@@ -351,15 +358,23 @@
     function loadPreviewGraphStyles() {
         // The modern map already owns this stylesheet. Other surfaces keep it inert
         // until a valid Preview actually needs the shared card and line styles.
+        const loaded = link => !link?.disabled && Array.from(link?.sheet?.cssRules ?? [])
+            .some(rule => rule.selectorText?.includes('.nmg-card'));
         const style = document.getElementById('rebuildPreviewGraphStyles')?.content?.firstElementChild;
-        if (!style) return;
+        if (!style) {
+            if (!loaded(document.getElementById('networkMapStyles'))) throw new Error('Preview graph stylesheet unavailable');
+            return;
+        }
         return previewGraphStyles ??= new Promise((resolve, reject) => {
             const link = style.cloneNode(true);
-            link.addEventListener('load', resolve, { once: true });
-            link.addEventListener('error', () => {
+            const failed = () => {
                 link.remove();
                 reject(new Error('Preview graph stylesheet unavailable'));
+            };
+            link.addEventListener('load', () => {
+                try { if (loaded(link)) resolve(); else failed(); } catch (_) { failed(); }
             }, { once: true });
+            link.addEventListener('error', failed, { once: true });
             document.head.append(link);
         }).catch(error => {
             previewGraphStyles = undefined;
@@ -383,7 +398,7 @@
         };
         try {
             const deadline = performance.now() + 2000;
-            const url = new URL('/js/network/dist/preview-graph.js?v=10de1268eadc4d29', window.location.origin);
+            const url = new URL('/js/network/dist/preview-graph.js?v=9640072fd55205bd', window.location.origin);
             window.addEventListener('pagehide', stop, { once: true });
             const styles = loadPreviewGraphStyles();
             void Promise.all([import(url.href), styles]).then(([module]) => {
@@ -393,6 +408,11 @@
             }).catch(stop);
         } catch (_) { stop(); }
         return stop;
+    }
+
+    function showRetireGraph(container, dialog, graph, target) {
+        return showPreviewGraph(container, dialog, previewGraphFor(graph, ['retire-node'], target),
+            window._networkRebuildPreviewI18n?.previewGraph);
     }
 
     async function showRebuildPreview({ title, warning, details, allowed, applyLabel = '', followupLabel,
@@ -1163,7 +1183,8 @@
         const explicit = optIn || !!restart;
         const applyLabel = explicit ? (removing ? removalCopy.review : copy.review) : removing ? labels.remove : labels.apply;
         if (allowed && cancelWarning) text.warning = [text.warning, cancelWarning].filter(Boolean).join('\n\n');
-        const previewGraph = previewGraphFor(report, removing);
+        const previewGraph = previewGraphFor(report.previewGraph, removing ? ['remove-link']
+            : allowed && report.allowed === true ? ['remove-reserve', 'apply', 'add-reserve'] : ['remove-reserve']);
         const accepted = await showRebuildPreview({ title, ...text, allowed, applyLabel, explicit,
             onCancel: allowed ? onCancel : undefined, progressWaiting: true, previewGraph }, labels);
         if (removing && !readOnly && !allowed) noteRemovalPreviewRefusal(linkId, text.warning || title);
@@ -2807,6 +2828,7 @@
     }
 
     window.C3RebuildPreview = Object.freeze({ confirmReport, confirmDeploy, confirmRemove, showRefusal, describeRemovalFailure, describeApplyFailure, describeOperationFailure, operationErrorText,
+        showRetireGraph,
         allPortalRelayReserve: true,
         openChainRelayReserve: (...args) => openChainRelayReserve?.(...args) ?? false,
         publicationDraft, publicationSettings, publicationRouteId,

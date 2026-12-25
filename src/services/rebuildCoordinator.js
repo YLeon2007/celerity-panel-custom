@@ -6,14 +6,14 @@ const {linkSnapshotBytes}=require('./rebuildLinkSnapshot');
 const {isIpv6Link}=require('../utils/cascadeTransport');
 const {publishObservers,projectObservation,targetDigest}=require('./rebuildOrdinaryApplyObservation');
 const {addExitImpacts,hasObservedScopedTransit,extraInboundExitDiff}=require('./rebuildPreviewExitImpact');
-const {removalPreviewGraph}=require('./rebuildRemovalPreviewGraph');
+const {removalPreviewGraph,plannedPreviewGraph}=require('./rebuildRemovalPreviewGraph');
 const {hasReverseObservationEmail}=require('./rebuildReverseIdentity');
 const {refuseStaleKcpPreview}=require('./rebuildKcpAdmission');
 const {hasAccountProfile,planAccountApply}=require('./rebuildAccountApply');
 const {summarize,matchesMembership,proveManagedMembership,admitLifecycle}=require('./rebuildClientChanges');
 const {isExtraInboundExitRefusal,plainName}=require('./rebuildExit');
 const {defaultExitError,isDefaultExitRefusal}=require('../modules/relay-l2tp/domain/rebuildDefaultExit');
-const {REBUILD_POLICY_RULE_PREFIX,egressTag}=require('../modules/relay-l2tp/services/rebuildTopologyComposer');
+const {REBUILD_POLICY_RULE_PREFIX,ingressTag,egressTag}=require('../modules/relay-l2tp/services/rebuildTopologyComposer');
 const {ordinaryScopedReasons:scopedReason,isOrdinaryScopedRefusal,portalIdentityRequired,peerIdentityRequired,
     projectNativeTransitRefusal}=require('./rebuildOrdinaryScopedRefusals');
 // The preview fingerprint is opaque and expires when the panel restarts.
@@ -109,6 +109,54 @@ const idleBridge = {log:{loglevel:'warning',access:'none'},inbounds:[],outbounds
     routing:{domainStrategy:'IPIfNonMatch',rules:[]}};
 const unappliedDraft = row => row.rebuildApplied===null && !row.lifecycle && !row.rebuildDelete &&
     !row.rebuildApplyEpoch && !row.rebuildAppliedMainSha256 && !row.rebuildKcpApplied && !row.rebuildAppliedExit;
+const knownEdgePredecessor = row => {
+    const applied=row.rebuildApplied;
+    return !!applied&&row.rebuildDesiredEdited!==true&&['forward','reverse'].includes(applied.mode)&&
+        applied.mode===(row.mode??'reverse')&&id(applied.listener)===ends(row)[applied.mode==='forward'?1:0]&&
+        ['vless','vmess'].includes(applied.protocol)&&Number.isInteger(applied.port)&&applied.port>=1&&applied.port<=65535&&
+        typeof applied.uuid==='string'&&/^\S+$/.test(applied.uuid);
+};
+function proveOrdinaryAdditions(desired,preimages,candidates){
+    const tunnel=item=>['vless','vmess'].includes(item?.protocol);
+    if(preimages.length>256||desired.length>256)return;
+    const rows=desired.map(row=>({row,id:id(row),mode:row.mode??'reverse',fresh:unappliedDraft(row)}));
+    if(!rows.some(edge=>edge.fresh))return;
+    const after=new Map(candidates.map(p=>[`${p.nodeId}:${p.profile}`,p.config]));
+    const newWires=new Set(), allTags=new Set(), added=[];
+    for(const edge of rows){
+        const {row,mode,fresh}=edge, [source,target]=ends(row);
+        if(!/^[a-f0-9]{24}$/.test(edge.id)||!['forward','reverse'].includes(mode)||
+            (fresh?row.rebuildDesiredEdited===true:!knownEdgePredecessor(row)))return;
+        const reverse=mode==='reverse', suffix=edge.id.slice(-8);
+        // Match the actual compiled listener and dialer, not the draft alone.
+        const specs=[[reverse?source:target,'inbounds',reverse?`rebuild-rp-conn-${suffix}`:ingressTag(edge)],
+            [reverse?target:source,'outbounds',reverse?`rebuild-rp-dial-${suffix}`:egressTag(edge)]];
+        for(const [nodeId,section,tag] of specs){
+            if(allTags.has(tag))return;
+            allTags.add(tag);
+            const wire=['main','bridge'].flatMap(profile=>after.get(`${nodeId}:${profile}`)?.[section]??[])
+                .filter(item=>item?.tag===tag);
+            if(wire.length!==1||!tunnel(wire[0]))return;
+            if(fresh)newWires.add(wire[0]);
+        }
+        if(fresh)added.push(edge.id);
+    }
+    // Ordinary publication can leave one or both installed profiles ahead of
+    // the store. Prove an additions-only transport delta in the very preimages
+    // used by Preview; any existing half, retag or legacy migration stays text.
+    for(const {nodeId,profile,config} of preimages){
+        const next=after.get(`${nodeId}:${profile}`);
+        if(!next||config!==null&&(!config||!Array.isArray(config.inbounds)||!Array.isArray(config.outbounds))||
+            !equal(config?.reverse,next.reverse))return;
+        for(const key of ['inbounds','outbounds']){
+            if(!Array.isArray(next[key]))return;
+            const before=(config?.[key]??[]).filter(tunnel);
+            const kept=next[key].filter(item=>tunnel(item)&&!newWires.has(item));
+            if(!equal(before,kept))return;
+        }
+    }
+    return added;
+}
 function pathGroupReferencesDraft(group, nodeIds, linkId) {
     if (!group) return false;
     return nodeIds.includes(id(group.sourceNodeId)) || nodeIds.includes(id(group.gatewayNodeId)) ||
@@ -970,6 +1018,24 @@ async function runGraph(d, req, retire = false) {
                         removedIds:removed.map(id),nameFor:d.nodeName,cardFor:d.removalPreviewCard,
                         changedIds:report.filter(row=>row.profiles.some(profile=>profile.change!=='unchanged')).map(row=>row.nodeId)});
                     if(graph)result.previewGraph=graph;
+                }
+                if(result.allowed===true&&req.preview===true&&!stale){
+                    if(retire&&retirement.links.length===desired.length+removed.length){
+                        const graph=plannedPreviewGraph({kind:'retire-node',nodes:lockedNodes,links:retirement.links,
+                            affectedIds:removed.map(id),target:req.nodeId,restartIds:[...pairs.keys()],
+                            nameFor:d.nodeName,cardFor:d.plannedPreviewCard});
+                        if(graph)result.previewGraph=graph;
+                    }else if(!retire&&req.linkId&&!req.remove&&!removed.length&&!shortLinkScope&&!scoped&&!scopedConfirmation&&
+                        !ordinaryScoped&&!namingOnly&&!accountScope&&!accountActivation&&!scopedNoOp&&!ordinaryLifecycle&&!serial&&
+                        !publicationChanged&&!needsIpv6&&!pairControllers&&!observation&&!req.captureAppliedProfileScope&&
+                        incidentNodeId===undefined&&ownLinkNodeId===undefined){
+                        const added=proveOrdinaryAdditions(desired,preimages,candidates);
+                        if(added){
+                            const graph=plannedPreviewGraph({kind:'apply',nodes,links:desired,affectedIds:added,
+                                restartIds:[...pairs.keys()],nameFor:d.nodeName,cardFor:d.plannedPreviewCard});
+                            if(graph)result.previewGraph=graph;
+                        }
+                    }
                 }
                 if(result.allowed===true)progress?.advance?.('finish');
                 return result;

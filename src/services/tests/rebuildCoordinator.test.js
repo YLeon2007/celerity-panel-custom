@@ -99,6 +99,111 @@ test('one changed or removed portal credential vetoes ALL writes before dispatch
 });
 test('readback mismatch is not success; next apply writes every node afresh',async()=>{const {d,trace,store}=fixture();const put=d.putPair;d.putPair=async(id,p)=>{await put(id,p);store.get(id)[0].config.routing.rules.push({tag:'drift'})};await assert.rejects(runRebuild(d,{linkId:'m'}),{code:'REBUILD_READBACK_MISMATCH'});assert.ok(!trace.includes('finish'));d.putPair=put;await runRebuild(d,{linkId:'m'});assert.ok(trace.includes('finish'));});
 
+test('ordinary Apply projects only its proved new links and the actual pair restart roster',async()=>{
+    const {d,trace}=fixture();
+    const [p,r,b,a,z]=['1','2','3','a','b'].map(x=>x.repeat(24));
+    const added={_id:a,portalNode:p,bridgeNode:r,active:true,mode:'forward',rebuildApplied:null};
+    const kept={_id:z,portalNode:r,bridgeNode:b,active:true,mode:'forward',rebuildApplied:{
+        listener:b,mode:'forward',protocol:'vless',port:15000,uuid:'00000000-0000-4000-8000-000000000100'}};
+    let rows=[kept,added], refused=false;
+    const config={inbounds:[],outbounds:[],routing:{rules:[]}};
+    d.links=async()=>rows;
+    d.nodeName=id=>`Node ${id[0]}`;
+    d.nodeRole=()=> 'relay';
+    function profileConfig(nodeId,profile,installed,deny=false){
+        const inbounds=[],outbounds=[];
+        for(const row of installed){
+            const short=row._id.slice(-8);
+            if(row.portalNode===nodeId&&profile==='main')outbounds.push({tag:`fwd-${short}`,protocol:'vless'});
+            if(row.bridgeNode===nodeId&&profile===(nodeId===r?'main':'bridge'))inbounds.push({tag:`fwd-hop-${short}`,protocol:'vless',settings:{clients:[]}});
+        }
+        if(deny&&nodeId===p&&profile==='main')inbounds.push(structuredClone(client));
+        return {...config,inbounds,outbounds};
+    }
+    d.build=async(ids,links)=>{
+        assert.deepEqual(links,rows);
+        return {candidates:ids.flatMap(nodeId=>['main','bridge'].map(profile=>({nodeId,profile,config:profileConfig(nodeId,profile,links,refused)})))};
+    };
+    const published=new Map();
+    d.read=async(nodeId,profile,before)=>before?profileConfig(nodeId,profile,rows.includes(kept)?[kept]:[]):
+        published.get(nodeId).find(p=>p.profile===profile).config;
+    d.putPair=async(nodeId,pair)=>{published.set(nodeId,pair);trace.push(nodeId);};
+    const request={linkId:a,preview:true};
+    const preview=await runRebuild(d,request);
+    assert.equal(preview.allowed,true);
+    assert.deepEqual(preview.nodes.flatMap(n=>n.profiles.map(p=>p.change)),['replace','unchanged','replace','unchanged','unchanged','unchanged']);
+    assert.deepEqual(preview.previewGraph?.nodes.map(({id,state})=>[id,state]),[[p,'restarting'],[r,'restarting'],[b,'restarting']]);
+    assert.deepEqual(preview.previewGraph.edges,[
+        {id:a,source:p,target:r,state:'added'}, {id:z,source:r,target:b,state:'retained'}]);
+    assert.deepEqual(trace,[]);
+
+    const apply={linkId:a,preview:false,expectedPreview:preview.previewId};
+    rows=[{...kept,rebuildApplied:undefined},added];
+    const incomplete=await runRebuild(d,request);
+    assert.equal(incomplete.allowed,true);
+    assert.equal(incomplete.previewGraph,undefined);
+    await assert.rejects(runRebuild(d,apply),{code:'REBUILD_LINK_CHANGED'});
+    rows=[added];
+    const changed=await runRebuild(d,request);
+    assert.notEqual(changed.previewId,preview.previewId);
+    assert.deepEqual(changed.previewGraph.edges,[{id:a,source:p,target:r,state:'added'}]);
+    await assert.rejects(runRebuild(d,apply),{code:'REBUILD_LINK_CHANGED'});
+    assert.deepEqual(trace,[]);
+    rows=[kept,added];
+    refused=true;
+    const denied=await runRebuild(d,request);
+    assert.equal(denied.allowed,false);
+    assert.equal(denied.previewGraph,undefined);
+    refused=false;
+    const result=await runRebuild(d,apply);
+    assert.equal(result.previewId,preview.previewId);
+    assert.equal(result.previewGraph,undefined);
+    assert.deepEqual(trace,[p,r,b,'finish']);
+});
+
+test('ordinary Preview omits the graph after an unsettled full or partial pair publication',async()=>{
+    const {d,trace}=fixture();
+    const [r,b,linkId]=['1','2','a'].map(x=>x.repeat(24));
+    const uuid='00000000-0000-4000-8000-000000000101';
+    const link={_id:linkId,portalNode:r,bridgeNode:b,active:true,status:'pending',mode:'forward',
+        tunnelProtocol:'vless',tunnelPort:15000,tunnelUuid:uuid,rebuildApplied:null};
+    const config={inbounds:[],outbounds:[],routing:{rules:[]}};
+    const after=ids=>ids.flatMap(nodeId=>['main','bridge'].map(profile=>({nodeId,profile,config:
+        nodeId===r&&profile==='main'?{...config,outbounds:[{tag:'fwd-aaaaaaaa',protocol:'vless',
+            settings:{vnext:[{address:'192.0.2.9',port:15000,users:[{id:uuid}]}]}}]}:
+        nodeId===b&&profile==='bridge'?{...config,inbounds:[{tag:'fwd-hop-aaaaaaaa',protocol:'vless',port:15000,
+            settings:{clients:[{id:uuid}]}}]}:config})));
+    const installed=new Map();
+    d.links=async()=>[link];
+    d.nodeName=id=>`Node ${id[0]}`;
+    d.build=async ids=>({candidates:after(ids)});
+    d.read=async (id,profile)=>installed.get(id)?.find(row=>row.profile===profile).config??config;
+    d.putPair=async (id,pair)=>{installed.set(id,pair);trace.push(id);};
+    d.finish=async()=>{throw new Error('settlement interrupted');};
+    const req={linkId,preview:true};
+    const first=await runRebuild(d,req);
+    assert.equal(first.previewGraph?.edges[0].state,'added');
+    await assert.rejects(runRebuild(d,{...req,preview:false,expectedPreview:first.previewId}),/settlement interrupted/);
+    assert.deepEqual(trace,[r,b]);
+    assert.equal(link.rebuildApplied,null);
+    const full=await runRebuild(d,req);
+    assert.equal(full.allowed,true);
+    assert.deepEqual(full.nodes.flatMap(row=>row.profiles.map(profile=>profile.change)),Array(4).fill('unchanged'));
+    assert.equal(full.previewGraph,undefined);
+    installed.delete(b);
+    const partial=await runRebuild(d,req);
+    assert.equal(partial.allowed,true);
+    assert.equal(partial.previewGraph,undefined);
+    installed.clear();
+    d.read=async (id,profile)=>id===r&&profile==='main'?{...config,outbounds:[{
+        tag:'portal-down-aaaaaaaa',protocol:'vless',settings:{vnext:[{address:'192.0.2.9',port:15000,users:[{id:uuid}]}]},
+    }]}:config;
+    const legacy=await runRebuild(d,req);
+    assert.equal(legacy.allowed,true);
+    assert.equal(legacy.previewGraph,undefined);
+    assert.deepEqual(trace,[r,b]);
+});
+
 test('ordinary Apply awaits group mark after last preimages and before keys; confirmation failure is advisory',async t=>{
     const {configureMainDrift}=require('../mainDrift');
     const {d,trace}=fixture(), nodes=['b','c','p','r'];

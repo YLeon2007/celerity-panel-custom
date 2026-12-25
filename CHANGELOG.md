@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.6.98 · Граф изменений в Preview / Preview topology changes
+
+### RU
+
+- При обычном Apply и добавлении резерва предпросмотр показывает новые связи и отмечает узлы, для которых план предусматривает перезапуск Xray MAIN. Граф появляется, только если сервер подтвердил полный состав.
+- Граф показывает затронутые узлы и связи при выводе релея без установленного L2TP и при удалении недоступного релея из панели. Вывод с предварительным снятием L2TP, принудительный вывод и удаление целой цепочки остаются текстовыми. Порядок действий и подтверждения не изменились; агент обновлять не нужно.
+
+### EN
+
+- Standard Apply and reserve addition show new links and mark nodes scheduled for an Xray MAIN restart. The graph appears only when the server can verify the complete topology for the plan.
+- The graph shows affected nodes and links when retiring a relay without L2TP installed or removing an unreachable relay from the panel. Retirement that first removes L2TP, forced retirement, and full-chain deletion still use text. The execution order and confirmations are unchanged; no agent update is required.
+
+### zh-CN
+
+- 常规应用和添加备用路径的预览会显示新增链路，并标记计划重启 Xray MAIN 的节点。只有服务器能确认计划涉及的完整拓扑时才显示图示。
+- 退役未安装 L2TP 的中继，或从面板移除无法访问的中继时，图示会标记受影响的节点和链路。需要先卸载 L2TP 的退役、强制退役和删除整条级联链仍使用文字说明。执行顺序和确认步骤不变，无需更新代理程序。
+
 ## v1.6.97 · Диагностика маршрутов Xray MAIN / Xray MAIN routing diagnostics
 
 ### RU

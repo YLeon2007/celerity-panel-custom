@@ -54,12 +54,12 @@ function widget(tag) {
     };
 }
 
-async function launch(lang) {
+async function launch(lang, sharedPreview) {
     const html = await render(lang);
     const tag = html.match(/<dialog\b[^>]* id="relay-retire-dialog"[^>]*>/)?.[0];
     const dialog = widget(tag);
     dialog.dataset = { csrf: attr(tag, 'data-csrf'), messages: attr(tag, 'data-messages'), locale: attr(tag, 'data-locale') };
-    const fields = Object.fromEntries(['target', 'message', 'status', 'confirm', 'close'].map(field =>
+    const fields = Object.fromEntries(['target', 'message', 'status', 'confirm', 'close', 'graph'].map(field =>
         [field, widget(html.match(new RegExp(`<\\w+ [^>]*data-retire-${field}(?=[ >])[^>]*>`))?.[0])]));
     dialog.querySelector = selector => fields[selector.slice('[data-retire-'.length, -1)];
     const buttons = [...html.matchAll(/<button\b[^>]* data-retire-node="[^"]*"[^>]*>/g)].map(([tag]) => ({ ...widget(tag),
@@ -69,7 +69,7 @@ async function launch(lang) {
     const calls = [], replies = [], reloads = [];
     runInNewContext(readFileSync(resolve(root, `public${src}`), 'utf8'), {
         document: { getElementById: key => key === 'relay-retire-dialog' ? dialog : null, querySelectorAll: () => buttons },
-        window: {},
+        window: { C3RebuildPreview: sharedPreview },
         location: { reload() { reloads.push(true); } },
         async fetch(path, opts) {
             calls.push({ path, body: JSON.parse(opts.body), method: opts.method, csrf: opts.headers['x-csrf-token'], redirect: opts.redirect });
@@ -86,6 +86,26 @@ const preview = (override = {}) => ({ nodeId: id, mode: 'online', activeClients:
 const drift = replacement => ({ status: 409, data: { error: { code: 'PREVIEW_CHANGED' },
     ...(replacement !== undefined && { preview: replacement }) } });
 const flush = () => new Promise(resolve => setImmediate(resolve));
+
+test('Retire projects only the active confirmation, clears it on close and tolerates renderer failure', async () => {
+    const payload = { fixture: 'only the server supplied this' };
+    const mounts = [], clears = [];
+    const f = await launch('en', { showRetireGraph(host, dialog, graph, target) {
+        mounts.push({ host, dialog, graph, target });
+        if (mounts.length === 2) throw Error('renderer unavailable');
+        return () => clears.push(graph);
+    } });
+    for (const activeClients of [0, 3, 0]) {
+        f.replies.push({ data: { preview: preview({ activeClients, previewGraph: payload }) } });
+        await f.buttons[0].click();
+        assert.equal(f.confirm.disabled, false);
+        assert.equal(f.confirm.hidden, false);
+        f.dialog.close();
+    }
+    assert.deepEqual(mounts, Array.from({ length: 2 }, () => ({ host: f.graph, dialog: f.dialog, graph: payload, target: id })));
+    assert.deepEqual(clears, [payload]);
+    assert.ok(f.calls.every(call => call.path === url(id, 'preview')));
+});
 
 test('localized neighbor refusal never enables confirmation or prints unknown details', async () => {
     for (const lang of languages) {

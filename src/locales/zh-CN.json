@@ -2433,12 +2433,20 @@
       "previewGraph": {
         "removeLinkTitle": "移除后的拓扑",
         "removeReserveTitle": "撤销备用路径后的拓扑",
+        "applyTitle": "应用后拓扑的变化",
+        "addReserveTitle": "添加备用路径后的拓扑",
+        "retireNodeTitle": "节点退役时的拓扑变化",
         "retainedNode": "保留的节点",
         "changedNode": "有变更的节点",
         "removedNode": "移除的节点",
         "retainedEdge": "保留的链路",
         "removedEdge": "移除的链路",
-        "reserveRemovedEdge": "撤销的备用链路"
+        "reserveRemovedEdge": "撤销的备用链路",
+        "updatedNode": "有变更的节点",
+        "restartingNode": "重启 MAIN",
+        "removedRestartingNode": "移除并重启 MAIN 的节点",
+        "addedEdge": "新增链路",
+        "reserveAddedEdge": "新增备用链路"
       },
       "linkRemoval": {
         "fallbackTitle": "以下额外入站将切换到默认路由",

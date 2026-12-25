@@ -29,18 +29,36 @@ function nodeDisplay(cardFor, nodeId) {
 // the stock plan's removed links, and its proven profile changes. Detachment
 // does not remove a physical node. Never return a truncated or partial graph.
 function removalPreviewGraph({ kind, nodes, links, removedIds, changedIds, nameFor, cardFor }) {
+    if (!['remove-link', 'remove-reserve'].includes(kind) || !bounded(links) || !bounded(removedIds)) return;
+    return project({ kind, nodes, links, affectedIds: removedIds, changedIds, nameFor, cardFor,
+        edgeState: kind === 'remove-reserve' ? 'reserve-removed' : 'removed' });
+}
+
+// Display only: the full checked roster and effect sets come from the caller's
+// executable branch. In particular, profile differences do not imply restart.
+function plannedPreviewGraph({ kind, nodes, links, affectedIds, restartIds, changedIds = [], target, nameFor, cardFor }) {
+    const retire = kind === 'retire-node';
+    if ((!retire && !['apply', 'add-reserve'].includes(kind)) ||
+        (!retire && (!bounded(links) || !bounded(affectedIds))) || (retire && !nodes?.includes(target))) return;
+    return project({ kind, nodes, links, affectedIds, changedIds, restartIds, removedNodeId: target, nameFor, cardFor,
+        edgeState: retire ? 'removed' : kind === 'add-reserve' ? 'reserve-added' : 'added' });
+}
+
+function project({ kind, nodes, links, affectedIds, changedIds, restartIds, removedNodeId, nameFor, cardFor, edgeState }) {
     try {
-        if (!['remove-link', 'remove-reserve'].includes(kind) || !bounded(nodes) || !bounded(links) || !bounded(removedIds)) return;
-        const removed = new Set(removedIds), changed = new Set(changedIds);
+        if (!bounded(nodes) || !Array.isArray(links) || links.length > LIMIT ||
+            !Array.isArray(affectedIds) || affectedIds.length > LIMIT) return;
+        const affected = new Set(affectedIds), changed = new Set(changedIds), restart = new Set(restartIds);
         const adjacent = new Map(nodes.map(nodeId => [nodeId, []]));
-        if (removed.size !== removedIds.length || adjacent.size !== nodes.length ||
-            [...changed].some(nodeId => !adjacent.has(nodeId))) return;
+        if (affected.size !== affectedIds.length || adjacent.size !== nodes.length ||
+            [...changed, ...restart].some(nodeId => !adjacent.has(nodeId))) return;
         const projectedNodes = nodes.map(nodeId => ({ id: nodeId, label: plainName(nameFor(nodeId)),
-            state: changed.has(nodeId) ? 'changed' : 'retained', ...nodeDisplay(cardFor, nodeId) }));
+            state: nodeId === removedNodeId ? (restart.has(nodeId) ? 'removed-restarting' : 'removed') :
+                restart.has(nodeId) ? 'restarting' : changed.has(nodeId) ? (restartIds ? 'updated' : 'changed') : 'retained',
+            ...nodeDisplay(cardFor, nodeId) }));
         if (projectedNodes.some(node => !node.id || id(node.id) !== node.id || !node.label)) return;
 
         const seenEdges = new Set();
-        const removedState = kind === 'remove-reserve' ? 'reserve-removed' : 'removed';
         const edges = [];
         for (const row of links) {
             const edgeId = id(row._id), source = id(row.portalNode), target = id(row.bridgeNode);
@@ -49,9 +67,10 @@ function removalPreviewGraph({ kind, nodes, links, removedIds, changedIds, nameF
             seenEdges.add(edgeId);
             adjacent.get(source).push(target);
             adjacent.get(target).push(source);
-            edges.push({ id: edgeId, source, target, state: removed.has(edgeId) ? removedState : 'retained' });
+            if (removedNodeId !== undefined && affected.has(edgeId) !== (source === removedNodeId || target === removedNodeId)) return;
+            edges.push({ id: edgeId, source, target, state: affected.has(edgeId) ? edgeState : 'retained' });
         }
-        if ([...removed].some(edgeId => !seenEdges.has(edgeId))) return;
+        if ([...affected].some(edgeId => !seenEdges.has(edgeId))) return;
         const connected = new Set([nodes[0]]);
         for (const nodeId of connected) for (const peer of adjacent.get(nodeId)) connected.add(peer);
         if (connected.size !== nodes.length) return;
@@ -60,4 +79,4 @@ function removalPreviewGraph({ kind, nodes, links, removedIds, changedIds, nameF
     } catch { /* Missing display evidence must not change the stock Preview. */ }
 }
 
-module.exports = { removalPreviewGraph };
+module.exports = { removalPreviewGraph, plannedPreviewGraph };

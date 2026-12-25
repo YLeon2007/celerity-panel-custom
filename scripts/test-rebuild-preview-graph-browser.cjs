@@ -16,7 +16,7 @@ const { getLocale, t } = require('../src/middleware/i18n');
 
 const root = resolve(__dirname, '..');
 const mapBaseline = process.env.C3_PREVIEW_MAP_BASE;
-const assetPins = new Set(['/js/network/dist/index.js', '/js/rebuild-preview.js', '/css/network-map.css']);
+const assetPins = new Set(['/js/network/dist/index.js', '/js/rebuild-preview.js', '/js/rebuild-relay-retire.js', '/css/network-map.css']);
 const digest = bytes => createHash('sha256').update(bytes).digest('hex').slice(0, 16);
 const [portal, relay, gateway, reserve, linkId, second, reserveLink] = [...'1234567'].map(d => d.repeat(24));
 const csrf = 'A'.repeat(43);
@@ -32,6 +32,8 @@ for (const [i, row] of topology.nodes.entries()) {
 }
 const preview = '/api/cascade/rebuild/preview', reserveRead = `/api/cascade/rebuild/relay-reserve/${relay}`;
 const precheck = `/panel/delete-precheck/link/${linkId}`;
+const retirePrecheck = `/panel/delete-precheck/node/${relay}`;
+const retirePreview = `/panel/rebuild/relays/${relay}/retire/preview`;
 const graphModule = '/js/network/dist/preview-graph.js';
 const graphBytes = readFileSync(join(root, 'public', graphModule));
 const graphRev = createHash('sha256').update(graphBytes).digest('hex').slice(0, 16);
@@ -70,12 +72,25 @@ function report(withdraw, lang) {
         ] }], previewGraph: graphFor(withdraw, lang) };
 }
 
-test('native Preview renders only the returned graph; fallbacks and cancel send no mutation', { timeout: 95_000 }, async () => {
+function planned(kind, lang, abandon = false) {
+    const before = graphFor(true, lang);
+    const retire = kind === 'retire-node';
+    const extra = '8'.repeat(24);
+    return { version: 1, kind, nodes: before.nodes.map((n, i) => ({ ...n,
+        state: retire ? (i === 1 ? (abandon ? 'removed' : 'removed-restarting') : 'restarting') :
+            kind === 'apply' || i === 0 || i === 3 ? 'restarting' : i === 2 ? 'updated' : 'retained',
+    })), edges: retire ? before.edges.map(e => ({ ...e, state: [e.source, e.target].includes(relay) ? 'removed' : 'retained' }))
+        : [...before.edges.slice(0, 2).map(e => ({ ...e, state: 'retained' })),
+            { id: reserveLink, source: kind === 'apply' ? relay : portal, target: reserve, state: kind === 'apply' ? 'added' : 'reserve-added' },
+            ...(kind === 'add-reserve' ? [{ id: extra, source: reserve, target: gateway, state: 'reserve-added' }] : [])] };
+}
+
+test('native Preview renders only the returned graph; fallbacks and cancel send no mutation', { timeout: 125_000 }, async () => {
     assert.deepEqual(Object.keys(networkInterfaces()), ['lo']);
     assert.ok(process.env.TMPDIR);
     const scratch = mkdtempSync(join(process.env.TMPDIR, 'preview-graph-'));
     const browser = new Firefox();
-    const previews = [], mutations = [], errors = [], assets = [];
+    const previews = [], retireReads = [], mutations = [], errors = [], assets = [];
     let mode = 'present', lang = 'en', releaseAsset, exit, topologyReads = 0, styleReads = 0, pageRoot = root;
     const server = createServer(async (req, res) => {
         const { pathname, searchParams } = new URL(req.url, 'http://fixture.invalid');
@@ -84,14 +99,33 @@ test('native Preview renders only the returned graph; fallbacks and cancel send 
             res.end(type === 'application/json' ? quote(body) : body);
         };
         try {
+            if (req.method === 'POST' && pathname === retirePreview) {
+                assert.equal(req.headers['x-csrf-token'], csrf);
+                let raw = '';
+                for await (const bytes of req) raw += bytes;
+                assert.deepEqual(JSON.parse(raw), {});
+                retireReads.push(mode);
+                const abandon = mode === 'retire-abandon';
+                return send({ preview: { nodeId: relay, mode: abandon ? 'abandon' : 'online', activeClients: abandon ? null : mode === 'retire-force' ? 2 : 0,
+                    accountCount: 2, unavailableSince: null, allowed: true, ticket: 'f'.repeat(64), previewGraph: planned('retire-node', lang, abandon) } });
+            }
             if (req.method === 'POST' && pathname === preview) {
                 assert.equal(req.headers['x-csrf-token'], csrf);
                 let raw = '';
                 for await (const bytes of req) raw += bytes;
                 const body = JSON.parse(raw);
+                const addition = ['apply', 'add-reserve', 'styles-broken'].includes(mode);
                 const withdraw = mode === 'withdraw';
-                assert.deepEqual(body, withdraw ? { linkId } : { linkId, remove: true });
+                assert.deepEqual(body, addition || withdraw ? { linkId } : { linkId, remove: true });
                 previews.push(body);
+                if (addition) {
+                    const kind = mode === 'add-reserve' ? mode : 'apply';
+                    const graph = planned(kind, lang);
+                    return send({ ...report(true, lang), previewGraph: graph,
+                        nodes: graph.nodes.filter(n => n.state !== 'retained').map(n => ({ nodeId: n.id, role: n.role,
+                            profiles: report(true, lang).nodes[0].profiles })),
+                        ...(kind === 'add-reserve' && { portalRestart: { nodeId: portal, version: '26.3.27', consentToken: 'c'.repeat(64) } }) });
+                }
                 const view = report(withdraw, lang);
                 if (mode === 'missing') delete view.previewGraph;
                 if (mode === 'malformed') view.previewGraph.edges[1].target = 'not-in-preview';
@@ -104,7 +138,7 @@ test('native Preview renders only the returned graph; fallbacks and cancel send 
             if (pathname === '/panel/nodes') {
                 const lang = searchParams.get('lang');
                 const useModernMap = !searchParams.has('classic');
-                const html = await ejs.renderFile(join(pageRoot, 'views/nodes.ejs'), {
+                let html = await ejs.renderFile(join(pageRoot, 'views/nodes.ejs'), {
                     lang, t: key => t(key, lang), locales: getLocale(lang), useModernMap,
                     nodesMapQuery: searchParams.get('map'), c3Rebuild: true, c3RelayReserve: true, csrfToken: csrf,
                     nodes, groups: [], linksCount: topology.edges.length, ipProtocolCount: {}, loadBalancingEnabled: false,
@@ -114,6 +148,9 @@ test('native Preview renders only the returned graph; fallbacks and cancel send 
                     lang, title: '', page: 'nodes', t: key => key, content: '', classicNodesCss: !useModernMap,
                 });
                 const styles = layout.match(/<link rel="stylesheet" href="\/css\/[^">]+">/g) || [];
+                // Give the failed fetch a fresh URL so Firefox's in-memory CSS
+                // cache cannot satisfy it from an earlier navigation.
+                if (mode === 'styles-broken') html = html.replace(/(\/css\/network-map\.css\?v=[a-f0-9]{16})"/, '$1&amp;fixture=broken"');
                 res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:");
                 return send(`<!doctype html><meta charset="utf-8">${styles.join('')}${html}`, 200, 'text/html; charset=utf-8');
             }
@@ -122,8 +159,13 @@ test('native Preview renders only the returned graph; fallbacks and cancel send 
                 coverage: 'complete', dependencies: [], blockers: [], hosts: [], links: [],
                 chain: { state: 'none', steps: [] }, clientImpact: { kind: 'unknown' },
                 actions: { standard: true, unreachable: false, retire: false, chain: false } });
+            if (pathname === retirePrecheck) return send({ version: 1, target: { kind: 'node', id: relay, label: 'Selected relay', presence: 'present' },
+                coverage: 'complete', dependencies: [], blockers: ['retire-required'], hosts: [], links: [],
+                chain: { state: 'none', steps: [] }, clientImpact: { kind: 'unknown' },
+                actions: { standard: false, unreachable: false, retire: true, chain: false } });
             if (pathname === reserveRead) return send({ chains: [{ linkId, gatewayId: gateway, gatewayName: 'Шлюз',
-                reserveNodeId: null, appliedReserveNodeId: reserve, options: [{ nodeId: reserve, name: 'Резерв' }] }] });
+                reserveNodeId: mode === 'add-reserve' ? reserve : null, appliedReserveNodeId: mode === 'add-reserve' ? null : reserve,
+                options: [{ nodeId: reserve, name: 'Резерв' }] }] });
             if (pathname.startsWith('/api/cascade/rebuild/operations/')) return send({}, 404);
             if (pathname === graphModule) {
                 assert.equal(searchParams.get('v'), graphRev);
@@ -139,7 +181,10 @@ test('native Preview renders only the returned graph; fallbacks and cancel send 
                         : pathname.endsWith('.json') ? 'application/json' : pathname.endsWith('.svg') ? 'image/svg+xml' : 'application/octet-stream';
                     const bytes = readFileSync(join(pageRoot, 'public', pathname));
                     if (assetPins.has(pathname)) assert.equal(searchParams.get('v'), digest(bytes), pathname);
-                    if (pathname === '/css/network-map.css') styleReads++;
+                    if (pathname === '/css/network-map.css') {
+                        styleReads++;
+                        if (searchParams.get('fixture') === 'broken') return send('', 404, 'text/plain');
+                    }
                     return send(bytes, 200, type);
                 } catch (err) { if (err.code !== 'ENOENT') throw err; }
             } else if (pathname.startsWith('/api/')) throw Error(`Unexpected GET ${pathname}`);
@@ -348,6 +393,124 @@ test('native Preview renders only the returned graph; fallbacks and cancel send 
         assert.deepEqual(assets, ['present', 'withdraw', 'present', 'late', 'broken', 'renderer-fails']);
         assert.deepEqual(previews, [true, true, true, false, true, true, true, true, true]
             .map(remove => remove ? { linkId, remove } : { linkId }));
+
+        const plannedUI = async (kind, locale, host = graphHost, abandon = false) => {
+            const graph = planned(kind, locale, abandon);
+            const copy = getLocale(locale).network.rebuildPreview.previewGraph;
+            const retire = kind === 'retire-node';
+            const addReserve = kind === 'add-reserve';
+            await browser.wait(`!${q(host)}.hidden && !!${q(`${host} .nm-conn[d]`)}`);
+            const seen = await browser.evaluate(`(() => {
+                const host = ${q(host)}, plot = host.querySelector('.rebuild-graph-plot');
+                const cards = [...host.querySelectorAll('.nmg-card')];
+                return { title: host.querySelector('h3').textContent,
+                    cards: cards.map(e => [e.title, [...e.classList].find(c => c.startsWith('preview-'))]),
+                    legend: [...host.querySelectorAll('li')].map(li => li.lastChild.textContent),
+                    lines: [...host.querySelectorAll('path')].map(e => [getComputedStyle(e).stroke, getComputedStyle(e).strokeDasharray, e.getTotalLength() > 0]),
+                    marks: [...host.querySelectorAll('.rebuild-graph-lines text')].map(e => e.textContent),
+                    nodeMarks: [...host.querySelectorAll('.rebuild-graph-node-mark')].map(e => e.textContent),
+                    nodeCrosses: [...host.querySelectorAll('.rebuild-graph-node-cross')].map(e => e.textContent),
+                    restart: getComputedStyle(cards[0]).outlineColor,
+                    nameClamped: getComputedStyle(cards[2].querySelector('.nm')).webkitLineClamp === '2',
+                    overflow: document.documentElement.scrollWidth > innerWidth,
+                    caption: plot.getAttribute('aria-label') };
+            })()`);
+            assert.equal(seen.title, copy[retire ? 'retireNodeTitle' : addReserve ? 'addReserveTitle' : 'applyTitle']);
+            assert.deepEqual(seen.cards, graph.nodes.map(n => [n.label, `preview-${n.state}`]));
+            assert.deepEqual(seen.legend, retire ? (abandon ? [copy.removedNode, copy.restartingNode, copy.removedEdge]
+                : [copy.restartingNode, copy.removedRestartingNode, copy.removedEdge])
+                : addReserve ? [copy.retainedNode, copy.updatedNode, copy.restartingNode, copy.retainedEdge, copy.reserveAddedEdge]
+                    : [copy.restartingNode, copy.retainedEdge, copy.addedEdge]);
+            const tones = { retained: ['rgb(148, 163, 184)', 'none', true], removed: ['rgb(248, 113, 113)', 'none', true],
+                added: ['rgb(74, 222, 128)', 'none', true], 'reserve-added': ['rgb(74, 222, 128)', '6px, 5px', true] };
+            assert.deepEqual(seen.lines, graph.edges.map(e => tones[e.state]));
+            assert.deepEqual(seen.marks, retire ? ['×', '×', '×'] : addReserve ? ['+', '+'] : ['+']);
+            assert.deepEqual(seen.nodeMarks, retire ? (abandon ? ['↻', '↻', '↻'] : ['↻', '×↻', '↻', '↻'])
+                : addReserve ? ['↻', '~', '↻'] : ['↻', '↻', '↻', '↻']);
+            assert.deepEqual(seen.nodeCrosses, abandon ? ['×'] : []);
+            assert.equal(seen.restart, 'rgb(250, 204, 21)');
+            assert.ok(seen.nameClamped && seen.caption.includes(names[locale][2]));
+            assert.equal(seen.overflow, false);
+        };
+        for (const [kind, locale, theme, width] of [['apply', 'ru', 'light', 1440], ['add-reserve', 'zh-CN', 'dark', 390]]) {
+            mode = kind;
+            await setViewport(width, 1000);
+            const ordinary = kind === 'apply';
+            await page(locale, ordinary);
+            await browser.evaluate(`(() => {
+                document.documentElement.style.colorScheme = ${quote(theme)};
+                document.body.style.backgroundColor = ${quote(theme === 'light' ? '#f8fafc' : '#111113')};
+                return true;
+            })()`);
+            const reads = previews.length;
+            if (ordinary) {
+                await choose(locale);
+                await browser.click('.nm-link-actions button.primary');
+            } else {
+                await browser.click(`.mobile-nodes-list [data-relay-reserve="${relay}"]`);
+                await browser.wait(`${q(reserveButton)}?.getAttribute('aria-disabled') === 'false'`);
+                await browser.click(reserveButton);
+            }
+            assert.equal(await browser.evaluate('getComputedStyle(document.documentElement).colorScheme'), theme);
+            await browser.wait(`${dialog}.open && !${q(apply)}.hidden`);
+            assert.deepEqual(previews.slice(reads), [{ linkId }]);
+            await plannedUI(kind, locale);
+            await screenshot(`${kind}-${locale}-${theme}-${width}`);
+            if (!ordinary) {
+                assert.equal(await browser.evaluate(`${q(apply)}.textContent`), t('network.rebuildPreview.clientChanges.review', locale));
+                await browser.click(apply);
+                await browser.wait(`${dialog}.open && ${q(apply)}.textContent === ${quote(t('network.rebuildPreview.portalRestart.confirm', locale))}`);
+                assert.deepEqual(previews.slice(reads), [{ linkId }]);
+                assert.deepEqual(mutations, []);
+                await plannedUI(kind, locale);
+                await screenshot('add-reserve-consent-zh-CN-dark-390');
+            }
+            await close();
+        }
+
+        mode = 'styles-broken';
+        await setViewport(1440, 1000);
+        const stylesBeforeFailure = styleReads;
+        await page('en');
+        // The stock map action remains wired even though the fixture has denied its CSS.
+        await browser.wait(`!!${q(`.nmc-pill[data-link="link-${linkId}"]`)}`);
+        await browser.evaluate(`${q(`.nmc-pill[data-link="link-${linkId}"]`)}.click()`);
+        await browser.wait(`!!${q('.nm-link-actions button.primary')}`);
+        const modulesBefore = assets.length;
+        const css = q('#networkMapStyles');
+        assert.equal(styleReads, stylesBeforeFailure + 1);
+        assert.equal(await browser.evaluate(`!Array.from(${css}.sheet?.cssRules ?? []).some(r => r.selectorText?.includes('.nmg-card'))`), true);
+        await browser.evaluate(`${q('.nm-link-actions button.primary')}.click()`);
+        await browser.wait(`${dialog}.open && !${q(apply)}.hidden`);
+        await paint();
+        assert.equal(await browser.evaluate(empty), true);
+        assert.ok((await browser.evaluate(`${q('#rebuildPreviewDetails')}.textContent`)).includes(t('network.rebuildPreview.routing', 'en')));
+        assert.equal(assets.length, modulesBefore);
+        await close();
+
+        const retireHost = '#relayRetireGraph';
+        const retireButton = `[data-retire-node="${relay}"]`;
+        await setViewport(1440, 1000);
+        // The failed CSS URL is embedded when the page is served, not when Retire opens.
+        mode = 'retire-delete';
+        await page('en', false);
+        for (const retireMode of ['retire-delete', 'retire-force', 'retire-abandon']) {
+            mode = retireMode;
+            await browser.click(retireButton);
+            const retireAction = '#deleteWindow [data-delete-action="retire"]';
+            await browser.wait(`!!${q(retireAction)}`);
+            assert.equal(retireReads.includes(retireMode), false, 'precheck is separate from confirmation');
+            await browser.click(retireAction);
+            await browser.wait(`!${q('[data-retire-confirm]')}.hidden && !${q('[data-retire-confirm]')}.disabled`);
+            if (retireMode === 'retire-force') assert.equal(await browser.evaluate(`${q(retireHost)}.hidden`), true);
+            else {
+                await plannedUI('retire-node', 'en', retireHost, retireMode === 'retire-abandon');
+                await screenshot(`${retireMode}-en`);
+            }
+            await browser.click('[data-retire-close]');
+            await browser.wait(`!${q('#relay-retire-dialog')}.open && ${q(retireHost)}.hidden && !${q(retireHost)}.childElementCount`);
+        }
+        assert.deepEqual(retireReads, ['retire-delete', 'retire-force', 'retire-abandon']);
         assert.deepEqual(mutations, []);
         assert.deepEqual(errors, []);
         const responses = browser.events.filter(evt => evt.method === 'network.responseCompleted');
@@ -369,5 +532,5 @@ test('native Preview renders only the returned graph; fallbacks and cancel send 
         rmSync(scratch, { recursive: true, force: true });
     }
     assert.ok(exit.pid && exit.exitCode === 0 && exit.signalCode === null && exit.profileRemoved, quote(exit));
-    console.log(`PREVIEW_GRAPH_FIREFOX_PASS: ${previews.length} Preview receipts, ${mutations.length} mutations, browser exit ${exit.exitCode}`);
+    console.log(`PREVIEW_GRAPH_FIREFOX_PASS: ${previews.length} link/reserve Preview receipts, ${retireReads.length} Retire receipts, ${mutations.length} mutations, browser exit ${exit.exitCode}`);
 });
