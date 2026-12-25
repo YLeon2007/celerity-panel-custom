@@ -444,6 +444,22 @@ test('routing comparison keeps hostile JSON keys, ignores clients/logging, and n
     assert.ok(!JSON.stringify(visible).includes(store.rows.get('a').expected));
 });
 
+test('legitimate routing data named clients is not an inbound client roster', async () => {
+    const service = freshService();
+    const store = fixture();
+    service.configureMainDrift(store.db, { enabled: true });
+    const config = { inbounds: [{ settings: { clients: ['fixture-member'] } }],
+        outbounds: [{ streamSettings: { wsSettings: { headers: { clients: 'fixture-header' } } } }] };
+    const ticket = await service.beginMainWrite(['a']);
+    await service.confirmMainWrite(ticket, 'a', config);
+    config.inbounds[0].settings.clients = ['another-member'];
+    await service.readMainForDrift('a', () => config);
+    assert.deepEqual(await statuses(service, 'a'), [['a', 'matched']]);
+    config.outbounds[0].streamSettings.wsSettings.headers.clients = 'another-header';
+    await service.readMainForDrift('a', () => config);
+    assert.deepEqual(await statuses(service, 'a'), [['a', 'drift']]);
+});
+
 test('diagnostic failures never replace business read values, read throws or checked write success', async () => {
     const service = freshService();
     const store = fixture();

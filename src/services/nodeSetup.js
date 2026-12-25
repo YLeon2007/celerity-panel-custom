@@ -15,8 +15,8 @@ const offlineAgentKit = require('./offlineAgentKit');
 const { buildAgentConfig } = require('./buildAgentConfig');
 const { writeExecStdin, discardLateExecStream } = require('./sshExecStdin');
 const { writeSetupSftpFile, grantConfigAccess } = require('./sftpWrite');
-const { withSetupIdentity, connectSetupSSH, verifySetupIdentity, NodeSetupIdentityError } = require('./nodeSetupIdentity');
-const { beginMainWrite, confirmMainWrite, MARK_UNCONFIRMED } = require('./mainDrift');
+const { withSetupIdentity, connectSetupSSH, beginSetupMainWrite, verifySetupIdentity, NodeSetupIdentityError } = require('./nodeSetupIdentity');
+const { confirmMainWrite, MARK_UNCONFIRMED } = require('./mainDrift');
 
 // Live reporting is advisory. Never await the journal or expose remote text to it.
 function setupCommandLog(progress) {
@@ -729,8 +729,9 @@ async function setupNodeLocked(node, options) {
         conn = await connectReportedSetupSSH(node, progress, report);
         log('SSH connected');
 
+        const initMainWrite = (node.initScript || '').trim() ? await beginSetupMainWrite(node) : null;
         progress?.advance(installHysteria ? 'core-install' : 'node-config', node.name);
-        await runInitScript(conn, node, log, logs);
+        await runInitScript(conn, node, log, logs, { includeOutput: !initMainWrite });
 
         if (installHysteria) {
             log('Running system diagnostics and installing Hysteria...');
@@ -947,7 +948,7 @@ journalctl -u hysteria-server -n 20 --no-pager || true
         return { success: true, logs, useTlsFiles, ...(confirmServiceStart && { serviceStartConfirmed }) };
         
     } catch (error) {
-        if (error instanceof NodeSetupIdentityError) throw error;
+        if (error instanceof NodeSetupIdentityError || error?.code === MARK_UNCONFIRMED) throw error;
         log(`Error: ${error.message}`);
         return { success: false, error: error.message, logs, useTlsFiles: false };
     }
@@ -1203,7 +1204,7 @@ async function setupXrayNodeLocked(node, options) {
 
         // Init, bridge seed and the upstream installer can all change MAIN.
         // In exit-only mode none of them proves which bytes were published.
-        const mainWrite = await beginMainWrite([node._id], { source: 'setup' });
+        const mainWrite = await beginSetupMainWrite(node);
         await options.beforeInstall?.();
         progress?.advance('core-install', node.name);
         await runInitScript(conn, node, log, logs, { includeOutput: false });

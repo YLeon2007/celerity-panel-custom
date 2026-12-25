@@ -111,7 +111,8 @@ function secretControl(kind, url, index, login) {
      data-admission-messages="<%= JSON.stringify({ ...Object.fromEntries(admissionMessages.map(key => [key, l(`admission.${key}`)])),
          conflictFields: Object.fromEntries(conflictFields.map(key => [key, l(`admission.conflictFields.${key}`)])) }) %>"
      data-one-window-messages="<%= JSON.stringify(Object.fromEntries(oneWindowMessages.map(key => [key, l(`oneWindow.${key}`)]))) %>"
-     data-messages="<%= JSON.stringify(Object.fromEntries(messages.map(key => [key, l(`messages.${key}`)]))) %>">
+     data-messages="<%= JSON.stringify({ ...Object.fromEntries(messages.map(key => [key, l(`messages.${key}`)])),
+         mainDriftMarkRefused: t('network.rebuildPreview.operationErrors.C3_MAIN_DRIFT_MARK_UNCONFIRMED') }) %>">
     <div class="card-body">
         <p data-action-status role="status"><%= removalMessage || (mismatch ? l('admission.identityChanged') : '') %></p>
         <% if (removalMessage) { %><a href="/panel/l2tp"><%= l('refresh') %></a><% } %>

@@ -112,6 +112,12 @@
     }
     const installRefused = (response, data) => response.status >= 400 && response.status < 500
         && !ambiguous(response, data) && data?.error?.outcome === 'refused' && typeof data.error.code === 'string';
+    const mainMarkConflict = (response, data) => response.status === 409 && data?.outcome === undefined
+        && data?.error?.code === 'C3_MAIN_DRIFT_MARK_UNCONFIRMED';
+    const installMainMarkRefused = (response, data) => mainMarkConflict(response, data)
+        && data.error.outcome === 'refused' && !noRetry(data);
+    const recoveryMainMarkRefused = (response, data) => mainMarkConflict(response, data)
+        && data.error.outcome === undefined && data.error.retryAllowed === false;
     function sendObserved(scope, send, acknowledge) {
         const progress = window.C3RebuildProgress;
         if (!progress?.observe || !progress.newId || !progress.headers) return send({});
@@ -128,7 +134,7 @@
         return progress.observe(id, operationKinds[scope], () => send(headers), result => {
             const disposition = acknowledge(result);
             if (disposition) forgetOperation(scope, id);
-            if (scope === 'install' && installRefused(result.response, result.data)) return 'refused';
+            if (disposition === 'refused' || (scope === 'install' && installRefused(result.response, result.data))) return 'refused';
             return disposition === 'succeeded';
         });
     }
@@ -944,6 +950,9 @@
                 if (response.ok && !ambiguous(response, data) && !noRetry(data) && installed(data)) {
                     return settleWindow(current, words.installed, true, pointer);
                 }
+                if (installMainMarkRefused(response, data)) {
+                    return settleWindow(current, words.mainDriftMarkRefused, false, pointer);
+                }
                 const { code, check, outcome } = data?.error ?? {};
                 if (response.status === 409 && !unknownOutcome(data) && outcome === 'refused' && code === continuationInvalid) {
                     // Do not enable stock Install even if an unrelated grant is now visible.
@@ -1482,6 +1491,8 @@
                 result = effectErrors.get(code);
                 requireRefresh = true;
                 clearSecrets();
+            } else if (action === 'install' && installMainMarkRefused(response, data)) {
+                result = 'mainDriftMarkRefused';
             } else if (action === 'install' && response.status === 409) {
                 // Only show local copy; raw codes, exceptions and detail fields are never rendered.
                 if ((!blocked || outcome === 'unknown' || (outcome === 'installed' && !unknownOutcome(data)))
@@ -1546,12 +1557,16 @@
         const csrf = page.dataset.csrf, token = nonce();
         let message = 'installRecoveryUnconfirmed';
         try {
-            const { response, data } = await postObserved('recover', installRecoveryUrl, {}, token, csrf, ({ response, data }) =>
-                response.ok && !noRetry(data) && data?.executionMode === 'rebuild' && data.status === 'can_install_again'
-                    && data.nodeId === nodeId ? 'succeeded' : knownRefusal(response, data,
-                    ['REBUILD_L2TP_INSTALL_RECOVERY_NO_STATE', 'REBUILD_L2TP_INSTALL_RECOVERY_RECHECK', 'REBUILD_ACCOUNT_EXIT_ASSIGNED']));
+            const { response, data } = await postObserved('recover', installRecoveryUrl, {}, token, csrf, ({ response, data }) => {
+                if (response.ok && !noRetry(data) && data?.executionMode === 'rebuild' && data.status === 'can_install_again'
+                    && data.nodeId === nodeId) return 'succeeded';
+                if (recoveryMainMarkRefused(response, data)) return 'refused';
+                return knownRefusal(response, data,
+                    ['REBUILD_L2TP_INSTALL_RECOVERY_NO_STATE', 'REBUILD_L2TP_INSTALL_RECOVERY_RECHECK', 'REBUILD_ACCOUNT_EXIT_ASSIGNED']);
+            });
             if (response.ok && !ambiguous(response, data) && !noRetry(data) && data?.executionMode === 'rebuild'
                 && data.status === 'can_install_again' && data.nodeId === nodeId) message = 'canInstallAgain';
+            else if (recoveryMainMarkRefused(response, data)) message = 'mainDriftMarkRefused';
             else if (response.status === 503 && data?.error?.code === 'REBUILD_L2TP_INSTALL_RECOVERY_RECHECK'
                 && data.nodeId === nodeId && data.error.retryAllowed === false
                 && data.error.outcome === undefined && data.outcome === undefined) message = 'installRecoveryRecheck';

@@ -145,7 +145,7 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false, certMtime }
             } } },
             get './rebuildRelayRoleGuard'() { return guard; },
         }, ['node:async_hooks', 'node:crypto', 'node:util', './nodeSetupIdentityErrors', './rebuildRelayAuthorization',
-            './rebuildPortalIdentityReferences', './rebuildMode']),
+            './rebuildPortalIdentityReferences', './rebuildMode', './mainDrift']),
         './xraySetupRuntime': {}, './offlineAgentKit': { async loadSelectedKit() { event('install admission'); throw kitFailure; } },
         './accessLogs/provisionService': { async buildNodeAccessLogsConfig() { event('access logs read'); return { enabled: false }; } },
         net: { createConnection() {
@@ -155,7 +155,7 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false, certMtime }
             else queueMicrotask(() => socket.emit('connect'));
             return socket;
         } },
-    }, ['fs', 'path', './sshExecStdin', './sftpWrite', './buildAgentConfig', './rebuildLocks']);
+    }, ['fs', 'path', './sshExecStdin', './sftpWrite', './buildAgentConfig', './rebuildLocks', './mainDrift']);
     const inert = names => Object.fromEntries(names.map(name => [name, {}]));
     const guard = load('../rebuildRelayRoleGuard', { ...inert(['./rebuildRelayCounts', './rebuildAccountExitGuard',
         './rebuildRelayBackendStore', './rebuildExtraInboundExitStore']), '../middleware/i18n': { t: key => key }, '../models/hyNodeModel': Node,
@@ -223,7 +223,7 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false, certMtime }
             if (method === 'DELETE') runtime.delete(decodeURIComponent(path.split('/').at(-1)));
             return { status: 200, data: path === '/xray-health' ? { xray_status: 'online' } : {} };
         },
-    }, ['https', 'node:perf_hooks', './rebuildLocks', './rebuildMode', './agentPollTransport']);
+    }, ['https', 'node:perf_hooks', './rebuildLocks', './rebuildMode', './agentPollTransport', './mainDrift']);
     const gate = () => ({ entered: Promise.withResolvers(), release: Promise.withResolvers() });
     return { node, ssh, setup, sync, guard, events, fixtureToken, user, runtime, blockedRead,
         setRetained(value) { retained = value; }, setCurrent(value) { current = value; },
@@ -244,6 +244,8 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false, certMtime }
                 '../services/rebuildNodeIpv6': { hasIpv6Edit: () => false, describeNodeIpv6Error: () => null },
                 '../services/rebuildSubscriberFingerprint': require('../rebuildSubscriberFingerprint'),
                 '../services/rebuildPathStatus': require('../rebuildPathStatus'),
+                '../middleware/i18n': require('../../middleware/i18n'),
+                '../services/rebuildOperationErrors': require('../rebuildOperationErrors'),
                 express, '../models/hyNodeModel': Node, '../utils/logger': logger, '../middleware/auth': auth,
                 '../services/nodeSetup': setup, '../services/syncService': sync, '../services/rebuildRelayRoleGuard': guard,
                 '../services/rebuildMode': require('../rebuildMode'), './panel/csrf': { requirePanelCsrf: unused },

@@ -118,18 +118,25 @@ function ownValue(object, key) {
     return descriptor.value;
 }
 
-function canonical(value, root = false) {
+function canonical(value, position) {
     if (Array.isArray(value)) {
         const items = [];
-        for (let index = 0; index < value.length; index++) items.push(canonical(ownValue(value, index)));
+        for (let index = 0; index < value.length; index++) {
+            items.push(canonical(ownValue(value, index), position === 'inbounds' ? 'inbound' : undefined));
+        }
         return `[${items.join(',')}]`;
     }
     if (isRecord(value)) {
-        const keys = Object.keys(value).filter(key => root ? ROUTING_SECTIONS.has(key) : key !== 'clients').sort();
-        if (root && !keys.length) throw new TypeError('Invalid MAIN image');
+        const keys = Object.keys(value).filter(key => position === 'root' ? ROUTING_SECTIONS.has(key)
+            : position !== 'inbound-settings' || key !== 'clients').sort();
+        if (position === 'root' && !keys.length) throw new TypeError('Invalid MAIN image');
         // Emit keys directly: __proto__ is data, and even integer keys keep
         // their chosen order instead of being reordered by a new JS object.
-        return `{${keys.map(key => `${JSON.stringify(key)}:${canonical(ownValue(value, key))}`).join(',')}}`;
+        return `{${keys.map(key => {
+            const child = position === 'root' && key === 'inbounds' ? 'inbounds'
+                : position === 'inbound' && key === 'settings' ? 'inbound-settings' : undefined;
+            return `${JSON.stringify(key)}:${canonical(ownValue(value, key), child)}`;
+        }).join(',')}}`;
     }
     if (value === null || typeof value === 'string' || typeof value === 'boolean' || Number.isFinite(value)) {
         return JSON.stringify(value);
@@ -141,7 +148,7 @@ function fingerprint(image) {
     if (image instanceof Uint8Array) image = new TextDecoder('utf-8', { fatal: true }).decode(image);
     if (typeof image === 'string') image = JSON.parse(image);
     if (!isRecord(image)) throw new TypeError('Invalid MAIN image');
-    return createHash('sha256').update('c3-main-routing-v1\0').update(canonical(image, true)).digest('hex');
+    return createHash('sha256').update('c3-main-routing-v1\0').update(canonical(image, 'root')).digest('hex');
 }
 
 async function confirmMainWrite(ticket, nodeId, image, basis = 'publication') {

@@ -552,7 +552,7 @@ test('mounted rebuild node writers cooperate with the real Apply lock and pendin
             assert.deepEqual(effects, ['edit', 'edit', 'edit']);
         });
 
-        await t.test('sync fanout catches the rejection and the start-only REST endpoint still reports admission', async t => {
+        await t.test('sync fanout catches the rejection and REST Sync refuses before acknowledging start', async t => {
             const node = Node.hydrate(copy(rows[0]));
             const find = Node.find.bind(Node);
             t.mock.method(Node, 'find', (query, ...args) => (query.active === true && Object.keys(query).length === 1) ? [node] : find(query, ...args));
@@ -565,10 +565,9 @@ test('mounted rebuild node writers cooperate with the real Apply lock and pendin
             let work;
             t.mock.method(sync, 'updateNodeConfig', (...args) => { work = update(...args); return work; });
             const start = await request(app, 'POST', `/api/nodes/${id}/sync`, {}, 'zh-CN');
-            assert.equal(start.status, 200);
-            assert.equal(start.body.success, true);
-            assert.equal(Object.hasOwn(start.body, 'code'), false);
             await assert.rejects(work, { code });
+            assert.equal(start.status, 409);
+            assert.deepEqual(start.body, { success: false, code, error: translate(`network.rebuildPreview.operationErrors.${code}`, 'zh-CN') });
             assert.equal(held, null);
             assert.equal(marks.events.filter(event => event.kind === 'mark').length, 5);
             assert.equal(uploads, 0);
@@ -587,6 +586,123 @@ test('mounted rebuild node writers cooperate with the real Apply lock and pendin
             assert.equal(uploads, 1);
             assert.deepEqual(acknowledged.events.map(event => event.kind), ['observe', 'mark']);
             assert.deepEqual(effects, ['edit']);
+            assert.equal(held, null);
+        });
+
+        await t.test('MCP config update localizes only its own pre-dispatch MAIN mark failure', async t => {
+            effects.length = 0;
+            const lost = mainDriftWriterFixture(t, { loseMarkAck: true });
+            const args = { action: 'update_config', id };
+            const lang = 'ru', key = `network.rebuildPreview.operationErrors.${code}`;
+            const uploadCount = uploads;
+            assert.deepEqual(await manageNode(args, () => {}, messageKey => translate(messageKey, lang)), {
+                success: false, code, status: 409, error: translate(key, lang),
+            });
+            assert.deepEqual(lost.events.map(event => event.kind), ['observe', 'mark']);
+            assert.deepEqual(effects, ['edit']);
+            assert.equal(uploads, uploadCount);
+            assert.equal(held, null);
+
+            const acknowledged = mainDriftWriterFixture(t);
+            const upload = t.mock.method(SSH.prototype, 'uploadContent', async () => {
+                throw Object.assign(new Error('fixture lost upload completion'), { code });
+            });
+            assert.deepEqual(await manageNode(args, () => {}, messageKey => translate(messageKey, lang)), {
+                success: false, error: 'Failed to update config',
+            });
+            assert.equal(upload.mock.callCount(), 1);
+            assert.deepEqual(acknowledged.events.map(event => event.kind), ['observe', 'mark']);
+        });
+
+        await t.test('REST Sync waits for the majority mark but not for MAIN publication', async t => {
+            effects.length = 0;
+            const markEntered = Promise.withResolvers(), markAck = Promise.withResolvers();
+            const uploadEntered = Promise.withResolvers(), uploadAck = Promise.withResolvers();
+            const marked = mainDriftWriterFixture(t, { async beforeMark() {
+                markEntered.resolve();
+                await markAck.promise;
+            } });
+            t.mock.method(sync, 'checkXrayAgentHealth', async () => ({ online: true }));
+            t.mock.method(setup, 'reloadCcAgent', async () => { effects.push('agent reload'); });
+            t.mock.method(Node.collection.collection, 'updateOne', async (_filter, update) => {
+                observe(update.$set.status);
+                return { acknowledged: true, matchedCount: 1 };
+            });
+            t.mock.method(SSH.prototype, 'uploadContent', async () => {
+                assert.deepEqual(marked.events.map(event => event.kind), ['observe', 'mark']);
+                effects.push('upload');
+                uploadEntered.resolve();
+                await uploadAck.promise;
+            });
+            const update = sync.updateNodeConfig.bind(sync);
+            let work;
+            t.mock.method(sync, 'updateNodeConfig', (node, { onStarted }) => {
+                work = update(node, { onStarted() {
+                    effects.push('started');
+                    onStarted();
+                } });
+                return work;
+            });
+            let responded = false;
+            const response = request(app, 'POST', `/api/nodes/${id}/sync`, {}, 'en').then(reply => {
+                responded = true;
+                return reply;
+            });
+            try {
+                await markEntered.promise;
+                await new Promise(resolve => setImmediate(resolve));
+                assert.equal(responded, false);
+                assert.deepEqual(effects, ['syncing']);
+                markAck.resolve();
+                await uploadEntered.promise;
+                assert.equal((await response).body.success, true);
+                assert.equal(marked.rows.get(id).status, 'unknown');
+                assert.deepEqual(effects, ['syncing', 'started', 'upload']);
+            } finally {
+                markAck.resolve();
+                uploadAck.resolve();
+                await response;
+                await work;
+            }
+            assert.equal(await work, true);
+            assert.deepEqual(marked.events.map(event => event.kind), ['observe', 'mark', 'confirm']);
+        });
+
+        for (const mode of ['managed users-only', 'no MAIN writer', 'MAIN drift OFF']) await t.test(`REST Sync preserves early admission for ${mode}`, async t => {
+            effects.length = 0;
+            const priorSsh = rows[0].ssh;
+            const writesMain = mode === 'MAIN drift OFF';
+            const managed = mode === 'managed users-only';
+            expectUserSync = managed;
+            const marked = mainDriftWriterFixture(t, { loseMarkAck: true });
+            if (writesMain) marked.drift.configureMainDrift({ collection() { assert.fail('OFF must not read diagnostics'); } }, { enabled: false });
+            else if (!managed) rows[0].ssh = { port: priorSsh.port, username: priorSsh.username };
+            t.after(() => { rows[0].ssh = priorSsh; expectUserSync = false; });
+
+            const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+            t.mock.method(sync, '_getUsersForNode', async () => { entered.resolve(); await resume.promise; return []; });
+            t.mock.method(sync, 'checkXrayAgentHealth', async () => ({ online: true }));
+            t.mock.method(setup, 'reloadCcAgent', async () => { effects.push('agent reload'); });
+            t.mock.method(Node.collection.collection, 'updateOne', async (_filter, update) => {
+                observe(update.$set.status);
+                return { acknowledged: true, matchedCount: 1 };
+            });
+            const upload = t.mock.method(SSH.prototype, 'uploadContent', async () => {});
+            const update = sync.updateNodeConfig.bind(sync);
+            let work;
+            t.mock.method(sync, 'updateNodeConfig', (...args) => { work = update(...args); return work; });
+            const response = request(app, 'POST', `/api/nodes/${managed ? relayId : id}/sync`, {}, 'en');
+            try {
+                await entered.promise;
+                assert.equal((await response).body.success, true);
+                assert.deepEqual(effects, ['syncing']);
+            } finally {
+                resume.resolve();
+                await work;
+            }
+            assert.equal(await work, managed || writesMain);
+            assert.equal(upload.mock.callCount(), writesMain ? 1 : 0);
+            assert.deepEqual(marked.events, []);
             assert.equal(held, null);
         });
 

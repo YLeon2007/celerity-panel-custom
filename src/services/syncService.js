@@ -19,7 +19,7 @@ const RelayL2tpState = require('../modules/relay-l2tp/models/relayL2tpStateModel
 const { mergePreservedL2tpConfig } = require('../modules/relay-l2tp/domain/l2tpXrayConfigMerge');
 const { APPLIED_LINK_STATUSES, usesTestTopologyConfig, topologyManagesNodeConfig } = require('./topologyConfigOwnership');
 const { withClassicNodeConfigWrite } = require('./classicNodeConfigWrite');
-const { beginMainWrite, confirmMainWrite, readMainForDrift, MARK_UNCONFIRMED } = require('./mainDrift');
+const { beginMainWrite, confirmMainWrite, readMainForDrift, isMainDriftEnabled, MARK_UNCONFIRMED } = require('./mainDrift');
 const { finishClassicConfigRouting } = require('./classicL2tpConfigComposition');
 const { resolveL2tpExecutionAuthorization } = require('../modules/relay-l2tp/domain/l2tpExecutionAuthorization');
 const NodeSSH = require('./nodeSSH');
@@ -923,11 +923,13 @@ class SyncService {
             return ssh;
         };
         const status = await HyNode.updateOne({ _id: node._id }, { $set: { status: 'syncing' } });
+        const writesMain = !topologyManaged && !!(node.ssh?.password || node.ssh?.privateKey);
+        const startsAfterMark = onStarted && reportMainMarkRefusal && writesMain && isMainDriftEnabled();
         // The REST start receipt is local admission, not remote completion.
         // A removed card or an unacknowledged update cannot issue it.
         if (onStarted) {
             if (status?.acknowledged !== true || status.matchedCount !== 1) return false;
-            onStarted();
+            if (!startsAfterMark) onStarted();
         }
 
         // Resolve ownership before generation: topology config may use a
@@ -973,7 +975,7 @@ class SyncService {
         if (topologyManaged) {
             logger.info(`[Xray Sync] Node ${node.name}: config upload and restart skipped (topology-managed node)`);
         }
-        if (!topologyManaged && (node.ssh?.password || node.ssh?.privateKey)) {
+        if (writesMain) {
             const ssh = createSSH();
             let markRefusal;
             try {
@@ -1096,6 +1098,10 @@ class SyncService {
                     if (reportMainMarkRefusal && error?.code === MARK_UNCONFIRMED) markRefusal = error;
                     throw error;
                 });
+                if (startsAfterMark) {
+                    if (!mainWrite) return false;
+                    onStarted();
+                }
                 // When access logging is enabled, the log directory must exist
                 // and be writable by the Xray service user (User=nobody in the
                 // systemd unit) BEFORE Xray restarts with the new config —

@@ -741,9 +741,18 @@ async function manageNodeAction(args, emit, translate) {
                 return { error: 'Virtual nodes have no remote service to push config to', code: 400 };
             }
             emit('progress', { message: `Updating config on ${node.name}...` });
-            const success = await getSyncService().updateNodeConfig(node);
-            if (success) return { success: true, message: 'Config updated' };
-            return { success: false, error: 'Failed to update config' };
+            const sync = getSyncService();
+            try {
+                const success = await sync.updateNodeConfig(node);
+                if (success) return { success: true, message: 'Config updated' };
+                return { success: false, error: 'Failed to update config' };
+            } catch (error) {
+                if (sync.isMainDriftMarkRefusal(error)) {
+                    const refusal = projectMainDriftRefusal(error.code, translate ?? t);
+                    if (refusal) return { success: false, error: refusal.message, code: refusal.code, status: 409 };
+                }
+                throw error;
+            }
         }
 
         case 'setup_port_hopping': {

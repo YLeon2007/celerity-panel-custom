@@ -585,6 +585,7 @@ async function openSetupSSH(held, onIdentityStage) {
         checkScope(held);
         conn.verifyConnection();
         held.connection = conn;
+        held.attestedAliases = Object.freeze(attestedAliases);
         held.request?.onVerified?.(publicIdentity(held.binding));
         return guardConnection(held, conn);
     } catch (error) {
@@ -601,6 +602,21 @@ async function connectSetupSSH(node, onIdentityStage) {
         held.failure ??= error;
         throw held.failure;
     });
+}
+
+async function beginSetupMainWrite(node) {
+    const { isMainDriftEnabled, beginMainWrite } = require('./mainDrift');
+    if (!isMainDriftEnabled()) return null;
+    const held = scope.getStore();
+    if (held?.node !== node || !held.attestedAliases) throw fail('STALE');
+    checkScope(held);
+    // Rebuild Setup already owns Apply plus its card lock. The same Apply
+    // singleton fences other full-profile panel writers even on alias cards;
+    // Classic's existing Setup owner instead checks its exact per-card roster.
+    // A host-side init can affect MAIN regardless of the initiating protocol.
+    await verifyFence(held);
+    checkScope(held);
+    return beginMainWrite(held.attestedAliases, { source: 'setup' });
 }
 
 // Maintenance keeps the legacy policy for a blank card. For a pinned card it
@@ -628,5 +644,5 @@ async function connectMaintenanceSSH(node, { requirePin = false } = {}) {
     }
 }
 
-module.exports = { withSetupIdentity, connectSetupSSH, connectMaintenanceSSH, invalidateSetupConnections,
+module.exports = { withSetupIdentity, connectSetupSSH, beginSetupMainWrite, connectMaintenanceSSH, invalidateSetupConnections,
     verifySetupIdentity, readSetupIdentity, parseSetupApproval, NodeSetupIdentityError };

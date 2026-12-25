@@ -772,7 +772,7 @@ router.post('/:id/sync', requireScope('nodes:write'), async (req, res) => {
         }
         
         if (node.type === 'xray' && require('../services/rebuildMode').isRebuildEnabled()) {
-            // Join only admission to the existing writer, not the remote work.
+            // Join only admission (including any mandatory MAIN mark), not publication.
             let acknowledgeStart;
             const start = new Promise(resolve => { acknowledgeStart = resolve; });
             let started = false;
@@ -797,6 +797,10 @@ router.post('/:id/sync', requireScope('nodes:write'), async (req, res) => {
         
         res.json({ success: true, message: 'Синхронизация запущена' });
     } catch (error) {
+        if (syncService.isMainDriftMarkRefusal(error)) {
+            const refusal = projectMainDriftRefusal(error.code, res.locals.t ?? t);
+            if (refusal) return res.status(409).json({ success: false, code: refusal.code, error: refusal.message });
+        }
         if (sendNodeWriteConflict(res, error)) return;
         logger.error(`[Nodes API] Start sync error: ${error.message}`);
         res.status(500).json({ error: error.message });

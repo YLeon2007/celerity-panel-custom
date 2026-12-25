@@ -52,7 +52,7 @@ async function launch(context, server = state(), { lang = 'en', storage = {}, re
         relays: [{ id, name, ip: receipt.host, bound: server.grant, status: server.installed ? 'installed' : 'not_installed',
             grantSource: server.grant ? 'db' : null, canGrant: !server.grant, canReconfirm: server.grant,
             canRevoke: server.grant, canInstall: server.grant && !server.installed, ...relay }],
-        accounts: [], canManageAccounts: false,
+        accounts: [], canManageAccounts: false, canRequestInstallRecovery: relay.canRecoverInstall === true,
     });
     const dom = new JSDOM(await render(), { url: `${origin}/panel/l2tp`, runScripts: 'outside-only' });
     const w = dom.window, $ = selector => w.document.querySelector(selector);
@@ -393,6 +393,64 @@ for (const [code, check] of [
     assert.equal(server.posts.length, 4);
 });
 
+const mainDriftMarkCode = 'C3_MAIN_DRIFT_MARK_UNCONFIRMED';
+const mainDriftCopy = lang => require(`../../../locales/${lang}.json`).network.rebuildPreview.operationErrors[mainDriftMarkCode];
+for (const [lang, mode] of [['ru', 'already granted'], ['zh-CN', 'one window']]) {
+    test(`Install shows the local MAIN mark refusal (${mode}, ${lang})`, async context => {
+        const server = state();
+        server.grant = mode === 'already granted';
+        if (!server.grant) server.replies.push([200, probe], [200, verify], () => {
+            server.grant = true;
+            return [200, grant];
+        });
+        server.replies.push(call => {
+            server.journals.set(call.journalId, { operationId: call.journalId, kind: 'l2tp-install', status: 'unknown',
+                current: { step: 'l2tp-preflight' }, events: [], completed: 2, total: 3, percent: 100 });
+            return [409, { error: { code: mainDriftMarkCode, outcome: 'refused', message: '<raw>' } }];
+        });
+        const f = await launch(context, server, { lang });
+        if (mode === 'one window') {
+            await reachConfirm(f);
+            f.click(f.approve('confirm'));
+        } else f.click('[data-install-url]');
+        const expected = mode === 'one window' ? mainDriftCopy(lang)
+            : f.words.messages.installStopped.replace('{reason}', mainDriftCopy(lang));
+        const status = f.$(mode === 'one window' ? '[data-admission-status]' : '[data-relay-action-status]');
+        await until(() => status.textContent !== f.words.messages.working && server.posts.at(-1)?.path === expectedPath('install'), 'Install verdict');
+        await flush();
+        assert.equal(status.textContent, expected);
+        assert.equal(f.$('[data-relay-action-status]').textContent, expected);
+        assert.equal(f.$('#rebuildOperationProgress').dataset.status, 'refused');
+        assert.equal(f.$('[data-l2tp-link-preview]').hidden, true);
+        assert.deepEqual(server.posts.map(call => call.path), [...(mode === 'one window' ? ['probe', 'verify', 'confirm'].map(expectedPath) : []),
+            expectedPath('install')]);
+    });
+}
+
+for (const unknown of [false, true]) test(`Recovery distinguishes ${unknown ? 'unknown dispatch' : 'the typed MAIN mark refusal'}`, async context => {
+    const server = state();
+    const lang = 'en';
+    server.grant = true;
+    server.replies.push(call => {
+        server.journals.set(call.journalId, { operationId: call.journalId, kind: 'l2tp-recover', status: 'unknown',
+            current: { step: 'l2tp-recover' }, events: [], completed: 2, total: 3, percent: 100 });
+        return [409, { error: { code: mainDriftMarkCode, retryAllowed: false, message: '<raw>', ...(unknown && { outcome: 'unknown' }) } }];
+    });
+    const f = await launch(context, server, { lang, relay: { status: 'installing', canInstall: false, canRecoverInstall: true } });
+    const recovery = '[data-install-recovery-url]';
+    f.click(recovery);
+    await flush();
+    await flush();
+    assert.equal(f.$('[data-relay-action-status]').textContent, unknown ? f.words.messages.checkingResult : mainDriftCopy(lang));
+    assert.equal(f.$('#rebuildOperationProgress').dataset.status, unknown ? 'unknown' : 'refused');
+    assert.equal(Object.hasOwn(f.storage(), 'c3:rebuild:l2tp:recover'), unknown);
+    assert.equal(f.$(recovery).disabled, true);
+    assert.equal(f.$('[data-install-url]'), null);
+    f.$(recovery).click();
+    assert.deepEqual(server.posts.map(call => call.path), [`${nodePath}/install/recover`]);
+    assert.equal(server.reads.some(call => call.path === '/panel/l2tp'), false);
+});
+
 const blockedLink = 'd'.repeat(24);
 const topologyRefusal = { code: 'REBUILD_L2TP_TOPOLOGY_NOT_APPLIED', check: 'REBUILD_LINKS_NOT_APPLIED', outcome: 'refused' };
 const l2tpPreviewPath = '/api/cascade/rebuild/preview';
@@ -406,6 +464,7 @@ for (const [label, error, map] of [
     ['array instead of ID', { ...topologyRefusal, linkId: [blockedLink] }, true],
     ['mKCP', { code: 'REBUILD_L2TP_KCP_LISTENER_UNSUPPORTED', check: 'KCP_LISTENER_UNSUPPORTED', outcome: 'refused', linkId: blockedLink }, true],
     ['unknown', { ...topologyRefusal, outcome: 'unknown', linkId: blockedLink }, false],
+    ['unknown with MAIN mark code', { code: mainDriftMarkCode, outcome: 'unknown', retryAllowed: false }, false],
 ]) test(`Install ${label} never selects a Preview target`, async context => {
     const server = state();
     server.replies.push([200, probe], [200, verify], [200, grant], call => {

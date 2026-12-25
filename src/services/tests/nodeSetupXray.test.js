@@ -11,6 +11,7 @@ const { test } = require('node:test');
 const { classicWriterFixture, unlinkedSetupCard } = require('./helpers/setupClassicFixture');
 const { setupTransport } = require('./helpers/setupTransportFixture');
 const { mainDriftWriterFixture } = require('./helpers/mainDriftWriterFixture');
+const { classicQuery } = require('./helpers/setupIdentityFixture');
 
 const secret = 'fixture-secret-not-for-logs';
 const configBytes = JSON.stringify({ privateKey: secret, padding: 'ж'.repeat(80000) });
@@ -283,7 +284,9 @@ esac`);
             execCount++;
             assert.equal(command.includes(secret), false, 'secrets must not appear in SSH argv');
             let local = command;
-            if (options.nativeAgent && ['cc-agent.new', 'openssl req', 'systemctl restart cc-agent'].some(part => command.includes(part))) {
+            if (options.hysteriaFixture && command.includes('https://get.hy2.sh/')) {
+                local = 'exit 16'; // Stop after init; no real Hysteria installer or TLS is run.
+            } else if (options.nativeAgent && ['cc-agent.new', 'openssl req', 'systemctl restart cc-agent'].some(part => command.includes(part))) {
                 // All writes of these three commands stay in the fixture tree.
                 const script = command.replaceAll('/etc/cc-agent', path.dirname(agentConfig))
                     .replaceAll('/usr/local/bin/cc-agent', agentBin).replaceAll('/tmp/cc-agent-SHA256SUMS.', at('sums.'))
@@ -320,6 +323,7 @@ esac`);
     let card;
     const run = (operation, options) => { card = { _id: id, type: 'xray', ...remote, ...options }; return operation(card); };
     const Node = unlinkedSetupCard(t, id => card?._id === id ? card : null);
+    if (options.aliases) t.mock.method(Node, 'distinct', () => classicQuery(options.aliases));
     if (options.nativeAgent) t.mock.method(Node, 'updateOne', async (query, update) => {
         assert.deepEqual(query, { _id: id });
         assert.deepEqual(update, { $set: { 'xray.agentToken': 'fixture', agentVersion: 'v1.2.3', agentStatus: 'unknown' } });
@@ -329,7 +333,7 @@ esac`);
         if (parent?.filename === source) {
             if (id === '../../config') return { PANEL_DOMAIN: 'panel.invalid', ...(options.nativeAgent && { BASE_URL: 'https://panel.invalid' }) };
             if (id === '../utils/logger') return { info: line => logs.push(line), error: line => logs.push(line), debug() {} };
-            if (id === '../models/settingsModel') return {};
+            if (id === '../models/settingsModel') return { async get() { return {}; } };
             if (id === './syncService') return { _getUsersForNode: async () => [] };
             if (id === './configGenerator') return {
                 generateXrayConfigWithApi: () => {
@@ -349,6 +353,7 @@ esac`);
         calls: () => fs.readFileSync(journal, 'utf8').trim().split('\n'),
         fullSetup: opts => run(row => setup.setupXrayNodeWithAgent(row, opts), { port: 8443,
             name: 'fixture', xray: { security: 'none', agentToken: 'fixture', agentTls: Boolean(options.nativeAgent) } }),
+        runHy: () => run(row => setup.setupNode(row), { type: 'hysteria', name: 'fixture', initScript: options.initScript }),
         run: (opts, xray = { security: 'none' }) => run(row => setup.setupXrayNode(row, opts), { name: 'fixture', port: 8443,
             domain: options.acme ? 'node.invalid' : undefined, initScript: options.initScript, xray }) };
 }
@@ -418,6 +423,45 @@ test('a lost MAIN mark ACK stops exit Setup before init, bridge seed or install'
     assert.equal(f.execCount(), 0);
     assert.equal(fs.existsSync(f.conf), false);
     assert.equal(f.locks.get(f.id)?.remoteUncertain, true, 'the existing Setup effects ledger is not handed back');
+});
+
+test('Hysteria Setup marks the attested host aliases before its init script, with no publication proof', async t => {
+    const alias = 'e'.repeat(24);
+    const f = await fixture(t, { hysteriaFixture: true, aliases: [alias],
+        initScript: 'printf init-main > /usr/local/etc/xray/config.json' });
+    const { rows, events } = mainDriftWriterFixture(t, { beforeMark(id) {
+        assert.equal(f.locks.get(id)?.remoteUncertain, true);
+        assert.equal(f.execCount(), 0);
+    } });
+    assert.equal((await f.runHy()).success, false);
+    assert.equal(fs.readFileSync(f.conf, 'utf8'), 'init-main');
+    assert.deepEqual(events.map(event => [event.id, event.kind]).sort(), [[f.id, 'mark'], [alias, 'mark']].sort());
+    assert.deepEqual([rows.get(f.id)?.status, rows.get(alias)?.status], ['unknown', 'unknown']);
+});
+
+test('Hysteria Setup refuses a lost mark before its init script, but no-script Setup does not mark', async t => {
+    await t.test('lost ACK', async t => {
+        const f = await fixture(t, { hysteriaFixture: true, initScript: 'printf should-not-run' });
+        const { rows } = mainDriftWriterFixture(t, { loseMarkAck: true });
+        const guard = require('../rebuildRelayRoleGuard');
+        const original = guard.withClassicSetupWriter;
+        let writerError;
+        t.mock.method(guard, 'withClassicSetupWriter', (node, ids, work) => original(node, ids, async (...held) => {
+            try { return await work(...held); }
+            catch (error) { writerError = error; throw error; }
+        }));
+        await assert.rejects(f.runHy());
+        assert.equal(writerError?.code, 'C3_MAIN_DRIFT_MARK_UNCONFIRMED');
+        assert.equal(f.execCount(), 0);
+        assert.equal(rows.get(f.id)?.status, 'unknown');
+    });
+    await t.test('no script', async t => {
+        const f = await fixture(t, { hysteriaFixture: true });
+        const { events } = mainDriftWriterFixture(t, { loseMarkAck: true });
+        assert.equal((await f.runHy()).success, false);
+        assert.equal(f.execCount(), 1);
+        assert.deepEqual(events, []);
+    });
 });
 
 test('actual Xray installer shell publishes both progress markers through SSH before either stub returns', async t => {
