@@ -116,6 +116,8 @@
         && data?.error?.code === 'C3_MAIN_DRIFT_MARK_UNCONFIRMED';
     const installMainMarkRefused = (response, data) => mainMarkConflict(response, data)
         && data.error.outcome === 'refused' && !noRetry(data);
+    const installMainMarkUnknown = (response, data) => mainMarkConflict(response, data)
+        && data.error.outcome === 'unknown' && data.error.retryAllowed === false;
     const recoveryMainMarkRefused = (response, data) => mainMarkConflict(response, data)
         && data.error.outcome === undefined && data.error.retryAllowed === false;
     function sendObserved(scope, send, acknowledge) {
@@ -953,6 +955,9 @@
                 if (installMainMarkRefused(response, data)) {
                     return settleWindow(current, words.mainDriftMarkRefused, false, pointer);
                 }
+                if (installMainMarkUnknown(response, data)) {
+                    return suspendWindow(current, `${words.uncertain} ${words.mainDriftMarkRefused}`);
+                }
                 const { code, check, outcome } = data?.error ?? {};
                 if (response.status === 409 && !unknownOutcome(data) && outcome === 'refused' && code === continuationInvalid) {
                     // Do not enable stock Install even if an unrelated grant is now visible.
@@ -1493,6 +1498,8 @@
                 clearSecrets();
             } else if (action === 'install' && installMainMarkRefused(response, data)) {
                 result = 'mainDriftMarkRefused';
+            } else if (action === 'install' && installMainMarkUnknown(response, data)) {
+                note = ` ${words.mainDriftMarkRefused}`;
             } else if (action === 'install' && response.status === 409) {
                 // Only show local copy; raw codes, exceptions and detail fields are never rendered.
                 if ((!blocked || outcome === 'unknown' || (outcome === 'installed' && !unknownOutcome(data)))

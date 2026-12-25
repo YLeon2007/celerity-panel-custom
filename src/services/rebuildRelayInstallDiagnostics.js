@@ -1,5 +1,7 @@
 'use strict';
 
+const { MARK_UNCONFIRMED } = require('./mainDrift');
+
 // DIRECT wire suffix -> public check. List only fixed helper emissions here.
 // An alias is an explicit entry, not a prefix/pattern match. New entries
 // must have RU/EN/zh-CN copy for the public check. This table grants no write proof.
@@ -154,6 +156,7 @@ const codeOutcomes = new Map([
     ['REBUILD_LOCK_LOST', 'unknown'],
     ['REBUILD_LOCK_RELEASE_UNCONFIRMED', 'unknown'],
     ['REBUILD_TRANSPORT_CLEANUP_FAILED', 'unknown'],
+    [MARK_UNCONFIRMED, 'unknown'],
     ...['INSTALL_DISABLED', 'INSTALL_IDENTITY_MISMATCH', 'IDENTITY_CHANGED', 'INSTALL_INPUT_INVALID', 'INSTALL_PLAN_INVALID',
         'GRANT_CONFLICT', 'GRANT_INVALID', 'GRANT_ENV_INVALID', 'GRANT_REGISTRY_INVALID', 'GRANT_PERSISTENCE_UNAVAILABLE',
         'NOT_FRESH_RELAY', 'BINDING_MISMATCH', 'SSH_PIN_INVALID', 'SSH_ENDPOINT_INVALID', 'SSH_CONNECT_FAILED',
@@ -207,6 +210,8 @@ function installFailure(code, outcome, check, { retryAllowed, conflict } = {}) {
 function classifyInstallFailure(error) {
     if (failures.has(error)) return error;
     const code = error?.code;
+    // A bare code cannot prove the Install frame was stopped before dispatch.
+    if (code === MARK_UNCONFIRMED) return installFailure(failed, 'unknown', undefined, { retryAllowed: false });
     const conflict = freshConflict(error);
     const outcome = (conflict || !conflictCodes.has(code)) ? codeOutcomes.get(code) : undefined;
     const retryAllowed = error?.retryAllowed === false ? false : undefined;

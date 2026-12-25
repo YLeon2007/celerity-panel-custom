@@ -144,6 +144,7 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
         closed = true;
     };
     const latest = new Map();
+    const mainConfirmations = new Map();
     const observe = async (nodeId, profile) => receiptPin(await adapter.readProfile(nodeId, profile));
     const get = (nodeId, profile) => latest.get(slot(nodeId, profile));
     const artifactCtx = id => ({ plan: manifest, step: { id } });
@@ -347,7 +348,7 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
                 latest.set(key, pin);
                 // Do not spend the group revision on an intermediate image.
                 const ticket = inverse ? driftTicket : id === lastForward.get(nodeId) && forwardDriftTicket;
-                if (ticket) await confirmMainWrite(ticket, nodeId, candidate, 'readback');
+                if (ticket) mainConfirmations.set(nodeId, { ticket, candidate });
                 return true;
             };
             const step = (row, inverse) => diagnose('STEP', row.step.phase, () => perform(row, inverse), row.step,
@@ -480,6 +481,11 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
             catch { /* The primary unknown and retained fence still stand. */ }
         }
     }
+    // MAIN confirmations are diagnostic. Do not spend the held-wire budget
+    // waiting for Mongo; only the last acknowledged image per node is useful.
+    // The ticket CAS still prevents a late confirmation replacing a new mark.
+    await Promise.all([...mainConfirmations].map(([nodeId, { ticket, candidate }]) =>
+        confirmMainWrite(ticket, nodeId, candidate, 'readback')));
     return result;
 }
 

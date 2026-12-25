@@ -230,8 +230,9 @@ async function runFreshRelayInstall(id, deps) {
                     // Package preparation may already have changed the host.
                     // Only this original Install frame's missing dispatch can
                     // use the no-host-write reservation restore below.
-                    if (!preparePackages && error?.code === MARK_UNCONFIRMED &&
+                    if (error?.code === MARK_UNCONFIRMED &&
                         require('./rebuildRelayDirect').directMainMarkWasNotSent(error, 'install', plan)) {
+                        if (preparePackages) throw installFailure(MARK_UNCONFIRMED, 'unknown', undefined, { retryAllowed: false });
                         return await rollback(undefined, { noHostChanges: true, markRefused: true });
                     }
                     const check = checkedInstallId(error);

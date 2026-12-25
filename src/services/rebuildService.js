@@ -1160,8 +1160,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 throw error;
             }
         };
-        const readProfile=async(id,p,expectedMainSha256)=>{
-            const current=await transports.get(id).read(p,expectedMainSha256);
+        const readProfile=async(id,p,expectedMainSha256,observeMain=false)=>{
+            const sample=()=>transports.get(id).read(p,expectedMainSha256);
+            // Observe the bytes actually read before applying business validation.
+            const current=await (observeMain&&p==='main'?readMainForDrift(id,sample):sample());
             if(retire&&id===req.nodeId&&!states.has(id)&&current&&hasRetiredIngress(current)){
                 throw fail('REBUILD_L2TP_BASELINE_MISMATCH');
             }
@@ -2929,10 +2931,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     if(!before)throw fail('REBUILD_SHORT_LINK_SCOPE_UNPROVED');
                     return priorProfiles.get(`${id}:${p}`);
                 }
-                const sample=()=>readProfile(id,p,p==='main'&&expected?profileSha256(profileBytes(expected)):undefined);
                 // Only existing independent remote MAIN preimages are drift
                 // observations, not priorProfiles or our own verification reads.
-                const read=before&&p==='main'?()=>readMainForDrift(id,sample):sample;
+                const read=()=>readProfile(id,p,p==='main'&&expected?profileSha256(profileBytes(expected)):undefined,before);
                 if(!retire||!before){
                     const current=await read();
                     // Standard Preview and execution share this existing MAIN

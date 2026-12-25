@@ -136,12 +136,17 @@ test('Install reports a lost MAIN mark only after restoring its reservation and 
             finish: () => { events.push('finish'); reserved = false; },
         });
         if (fault === 'none') assert.equal((await invoke()).status, 'installed');
-        else await assert.rejects(invoke(), {
-            code: { mark: expected.code, restore: 'REBUILD_L2TP_ROLLBACK_OUTCOME_UNKNOWN',
+        else await assert.rejects(invoke(), error => {
+            assert.equal(error.code, { mark: expected.code, restore: 'REBUILD_L2TP_ROLLBACK_OUTCOME_UNKNOWN',
                 close: 'REBUILD_TRANSPORT_CLEANUP_FAILED', 'lock-delete': 'REBUILD_LOCK_RELEASE_UNCONFIRMED',
-                forged: 'REBUILD_L2TP_INSTALL_OUTCOME_UNKNOWN', packages: 'REBUILD_L2TP_INSTALL_OUTCOME_UNKNOWN',
-                'install-ack': 'REBUILD_L2TP_INSTALL_OUTCOME_UNKNOWN' }[fault],
-            outcome: fault === 'mark' ? 'refused' : 'unknown',
+                forged: 'REBUILD_L2TP_INSTALL_OUTCOME_UNKNOWN', packages: expected.code,
+                'install-ack': 'REBUILD_L2TP_INSTALL_OUTCOME_UNKNOWN' }[fault]);
+            assert.equal(error.outcome, fault === 'mark' ? 'refused' : 'unknown');
+            if (fault === 'packages') {
+                const { publicInstallFailure } = require('../rebuildRelayInstallDiagnostics');
+                assert.deepEqual(publicInstallFailure(error), { ...expected, outcome: 'unknown', retryAllowed: false });
+            }
+            return true;
         });
         assert.equal(f.events.includes('install'), fault === 'none' || fault === 'install-ack');
         assert.equal(f.events.includes('prepare-packages'), fault === 'packages');

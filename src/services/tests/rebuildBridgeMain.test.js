@@ -6,12 +6,13 @@ const generator = require('../configGenerator');
 const { publicFromPrivate } = require('../rebuildClientChanges');
 const { createRebuildService } = require('../rebuildService');
 const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
+const { mainDriftWriterFixture } = require('./helpers/mainDriftWriterFixture');
 
 // Exercise the actual builder and protected-interface gate; only inventory and
 // transport are in memory. No saved node config or real subscription is used.
-function fixture(t, tag = 'vless-in') {
+function fixture(t, tag = 'vless-in', id = 'exit') {
     t.mock.method(generator, 'buildPanelInlineCertificate', () => null);
-    const node = { _id: 'exit', type: 'xray', active: true, cascadeRole: 'bridge', port: 24443,
+    const node = { _id: id, type: 'xray', active: true, cascadeRole: 'bridge', port: 24443,
         xray: { inboundTag: tag, apiPort: 23001, security: 'reality', transport: 'tcp',
             realityDest: 'cover.invalid:443', realitySni: ['cover.invalid'],
             realityPrivateKey: Buffer.alloc(32, 1).toString('base64url'), realityShortIds: ['aabb'] } };
@@ -95,4 +96,20 @@ test('unmanaged VLESS inbound is not a source for the generated MAIN', async t =
     assert.deepEqual(f.candidate.inbounds.map(i => i.tag), ['API_INBOUND']);
     await assert.rejects(f.execute(false), { code: 'REBUILD_CLIENT_CHANGE' });
     assert.equal(f.writes, 0);
+});
+
+test('a successfully read MAIN reports drift even when ingress validation refuses Preview and Apply', async t => {
+    const id = 'a'.repeat(24), f = fixture(t, 'vless-in', id);
+    const { drift, events, rows } = mainDriftWriterFixture(t);
+    const ticket = await drift.beginMainWrite([id], { source: 'apply', operationId: 'fixture-previous-apply' });
+    await drift.confirmMainWrite(ticket, id, f.original);
+    f.original.inbounds.push({ tag: 'relay-l2tp-unexpected', protocol: 'socks' });
+
+    for (const preview of [true, false]) {
+        await assert.rejects(f.execute(preview), { code: 'REBUILD_L2TP_BASELINE_MISMATCH' });
+        assert.equal(f.writes, 0);
+    }
+    assert.deepEqual(events.filter(e => e.kind === 'status').map(e => e.status), ['drift', 'drift']);
+    assert.equal(events.filter(e => e.kind === 'mark').length, 1);
+    assert.equal(rows.get(id).lastDrift.operationId, 'fixture-previous-apply');
 });

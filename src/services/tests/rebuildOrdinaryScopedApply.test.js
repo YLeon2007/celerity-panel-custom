@@ -300,6 +300,30 @@ test('opening estate refusal waits for admitted peers before cleanup and leaves 
     assert.equal(f.store.row, null);
 });
 
+test('a slow advisory MAIN confirmation does not spend the held Apply deadline', async t => {
+    const f = fixture(t);
+    const { db, rows } = mainDriftWriterFixture(t);
+    const collection = db.collection('c3maindrift');
+    const originalUpdate = collection.updateMany.bind(collection);
+    let expired = false, attempted = 0, allAfterClose = true;
+    t.mock.method(collection, 'updateMany', async (filter, update, options) => {
+        if (!Object.hasOwn(update.$set, 'expected')) return originalUpdate(filter, update, options);
+        attempted++;
+        allAfterClose &&= f.trace.includes('close') && f.trace.at(-1) === 'business-read';
+        // Model a bounded Mongo call consuming the remaining held-wire time.
+        expired = true;
+        throw new Error('fixture diagnostic timeout');
+    });
+    const verify = f.adapter.verifyScope;
+    f.adapter.verifyScope = async identity => !expired && verify(identity);
+
+    assert.deepEqual(await f.run(), { status: 'applied', retryAllowed: false });
+    assert.equal(attempted, 3);
+    assert.equal(allAfterClose, true);
+    assert.equal(f.store.row, null);
+    assert.deepEqual([...rows.values()].map(row => row.status), ['unknown', 'unknown', 'unknown']);
+});
+
 for (const first of ['forward', 'reverse']) for (const middle of ['forward', 'reverse']) {
     test(`stock ${first}/${middle} add, swap and confirmed withdrawal run on one estate`, async t => {
         const options = { first, middle };

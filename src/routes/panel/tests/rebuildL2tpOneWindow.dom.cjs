@@ -478,6 +478,10 @@ for (const [label, error, map] of [
     const expected = map ? f.words.installChecks[error.check] : f.words.messages.uncertain;
     await until(() => f.$('[data-admission-status]').textContent.includes(expected), 'expected Install status');
     await flush();
+    if (error.code === mainDriftMarkCode) {
+        assert.equal(f.$('[data-admission-status]').textContent, `${expected} ${mainDriftCopy('en')}`);
+        assert.equal(Object.hasOwn(f.storage(), markerKey), true);
+    }
     assert.equal(f.$(`${modal} ${previewButton}`).hidden, true);
     assert.equal(f.$('[data-admission-install-guide]').hidden, !map);
     if (!map) {
