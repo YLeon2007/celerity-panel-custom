@@ -782,6 +782,14 @@
     "realityGuardStatusFailing": "Сбои {n}/{max}",
     "realityGuardStatusDead": "Dest не работает",
     "realityGuardNotChecked": "Ещё не проверялся",
+    "mainDrift": {
+      "unknown": "MAIN: исходное состояние неизвестно",
+      "awaiting": "MAIN: ожидается независимое чтение",
+      "matched": "MAIN: маршрутизация совпадает с исходным состоянием",
+      "read_failed": "MAIN: не удалось прочитать конфигурацию",
+      "drift": "Расхождение маршрутизации MAIN: узел {nodeId}, операция исходной записи {operationId}, обнаружено {time}",
+      "historical": "Предыдущее расхождение MAIN обнаружено {time} (операция исходной записи {operationId})"
+    },
     "realityGuardLastCheck": "Последняя проверка",
     "realityGuardLastError": "Причина",
     "realityGuardWarningTitle": "Dest без HTTP/2",
@@ -2340,6 +2348,7 @@
         "REBUILD_PUBLICATION_UNSUPPORTED": "Портал или его обратные выходы не поддерживают публикацию в подписках с этими настройками.",
         "REBUILD_PUBLICATION_STALE": "Черновик публикации или список подходящих выходов изменился. Загрузите черновик и откройте новый предпросмотр перед применением.",
         "REBUILD_FAILED": "Не удалось подтвердить операцию Rebuild. Обновите топологию и проверьте её текущее состояние.",
+        "C3_MAIN_DRIFT_MARK_UNCONFIRMED": "Запись MAIN заблокирована: не удалось подтвердить отметку, необходимую для проверки расхождений.",
         "REBUILD_COMPONENT_SSH_UNAVAILABLE": "Не удалось подключиться по SSH к одному из узлов. Проверьте SSH-доступ из панели.",
         "REBUILD_XRAY_VERSION_UNKNOWN": "Не удалось подтвердить версию Xray. Проверьте установку и версию Xray на узлах.",
         "REBUILD_XRAY_VERSION_TOO_OLD": "На одном из узлов установлена неподдерживаемая версия Xray. Обновите Xray до 25.9.11 или новее.",

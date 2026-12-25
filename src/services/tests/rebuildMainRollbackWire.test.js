@@ -73,6 +73,26 @@ test('scoped inverse binds guarded main, bridge and agent to STOP and keeps the 
     assert.deepEqual(f.frames.map(frame => frame.action), ['hold', ...phases, 'release']);
 });
 
+test('standalone scoped rollback awaits the drift mark before STOP on the original wire',async t=>{
+    const {configureMainDrift}=require('../mainDrift');
+    const f=fixture({scopedStop:scopedIdentity});
+    const attempts=[];
+    configureMainDrift({collection(){return {
+        async findOne(){return null;},
+        async updateMany({_id},{$set},options){
+            attempts.push([_id,$set.source,$set.operationId,options.writeConcern.w]);
+            throw Error('private majority ACK loss');
+        },
+    };}},{enabled:true});
+    t.after(()=>configureMainDrift());
+    const wire=await adapter(f.options);
+    await assert.rejects(wire.rollback('step-1'),{code:'C3_MAIN_DRIFT_MARK_UNCONFIRMED',message:'C3_MAIN_DRIFT_MARK_UNCONFIRMED'});
+    assert.deepEqual(attempts,[[scopedIdentity.nodeId,'apply',scopedIdentity.operationId,'majority']]);
+    assert.deepEqual(f.frames.map(row=>row.action),['hold','read']);
+    await wire.abort();
+    assert.equal(f.stats().drains,1);
+});
+
 test('refuses malformed guarded agent generations before STOP', async () => {
     for (const agent of [[10], [10, '3'.repeat(32), '4'], [0, '3'.repeat(32)], [10, '0'.repeat(32)]]) {
         const f = fixture({ scopedStop: scopedIdentity, alter(frame, reply) {

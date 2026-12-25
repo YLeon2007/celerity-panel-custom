@@ -6,10 +6,13 @@ const { classifyInstallFailure, installFailure, hasPackagePreparation, requireIn
     checkedInstallId, freshConflict, conflictCode, setCleanupChallenge, withInstallCheck } = require('./rebuildRelayInstallDiagnostics');
 const { IDENTITY_CHANGED, isIdentityChanged } = require('./rebuildRelayEffectAuthority');
 const { l2tpProgress } = require('./rebuildInstallProgress');
+const { MARK_UNCONFIRMED } = require('./mainDrift');
 
 const fail = code => Object.assign(new Error(code), { code });
 const UNKNOWN = 'REBUILD_L2TP_INSTALL_OUTCOME_UNKNOWN';
 const ROLLBACK_UNKNOWN = 'REBUILD_L2TP_ROLLBACK_OUTCOME_UNKNOWN';
+const markHandbacks = new WeakSet();
+const isInstallMainMarkRefusal = error => markHandbacks.has(error);
 
 async function runFreshRelayInstall(id, deps) {
     const journal = l2tpProgress('l2tp-install');
@@ -19,9 +22,10 @@ async function runFreshRelayInstall(id, deps) {
     if (!(typeof authorized?.then === 'function' ? await authorized : authorized)) throw fail('REBUILD_L2TP_INSTALL_DISABLED');
     const identityAfterReservation = () => installFailure(IDENTITY_CHANGED, 'unknown', undefined, { retryAllowed: false });
     if (typeof id !== 'string' || !/^[a-f0-9]{24}$/.test(id)) throw fail('REBUILD_INVALID_REQUEST');
-    let primary, installed = false;
+    const restoredWithoutDispatch = Symbol();
+    let result, primary, installed = false;
     try {
-        return await deps.lock(async (verifyLock, retainLock) => {
+        result = await deps.lock(async (verifyLock, retainLock) => {
             let inventory;
             const checkAuthorization = async () => {
                 if (!await deps.authorize()) throw fail('REBUILD_L2TP_INSTALL_DISABLED');
@@ -173,7 +177,7 @@ async function runFreshRelayInstall(id, deps) {
                 }
 
                 if (!preparePackages) await progress('prepare', 50);
-                const rollback = async (code, { noHostChanges = false, check, conflict } = {}) => {
+                const rollback = async (code, { noHostChanges = false, check, conflict, markRefused = false } = {}) => {
                     // Not even a no-write Install refusal establishes that the
                     // earlier package phase was undone. Retain the reservation.
                     if (preparePackages) throw installFailure(conflict ? UNKNOWN : code, 'unknown', check, { retryAllowed: false });
@@ -187,6 +191,10 @@ async function runFreshRelayInstall(id, deps) {
                         if (isIdentityChanged(error)) throw identityAfterReservation();
                         throw installFailure(error instanceof AcknowledgedCommitCleanupError
                             ? 'REBUILD_L2TP_ROLLBACK_CLEANUP_FAILED' : ROLLBACK_UNKNOWN, 'unknown', check);
+                    }
+                    if (markRefused) {
+                        await progressTail;
+                        return restoredWithoutDispatch;
                     }
                     throw installFailure(code, noHostChanges ? 'refused' : 'rolled_back',
                         cleanup && !noHostChanges ? 'FOREIGN_CONFIG_RESTORED' : check, { conflict });
@@ -219,6 +227,13 @@ async function runFreshRelayInstall(id, deps) {
                     });
                 } catch (error) {
                     if (isIdentityChanged(error)) throw identityAfterReservation();
+                    // Package preparation may already have changed the host.
+                    // Only this original Install frame's missing dispatch can
+                    // use the no-host-write reservation restore below.
+                    if (!preparePackages && error?.code === MARK_UNCONFIRMED &&
+                        require('./rebuildRelayDirect').directMainMarkWasNotSent(error, 'install', plan)) {
+                        return await rollback(undefined, { noHostChanges: true, markRefused: true });
+                    }
                     const check = checkedInstallId(error);
                     if (error?.prerequisitePartial === true && check !== undefined) {
                         // Keep the reservation and any shared host effects.
@@ -307,6 +322,14 @@ async function runFreshRelayInstall(id, deps) {
             ? installFailure('REBUILD_L2TP_INSTALLED_CLEANUP_FAILED', 'installed', undefined, { retryAllowed: false })
             : classifyInstallFailure(installed ? fail('REBUILD_L2TP_INSTALLED_CLEANUP_FAILED') : error));
     }
+    // A normal callback result makes the stock lock check its delete ACK.
+    // Do not publish the typed refusal before transport and lock handback.
+    if (result === restoredWithoutDispatch) {
+        const error = Object.freeze(Object.assign(fail(MARK_UNCONFIRMED), { outcome: 'refused' }));
+        markHandbacks.add(error);
+        throw error;
+    }
+    return result;
 }
 
-module.exports = { runFreshRelayInstall };
+module.exports = { runFreshRelayInstall, isInstallMainMarkRefusal };

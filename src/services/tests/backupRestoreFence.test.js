@@ -13,6 +13,7 @@ const { connection, mongo: { BSON } } = require('mongoose');
 const { makeLocks } = require('../rebuildLocks');
 
 const lockName = 'c3_rebuild_locks';
+const driftName = 'c3maindrift';
 const dbName = 'restore_fixture';
 const deferred = () => Promise.withResolvers();
 const nativeExec = cp.execFile, nativeSpawn = cp.spawn;
@@ -32,7 +33,8 @@ async function fixture(t, body, reducedLimit) {
     function pack() { cp.execFileSync('tar', ['-czf', archive, '-C', dir, 'hysteria-backup-legacy']); }
     pack();
     let row = null;
-    const state = { dispatch: [], inserts: 0, deletes: 0, reads: 0, child: { exit: 0, signal: null } };
+    const state = { dispatch: [], inserts: 0, deletes: 0, reads: 0, resets: 0, child: { exit: 0, signal: null },
+        drift: { _id: 'drift-node', expected: 'a'.repeat(64), basis: 'readback', status: 'matched', revision: 'old', operationId: 'old-op' } };
     const matches = f => row && f._id === row._id && (!f.token || f.token === row.token) &&
         (!f.$expr || JSON.stringify(row) === JSON.stringify(f.$expr.$eq[1].$literal));
     const store = {
@@ -64,12 +66,27 @@ async function fixture(t, body, reducedLimit) {
     };
     t.mock.method(connection, 'collection', name => { assert.equal(name, lockName); return store; });
     const oldDb = connection.db;
-    connection.db = { databaseName: dbName };
+    connection.db = { databaseName: dbName, collection(name) {
+        assert.equal(name, driftName);
+        return { async updateMany(filter, { $set, $unset }, opts) {
+            ++state.resets;
+            assert.equal(row?.restore, true, 'the exact restore admission must precede invalidation');
+            assert.ok(state.reads > 0, 'require the stock owner readback before invalidation');
+            assert.deepEqual(filter, {});
+            assert.equal(opts.writeConcern.w, 'majority');
+            assert.equal(opts.upsert, false);
+            await state.pauseReset?.promise;
+            Object.assign(state.drift, $set);
+            for (const key of Object.keys($unset)) delete state.drift[key];
+            if (state.lostResetReply) throw new Error(marker);
+            return { acknowledged: true, matchedCount: 1, modifiedCount: 1, upsertedCount: 0, upsertedId: null };
+        } };
+    } };
     t.after(() => { connection.db = oldDb; });
     const observeInput = async (args, callback) => {
         const leafs = fs.readdirSync(args.at(-1)).sort();
         const metadata = leafs.includes('ordinary.metadata.json.gz') ? fs.readFileSync(join(args.at(-1), 'ordinary.metadata.json.gz')) : null;
-        state.dispatch.push({ leafs, row: structuredClone(row), args, metadata });
+        state.dispatch.push({ leafs, row: structuredClone(row), drift: structuredClone(state.drift), args, metadata });
         await state.pause?.promise;
         callback();
     };
@@ -190,6 +207,22 @@ test('restore rejects ambiguous metadata before admission instead of rewriting i
     }
 }));
 
+test('ordinary collection metadata and encoded leaf aliases cannot target the diagnostics namespace', async t => fixture(t, async f => {
+    for (const meta of [JSON.stringify({ collectionName: driftName }), JSON.stringify({ COLLECTIONNAME: driftName }),
+        JSON.stringify({ options: { viewOn: driftName } })]) {
+        fs.writeFileSync(join(f.dump, 'ordinary.metadata.json.gz'), gzipSync(meta));
+        f.pack();
+        await assert.rejects(f.restore(), hasCode('BACKUP_RESTORE_INVALID_ARCHIVE'));
+    }
+    fs.unlinkSync(join(f.dump, 'ordinary.metadata.json.gz'));
+    fs.copyFileSync(join(f.dump, 'ordinary.bson.gz'), join(f.dump, 'c3main%64rift.bson.gz'));
+    f.pack();
+    await assert.rejects(f.restore(), hasCode('BACKUP_RESTORE_INVALID_ARCHIVE'));
+    assert.equal(f.state.inserts, 0);
+    assert.equal(f.state.resets, 0);
+    assert.equal(f.state.dispatch.length, 0);
+}));
+
 test('existing Rebuild owner blocks historical upload before destructive dispatch', async t => fixture(t, async f => {
     await f.locks.run(async () => {
         const owner = f.getOwner();
@@ -200,6 +233,9 @@ test('existing Rebuild owner blocks historical upload before destructive dispatc
 }));
 
 test('restore wins under the shared owner and physically strips historical admission even for a child ignoring filters', async t => fixture(t, async f => {
+    fs.copyFileSync(join(f.dump, `${lockName}.bson.gz`), join(f.dump, `${driftName}.bson.gz`));
+    fs.writeFileSync(join(f.dump, `${driftName}.metadata.json.gz`), gzipSync(JSON.stringify({ collectionName: driftName })));
+    f.pack();
     f.state.pause = deferred();
     const doing = f.restore();
     void doing.catch(() => {});
@@ -209,6 +245,9 @@ test('restore wins under the shared owner and physically strips historical admis
         assert.deepEqual(entered.leafs, ['empty', 'long'.repeat(29), 'ordinary'].flatMap(n => [`${n}.bson.gz`, `${n}.metadata.json.gz`]).sort());
         assert.ok(entered.args.includes('--drop'));
         assert.ok(entered.args.includes(`${dbName}.${lockName}`));
+        assert.ok(entered.args.includes(`${dbName}.${driftName}`));
+        assert.equal(entered.drift.status, 'unknown');
+        assert.equal(entered.drift.expected, undefined);
         assert.equal(entered.row._id, 'apply');
         assert.equal(entered.row.allowStaleUnlock, false);
         assert.deepEqual(f.getOwner(), entered.row);
@@ -218,6 +257,31 @@ test('restore wins under the shared owner and physically strips historical admis
     assert.equal(f.getOwner(), null);
     assert.equal(f.state.dispatch.length, 1);
     assert.equal(await f.locks.run(async () => 7), 7);
+}));
+
+test('restore of an older backup waits for majority baseline invalidation before dispatch', async t => fixture(t, async f => {
+    f.state.pauseReset = deferred();
+    const doing = f.restore();
+    void doing.catch(() => {});
+    try {
+        for (let i = 0; i < 100 && !f.state.resets && !f.state.dispatch.length; i++) await new Promise(r => setTimeout(r, 5));
+        assert.equal(f.state.resets, 1);
+        assert.equal(f.state.dispatch.length, 0);
+        assert.equal(f.state.drift.status, 'matched');
+    } finally { f.state.pauseReset.resolve(); await doing; }
+    const baseline = f.state.dispatch[0].drift;
+    assert.notEqual(baseline.revision, 'old');
+    assert.deepEqual(baseline, { _id: 'drift-node', revision: baseline.revision, source: 'restore', status: 'unknown' });
+}));
+
+test('lost acknowledgement of baseline invalidation does not start or replay restore', async t => fixture(t, async f => {
+    f.state.lostResetReply = true;
+    await assert.rejects(f.restore(), hasCode('BACKUP_RESTORE_UNCONFIRMED'));
+    assert.equal(f.state.drift.status, 'unknown', 'the modeled reset was applied despite lost acknowledgement');
+    assert.equal(f.state.dispatch.length, 0);
+    assert.equal(f.state.resets, 1);
+    assert.equal(f.state.deletes, 0);
+    assert.equal(f.getOwner().restore, true);
 }));
 
 for (const fault of ['nonzero', 'signal', 'child-error', 'readback', 'failed-handback', 'lost-handback-reply']) {
@@ -231,6 +295,7 @@ for (const fault of ['nonzero', 'signal', 'child-error', 'readback', 'failed-han
         if (fault === 'lost-handback-reply') state.lostReleaseReply = true;
         await assert.rejects(f.restore(), hasCode('BACKUP_RESTORE_UNCONFIRMED'));
         assert.equal(state.dispatch.length, 1);
+        assert.equal(state.drift.expected, undefined);
         assert.equal(state.deletes, fault.endsWith('handback') || fault === 'lost-handback-reply' ? 1 : 0);
         if (fault === 'lost-handback-reply') {
             // Server applied the irrevocable delete *after* confirmed child success;

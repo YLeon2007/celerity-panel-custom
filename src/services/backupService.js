@@ -14,7 +14,8 @@ const cryptoService = require('./cryptoService');
 const { tmpdir } = require('node:os');
 const { pipeline } = require('node:stream/promises');
 const { makeLocks, REBUILD_LOCK_COLLECTION } = require('./rebuildLocks');
-const { stageDump, validDatabase, archiveByteLimit } = require('./backupRestoreArchive');
+const { resetMainDrift } = require('./mainDrift');
+const { stageDump, validDatabase, archiveByteLimit, EXCLUDED_COLLECTIONS } = require('./backupRestoreArchive');
 
 const execFileAsync = promisify(execFile);
 const BACKUP_FILE_PREFIX = 'celerity-backup-';
@@ -99,11 +100,14 @@ async function createBackup(settings, progress) {
 
         logger.info(`[Backup] Starting backup: ${backupName}`);
         await execFileAsync('mongodump', ['--uri', mongoUri, '--out', backupPath, '--gzip']);
-        // Keep the legacy dump scope, but never publish operational ownership.
+        // Keep the legacy dump scope, but never publish transient ownership or
+        // the baseline for comparisons with the currently installed MAIN.
         for (const entry of await fs.readdir(backupPath, { withFileTypes: true })) {
             if (!entry.isDirectory()) continue;
-            for (const suffix of ['bson.gz', 'metadata.json.gz']) {
-                await fs.rm(path.join(backupPath, entry.name, `${REBUILD_LOCK_COLLECTION}.${suffix}`), { force: true });
+            for (const collection of EXCLUDED_COLLECTIONS) {
+                for (const suffix of ['bson.gz', 'metadata.json.gz']) {
+                    await fs.rm(path.join(backupPath, entry.name, `${collection}.${suffix}`), { force: true });
+                }
             }
         }
         progress?.complete();
@@ -557,7 +561,8 @@ async function restoreArchive(archivePath, observation) {
     const progress = observation?.progress;
     // Use the very DB the writer routes use, including multi-host/SRV URIs.
     const connection = require('mongoose').connection;
-    const dbName = connection.db?.databaseName;
+    const db = connection.db;
+    const dbName = db?.databaseName;
     if (!validDatabase(dbName)) throw Object.assign(new Error('Restore database unavailable or unsupported'),
         { code: 'BACKUP_RESTORE_UNCONFIRMED' });
     const locks = makeLocks(connection.collection(REBUILD_LOCK_COLLECTION));
@@ -568,9 +573,16 @@ async function restoreArchive(archivePath, observation) {
         progress?.complete();
         if (restoreStopping) throw Object.assign(new Error('Restore admission is closed for shutdown'), { code: 'BACKUP_RESTORE_STOPPING' });
         progress?.stage('restore');
-        const writer = locks.runRestore(notStarted => runRestoreChild(['--uri', config.MONGO_URI, '--drop', '--gzip',
-            '--stopOnError', '--writeConcern', '{"w":"majority"}', '--nsExclude', `${dbName}.${REBUILD_LOCK_COLLECTION}`,
-            '--db', dbName, dbDir], notStarted));
+        const writer = locks.runRestore(async notStarted => {
+            // This must settle under the existing exclusion, before the child
+            // can change any collection. A partial restore/lost reply then
+            // cannot make the previous baseline comparable again.
+            await resetMainDrift(db, 'restore');
+            return runRestoreChild(['--uri', config.MONGO_URI, '--drop', '--gzip', '--stopOnError',
+                '--writeConcern', '{"w":"majority"}',
+                ...EXCLUDED_COLLECTIONS.flatMap(collection => ['--nsExclude', `${dbName}.${collection}`]),
+                '--db', dbName, dbDir], notStarted);
+        });
         restoreWriters.add(writer);
         try { await writer; }
         finally { restoreWriters.delete(writer); }

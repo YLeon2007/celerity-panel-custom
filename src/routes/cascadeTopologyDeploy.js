@@ -19,6 +19,8 @@ const {
     requirePanelCsrf,
 } = require('./panel/csrf');
 const logger = require('../utils/logger');
+const { detectLanguage, t } = require('../middleware/i18n');
+const { projectMainDriftRefusal } = require('../services/rebuildOperationErrors');
 const { logTopologyTestFailure } = require('./topologyTestDiagnostics');
 const { isCompletedClassicDeploymentResult, isClassicProductionDeploymentConfigured } = require('../services/classicScopedCascadeDeploymentService');
 const { selectLinkApplyBaselineLinkIds, acceptedIntentResponse, readPersistedIntent } = require('./cascadeLinks');
@@ -283,6 +285,11 @@ function publicError(error) {
 }
 
 function sendError(res, error, routeLogger = logger, context = {}) {
+    if (!context.nativeIntent) {
+        const refusal = projectMainDriftRefusal(error?.code,
+            key => res.locals.t?.(key) ?? t(key, res.locals.lang || detectLanguage(res.req)));
+        if (refusal) return res.status(409).json({ error: refusal });
+    }
     if (error?.code === CLASSIC_KCP_REBUILD_ONLY) {
         return res.status(409).json({ error: { code: CLASSIC_KCP_REBUILD_ONLY,
             message: res.locals.t?.('network.classicKcpRebuildOnly') ?? CLASSIC_KCP_MESSAGE } });

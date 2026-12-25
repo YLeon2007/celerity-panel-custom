@@ -18,6 +18,7 @@ const { reconcileChapSecrets } = require('../modules/relay-l2tp/services/l2tpUse
 const { reasonFromInspectionFrame } = require('./rebuildRelayInspection');
 const { networkObservationRequired } = require('./rebuildRelayRuntimeRefusal');
 const { targetDirectRefusal } = require('./rebuildRelayMainReattestDiagnostics');
+const { beginMainWrite, confirmMainWrite, readMainForDrift, MARK_UNCONFIRMED } = require('./mainDrift');
 
 const { progressWire } = require('./rebuildInstallProgressWire');
 const TIMEOUT = 145000;
@@ -486,11 +487,25 @@ function bundledHeldReceiver(bootstrap, proof, membership) {
 
 const recoveryUnsent = new WeakSet();
 const installRecoveryWasNotSent = error => recoveryUnsent.has(error);
+// Only this driver's original mark call can attest non-dispatch, and only
+// for the exact action and plan/request that were stopped by that call.
+const mainMarkRefusals = new WeakMap();
+function directMainMarkWasNotSent(error, action, subject) {
+    const proof = mainMarkRefusals.get(error);
+    return proof !== undefined && proof.action === action && proof.subject === subject;
+}
 
 const { measure } = require('./rebuildOperationTiming');
 
 function createRelayDirect({ node, env = process.env, SSH, fence: authority, verifyRemoveStdin = false } = {}) {
     const nodeId = String(node?._id ?? node?.id ?? '');
+    const markMainWrite = async (backupId, action, subject) => {
+        try { return await beginMainWrite([nodeId], { source: 'direct', operationId: backupId }); }
+        catch (error) {
+            if (action && error?.code === MARK_UNCONFIRMED) mainMarkRefusals.set(error, { action, subject });
+            throw error;
+        }
+    };
     const fence = authority ?? captureRelayBinding(env, nodeId, node);
     const merged = fence.merged === true;
     const { host: ip, port, username, machineId, sshHostKeySha256 } = fence.binding;
@@ -911,9 +926,13 @@ function createRelayDirect({ node, env = process.env, SSH, fence: authority, ver
             const network = { clientCidr: d.clientCidr, tproxyPort: d.tproxyPort, fwmark: d.fwmark, routeTable: d.routeTable };
             const topology = { ...(input.transit !== undefined && { transit: structuredClone(input.transit) }),
                 ...(cleanup && { foreignCleanup: cleanup }) };
-            const snapshot = await exec('prepare', { network, ...topology }, false, v => exactKeys(v,
+            const snapshot = await readMainForDrift(nodeId, () => exec('prepare', { network, ...topology }, false, v => exactKeys(v,
                 [...readinessKeys, 'baseline', 'main', 'mainSha256', 'bridge', 'bridgeSha256'])
-                && validReadiness(v) && tokenMatches(PIN, v.baseline) && v.baseline.length === 64);
+                && validReadiness(v) && tokenMatches(PIN, v.baseline) && v.baseline.length === 64), value => {
+                requireThat(value.machineId === machineId && typeof value.main === 'string' &&
+                    shaBundle(value.main) === value.mainSha256, 'INSTALL_INPUT_INVALID');
+                return value.main;
+            });
             if (snapshot.machineId !== machineId) { poison(); throw merged ? identityChanged() : fail('INSTALL_IDENTITY_MISMATCH'); }
             // Prepare has no capability fields. Use only the fresh preflight
             // proof from this serial exchange on the same pinned connection.
@@ -928,12 +947,15 @@ function createRelayDirect({ node, env = process.env, SSH, fence: authority, ver
             await exec('check', params, false, installAck(backupId));
             const plan = { nodeId, backupId };
             Object.defineProperty(plan, 'getDesired', { value: () => d });
-            held = { plan: Object.freeze(plan), params, phase: 'prepared' };
+            held = { plan: Object.freeze(plan), params, originalMain: snapshot.main, phase: 'prepared' };
             return plan;
         }),
         install: (plan, verifyLock, notify) => serial(async () => {
             requireThat(held?.plan === plan && held.phase === 'prepared', 'DIRECT_PLAN_INVALID');
             await lock(verifyLock);
+            requireThat(!closed, 'DIRECT_CLOSED');
+            held.phase = 'install-marking';
+            const ticket = await markMainWrite(plan.backupId, 'install', plan);
             requireThat(!closed, 'DIRECT_CLOSED');
             held.phase = 'failed';
             held.start = performance.now();
@@ -944,6 +966,8 @@ function createRelayDirect({ node, env = process.env, SSH, fence: authority, ver
                 throw error;
             }
             held.phase = 'installed';
+            // The exact Install ACK follows checked publication of files.main.
+            if (ticket) await confirmMainWrite(ticket, nodeId, Buffer.from(held.params.files.main, 'base64'));
         }),
         verify: plan => serial(async () => {
             if (held?.plan !== plan || held.phase !== 'installed') return false;
@@ -960,12 +984,19 @@ function createRelayDirect({ node, env = process.env, SSH, fence: authority, ver
                 || performance.now() - held.start >= 300000) return false;
             return serial(async () => {
                 const { backupId, baseline, network } = held.params;
+                const { originalMain } = held;
                 const deadline = held.start + 300000;
                 await lock(verifyLock);
                 if (closed || performance.now() >= deadline) return false;
+                const ticket = await markMainWrite(backupId);
+                if (closed || performance.now() >= deadline) return false;
                 held.phase = 'rollback-attempted';
-                try { await exec('rollback', { backupId, baseline, network }, true, installAck(backupId), verifyLock); return true; }
+                try { await exec('rollback', { backupId, baseline, network }, true, installAck(backupId), verifyLock); }
                 catch (err) { if (err.remoteOutcomeUncertain || isIdentityChanged(err)) throw err; return false; }
+                // The rollback ACK is bound to the original Prepare baseline;
+                // the native receiver verifies the manifest's original MAIN.
+                if (ticket) await confirmMainWrite(ticket, nodeId, originalMain, 'readback');
+                return true;
             });
         },
         reconcileInstall(input, verifyLock) {
@@ -982,6 +1013,9 @@ function createRelayDirect({ node, env = process.env, SSH, fence: authority, ver
                 const params = { nodeId, backupId, network, challenge, ...(planDigest !== undefined && { packagePreparation: planDigest }) };
                 try {
                     await lock(verifyLock);
+                    // Unlike this instance's rollback, a recovered manifest's
+                    // restored MAIN bytes are not part of the checked reply.
+                    await markMainWrite(backupId, 'reconcile-install', input);
                     const proof = await exec('reconcile-install', params, true, value =>
                         ['absent', 'rolled_back'].includes(value?.result)
                         && JSON.stringify(value) === JSON.stringify({ nodeId, backupId, machineId, challenge, result: value.result }), verifyLock, dispatch);
@@ -995,10 +1029,11 @@ function createRelayDirect({ node, env = process.env, SSH, fence: authority, ver
                     if (!closed && !poisoned) disconnect();
                     closed = true;
                 }
-            }).catch(() => {
+            }).catch(cause => {
                 // Errors/codes supplied by a peer or an alternative transport
                 // cannot certify no dispatch. Only the local writer can.
-                const error = fail('DIRECT_OUTCOME_UNKNOWN', true);
+                const error = !dispatch.possible && directMainMarkWasNotSent(cause, 'reconcile-install', input)
+                    ? cause : fail('DIRECT_OUTCOME_UNKNOWN', true);
                 if (!dispatch.possible) recoveryUnsent.add(error);
                 throw error;
             });
@@ -1037,8 +1072,11 @@ function createRelayDirect({ node, env = process.env, SSH, fence: authority, ver
                 // also rechecks the host snapshot under its local flock.
                 try { await lock(verifyLock); } catch (error) { if (isIdentityChanged(error)) throw error; return false; }
                 if (closed) return false;
-                // Preserve the authenticated pre-intent refusal; only this
-                // exact frame permits the caller to unwind its DB reservation.
+                // The host derives the removal image; no checked MAIN bytes
+                // cross this interface even on a successful Remove.
+                await markMainWrite(params.backupId, 'remove', plan);
+                // After handoff, only the authenticated pre-intent refusal
+                // may permit the caller to unwind its DB reservation.
                 await exec('remove', params, true, value => exactAck(params.backupId)(value) && value.removed === true, verifyLock);
                 try {
                     await lock(verifyLock);
@@ -1348,7 +1386,7 @@ function supportsAccountProfileApply() {
 const observeApplyAccountMap = (run, machineId, state, input) => accountMapRequest(run, machineId, state, input, false);
 const applyAccountMap = (run, machineId, state, input) => accountMapRequest(run, machineId, state, input, true);
 
-module.exports = { createRelayDirect, applyRelayNetwork, installRecoveryWasNotSent, bundledMainFingerprintCommand,
+module.exports = { createRelayDirect, applyRelayNetwork, installRecoveryWasNotSent, directMainMarkWasNotSent, bundledMainFingerprintCommand,
     bundledMembershipReceiverCommand,
     observeApplyAccountMap, applyAccountMap, supportsAccountProfileApply, observeOrdinaryScopedAuthority, completeOrdinaryScopedRuntime,
     bundledMainReceiverCommand, directRequest, directBundleSizes, ACCOUNT_EXIT_LAYOUT_LEGACY, projectSimpleForkDirectPair };

@@ -96,7 +96,8 @@ function request(method, url, body, form = false, language) {
         res.on('finish', () => {
             const wire = Buffer.concat(chunks).toString();
             resolve({ status: res.statusCode, location: decodeURIComponent(res.getHeader('location') || ''),
-                type: res.getHeader('content-type'), body: wire.slice(wire.indexOf('\r\n\r\n') + 4) });
+                type: res.getHeader('content-type'), cacheControl: res.getHeader('cache-control'),
+                body: wire.slice(wire.indexOf('\r\n\r\n') + 4) });
             stream.destroy();
         });
         if (bytes) req.push(bytes);
@@ -729,4 +730,98 @@ test('panel remote-config preview redacts server decryption values without expos
     const failure = await request('GET', uri);
     assert.equal(failure.status, 502);
     assert.equal(failure.body.includes('fixture-server-material'), false);
+});
+
+test('panel remote-config preview observes only the existing canonical Xray read and preserves the response', async t => {
+    const { mainDriftWriterFixture } = require('../../services/tests/helpers/mainDriftWriterFixture');
+    const { drift, rows: driftRows, events } = mainDriftWriterFixture(t);
+    const nodeId = String(id);
+    const ssh = { password: 'fixture-ssh' };
+    reset('25.9.5', { ssh, paths: { config: '/ignored/xray.json' } });
+    const uri = `/panel/nodes/${id}/get-config`;
+    const main = '/usr/local/etc/xray/config.json';
+    const image = outboundTag => JSON.stringify({ inbounds: [
+        { protocol: 'vless', settings: { decryption: 'fixture-private-key' } },
+    ], routing: { rules: [{ outboundTag }] } });
+    const read = async (path = main) => {
+        const before = calls.length;
+        const response = await request('GET', uri);
+        assert.deepEqual(calls.slice(before), ['connect', `cat ${path}`, 'end']);
+        return response;
+    };
+    let output = image('baseline'), code = 0, execError;
+    const calls = [];
+    const conn = { end() { calls.push('end'); } };
+    const setup = modules['services/nodeSetup'];
+    t.mock.method(setup, 'connectSSH', async () => { calls.push('connect'); return conn; });
+    t.mock.method(setup, 'execSSH', async (session, command) => {
+        assert.equal(session, conn);
+        calls.push(command);
+        if (execError) throw execError;
+        return { success: code === 0, output, code, ...(code !== 0 && { error: 'fixture-command-error' }) };
+    });
+
+    const mark = await drift.beginMainWrite([id], { source: 'fixture-private-source', operationId: 'fixture-private-operation' });
+    await drift.confirmMainWrite(mark, id, output);
+    const baseline = { ...driftRows.get(nodeId) };
+    assert.match(baseline.expected, /^[a-f0-9]{64}$/);
+    const matched = await read();
+    assert.equal(matched.status, 200);
+    assert.equal(matched.cacheControl, 'no-store');
+    assert.equal(driftRows.get(nodeId).status, 'matched');
+    assert.equal(JSON.parse(JSON.parse(matched.body).config).inbounds[0].settings.decryption, '<redacted>');
+
+    output = image('out-of-band');
+    const changed = await read();
+    assert.equal(driftRows.get(nodeId).status, 'drift');
+    assert.equal(driftRows.get(nodeId).expected, baseline.expected);
+    assert.deepEqual(Object.keys(JSON.parse(changed.body)).sort(), ['config', 'success']);
+    for (const value of [baseline.expected, baseline.revision, baseline.operationId, baseline.source, 'fixture-private-key']) {
+        assert.ok(!changed.body.includes(value));
+    }
+
+    const failure = { success: false, error: 'Не удалось прочитать конфиг' };
+    const expectXrayFailure = async status => {
+        const response = await read();
+        assert.equal(response.status, status);
+        assert.equal(response.cacheControl, 'no-store');
+        assert.deepEqual(JSON.parse(response.body), failure);
+        assert.equal(driftRows.get(nodeId).status, 'read_failed');
+    };
+    code = 1;
+    await expectXrayFailure(200); // Nonzero exit is a failed read, even with valid JSON output.
+    code = 0;
+    output = 'malformed fixture-private-key';
+    await expectXrayFailure(502);
+    execError = new Error('fixture-private-transport');
+    await expectXrayFailure(500);
+    execError = undefined;
+
+    const observed = events.length;
+    const hysteria = '/fixture/hysteria.yaml';
+    reset(undefined, { type: 'hysteria', cascadeRole: 'standalone', ssh, paths: { config: hysteria } });
+    output = 'listen: :443';
+    const hy = await read(hysteria);
+    assert.equal(hy.status, 200);
+    assert.equal(hy.cacheControl, undefined);
+    assert.deepEqual(JSON.parse(hy.body), { success: true, config: output });
+    code = 1;
+    const hyFailure = await read(hysteria);
+    assert.equal(hyFailure.status, 200);
+    assert.equal(hyFailure.cacheControl, undefined);
+    assert.deepEqual(JSON.parse(hyFailure.body), { success: false, error: 'fixture-command-error' });
+    assert.equal(events.length, observed);
+
+    reset('25.9.5', { ssh });
+    code = 0;
+    output = image('out-of-band');
+    let unavailableReads = 0;
+    const unavailable = { collection() { unavailableReads++; throw new Error('fixture-private-diagnostic'); } };
+    drift.configureMainDrift(unavailable, { enabled: true });
+    assert.deepEqual(await read(), changed);
+    assert.equal(unavailableReads, 1);
+    drift.configureMainDrift(unavailable, { enabled: false });
+    assert.deepEqual(await read(), changed);
+    assert.equal(unavailableReads, 1);
+    assert.equal(events.length, observed);
 });

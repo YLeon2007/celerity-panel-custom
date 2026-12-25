@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.6.97 · Диагностика маршрутов Xray MAIN / Xray MAIN routing diagnostics
+
+### RU
+
+- В штатном режиме Rebuild (`C3_REBUILD_ENABLED=true`) панель предупреждает о расхождении маршрутов с последней подтверждённой записью Xray MAIN. Проверка срабатывает при следующем штатном чтении в охваченном пути. Она не определяет автора изменений, не проверяет трафик и ничего не исправляет. Старые пути L2TP и ручной SSH не подтверждают эталон. Обновление агента не требуется.
+- Перезапуск с включённым флагом сохраняет подтверждённый эталон. Запуск с выключенным флагом и восстановление БД сначала сбрасывают его; архивы панели не переносят эти данные. Если откатывались на 1.6.96, выполните [сброс перед возвратом в режим диагностики](docs/development/main-single-writer.md#срок-жизни-эталона-и-возврат-с-1696).
+
+### EN
+
+- In standard Rebuild mode (`C3_REBUILD_ENABLED=true`), the panel warns when Xray MAIN routing differs from the last confirmed write. The check runs on the next existing read in a covered path. It does not identify the writer, test traffic, or repair the configuration. Legacy L2TP paths and manual SSH do not confirm a baseline. No agent update is required.
+- Enabled restarts preserve the confirmed baseline. Disabled startup and database restore invalidate it before proceeding; panel backups omit it. If you roll back to 1.6.96, [reset the baseline before returning to enabled mode](docs/development/main-single-writer.md#срок-жизни-эталона-и-возврат-с-1696).
+
+### zh-CN
+
+- 在标准 Rebuild 模式（`C3_REBUILD_ENABLED=true`）下，如果 Xray MAIN 路由与上次确认写入的配置不一致，面板会在受支持的操作下次按原有流程读取 MAIN 时发出警告。此检查不会识别写入者、验证流量或修复配置。旧版 L2TP 流程和手动 SSH 操作不会确认基准。无需更新代理程序。
+- 保持启用并重启时，已确认的基准会保留。关闭功能后启动面板或恢复数据库前，都会先使基准失效；面板备份不包含这些数据。如果曾回退到 1.6.96，请[先重置基准，再重新启用](docs/development/main-single-writer.md#срок-жизни-эталона-и-возврат-с-1696)。
+
 ## v1.6.96 · Резерв на релейном узле с L2TP / Reserve on a relay with L2TP
 
 ### RU

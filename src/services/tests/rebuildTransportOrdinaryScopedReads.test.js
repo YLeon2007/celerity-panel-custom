@@ -151,6 +151,39 @@ test('scoped raw MAIN preserves exact bytes and rejects drift and a symlink', as
     assert.equal(f.opens(), 1);
 });
 
+test('reserve MAIN observation compares the exact bytes of a rejected stock read', async t => {
+    const { mainDriftWriterFixture } = require('./helpers/mainDriftWriterFixture');
+    const { drift, rows } = mainDriftWriterFixture(t);
+    const raw = (rules, clients) => Buffer.from(JSON.stringify({ inbounds: [{ settings: { clients } }], routing: { rules } }));
+    const rules = [{ outboundTag: 'reserve' }, { outboundTag: 'block' }];
+    const before = raw(rules, []);
+    await drift.confirmMainWrite(await drift.beginMainWrite([nodeId]), nodeId, before);
+    let observed, reads = 0;
+    const { transport, opens } = fixture((command, { stdin }) => {
+        assert.ok(command.endsWith(` ${MAIN}`));
+        assert.equal(stdin, undefined);
+        reads++;
+        return observed;
+    });
+    t.after(() => transport.close());
+    await transport.attest();
+    const expectedSha = profileSha256(before);
+    for (const [bytes, status] of [[raw(rules, [{ id: 'fixture-client' }]), 'matched'],
+        [raw([...rules].reverse(), []), 'drift'], [null, 'read_failed']]) {
+        observed = bytes ? reply(`${bytes.toString('base64')}\n`) : { code: 70, stdout: 'STEP:scoped-profile-open\n', stderr: '' };
+        const priorReads = reads;
+        await assert.rejects(() => transport.readOrdinaryScopedProfile('main', expectedSha, { observeMainDrift: true }), error => {
+            assert.equal(error.code, refused.code);
+            if (bytes) assert.equal(require('../rebuildTransport').coreReadbackIssue(error), 'mismatch');
+            else assert.equal(error.detail, 'STEP:scoped-profile-open');
+            return true;
+        });
+        assert.equal(reads, priorReads + 1);
+        assert.equal(rows.get(nodeId).status, status);
+    }
+    assert.equal(opens(), 1);
+});
+
 test('scoped raw profile detail requires its exact terminal reply', async t => {
     let observed;
     const f = fixture(() => observed);

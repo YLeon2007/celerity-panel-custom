@@ -275,6 +275,7 @@ function nodeMetaFor(node) {
                                     <i class="ti ti-shield-check"></i> <%= text %>
                                 </span>
                                 <% } %>
+                                <%- include('partials/node-main-drift', { observation: locals.mainDriftByNode?.get(String(node._id)) }) %>
                             <% } else { %>
                                 <span class="text-muted">—</span>
                             <% } %>
@@ -348,6 +349,7 @@ function nodeMetaFor(node) {
                             <% if (nodeMeta.displayDomain) { %>
                             <small class="node-domain-line"><i class="ti ti-world"></i> <%= nodeMeta.displayDomain %></small>
                             <% } %>
+                            <%- include('partials/node-main-drift', { observation: locals.mainDriftByNode?.get(String(node._id)) }) %>
                         </div>
                         <div class="mobile-node-state">
                             <% if (node.type === 'virtual') { %>
@@ -876,6 +878,19 @@ function nodeMetaFor(node) {
     font-size: 11px;
     color: var(--text-muted);
     margin: 1px 2px 1px 0;
+}
+.node-info-badge[data-main-drift-status="drift"],
+.node-info-badge[data-main-drift-history] {
+    display: block;
+    width: fit-content;
+    max-width: 28ch;
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+.node-info-badge[data-main-drift-status="drift"] {
+    border-color: var(--warning);
+    color: var(--warning);
+    background: var(--warning-bg);
 }
 .badge-agent-online {
     border-color: var(--success, #22c55e);

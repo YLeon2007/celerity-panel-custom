@@ -22,7 +22,7 @@ for (const rejectInit of [false, true]) test(`classic startup joins late ordinar
             L2TP_PRODUCTION_EXECUTION_ENABLED: 'false',
         } }), { mode: 0o600 });
     const probe = `
-        const Module = require('node:module'), fs = require('node:fs');
+        const Module = require('node:module'), fs = require('node:fs'), assert = require('node:assert/strict');
         const entry = process.argv[1], rejectInit = process.argv[2] === 'true';
         const compile = Module.prototype._compile;
         Module.prototype._compile = function(bytes, file) {
@@ -30,7 +30,7 @@ for (const rejectInit of [false, true]) test(`classic startup joins late ordinar
         };
         const deferred = () => { let resolve, reject; const promise = new Promise((a,b) => { resolve=a; reject=b; }); promise.catch(() => {}); return {promise,resolve,reject}; };
         const late=deferred(), peer=deferred();
-        let cacheEntered=false, errors=0, stopped=false, disconnected=false, exitCode=null, modelCount;
+        let cacheEntered=false, errors=0, stopped=false, disconnected=false, exitCode=null, modelCount, resetCount=0;
         const realExit=process.exit.bind(process);
         process.exit=code => { exitCode=code; };
         const load=Module._load;
@@ -42,6 +42,18 @@ for (const rejectInit of [false, true]) test(`classic startup joins late ordinar
                     for(const m of Object.values(value.models)) m.$init=Promise.resolve();
                     value.models.ServerGroup.$init=late.promise;
                     value.models.StatsSnapshot.$init=peer.promise;
+                    value.connection.db = { databaseName: 'ordering_only', collection(name) {
+                        assert.equal(name, 'c3maindrift');
+                        return { async updateMany(filter, update, options) {
+                            assert.deepEqual(filter, {});
+                            assert.equal(update.$set.source, 'mode-disabled');
+                            assert.equal(options.writeConcern.w, 'majority');
+                            assert.equal(options.upsert, false);
+                            resetCount++;
+                            // No diagnostics namespace in a pre-1.6.97 installation.
+                            return { acknowledged: true, matchedCount: 0, modifiedCount: 0, upsertedCount: 0, upsertedId: null };
+                        } };
+                    } };
                 };
                 value.disconnect=async () => { disconnected=true; };
             }
@@ -58,7 +70,7 @@ for (const rejectInit of [false, true]) test(`classic startup joins late ordinar
                             const whilePeerHeld={errors,stopped,disconnected,cacheEntered};
                             peer.resolve();
                             setTimeout(()=>{
-                                console.log('CLASSIC_INIT_RESULT:'+JSON.stringify({before,whilePeerHeld,after:cacheEntered,errors,stopped,disconnected,exitCode,modelCount}));
+                                console.log('CLASSIC_INIT_RESULT:'+JSON.stringify({before,whilePeerHeld,after:cacheEntered,errors,stopped,disconnected,exitCode,modelCount,resetCount}));
                                 realExit(0);
                             },80);
                         },80);
@@ -71,11 +83,15 @@ for (const rejectInit of [false, true]) test(`classic startup joins late ordinar
         require(entry);
     `;
     const result = spawnSync(process.execPath, ['-e', probe, path.resolve(__dirname, '../../../index.js'), String(rejectInit)], {
-        env: { ...process.env, C3_SETTINGS: settings }, encoding: 'utf8', timeout: 15000,
+        env: { PATH: process.env.PATH, NODE_PATH: process.env.NODE_PATH, TMPDIR: process.env.TMPDIR,
+            C3_BASELINE_INDEX: process.env.C3_BASELINE_INDEX, C3_SETTINGS: settings }, encoding: 'utf8', timeout: 15000,
     });
     assert.equal(result.status, 0, result.stderr + result.stdout);
-    const row = JSON.parse(result.stdout.split('\n').find(line => line.startsWith('CLASSIC_INIT_RESULT:')).slice(20));
+    const receipt = result.stdout.split('\n').find(line => line.startsWith('CLASSIC_INIT_RESULT:'));
+    assert.ok(receipt, 'startup did not reach the ordinary schema barrier');
+    const row = JSON.parse(receipt.slice(20));
     assert.equal(row.modelCount, 25);
+    assert.equal(row.resetCount, 1);
     assert.equal(row.before, false, 'cache/HTTP startup must not pass an unresolved ordinary model');
     assert.deepEqual(row.whilePeerHeld, { errors: 0, stopped: false, disconnected: false, cacheEntered: false },
         'neither failure cleanup nor success may escape the admitted sibling barrier');

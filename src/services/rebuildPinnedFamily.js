@@ -16,6 +16,7 @@ const {transactOnce} = require('./rebuildRelayInstallTransaction');
 const {cutoverOwner} = require('./rebuildLocks');
 const {mainCardIdentity, mainCardBinding} = require('./rebuildMainAuthority');
 const {ordinaryScopedReasons: reason} = require('./rebuildOrdinaryScopedRefusals');
+const {beginMainWrite,confirmMainWrite,readMainForDrift} = require('./mainDrift');
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 const error = code => Object.assign(new Error(code), {code});
@@ -164,7 +165,8 @@ async function inspectPinnedFamily(input) {
                     continue;
                 }
                 const [sha,gen] = pins[index];
-                const bytes = await transport.readOrdinaryScopedProfile(profile,sha);
+                const read = () => transport.readOrdinaryScopedProfile(profile,sha);
+                const bytes = await (profile === 'main' ? readMainForDrift(nodeId,read) : read());
                 need(Buffer.isBuffer(bytes) && digest(bytes) === sha && equal(JSON.parse(bytes),from.get(key)));
                 if (profile === 'main' && (nodeId === listener || linkEdit)) need(links.filter(row=>String(row.portalNode) === nodeId)
                     .every(row=>row.rebuildAppliedMainSha256 === sha));
@@ -223,12 +225,22 @@ async function inspectPinnedFamily(input) {
             need(!preview && cutoverOwner(retain)?.nonStale === true,'REBUILD_LOCK_LOST');
             const done = [];
             let uncertain = false, committing = false;
-            const replace = async (step, inverse=false) => {
+            const epoch = randomBytes(16).toString('hex');
+            const markOnce = steps => {
+                const ids = steps.filter(step => step.profile === 'main').map(step => step.nodeId);
+                let mark;
+                // Fence the complete MAIN batch before the first replacement,
+                // even when that step itself writes only BRIDGE.
+                return () => mark ??= beginMainWrite(ids, {source:'direct',operationId:epoch});
+            };
+            const markForward = markOnce(familyRestarts);
+            const replace = async (step, mark, inverse=false) => {
                 const key = slot(step), transport = transports.get(step.nodeId);
                 const image = images.get(key), [before,after] = inverse ? [image.after,image.before] : [image.before,image.after];
                 await verify();
                 await observe(step.nodeId);
                 const generation = expected.get(key)[1];
+                const ticket = await mark();
                 let dispatched = false, failure;
                 try {
                     need(await transport.replaceFamilyProfile({profile:step.profile,before,after,generation,verify:verifyOwner,
@@ -244,11 +256,11 @@ async function inspectPinnedFamily(input) {
                 uncertain = false;
                 if (!inverse) done.push(step);
                 if (failure) throw failure;
+                if (ticket && step.profile === 'main') await confirmMainWrite(ticket,step.nodeId,after,'readback');
             };
             const changedSources=new Set(familyRestarts.filter(step=>step.profile==='main').map(step=>step.nodeId));
             if (!linkEdit) changedSources.add(listener);
             const affected = links.filter(row=>id(row) === linkId || changedSources.has(String(row.portalNode)));
-            const epoch = randomBytes(16).toString('hex');
             const mainDigest=link=>expected.get(`${link.portalNode}:main`)[0];
             const settledLink = appliedLink(input.anchor);
             try {
@@ -257,7 +269,7 @@ async function inspectPinnedFamily(input) {
                 await badges();
                 await controllers?.inspect();
                 if (linkEdit && path?.receipt) await controllers.ready({groupId:linkId});
-                for (const step of familyRestarts) await replace(step);
+                for (const step of familyRestarts) await replace(step,markForward);
                 await estate();
                 await controllers?.apply();
                 await controllers?.ready(linkEdit && path?.receipt ? {groupId:linkId} : undefined);
@@ -302,7 +314,8 @@ async function inspectPinnedFamily(input) {
                 const changed=done.length>0||controllers?.changed;
                 if (!uncertain && !committing && changed) {
                     try {
-                        for (const step of done.reverse()) await replace(step,true);
+                        const markInverse = markOnce(done);
+                        for (const step of done.reverse()) await replace(step,markInverse,true);
                         await controllers?.rollback();
                         await controllers?.ready(linkEdit && path?.receipt ? {groupId:linkId} : undefined);
                         await ready(true);

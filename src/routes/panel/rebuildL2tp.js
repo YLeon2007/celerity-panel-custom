@@ -16,6 +16,7 @@ const { observe, readObservation, header, rebuildL2tpScriptVersion } = require('
 const { observedRoute, dispositionFor } = require('./rebuildRelayInstallProgress');
 const { exitPath, accountExitHandler, invalidAccountRequest } = require('./rebuildRelayAccounts');
 const { ACCOUNT_EXIT_ASSIGNED } = require('../../services/rebuildAccountExitGuard');
+const { MARK_UNCONFIRMED } = require('../../services/mainDrift');
 const { accountExitAssignedResponse } = require('./rebuildAccountExitRefusal');
 
 const pagePath = /^\/l2tp$/;
@@ -338,6 +339,9 @@ function mountInstallRecovery(router, limiter) {
         } catch (error) {
             if (error?.code === ACCOUNT_EXIT_ASSIGNED && error.outcome === undefined) {
                 return accountExitAssignedResponse(req, res, { retryAllowed: false });
+            }
+            if (error?.code === MARK_UNCONFIRMED && require('../../services/rebuildRelayInstallRecovery').isRecoveryMainMarkRefusal(error)) {
+                return res.status(409).json({ error: { code: MARK_UNCONFIRMED, retryAllowed: false } });
             }
             if (error?.retryAllowed === false && error.outcome === undefined && !error.remoteOutcomeUncertain) {
                 if (error.code === 'REBUILD_L2TP_INSTALL_RECOVERY_NO_STATE') {

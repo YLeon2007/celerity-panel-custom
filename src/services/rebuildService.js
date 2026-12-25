@@ -24,6 +24,7 @@ const {compileRebuildGraph}=require('../modules/relay-l2tp/domain/rebuildTopolog
 const {isDefaultExitRefusal}=require('../modules/relay-l2tp/domain/rebuildDefaultExit');
 const {buildTransitChannels}=require('../modules/relay-l2tp/services/rebuildTransitChannels');
 const {planSerialScopedTransition}=require('./rebuildTransitActivationPlan');
+const {beginMainWrite,confirmMainWrite,readMainForDrift,MARK_UNCONFIRMED}=require('./mainDrift');
 const {createTransport,createBoundRelayTransport,createMainApplyTransport,profileBytes,profileSha256,hasAccountMapReceiver,
     prepareOrdinaryScopedNative}=require('./rebuildTransport');
 const {verifyTunnelTrust}=require('./rebuildTunnelTls');
@@ -139,6 +140,17 @@ function ordinarySelectorPredecessors(composition, preimages, candidates, select
 }
 const fail=code=>Object.assign(new Error(code),{code});
 const cleanupStores=new WeakMap();
+const pendingMainMarkRefusals=new WeakMap(), handedBackMainMarkRefusals=new WeakMap();
+// The consumer must call this outside the original owning locks.run().
+function mainMarkRefusalAfterHandback(result,request){
+    const refusal=pendingMainMarkRefusals.get(result);
+    if(refusal&&refusal.request===request){
+        pendingMainMarkRefusals.delete(result);
+        handedBackMainMarkRefusals.set(refusal.error,request);
+        return refusal.error;
+    }
+}
+const mainMarkRefusedBeforeDispatch=(error,request)=>!!request&&handedBackMainMarkRefusals.get(error)===request;
 async function cleanupConsentFor(db){
     if(!db) throw fail('REBUILD_L2TP_CLEANUP_CONSENT_UNAVAILABLE');
     if(!cleanupStores.has(db)) {
@@ -1029,7 +1041,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         const publicationConfirmed=!retire&&!req.preview&&isCascadePublicationPreview(req);
         let cascadePlan, publicationEffects=false, publicationCommitted=false;
         if(exactRemoval&&(alreadyHeld!==undefined||settledRelay))throw fail('REBUILD_INVALID_REQUEST');
-        let removalProjection, removalCards, removalComposition, removalAttempted=false;
+        let removalProjection, removalCards, removalComposition, removalAttempted=false, mainMarkRefusal, priorPairEffects=false;
+        const noteMainMarkRefusal=error=>{mainMarkRefusal=error;};
         const removalUnknown=()=>Object.assign(fail('REBUILD_DELETE_OUTCOME_UNKNOWN'),{remoteOutcomeUncertain:true,retryAllowed:false});
         // Both graph and membership inspection precede the first stage/intent.
         // Recovery and nested operations can already own effects; keep them one-shot.
@@ -1208,6 +1221,14 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             }),
             ...(!req.preview&&Link.db?.db?.collection&&{protectChainDraftsFromCancellation: rows =>
                 require('./rebuildChainDraft').protectChainDraftsFromCancellation(Link, rows)}),
+            noteMainMarkRefusal,
+            notePairMarkRefusal(error){
+                // Staged files are disposable, unlike DIRECT preparation or
+                // a borrowed retirement that may already have removed PPP.
+                if(retire||settledRelay||priorPairEffects||publicationEffects||removalAttempted)return false;
+                noteMainMarkRefusal(error);
+                return true;
+            },
             ...(captureAppliedProfileScope && { captureAppliedProfileScope: check => captureSnapshot(check) }),
             ...(reserveEnabled && { proposeRelayReserve:(links,linkId,nodeId)=>
                 require('./rebuildRelayReserveDraft').proposeRelayReserveDraft({Link,Node,State},linkId,nodeId,links),
@@ -2389,10 +2410,14 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                                 reason=scopedReason.PROFILE_PREIMAGE;
                                 for(const [i,profile] of ['main','bridge'].entries()){
                                     const [sha256,generation]=pins[i];
-                                    const bytes=await transport.readOrdinaryScopedProfile(profile,sha256);
-                                    if(!Buffer.isBuffer(bytes)||!bytes.length||bytes.length>(8<<20)||scopedDigest(bytes)!==sha256||
-                                        !isDeepStrictEqual(JSON.parse(bytes.toString('utf8')),preimages.find(row=>row.nodeId===id&&row.profile===profile)?.config))
-                                        throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+                                    const sample=async()=>{
+                                        const bytes=await transport.readOrdinaryScopedProfile(profile,sha256);
+                                        if(!Buffer.isBuffer(bytes)||!bytes.length||bytes.length>(8<<20)||scopedDigest(bytes)!==sha256||
+                                            !isDeepStrictEqual(JSON.parse(bytes.toString('utf8')),preimages.find(row=>row.nodeId===id&&row.profile===profile)?.config))
+                                            throw fail('REBUILD_MAIN_AUTHORITY_UNPROVED');
+                                        return bytes;
+                                    };
+                                    const bytes=await (profile==='main'?readMainForDrift(id,sample):sample());
                                     profiles.push({pin:{nodeId:id,profile,sha256,generation:generation.join(':')},bytes});
                                 }
                                 reason=scopedReason.PROFILE_GENERATION;
@@ -2671,6 +2696,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                             writer,reader:transport,pair,before,observed,agentConfig,successor,card,target,sync,
                             verify,verifyOwner,owned,verifyBindings:verifyApply,verifyTrust,verifyOptions,verifyProfiles,observeMain,observeProfilePins,
                             readMain:()=>readProfile(id,'main'),retain:retainApply,
+                            operationId:recovery?.id,onMarkRefusal:noteMainMarkRefusal,
                             verifyPeers:async()=>{
                                 for(const peer of peerIds)if(!isDeepStrictEqual(await observeProfilePins(ordinaryTransports.get(peer)),pins.get(peer)))
                                     throw fail('REBUILD_PREVIEW_CHANGED');
@@ -2791,21 +2817,28 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const checkNetwork=()=>readAccountNetwork(transport);
                 const firstAccountProfile=profiles&&!before.length;
                 let stockMainSha256;
-                const checkProfiles=async(roster=preimages)=>{
+                const checkProfiles=async(roster=preimages,observePreimage=false)=>{
+                    let installedMain;
                     for(const row of roster){
                         const {nodeId:peerId,profile,config}=row;
                         const peer=transports.get(peerId);
                         if(config===null||typeof peer?.readExact!=='function')throw fail('REBUILD_PREVIEW_CHANGED');
+                        const isMain=profile==='main';
                         if(firstAccountProfile&&roster===preimages&&peerId===nodeId&&profile==='main'){
                             // The stock Install writer appends exactly one LF.
-                            const {observed,sha}=await peer.readStockAccountMain(config);
+                            const sample=()=>peer.readStockAccountMain(config);
+                            const {observed,sha}=await (observePreimage?readMainForDrift(peerId,sample,result=>result.observed):sample());
                             if(!isDeepStrictEqual(observed,config)||
                                 (stockMainSha256!==undefined&&stockMainSha256!==sha))throw fail('REBUILD_PREVIEW_CHANGED');
                             stockMainSha256=sha;
-                        }else if(!isDeepStrictEqual(await peer.readExact(profile,profileSha256(profileBytes(config))),config)){
-                            throw fail('REBUILD_PREVIEW_CHANGED');
+                        }else{
+                            const sample=()=>peer.readExact(profile,profileSha256(profileBytes(config)));
+                            const observed=await (observePreimage&&isMain?readMainForDrift(peerId,sample):sample());
+                            if(!isDeepStrictEqual(observed,config))throw fail('REBUILD_PREVIEW_CHANGED');
+                            if(peerId===nodeId&&isMain)installedMain=observed;
                         }
                     }
+                    return installedMain;
                 };
                 const snapshot=async()=>{
                     await verify();
@@ -2847,13 +2880,18 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     const publish=await prepareAccountMapSettlement(State,state,after);
                     const boundary={retain:retainApply,verify,
                         settle:apply=>publish(snapshot,async()=>{
-                            await checkProfiles();
+                            await checkProfiles(preimages,true);
                             if(proof&&(await checkMap(before,beforeMainSha256)).generation!==proof.generation)
                                 throw fail('REBUILD_PREVIEW_CHANGED');
                             if(await checkNetwork()!==networkProof)throw fail('REBUILD_PREVIEW_CHANGED');
                             if(profiles&&plan.addedPorts.length)await checkAccountPorts(after.filter(row=>plan.addedPorts.includes(row.port)),transport);
+                            // This DIRECT pair bypasses runGraph's putPair loop.
+                            // Mark before the optional withdrawal map write too,
+                            // so a refusal leaves no partial account activation.
+                            const driftTicket=profiles?await beginMainWrite([nodeId],{source:'apply'}):null;
                             await apply();
-                            await checkProfiles(profiles?candidates:preimages);
+                            const installedMain=await checkProfiles(profiles?candidates:preimages);
+                            if(driftTicket)await confirmMainWrite(driftTicket,nodeId,installedMain,'readback');
                         }),
                         // Disposal is inside the retained effect region;
                         // a failure cannot unwind the unresolved owner lock.
@@ -2891,8 +2929,12 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     if(!before)throw fail('REBUILD_SHORT_LINK_SCOPE_UNPROVED');
                     return priorProfiles.get(`${id}:${p}`);
                 }
+                const sample=()=>readProfile(id,p,p==='main'&&expected?profileSha256(profileBytes(expected)):undefined);
+                // Only existing independent remote MAIN preimages are drift
+                // observations, not priorProfiles or our own verification reads.
+                const read=before&&p==='main'?()=>readMainForDrift(id,sample):sample;
                 if(!retire||!before){
-                    const current=await readProfile(id,p,p==='main'&&expected?profileSha256(profileBytes(expected)):undefined);
+                    const current=await read();
                     // Standard Preview and execution share this existing MAIN
                     // preimage read, before activation checks or staging. A
                     // saved clear/retarget is not a withdrawal from MAIN.
@@ -2906,7 +2948,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 // The early read established reachability and drove bridge
                 // client-inbound inference. Do not confirm a stale baseline
                 // if it changed while preparing the full set of candidates.
-                const current=await preflight(id,()=>readProfile(id,p));
+                const current=await preflight(id,read);
                 if(!isDeepStrictEqual(current,baseline.get(id)[p]))throw fail('REBUILD_PREVIEW_CHANGED');
                 await checkObservedExitRemoval(id,p,current);
                 return current;
@@ -2998,10 +3040,14 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     if(settledRelay?.id===id)continue;
                     // Node, advisory-link and consent previews have no repair authority.
                     // Preserve legacy repair for unrelated eligible link previews.
-                    try{await preflight(id,()=>transports.get(id).checkActivation?.({
+                    const options={
                         readOnly:!!req.preview||exactRemoval||nodeSelected||clientAccepted||!!kcpAdmission||!!ipv6Admission,
                         reattestRuntime:!advisoryLinkPreview&&!req.ordinaryObservation&&!exactRemoval&&!nodeSelected&&!clientConsentPreview&&!clientAccepted&&!settledRelay&&!kcpAdmission&&!ipv6Admission&&!transitBlocked&&!accountExitPreviewOnly,
-                    }));}
+                    };
+                    const transport=transports.get(id);
+                    // This check can reattest DIRECT runtime metadata.
+                    if((!options.readOnly||options.reattestRuntime)&&typeof transport.checkActivation==='function')priorPairEffects=true;
+                    try{await preflight(id,()=>transport.checkActivation?.(options));}
                     catch(error){
                         if(req.preview&&(!retire||id!==req.nodeId)&&inventoryNames.has(id)){
                             throw checkNeighborRefusal(error,inventoryNames.get(id));
@@ -3017,8 +3063,11 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 if(retire)await req.beforeEffects?.();
                 for(const id of ids){
                     const transport=transports.get(id);
-                    if(exactRemoval&&typeof transport.prepareActivation==='function')removalAttempted=true;
-                    if(publicationConfirmed&&typeof transport.prepareActivation==='function')publicationEffects=true;
+                    if(typeof transport.prepareActivation==='function'){
+                        priorPairEffects=true;
+                        if(exactRemoval)removalAttempted=true;
+                        if(publicationConfirmed)publicationEffects=true;
+                    }
                     await transport.prepareActivation?.();
                 }
             },
@@ -3182,6 +3231,16 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 catch(error){if(retire)throw fail('REBUILD_GRAPH_COMMITTED_CLEANUP_FAILED');throw error;}
             }
         },req);
+        // Return normally through transport disposal, any membership journal,
+        // and the original lock callback. The owning lock may still fail release.
+        if(mainMarkRefusal&&result.status==='not-dispatched'){
+            pendingMainMarkRefusals.set(result,{request:req,error:mainMarkRefusal});
+            if(alreadyHeld===undefined)throw mainMarkRefusalAfterHandback(result,req);
+        }
+        // A borrowed serial owner still has to return normally through its
+        // outer lock callback. Let that caller settle the typed no-dispatch result.
+        if(alreadyHeld===undefined&&result.status==='not-dispatched'&&result.failure?.reason===MARK_UNCONFIRMED)
+            throw fail(MARK_UNCONFIRMED);
         if(!incidentPreview&&completedPreviewRoute&&result.transitBlocked!==true&&(result.allowed===true||result.clientChangesConfirmable===true)&&
             isOrdinaryScopedPreview({...req,expectedPreview:result.previewId},completedPreviewRoute.naming)){
             const {previewId}=result;
@@ -3280,4 +3339,4 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         // general mutation guard intentionally refuses a pending account fence.
         reconcileRelayAccounts: ()=>relayAccounts().reconcile()};
 }
-module.exports={createRebuildService};
+module.exports={createRebuildService,mainMarkRefusalAfterHandback,mainMarkRefusedBeforeDispatch};

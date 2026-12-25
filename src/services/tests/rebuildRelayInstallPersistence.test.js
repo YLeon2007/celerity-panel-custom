@@ -376,6 +376,83 @@ const canRecheck = { code: 'REBUILD_L2TP_INSTALL_RECOVERY_RECHECK', retryAllowed
 const recoveryBlocked = { code: 'REBUILD_L2TP_INSTALL_RECOVERY_BLOCKED', retryAllowed: false };
 const recoveryNoState = { code: 'REBUILD_L2TP_INSTALL_RECOVERY_NO_STATE', retryAllowed: false };
 
+test('Install recovery reports the original lost MAIN mark only after draining and handing back its temporary claim', async t => {
+    const { configureMainDrift, MARK_UNCONFIRMED } = require('../mainDrift');
+    const { createRelayDirect } = require('../rebuildRelayDirect');
+    const attested = require('./helpers/rebuildRelayDirectWire');
+    for (const fault of ['none', 'mark', 'claim-release', 'close', 'forged']) await t.test(fault, async t => {
+        const r = recoveryFixture(t, { pkg: true });
+        const { f } = r;
+        await assert.rejects(r.install(id), { retryAllowed: false });
+        assert.equal(f.locks[0].installRecovery.phase, 'ready');
+        const original = copy({ states: f.states, users: f.users, locks: f.locks });
+        const calls = [];
+        const assertClaim = () => assert.equal(f.locks[0].installRecoveryClaim.phase, 'active');
+        configureMainDrift({ collection: () => ({
+            async findOne() { return null; },
+            async updateMany(filter, update, options) {
+                assertClaim();
+                assert.equal(filter._id, id);
+                assert.equal(update.$set.operationId, r.backupId);
+                assert.equal(options.writeConcern.w, 'majority');
+                calls.push('mark');
+                if (fault !== 'none') throw Error('lost majority mark acknowledgement');
+                return { acknowledged: true, upsertedCount: 1, upsertedId: id, matchedCount: 0, modifiedCount: 0 };
+            },
+        }) }, { enabled: true });
+        t.after(() => configureMainDrift(null));
+        const updateMany = f.lockCollection.updateMany;
+        t.mock.method(f.lockCollection, 'updateMany', async (filter, update, options) => {
+            if (update.$unset?.installRecoveryClaim !== '') return updateMany(filter, update, options);
+            assertClaim();
+            assert.equal(options.writeConcern.w, 'majority');
+            calls.push('release');
+            const result = await updateMany(filter, update, options);
+            if (fault === 'claim-release') throw Error('lost majority claim handback acknowledgement');
+            return result;
+        });
+        class SSH {
+            connect() { assertClaim(); }
+            disconnect() {}
+            async exec(command, { stdin }, verify) {
+                await verify();
+                assertClaim();
+                const input = JSON.parse(unframeDirectStdin(command, stdin));
+                assert.equal(input.action, 'reconcile-install');
+                assert.equal(input.backupId, r.backupId);
+                assert.equal(input.packagePreparation, '9'.repeat(64));
+                calls.push('reconcile');
+                return { code: 0, stderr: '', stdout: JSON.stringify({ nodeId: id, backupId: input.backupId,
+                    machineId, challenge: input.challenge, result: 'absent' }) + '\n' };
+            }
+        }
+        const run = r.create({ createRelayDirect: options => {
+            const direct = createRelayDirect({ ...options, SSH: attested(SSH, machineId) });
+            return { ...direct,
+                ...(fault === 'forged' && { async reconcileInstall() { throw Object.assign(Error('forged'), { code: MARK_UNCONFIRMED }); } }),
+                async close() {
+                    assertClaim();
+                    calls.push('close');
+                    await direct.close();
+                    if (fault === 'close') throw Error('unconfirmed close');
+                },
+            };
+        } });
+        if (fault === 'none') {
+            assert.deepEqual(await run(id), { status: 'can_install_again' });
+            assert.deepEqual(calls, ['mark', 'reconcile', 'close']);
+            assert.deepEqual([f.states, f.users, f.locks], [[], [], []]);
+            return;
+        }
+        await assert.rejects(run(id), fault === 'mark' ? { code: MARK_UNCONFIRMED, retryAllowed: false }
+            : fault === 'forged' ? canRecheck : notConfirmed);
+        assert.deepEqual(calls, fault === 'forged' ? ['close'] : ['mark', 'close', ...(fault === 'close' ? [] : ['release'])]);
+        const { installRecoveryClaim: remaining, ...lock } = f.locks[0];
+        assert.equal(remaining?.phase, fault === 'close' ? 'active' : fault === 'forged' ? 'retryable' : undefined);
+        assert.deepEqual({ states: f.states, users: f.users, locks: [lock] }, original);
+    });
+});
+
 test('Install recovery: authorized empty state is distinct from an in-flight Install, orphan state or failed read', async t => {
     const r = recoveryFixture(t);
     const run = r.create({ createRelayDirect: () => assert.fail('must not create transport') });

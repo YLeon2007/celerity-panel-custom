@@ -64,7 +64,7 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
         }
         return pin;
     } };
-    const events = [], counts = { open: 0, begin: 0, write: 0, commit: 0, abort: 0, invalidate: 0 };
+    const events = [], frames = [], counts = { open: 0, begin: 0, write: 0, commit: 0, abort: 0, invalidate: 0 };
     const receiptsById = new Map();
     let lock, stored = desired.map(clone), storedCard = rollover && clone(cards[0]), scope, releaseFinished = 0, confirmationSealed = false;
     const match = q => lock && Object.entries(q).every(([k, v]) => k === '$expr' ?
@@ -245,6 +245,7 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
                 assert(fenced()); counts.open++;
                 let staged, targetAgent, captureBefore, held = false, releasing = false;
                 return { async request({ action, target, beforeSha256, desiredSha256, agentConfigTag, agentConfigBeforeSha256, agentConfigTarget }) {
+                    frames.push([n, action]);
                     if (action === 'release' && state().status === 'applied') assert.equal(await verifyCommittedRelease(), true);
                     else {
                         assert.equal(await verifyCommittedRelease(), undefined);
@@ -389,7 +390,7 @@ function fixture(t, fault, native, mounted = false, { cards = nodes, desired = l
         cache: { async invalidateAllSubscriptions() { assert(fenced()); counts.invalidate++; events.push('invalidate'); } },
         ...overrides,
     });
-    return { service: make(authority), ordinary: make(), current, after, counts, events, state, artifacts, journal,
+    return { service: make(authority), ordinary: make(), current, after, counts, events, frames, state, artifacts, journal,
         make, reader, authority, db: selectedDb, root, nodeModel, locks, Link, sync, before,
         card: () => clone(storedCard), receipt: () => receiptsById.get(scope),
         agentFlows: () => JSON.parse(agent).inbounds.map(({ tag, flow }) => [tag, flow]),
@@ -768,6 +769,56 @@ test('ordinary Apply consumes the same preview and uses only the joined MAIN pat
     assert.equal(f.state().status, 'applied');
     assert.equal(f.counts.commit, 1);
     assert.equal(f.lock(), null);
+});
+
+test('ordinary serial Apply requires all MAIN mark ACKs before the first STOP', async t => {
+    for (const mode of ['owned', 'borrowed', 'release-ack-lost']) await t.test(mode, async t => {
+        const lostRelease = mode === 'release-ack-lost';
+        const f = fixture(t, lostRelease ? 'release-ack' : undefined, undefined, true);
+        const { configureMainDrift, MARK_UNCONFIRMED } = require('../mainDrift');
+        const { previewId: expectedPreview, nodes } = await f.service.execute({ linkId: anchor, preview: true });
+        const writers = nodes.filter(n => n.mainRestartCount).map(n => n.nodeId).sort();
+        assert.ok(writers.length > 1);
+        const before = structuredClone(f.current), attempts = [];
+        configureMainDrift({ collection() { return {
+            async findOne() { return null; },
+            async updateMany({ _id }, { $set }, options) {
+                if (!($set.status === 'unknown' && $set.source === 'apply')) return { acknowledged: true, matchedCount: 0 };
+                const firstReader = f.frames.find(([, action]) => action === 'read')?.[0];
+                attempts.push({ id: _id, source: $set.source, operationId: $set.operationId, majority: options.writeConcern.w,
+                    reads: f.frames.filter(([, action]) => action === 'read').length,
+                    stopped: f.frames.some(([, action]) => action === 'stop'), pending: !!f.state().pending });
+                if (_id !== firstReader) throw Error('fixture lost a different writer’s majority ACK');
+                return { acknowledged: true, matchedCount: 0, modifiedCount: 0, upsertedCount: 1, upsertedId: _id };
+            },
+        }; } }, { enabled: true });
+        t.after(() => configureMainDrift());
+        const apply = verify => f.service.execute({ linkId: anchor, expectedPreview }, verify);
+        const checkRefusal = result => {
+            assert.equal(result.status, 'not-dispatched');
+            assert.deepEqual(result.failure, { phase: null, reason: MARK_UNCONFIRMED });
+        };
+        if (mode === 'owned') await assert.rejects(apply(), { code: MARK_UNCONFIRMED, message: MARK_UNCONFIRMED });
+        else {
+            const run = () => f.service.locks.run(async verify => {
+                const result = await apply(verify);
+                checkRefusal(result);
+                return result;
+            });
+            if (lostRelease) await assert.rejects(run(), { code: 'REBUILD_LOCK_RELEASE_UNCONFIRMED', settledMain: true });
+            else checkRefusal(await run());
+        }
+        assert.deepEqual(attempts.sort((a, b) => a.id.localeCompare(b.id)), writers.map(id => ({ id, source: 'apply',
+            operationId: f.state().plan.operationId, majority: 'majority', reads: 1, stopped: false, pending: false })));
+        assert.equal(f.frames.filter(([, action]) => action === 'read').length, 1);
+        assert.equal(f.frames.filter(([, action]) => action === 'discard-read').length, 1);
+        assert.ok(!f.frames.some(([, action]) => ['stop', 'capture', 'publish', 'restart', 'start'].includes(action)));
+        assert.equal(f.state().status, 'not-dispatched');
+        assert.equal(f.counts.commit, 0);
+        assert.deepEqual(f.current, before);
+        if (lostRelease) assert.ok(f.lock()?.cutover);
+        else assert.equal(f.lock(), null);
+    });
 });
 
 test('two portals on the same relay hop with different terminal exits still use serial Apply', async t => {

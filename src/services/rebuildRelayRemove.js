@@ -17,6 +17,7 @@ const { readAccountCount, readSessionCensus } = require('./rebuildRelayCounts');
 const { runtimeForeignChange, isRuntimeForeignChange, isUnconfirmedRuntimeWrite,
     networkNotReadyDetails, isNetworkObservationRequired } = require('./rebuildRelayRuntimeRefusal');
 const { readAppliedTransit } = require('./rebuildAppliedLink');
+const { MARK_UNCONFIRMED } = require('./mainDrift');
 const { FOLLOW_RELAY_MODE, FOLLOW_RELAY_VERSION } = require('../modules/relay-l2tp/domain/l2tpRoutingSelection');
 
 const fail = code => Object.assign(new Error(code), { code });
@@ -138,7 +139,8 @@ function createRebuildRelayRemove({ Link, Node, State, L2tpUser, locks, withHeld
         if (proof && (proof.listMode !== fence.listMode || !sameRelayBinding(proof.binding, fence.binding))) {
             throw relayGrantStore ? identityChanged() : fail(PREVIEW_CHANGED);
         }
-        let primary, removed = false;
+        const restoredWithoutDispatch = Symbol();
+        let result, primary, removed = false, restoredMarkRefusal = false;
         try {
             const removeUnderLock = (verifyLock, retainLock) => withNode(id, async () => {
                 let remote, reserved = false;
@@ -407,9 +409,11 @@ function createRebuildRelayRemove({ Link, Node, State, L2tpUser, locks, withHeld
                     } catch (error) {
                         if (isIdentityChanged(error)) throw error;
                         const changed = !!heldLock && error?.code === DIRECT_PREVIEW_CHANGED;
-                        if ((!changed && !['REBUILD_L2TP_DIRECT_REMOVE_REFUSED', DIRECT_IPSEC_BUSY].includes(error?.code)) || error.commandSettled !== true
-                            || error.remoteOutcomeUncertain) throw fail(UNKNOWN);
-                        // DIRECT guarantees this receipt can only precede intent.
+                        const markRefused = error?.code === MARK_UNCONFIRMED &&
+                            require('./rebuildRelayDirect').directMainMarkWasNotSent(error, 'remove', plan);
+                        if (!markRefused && ((!changed && !['REBUILD_L2TP_DIRECT_REMOVE_REFUSED', DIRECT_IPSEC_BUSY].includes(error?.code))
+                            || error.commandSettled !== true || error.remoteOutcomeUncertain)) throw fail(UNKNOWN);
+                        // DIRECT guarantees these proofs can only precede Remove intent.
                         // Recheck our lease and exact inventories before a single
                         // non-retryable CAS. Never retire an account on refusal.
                         const { status, desiredState, updatedAt } = state;
@@ -425,6 +429,10 @@ function createRebuildRelayRemove({ Link, Node, State, L2tpUser, locks, withHeld
                             await checkInventory(state, accounts);
                         } catch (error) { if (isIdentityChanged(error)) throw error; throw fail(UNKNOWN); }
                         reserved = false;
+                        if (markRefused) {
+                            restoredMarkRefusal = true;
+                            return restoredWithoutDispatch;
+                        }
                         throw fail(changed ? PREVIEW_CHANGED : error.code === DIRECT_IPSEC_BUSY ? IPSEC_BUSY : 'REBUILD_L2TP_REMOVE_REFUSED');
                     }
 
@@ -484,15 +492,27 @@ function createRebuildRelayRemove({ Link, Node, State, L2tpUser, locks, withHeld
                 } finally {
                     if (typeof remote?.close === 'function') {
                         try { await remote.close(); }
-                        catch { if (!primary) throw fail(CLEANUP); }
+                        catch {
+                            if (restoredMarkRefusal) throw fail('REBUILD_TRANSPORT_CLEANUP_FAILED');
+                            if (!primary) throw fail(CLEANUP);
+                        }
                     }
                 }
             });
-            return heldLock ? await removeUnderLock(heldLock.verify, heldLock.retain) : await locks.run(removeUnderLock);
+            result = heldLock ? await removeUnderLock(heldLock.verify, heldLock.retain) : await locks.run(removeUnderLock);
         } catch (error) {
+            if (restoredMarkRefusal) throw phaseError(safe(error), 'unknown');
             // Do not allow lock/transport teardown to reclassify settlement.
             throw primary ?? (removed ? (phaseAware ? phaseError(fail(CLEANUP), 'removed') : fail(CLEANUP)) : safe(error));
         }
+        // A borrowed retirement owner has not handed back its outer lock.
+        // Keep its stock pre-intent refusal; only the owning Remove may
+        // publish the typed result after the acknowledged handback.
+        if (result === restoredWithoutDispatch) {
+            if (heldLock) throw fail('REBUILD_L2TP_REMOVE_REFUSED');
+            throw Object.assign(fail(MARK_UNCONFIRMED), { outcome: 'refused' });
+        }
+        return result;
     };
     // Composition supplies a verifier/retain pair from the SAME active
     // global-lock acquisition and runs the existing pending-account fence.

@@ -1,6 +1,7 @@
 'use strict';
 
 const { t } = require('../middleware/i18n');
+const { MARK_UNCONFIRMED } = require('./mainDrift');
 
 const versionUnknown = 'REBUILD_XRAY_VERSION_UNKNOWN';
 const sshFailures = new WeakMap();
@@ -79,4 +80,11 @@ function operationErrorMessage(code, lang, ssh) {
         : `network.rebuildPreview.operationErrors.${code}`, lang);
 }
 
-module.exports = { coreVersionConnectionError, operationSshFailureForError, markIncidentLink, publicOperationErrorCode, operationErrorMessage };
+// Public copy only. A mark refusal does not certify operation-wide non-dispatch
+// or handback; those remain the caller's independent responsibility.
+function projectMainDriftRefusal(code, translate) {
+    if (code === MARK_UNCONFIRMED) return { code, message: translate(`network.rebuildPreview.operationErrors.${code}`) };
+}
+
+module.exports = { coreVersionConnectionError, operationSshFailureForError, markIncidentLink, publicOperationErrorCode,
+    operationErrorMessage, projectMainDriftRefusal };

@@ -18,6 +18,7 @@ const { scopedUnknownRefusalForError, projectOperationTransitRefusal, verifyScop
 const { deriveOrdinaryScopedStageImages } = require('../rebuildOrdinaryScopedStageImages');
 const { createOrdinaryScopedReadBatch } = require('../rebuildOrdinaryScopedReadBatch');
 const { stockFixture, P: portal, R: receiver, S: downstream, IDLE: idle, EAST, THIRD, sha, row } = require('./helpers/stockOrdinaryScoped');
+const { mainDriftWriterFixture } = require('./helpers/mainDriftWriterFixture');
 
 // Exact-row Mongo predicates at the storage seam; no driver/sockets.
 function model() {
@@ -163,7 +164,7 @@ function fixture(t, fault, stock = stockFixture(EAST, THIRD), preceding) {
             return true;
         },
         async verifyBusiness({ status }) { trace.push('business-read'); return ran === (status === 'applied'); },
-    })), { allowStaleUnlock: false });
+    })), { allowStaleUnlock: false, ordinaryMembership: true });
     return { run, plan, trace, dispatches, operands, store, journal, artifacts, root, directory, adapter,
         lockStatus: () => locks.status({ inspectCutover: true }), releaseCutover: ticket => locks.releaseCutover(ticket),
         input, images, read, initialIdle, file, get identity() { return identity; } };
@@ -202,6 +203,77 @@ test('applied cutover has global DIRECT proof, two route barriers, exact pins an
     assert.equal(fs.statSync(f.file(idle, 'main')).ino, f.initialIdle);
     assert.equal(f.store.row, null);
 });
+
+for (const refusedCleanup of [undefined, 'close', 'release-ack'])
+    test(`scoped MAIN mark group loss is pre-promotion; cleanup=${refusedCleanup ?? 'acknowledged'}`, async t => {
+        const { configureMainDrift, MARK_UNCONFIRMED } = require('../mainDrift');
+        const f = fixture(t, refusedCleanup);
+        if (refusedCleanup === 'release-ack') f.store.deleteMany = async () => ({ acknowledged: false });
+        const checked = [], attempts = new Map(), read = f.adapter.readProfile;
+        f.adapter.readProfile = async (id, profile) => {
+            const pin = await read(id, profile);
+            checked.push([id, profile]);
+            return pin;
+        };
+        configureMainDrift({ collection() { return {
+            async findOne() { return null; },
+            async updateMany({ _id }, { $set }, options) {
+                // Both successful and lost replies can be visible; retain the observation at each write.
+                attempts.set(_id, { operationId: $set.operationId, source: $set.source, majority: options.writeConcern.w,
+                    checked: checked.length, promoted: !!f.store.row.cutover, stale: f.store.row.allowStaleUnlock,
+                    journal: f.journal.read($set.operationId) });
+                if (_id === receiver) throw Error('fixture lost majority ACK');
+                return { acknowledged: true, matchedCount: 0, modifiedCount: 0, upsertedCount: 1, upsertedId: _id };
+            },
+        }; } }, { enabled: true });
+        t.after(() => configureMainDrift());
+        if (!refusedCleanup) {
+            const outcome = await f.run();
+            assert.equal(outcome.status, 'not-dispatched');
+            assert.equal(outcome.retryAllowed, false);
+            assert.deepEqual(outcome.failure, { phase: null, reason: MARK_UNCONFIRMED });
+            assert.equal(noDispatchHandedBack(outcome), true);
+            assert.equal(f.store.row, null);
+        } else {
+            if (refusedCleanup === 'close') await assert.rejects(f.run(), {
+                code: 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN', remoteOutcomeUncertain: true, retryAllowed: false,
+            });
+            else await assert.rejects(f.run(), { code: 'REBUILD_LOCK_RELEASE_UNCONFIRMED' });
+            assert.equal(f.store.row.allowStaleUnlock, false);
+            assert.equal(f.store.row.cutover, undefined);
+        }
+        assert.deepEqual(new Set(attempts.keys()), new Set([portal, receiver, downstream]));
+        for (const sample of attempts.values()) assert.deepEqual(sample, { operationId: f.identity.operationId,
+            source: 'apply', majority: 'majority', checked: f.input.before.length, promoted: false, stale: false, journal: null });
+        assert.equal(f.journal.read(f.identity.operationId), null);
+        assert.deepEqual(f.dispatches, []);
+        assert.deepEqual(f.operands, []);
+        assert.equal(f.trace.filter(entry => entry === 'close').length, 1);
+        assert.ok(!f.trace.includes('commit'));
+        assert.ok(!f.store.trace.includes('promote'));
+    });
+
+for (const inverse of [false, true])
+    test(`scoped MAIN group tracks final per-node publication with fresh inverse marks (${inverse})`, async t => {
+        const f = fixture(t, inverse ? 'retire-refusal' : undefined);
+        const beforeDispatch = [];
+        const { drift, events, rows } = mainDriftWriterFixture(t, { beforeMark: id => {
+            beforeDispatch.push([id, f.operands.length]);
+        } });
+        const result = await f.run();
+        assert.equal(result.status, inverse ? 'rolled-back' : 'applied');
+        assert.deepEqual(beforeDispatch.slice(0, 3), [[downstream, 0], [receiver, 0], [portal, 0]]);
+        const inverses = f.operands.filter(operand => operand.direction === 'rollback').map(operand => operand.nodeId);
+        assert.deepEqual(beforeDispatch.slice(3).map(([id]) => id), inverses);
+        assert.equal(inverse, inverses.length > 0);
+        if (!inverse) assert.deepEqual(events.filter(e => e.kind === 'confirm').map(e => e.id), [portal, receiver, downstream]);
+        assert.deepEqual(new Set(rows.keys()), new Set([portal, receiver, downstream]));
+        for (const id of rows.keys()) {
+            assert.equal(rows.get(id).status, 'awaiting');
+            await drift.readMainForDrift(id, () => fs.readFileSync(f.file(id, 'main')));
+            assert.equal(rows.get(id).status, 'matched');
+        }
+    });
 
 test('opening estate refusal waits for admitted peers before cleanup and leaves no intent', async t => {
     const f = fixture(t), read = f.adapter.readProfile;

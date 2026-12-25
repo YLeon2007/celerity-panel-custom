@@ -99,6 +99,75 @@ test('one changed or removed portal credential vetoes ALL writes before dispatch
 });
 test('readback mismatch is not success; next apply writes every node afresh',async()=>{const {d,trace,store}=fixture();const put=d.putPair;d.putPair=async(id,p)=>{await put(id,p);store.get(id)[0].config.routing.rules.push({tag:'drift'})};await assert.rejects(runRebuild(d,{linkId:'m'}),{code:'REBUILD_READBACK_MISMATCH'});assert.ok(!trace.includes('finish'));d.putPair=put;await runRebuild(d,{linkId:'m'});assert.ok(trace.includes('finish'));});
 
+test('ordinary Apply awaits group mark after last preimages and before keys; confirmation failure is advisory',async t=>{
+    const {configureMainDrift}=require('../mainDrift');
+    const {d,trace}=fixture(), nodes=['b','c','p','r'];
+    const read=d.read;
+    d.read=async(id,profile,before,expected)=>{
+        trace.push(`${before?'pre':'post'}:${id}:${profile}`);
+        return read(id,profile,before,expected);
+    };
+    d.stagePair=async id=>trace.push(`stage:${id}`);
+    d.persistKeys=async()=>trace.push('keys');
+    const revisions=new Map(), confirms=[];
+    const lastMark=Promise.withResolvers(), marking=Promise.withResolvers();
+    configureMainDrift({collection(){return {async findOne(){return null;},async updateMany(query,{$set},opts){
+        assert.equal(opts.writeConcern.w,'majority');
+        const id=query._id;
+        if(opts.upsert){
+            assert.equal($set.source,'apply');
+            trace.push(`mark:${id}`); revisions.set(id,$set.revision);
+            if(id==='r'){marking.resolve();await lastMark.promise;}
+            return {acknowledged:true,matchedCount:0,modifiedCount:0,upsertedCount:1,upsertedId:id};
+        }
+        trace.push(`confirm:${id}`);
+        confirms.push([id,query.$expr.$eq[1].$literal===revisions.get(id),$set.basis,$set.status,typeof $set.expected]);
+        throw Error('private diagnostic outage');
+    }};}},{enabled:true});
+    t.after(()=>configureMainDrift());
+    const req={linkId:'m'};
+    const preview=await runRebuild(d,{...req,preview:true});
+    assert.equal(revisions.size,0);
+    trace.length=0;
+    const apply=runRebuild(d,{...req,expectedPreview:preview.previewId});
+    try{
+        await Promise.race([marking.promise,apply]);
+        assert.ok(trace.includes('mark:r'));
+        assert.ok(!trace.some(s=>s==='keys'||s.startsWith('put:')));
+    }finally{lastMark.resolve();await apply;}
+    assert.equal((await apply).allowed,true);
+    assert.deepEqual([...revisions.keys()],nodes);
+    assert.equal(new Set(revisions.values()).size,1);
+    const firstMark=trace.findIndex(s=>s.startsWith('mark:'));
+    const lastRead=trace.findLastIndex(s=>s.startsWith('pre:'));
+    assert.ok(lastRead<firstMark&&trace.lastIndexOf('stage:r')<firstMark);
+    assert.ok(trace.indexOf('mark:r')<trace.indexOf('keys')&&trace.indexOf('keys')<trace.indexOf('put:b'));
+    assert.deepEqual(confirms,nodes.map(id=>[id,true,'readback','awaiting','string']));
+    for(const id of nodes)assert.ok(trace.indexOf(`post:${id}:main`)<trace.indexOf(`confirm:${id}`));
+    assert.equal(trace.at(-1),'finish');
+});
+
+test('ordinary Apply never persists keys or dispatches a pair after a partial mark ACK',async t=>{
+    const {configureMainDrift}=require('../mainDrift');
+    const {d,trace}=fixture(), req={linkId:'m'};
+    const {previewId:expectedPreview}=await runRebuild(d,{...req,preview:true});
+    trace.length=0;
+    d.stagePair=async id=>trace.push(`stage:${id}`);
+    d.persistKeys=async()=>trace.push('keys');
+    const landed=[];
+    configureMainDrift({collection(){return {async findOne(){return null;},async updateMany({_id}){
+        landed.push(_id);
+        if(_id==='r')throw new Error('private ACK loss');
+        return {acknowledged:true,matchedCount:0,modifiedCount:0,upsertedCount:1,upsertedId:_id};
+    }};}},{enabled:true});
+    t.after(()=>configureMainDrift());
+    await assert.rejects(runRebuild(d,{...req,expectedPreview}),{
+        code:'C3_MAIN_DRIFT_MARK_UNCONFIRMED',message:'C3_MAIN_DRIFT_MARK_UNCONFIRMED',
+    });
+    assert.deepEqual(landed.sort(),['b','c','p','r']);
+    assert.deepEqual(trace,['build:l,m,n','stage:b','stage:c','stage:p','stage:r']);
+});
+
 test('a confirmed snapshot distinguishes null, undefined and absence in nested working fields',async()=>{
     const {d,trace}=fixture();
     const inventory=structuredClone(links);

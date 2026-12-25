@@ -1996,6 +1996,59 @@ for (const entrance of ['pinned extra', 'unpinned extra', 'ordinary']) test(`mou
     assert.equal(Number(mounted.store.current.links.get(linkId).rebuildApplied.port),port);
 });
 
+for (const scenario of ['marked inverse', 'lost mark', 'MAIN reverse edit', 'bridge-only reverse edit']) {
+    test(`mounted MAIN drift scopes pinned family ${scenario}`, async t => {
+        const { mainDriftWriterFixture } = require('../../services/tests/helpers/mainDriftWriterFixture');
+        const { fixture, relay, desired } = require('../../services/tests/helpers/stockOrdinaryFamily').stockFamilyFixture();
+        const relayId = String(relay._id), linkId = String(desired._id), bridgeId = String(desired.bridgeNode);
+        const writes = [];
+        fixture.onReplace = () => writes.push('profile dispatch');
+        if (scenario === 'bridge-only reverse edit') {
+            desired.ipVersion = 4;
+            desired.realityFingerprint = 'firefox';
+        } else if (scenario === 'MAIN reverse edit') {
+            desired.ipVersion = 4;
+            desired.tunnelPort += 70;
+        }
+        const marks = [];
+        const { events } = mainDriftWriterFixture(t, { loseMarkAck: scenario === 'lost mark',
+            beforeMark(id) { marks.push([id, writes.length]); } });
+        const mounted = await mountStockScoped(t, () => assert.fail('selector writer'), { business: true, fixture });
+        const preview = await mounted.send('/rebuild/preview', { linkId });
+        assert.equal(preview.body.allowed, true, preview.body.transitRefusal);
+        assert.deepEqual(marks, []);
+        if (scenario === 'marked inverse') fixture.rejectBridge = 'bridge';
+        const result = await mounted.send(`/links/${linkId}/deploy`, { expectedPreview: preview.body.previewId });
+        const writesAndMarks = events.filter(event => ['mark', 'confirm'].includes(event.kind));
+        if (scenario === 'bridge-only reverse edit') {
+            assert.equal(result.status, 200, result.body.error?.code);
+            assert.deepEqual(mounted.events.filter(event => event.startsWith('family:')), [`family:${bridgeId}:bridge`]);
+            assert.deepEqual(writesAndMarks, []);
+        } else if (scenario === 'lost mark') {
+            assert.ok(result.status >= 400, result.body.status);
+            assert.deepEqual(writes, []);
+            assert.deepEqual(marks, [[relayId, 0]]);
+            assert.deepEqual(writesAndMarks.map(({ kind }) => kind), ['mark']);
+        } else if (scenario === 'MAIN reverse edit') {
+            assert.equal(result.status, 200, result.body.error?.code);
+            assert.deepEqual(marks, [[relayId, 0]]);
+            assert.deepEqual(writesAndMarks.map(({ kind, id, basis }) => [kind, id, basis]),
+                [['mark', relayId, undefined], ['confirm', relayId, 'readback']]);
+        } else {
+            assert.deepEqual(mounted.events.filter(event => event.startsWith('family:')),
+                [`family:${relayId}:main`, `family:${bridgeId}:bridge`, `family:${relayId}:main`]);
+            assert.equal(marks.length, 2);
+            assert.deepEqual(marks.map(([id]) => id), [relayId, relayId]);
+            assert.equal(marks[0][1], 0);
+            assert.ok(marks[1][1] > 0);
+            assert.deepEqual(writesAndMarks.map(({ kind, id, source, basis }) => [kind, id, source ?? basis]),
+                [['mark', relayId, 'direct'], ['confirm', relayId, 'readback'],
+                    ['mark', relayId, 'direct'], ['confirm', relayId, 'readback']]);
+            assert.notEqual(writesAndMarks[1].expected, writesAndMarks[3].expected);
+        }
+    });
+}
+
 for (const initialFamily of [4, 6]) {
     const targetFamily = initialFamily === 4 ? 6 : 4;
     test(`mounted pinned reverse family IPv${initialFamily} → IPv${targetFamily} requires a BRIDGE write`, async t => {

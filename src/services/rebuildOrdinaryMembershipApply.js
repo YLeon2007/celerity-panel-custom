@@ -5,6 +5,7 @@ const { isDeepStrictEqual: equal } = require('node:util');
 const { profileBytes, profileSha256 } = require('./rebuildTransport');
 const { stockSyncIsNoop } = require('./rebuildTransitMainApply');
 const { observeAgentHealth } = require('./rebuildAgentHealth');
+const { beginMainWrite, confirmMainWrite } = require('./mainDrift');
 
 const failure = code => Object.assign(new Error(code), { code });
 const need = (value, code = 'REBUILD_PREVIEW_CHANGED') => { if (!value) throw failure(code); };
@@ -32,7 +33,7 @@ async function checked(check, code) {
 }
 
 const removalProgress = new AsyncLocalStorage();
-const withRemovalMembershipProgress = (progress, run) => removalProgress.run(progress, run);
+const withRemovalMembershipProgress = (progress, run, onMarkRefusal) => removalProgress.run({ progress, onMarkRefusal }, run);
 const membershipWriteSteps = Object.freeze(['agent-stop', 'prepare', 'publish', 'main-publication',
     'agent-start', 'agent-reconcile', 'verify']);
 
@@ -40,15 +41,17 @@ const membershipWriteSteps = Object.freeze(['agent-stop', 'prepare', 'publish', 
 // pinned transports are observation-only, never a fallback writer.
 async function activateOrdinaryMembership({ writer, reader, pair, before, observed, agentConfig, successor, card, target, sync,
     verify, verifyOwner, owned, verifyBindings, verifyTrust, verifyOptions, verifyProfiles, observeMain, observeProfilePins, readMain, retain,
-    verifyPeers, closeWriter, closeReaders, beforeStop, settledByFinish, finish, progress }) {
+    verifyPeers, closeWriter, closeReaders, beforeStop, settledByFinish, finish, progress, operationId, onMarkRefusal,
+    mainWriteNodeIds = [target.nodeId] }) {
     const removal = removalProgress.getStore();
-    progress ??= removal;
+    progress ??= removal?.progress;
+    onMarkRefusal ??= removal?.onMarkRefusal;
     const advance = step => progress?.advance?.(step, card.name);
     if (!removal) progress?.plan?.(['prepare', ...membershipWriteSteps, 'settle', 'finish']);
     let stopAttempted = false, liveProfiles = false, pairConfirmed = false;
     let configWriteUnconfirmed = false, startAttempted = false;
     let phase = 'preflight';
-    let agentHealthReason;
+    let agentHealthReason, driftTicket, markRefusal;
     const bridge = pair.find(row => row.profile === 'bridge').config;
     const main = pair.find(row => row.profile === 'main').config;
     const bridgeSha = profileSha256(profileBytes(bridge)), configSha = profileSha256(agentConfig.after);
@@ -107,6 +110,10 @@ async function activateOrdinaryMembership({ writer, reader, pair, before, observ
         need(equal(await observeMain(reader, card, true), observed), profilesCode);
         await snapshot();
         await beforeStop?.();
+        // A stock STOP can flush MAIN before the staged pair is even built.
+        try { driftTicket = await beginMainWrite(mainWriteNodeIds, { source: 'membership', operationId }); }
+        catch (error) { markRefusal = error; throw error; }
+        if (driftTicket) await owner();
         stopAttempted = true;
         phase = 'agent-stop';
         advance('agent-stop');
@@ -163,15 +170,17 @@ async function activateOrdinaryMembership({ writer, reader, pair, before, observ
         phase = 'verify';
         await verifyResume(target);
         await closeWriter();
-        await checked(verifyPeers, profilesCode);
+        await checked(() => verifyPeers(driftTicket), profilesCode);
         // A membership DELETE may have observed peer publication inside verifyPeers.
         if (removal) advance('verify');
         const [mainPin, bridgePin] = await observeProfilePins(reader);
         need(bridgePin[0] === bridgeSha && equal(await reader.readExact('bridge', bridgeSha), bridge), 'REBUILD_READBACK_MISMATCH');
-        need(equal(await reader.readExact('main', mainPin[0]), main), 'REBUILD_READBACK_MISMATCH');
+        const installedMain = await reader.readExact('main', mainPin[0]);
+        need(equal(installedMain, main), 'REBUILD_READBACK_MISMATCH');
         const readback = await running(configSha, successor);
         need(equal([readback.main, readback.generation], mainPin) && equal(readback.agent, resume.agent) &&
             equal(readback.xray, resume.xray));
+        if (driftTicket) await confirmMainWrite(driftTicket, target.nodeId, installedMain, 'readback');
         await closeReaders();
         await verify();
         if (!removal) advance('settle');
@@ -196,6 +205,7 @@ async function activateOrdinaryMembership({ writer, reader, pair, before, observ
                 await closeWriter();
                 await closeReaders();
                 await verifyOwner();
+                if (markRefusal) onMarkRefusal?.(markRefusal);
                 return 'not-dispatched';
             } catch { /* Unconfirmed recovery or cleanup is not handback. */ }
         }

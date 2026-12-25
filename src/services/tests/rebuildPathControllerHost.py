@@ -765,6 +765,9 @@ class HostTests(unittest.TestCase):
     def test_grouped_1686_controller_can_be_read_updated_and_restored(self):
         self.check_grouped_predecessor('1.6.86')
 
+    def test_grouped_1696_controller_can_be_read_updated_and_restored(self):
+        self.check_grouped_predecessor('1.6.96')
+
     def check_grouped_predecessor(self, release):
         grouped = grouped_relay_config()
         owner = self.seed_predecessor(release, grouped, pair=self.grouped_pair)

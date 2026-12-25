@@ -93,6 +93,18 @@ Module._load = function(id, parent) {
         connect = value.connect = async (uri, options) => {
             Object.assign(value.connection.config, options);
             value.connection.collection = () => ({ async indexes() { return []; }, async dropIndex() {} });
+            value.connection.db = { databaseName: 'rebuild_startup_fixture', collection(name) {
+                assert.equal(name, 'c3maindrift');
+                return {
+                    updateMany: noIO('reset of a retained Rebuild baseline'),
+                    find({ _id: { $in } }, { readConcern, readPreference }) {
+                        assert.deepEqual($in, [relay]);
+                        assert.equal(readConcern.level, 'majority');
+                        assert.equal(readPreference, 'primary');
+                        return { toArray: async () => [{ _id: relay, status: 'matched' }] };
+                    },
+                };
+            } };
             pending.resolve();
         };
     }
@@ -125,6 +137,8 @@ Module._load = function(id, parent) {
 };
 async function verify(app) {
     assert.deepEqual(startup, ['cache', 'homepage', 'expiry', 'listen', 'access-logs']);
+    const drift = require(require('node:path').join(process.argv[1], '../src/services/mainDrift'));
+    assert.deepEqual(await drift.listMainDrift([relay]), [{ nodeId: relay, status: 'matched' }]);
     await cron.get('*/5 * * * * *')();
     assert.equal(startup.at(-1), 'agent-poll');
     await cron.get('15,45 * * * * *')();

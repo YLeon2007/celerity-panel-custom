@@ -1,6 +1,7 @@
 'use strict';
 const { createHash } = require('node:crypto');
 const { isDeepStrictEqual: equal } = require('node:util');
+const { beginMainWrite, confirmMainWrite, readMainForDrift } = require('./mainDrift');
 
 const MAX_MAIN = 8 * 1024 * 1024;
 const MAX_FRAME = 8 * Math.ceil(MAX_MAIN / 3) + 1024;
@@ -81,6 +82,7 @@ async function openMainRollbackWire({ transport, bootstrap, steps, verifyOwner, 
             own(bootstrap.direct, ['nodeId', 'backupId', 'network'])), AUTHORITY);
     const bound = bindSteps(steps);
     requireFact(!scopedStop || bound.every(row => !row.startOnly && /^step-[1-9][0-9]*$/.test(row.stepId)), AUTHORITY);
+    const nodeId = scopedStop?.nodeId ?? bootstrap.direct?.nodeId ?? require('./rebuildTransport').mainWriterNode(transport);
     const rollbackBootstrap = structuredClone({ ...bootstrap, rollbackOnly: true,
         ...(scopedStop && { scopedStop }),
         rollbackSteps: bound.map(({ current, target, preimageGeneration, ...pin }) => ({ ...pin,
@@ -151,7 +153,7 @@ async function openMainRollbackWire({ transport, bootstrap, steps, verifyOwner, 
         const step = bound[position];
         requireFact(state === 'idle' && !opening && step && stepId === step.stepId, PHASE);
         state = 'reading';
-        opening = await send('read', stepId, { stepId, direction: 'rollback' }, value => {
+        opening = await readMainForDrift(nodeId, () => send('read', stepId, { stepId, direction: 'rollback' }, value => {
             if (scopedStop) {
                 requireFact(own(value, [...imageKeys, 'xray', 'agent', 'bridge']));
                 const { agent, bridge, ...main } = value;
@@ -169,7 +171,8 @@ async function openMainRollbackWire({ transport, bootstrap, steps, verifyOwner, 
             const snapshot = readImage(value, true);
             requireFact(snapshot.data === step.current.toString('base64') && (!lastSnapshot || equal(snapshot, lastSnapshot)));
             return snapshot;
-        });
+        }), snapshot => Buffer.from(snapshot.data, 'base64'));
+        requireFact(active(), UNKNOWN);
         state = 'idle';
         return opening;
     }
@@ -204,6 +207,16 @@ async function openMainRollbackWire({ transport, bootstrap, steps, verifyOwner, 
         const read = opening ?? await preflight(stepId);
         state = 'step';
         opening = undefined;
+        // Start-only recovery may also flush MAIN. Neither path can reuse the
+        // preceding writer's drift generation.
+        let driftTicket;
+        try {
+            driftTicket = await beginMainWrite([nodeId], { source: 'apply', operationId: scopedStop?.operationId });
+        } catch (err) {
+            if (active()) state = 'failed';
+            throw err;
+        }
+        requireFact(active(), UNKNOWN);
         const expected = step.startOnly ? read : await restore(step, read);
         await send('start', stepId, undefined, expectNull);
         const expectReady = value => {
@@ -213,6 +226,7 @@ async function openMainRollbackWire({ transport, bootstrap, steps, verifyOwner, 
         };
         await send('reconcile', stepId, undefined, expectReady);
         const snapshot = await send('verify', stepId, undefined, expectReady);
+        if (driftTicket) await confirmMainWrite(driftTicket, nodeId, Buffer.from(snapshot.data, 'base64'), 'readback');
         requireFact(active(), UNKNOWN);
         lastSnapshot = snapshot;
         position++;

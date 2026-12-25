@@ -16,6 +16,7 @@ const { buildAgentConfig } = require('./buildAgentConfig');
 const { writeExecStdin, discardLateExecStream } = require('./sshExecStdin');
 const { writeSetupSftpFile, grantConfigAccess } = require('./sftpWrite');
 const { withSetupIdentity, connectSetupSSH, verifySetupIdentity, NodeSetupIdentityError } = require('./nodeSetupIdentity');
+const { beginMainWrite, confirmMainWrite, MARK_UNCONFIRMED } = require('./mainDrift');
 
 // Live reporting is advisory. Never await the journal or expose remote text to it.
 function setupCommandLog(progress) {
@@ -1200,6 +1201,9 @@ async function setupXrayNodeLocked(node, options) {
         conn = await connectReportedSetupSSH(node, progress, report);
         log('SSH connected');
 
+        // Init, bridge seed and the upstream installer can all change MAIN.
+        // In exit-only mode none of them proves which bytes were published.
+        const mainWrite = await beginMainWrite([node._id], { source: 'setup' });
         await options.beforeInstall?.();
         progress?.advance('core-install', node.name);
         await runInitScript(conn, node, log, logs, { includeOutput: false });
@@ -1337,6 +1341,7 @@ async function setupXrayNodeLocked(node, options) {
         // only once the complete upload and private permissions are in place.
         await checkedExec(exec, writeConfigCommand(gid, Buffer.byteLength(configContent)),
             'Не удалось безопасно записать config.json для Xray.', { stdin: configContent });
+        await confirmMainWrite(mainWrite, node._id, configContent, 'publication');
         if (inlineTls) report?.('node-tls-ready');
         report?.('node-config-ready');
         log(`Config uploaded to ${CONFIG_PATH} (${users.length} users)`);
@@ -1392,7 +1397,7 @@ echo "Done: Firewall configured"
         return { success: true, serviceVerified: Boolean(restartService), logs, realityKeys: generatedKeys };
 
     } catch (error) {
-        if (error instanceof NodeSetupIdentityError) throw error;
+        if (error instanceof NodeSetupIdentityError || error?.code === MARK_UNCONFIRMED) throw error;
         const message = error instanceof XraySetupError ? error.message : 'Не удалось завершить настройку Xray. Проверьте SSH и настройки ноды.';
         log(`Error: ${message}`);
         return { success: false, serviceVerified: false, error: message, logs, realityKeys: generatedKeys };

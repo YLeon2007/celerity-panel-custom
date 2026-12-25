@@ -1,6 +1,7 @@
 'use strict';
 
 const { publicInstallFailure } = require('../../services/rebuildRelayInstallDiagnostics');
+const { MARK_UNCONFIRMED } = require('../../services/mainDrift');
 const { invalidContinuation, validContinuationTicket } = require('../../services/rebuildRelayAdmission');
 const { identityChanged, grantEffectStatus, validActor } = require('./rebuildRelayAdmission');
 const { observe } = require('./rebuildL2tpObservation');
@@ -50,6 +51,9 @@ function handler(service = () => require('../../services/rebuildService').create
             acknowledge('installed');
             return res.json({ executionMode: 'rebuild', status: 'installed', nodeId: req.params.id });
         } catch (error) {
+            if (error?.code === MARK_UNCONFIRMED && require('../../services/rebuildRelayInstall').isInstallMainMarkRefusal(error)) {
+                return res.status(409).json({ error: { code: MARK_UNCONFIRMED, outcome: 'refused' } });
+            }
             const failure = publicInstallFailure(error);
             const code = error?.code;
             const status = grantEffectStatus(code);

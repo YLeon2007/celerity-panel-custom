@@ -589,6 +589,30 @@ test('PUT classic refusals preserve safe codes and never pretend that completion
     }
 });
 
+test('classic MAIN mark refusal is projected for POST and PUT auto-deploy and checked DELETE', async () => {
+    const code = 'C3_MAIN_DRIFT_MARK_UNCONFIRMED';
+    const refuse = async () => { throw Object.assign(Error('transport-secret'), { code, remoteOutcomeUncertain: true }); };
+    const expect = { code, message: require('../../locales/ru.json').network.rebuildPreview.operationErrors[code] };
+    const makeRouter = () => createAutoDeployHarness({ deploymentEnv: CLASSIC_ENV, editedLink: editedLink(),
+        coordinator: { queue: refuse, queueCreatedLink: refuse, deleteLink: refuse,
+            beginCreatedLinkCapability() { return {}; }, confirmCreatedLinkCapability() {} } }).router;
+    const created = await request(makeRouter(), { method: 'POST', path: '/?lang=ru', body: createBody({ autoDeploy: true }) });
+    assert.equal(created.status, 201);
+    assert.equal(created.body.desiredSaved, true);
+    assert.equal(created.body.autoDeployStatus, 'blocked');
+    assert.deepEqual(created.body.autoDeployError, expect);
+    assert.equal(created.body.autoDeployResult, undefined);
+    const updated = await request(makeRouter(), { method: 'PUT', path: `/${LINK_EDITED}?lang=ru`, body: editBody({ autoDeploy: true }) });
+    assert.equal(updated.status, 200);
+    assert.equal(updated.body.desiredSaved, true);
+    assert.equal(updated.body.autoDeployStatus, 'blocked');
+    assert.deepEqual(updated.body.autoDeployError, expect);
+    assert.equal(updated.body.autoDeployResult, undefined);
+    const removed = await request(makeRouter(), { method: 'DELETE', path: `/${LINK_EDITED}?lang=ru`, body: { expectedTopologyRevision: 8 } });
+    assert.equal(removed.status, 409);
+    assert.deepEqual(removed.body, { error: expect });
+});
+
 test('DELETE selected-node busy and trusted preflight refusals are safe 409 responses', async () => {
     for (const code of ['CLASSIC_DEPLOY_NODE_BUSY', 'CLASSIC_DEPLOY_PREFLIGHT_FAILED']) {
         const { router } = createAutoDeployHarness({ deploymentEnv: CLASSIC_ENV,

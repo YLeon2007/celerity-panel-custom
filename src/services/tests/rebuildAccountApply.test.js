@@ -335,7 +335,7 @@ async function serviceMapFixture(t, desired) {
     const exits = new Map([[owner,desired.map((exit,i) => ({ipAddress:`10.255.16.${2+i}`,
         exit:exit ? {nodeId:hex(exit),relayGeo:false} : null}))]]);
     const query = value => ({select(){return this;},read(){return this;},readConcern(){return this;}, lean:async()=>value});
-    let generation = predecessor, current = before, live = rows, lockRow, recheckGeneration;
+    let generation = predecessor, current = before, live = rows, lockRow, recheckGeneration, exactMainReadbacks=0;
     const events = [], lockOptions = [];
     const locks = makeLocks({
         async insertOne(row) { assert.equal(lockRow,undefined); lockOptions.push(row.allowStaleUnlock); lockRow=row; return {acknowledged:true}; },
@@ -372,6 +372,7 @@ async function serviceMapFixture(t, desired) {
         return {read, async readExact(profile,digest) {
             const config=await read(profile);
             assert.equal(profileSha256(profileBytes(config)),digest);
+            if(current===after&&id===owner&&profile==='main')exactMainReadbacks++;
             return config;
         }, async requireSupportedCore(){return '26.3.27';}, async close(){}, stagePair:never,putPair:never,
         async checkActivation(input){assert.equal(input.reattestRuntime,false);} };
@@ -412,7 +413,7 @@ async function serviceMapFixture(t, desired) {
     return {service,events,lockOptions,preview:()=>service.execute({...req,preview:true}),
         confirm:(preview,verify)=>service.execute({...req,expectedPreview:preview.previewId},verify),
         replaceGeneration:value=>{generation=value;}, driftAfterAck:()=>{afterAckDrift=true;},
-        driftInSettlement:value=>{recheckGeneration=value;}};
+        driftInSettlement:value=>{recheckGeneration=value;},exactMainReadbacks:()=>exactMainReadbacks};
 }
 
 test('service: ordinary accounts use stock lock options, bind the map generation and refuse held Full Sync',async t=>{
@@ -448,4 +449,57 @@ test('service: ordinary withdrawal stages only after matching independent map-ge
             assert.deepEqual(f.events.slice(-5),['map-write','read','profiles','read','settled']);
         }
     });
+});
+
+test('service: ordinary DIRECT account pair refuses a lost MAIN mark ACK before writing the map or profiles',async t=>{
+    const f=await serviceMapFixture(t,[2,0,0]);
+    const {configureMainDrift}=require('../mainDrift');
+    const attempts=[];
+    configureMainDrift({collection(){return {
+        async findOne(){return null;},
+        async updateMany(filter,{$set},options){
+            assert.equal(options.writeConcern.w,'majority');
+            assert.equal($set.source,'apply');
+            attempts.push(filter._id);
+            throw new Error('private fixture details');
+        },
+    };}},{enabled:true});
+    t.after(()=>configureMainDrift(undefined,{enabled:false}));
+    const preview=await f.preview();
+    assert.equal(preview.allowed,true);
+    assert.deepEqual(attempts,[]);
+    await assert.rejects(f.confirm(preview),{
+        code:'C3_MAIN_DRIFT_MARK_UNCONFIRMED',message:'C3_MAIN_DRIFT_MARK_UNCONFIRMED',
+    });
+    assert.equal(attempts.length,1);
+    assert.ok(f.events.every(event=>event==='read'));
+});
+
+test('service: ordinary DIRECT account pair confirms only after the exact MAIN readback',async t=>{
+    const f=await serviceMapFixture(t,[2,0,0]);
+    const {configureMainDrift}=require('../mainDrift');
+    const writes=[];
+    configureMainDrift({collection(){return {
+        async findOne(){return null;},
+        async updateMany(query,{$set},options){
+            writes.push({query,set:$set,upsert:options.upsert,readbacks:f.exactMainReadbacks()});
+            if(options.upsert)return {acknowledged:true,matchedCount:0,modifiedCount:0,upsertedCount:1,upsertedId:query._id};
+            return {acknowledged:true,matchedCount:1,modifiedCount:1};
+        },
+    };}},{enabled:true});
+    t.after(()=>configureMainDrift());
+    const preview=await f.preview();
+    assert.equal((await f.confirm(preview)).allowed,true);
+    assert.equal(writes.length,2);
+    const [mark,confirmation]=writes;
+    assert.equal(mark.upsert,true);
+    assert.equal(mark.query._id,hex(1));
+    assert.equal(mark.readbacks,0);
+    assert.equal(confirmation.upsert,false);
+    assert.equal(confirmation.query._id,hex(1));
+    assert.equal(confirmation.query.$expr.$eq[1].$literal,mark.set.revision);
+    assert.equal(confirmation.set.basis,'readback');
+    assert.equal(confirmation.set.status,'awaiting');
+    assert.equal(confirmation.readbacks,1);
+    assert.equal(f.events.at(-1),'settled');
 });

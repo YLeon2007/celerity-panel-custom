@@ -12,6 +12,7 @@ const { makeLocks, withNode, nodeLockVerifier } = require('../rebuildLocks');
 const { createFileCutoverJournal, readMainCutover } = require('../rebuildTransitCutoverJournal');
 const { createCutoverArtifactStore } = require('../rebuildTransitCutoverArtifacts');
 const { runJournaledMainApply } = require('../rebuildTransitMainApply');
+const { mainDriftWriterFixture } = require('./helpers/mainDriftWriterFixture');
 
 const id = '0'.repeat(24), hash = input => createHash('sha256').update(input).digest('hex');
 const config = (route, user) => ({ inbounds: [
@@ -51,7 +52,7 @@ function lockStore() {
 
 function fixture(t, { fault = '', loseSync = false, rejectBefore = false, rejectAgentFence = false, rotated = false, changedFlow = false,
     replaceBeforeInverse = false, refusalAction = 'stop', refusalReply, drain, rollover = false, remove = false,
-    inverse = false, replaceAgentBeforeInverse = false } = {}) {
+    inverse = false, replaceAgentBeforeInverse = false, repeated = false } = {}) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'c3-main-join.'));
     const journalPath = path.join(root, 'journal'), artifactPath = path.join(root, 'artifacts');
     const main = path.join(root, 'MAIN'), agent = path.join(root, 'agent.json');
@@ -80,10 +81,12 @@ function fixture(t, { fault = '', loseSync = false, rejectBefore = false, reject
     });
     const state = () => journal.read(scope);
     const verifyLock = () => nodeLockVerifier(id)() && store.copy()?.cutover?.scope === scope;
+    const mainStep = { nodeId: id, phase: 'prepare', managed: rollover && remove ? ['extra', 'vless-in'] : ['vless-in'],
+        authoritySha256: 'c'.repeat(64) };
     const opts = {
-        journal, artifacts, heldNodeIds: [id], transitions: [{ id: 'relay-a', nodeId: id, phase: 'prepare', before,
-            after, managed: rollover && remove ? ['extra', 'vless-in'] : ['vless-in'], authoritySha256: 'c'.repeat(64),
-            ...(rollover ? { agentConfig: { tag: 'extra', beforeSha256: hash(oldAgent), after: newAgent } } : {}) }],
+        journal, artifacts, heldNodeIds: [id], transitions: [{ ...mainStep, id: 'relay-a', before, after,
+            ...(rollover ? { agentConfig: { tag: 'extra', beforeSha256: hash(oldAgent), after: newAgent } } : {}) },
+        ...(repeated ? [{ ...mainStep, id: 'relay-b', before: after, after: before }] : [])],
         async verifyFence(plan) { scope = plan.scope; return nodeLockVerifier(id)(); },
         async openWindow(target, { verifyBeforeFrame }) {
             assert.equal(target, id);
@@ -184,7 +187,7 @@ function fixture(t, { fault = '', loseSync = false, rejectBefore = false, reject
             assert.equal(status, 'applied'); // Inverse never publishes business state.
             assert.equal(pins.get(id), hash(fs.readFileSync(main)));
             assert.notEqual(pins.get(id), hash(JSON.stringify(config('b', 'obsolete'))));
-            assert.equal(state().confirmed.length, 1);
+            assert.equal(state().confirmed.length, opts.transitions.length);
             const contender = spawn('/usr/bin/flock', ['--nonblock', path.join(root, 'lock'), '/usr/bin/true'], { stdio: 'ignore' });
             assert.deepEqual(await once(contender, 'close'), [1, null]);
             events.push('settle');
@@ -389,6 +392,50 @@ test('joined MAIN wire: panel ACK and exact final pin follow one fenced sync, no
     assert.deepEqual(JSON.parse(fs.readFileSync(f.main)), config('b', 'drained'));
     assert.equal(f.store.copy(), null);
 });
+for (const lostDrain of [false, true])
+    test(`serial membership marks after its held read and before STOP; drain loss=${lostDrain}`, async t => {
+        const f = fixture(t, { rollover: true, ...(lostDrain && { async drain(done) {
+            await done;
+            throw Error('fixture lost drain acknowledgement');
+        } }) });
+        const beforeMark = [];
+        const { drift, events } = mainDriftWriterFixture(t, { loseMarkAck: true, beforeMark() { beforeMark.push([...f.events]); } });
+        const failure = { phase: null, reason: drift.MARK_UNCONFIRMED };
+        if (lostDrain) {
+            await assert.rejects(f.run(), { code: 'REBUILD_MAIN_CUTOVER_UNRESOLVED', retryAllowed: false, failure });
+            assert.ok(f.store.copy()?.cutover);
+        } else {
+            const outcome = await f.run();
+            assert.equal(outcome.status, 'not-dispatched');
+            assert.deepEqual(outcome.failure, failure);
+            assert.equal(f.store.copy(), null);
+        }
+        assert.deepEqual(beforeMark, [['read']]);
+        const marks = events.filter(event => event.kind === 'mark');
+        assert.deepEqual(marks.map(({ id, source, operationId }) => [id, source, operationId]),
+            [[id, 'membership', f.state().plan.operationId]]);
+        assert.deepEqual(f.events, ['read']);
+        assert.equal(f.state().status, 'not-dispatched');
+    });
+
+test('serial repeated MAIN: preserve the first actual drift comparison and confirm only the last readback', async t => {
+    const f = fixture(t, { repeated: true });
+    const { drift, events, rows } = mainDriftWriterFixture(t);
+    const seed = await drift.beginMainWrite([id], { source: 'fixture' });
+    await drift.confirmMainWrite(seed, id, config('b', 'fixture'), 'readback');
+    events.length = 0;
+
+    assert.equal((await f.run()).status, 'applied');
+    assert.deepEqual(f.events, [...forwardFrames, ...forwardFrames, 'settle']);
+    assert.deepEqual(events.map(({ kind, status }) => [kind, status]), [
+        ['observe', undefined], ['status', 'drift'], ['mark', 'unknown'],
+        ['observe', undefined], ['status', 'unknown'], ['confirm', 'awaiting'],
+    ]);
+    assert.equal(rows.get(id).basis, 'readback');
+    await drift.readMainForDrift(id, () => fs.readFileSync(f.main));
+    assert.equal(rows.get(id).status, 'matched');
+});
+
 test('joined MAIN wire: refusal after reconcile retains intent and never replays sync', async t => {
     const f = fixture(t, { loseSync: true });
     await assert.rejects(f.run(), { code: 'REBUILD_MAIN_CUTOVER_UNRESOLVED', retryAllowed: false,
@@ -419,7 +466,11 @@ test('joined MAIN wire: pre-POST endpoint refusal leaves UNKNOWN with no ACK, se
 });
 test('joined MAIN wire: no-effect refusal before stop releases the promoted owner', async t => {
     const f = fixture(t, { rejectBefore: true });
-    assert.equal((await f.run()).status, 'not-dispatched');
+    const { events } = mainDriftWriterFixture(t, { loseMarkAck: true });
+    const outcome = await f.run();
+    assert.equal(outcome.status, 'not-dispatched');
+    assert.deepEqual(outcome.failure, { phase: null, reason: 'REBUILD_MAIN_PROOF_UNCONFIRMED' });
+    assert.deepEqual(events.map(event => event.kind), ['observe']);
     assert.deepEqual(f.events, ['read']);
     assert.equal(f.state().status, 'not-dispatched');
     assert.equal(f.store.copy(), null);

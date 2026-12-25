@@ -32,6 +32,7 @@ const { createCutoverArtifactStore } = require('../rebuildTransitCutoverArtifact
 const { heldOptions, openHeldExec } = require('../sshHeldExec');
 const stock = require('./helpers/stockOrdinaryScoped');
 const { deriveOrdinaryScopedStageImages } = require('../rebuildOrdinaryScopedStageImages');
+const { mainDriftWriterFixture } = require('./helpers/mainDriftWriterFixture');
 
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const json = value => Buffer.from(JSON.stringify(value));
@@ -164,7 +165,7 @@ function fixture(t, fault, input = stock.stockFixture(null, stock.EAST)) {
     const locks = makeLocks({
         async insertOne(value) { assert.equal(row, null); row = structuredClone(value); return { acknowledged: true }; },
         async findOne(query) {
-            if (fault === 'runtime-read-owner' && drains.length) return null;
+            if (['runtime-read-owner', 'mark-owner'].includes(fault) && drains.length) return null;
             if (fault === 'runtime-read-tail' && !replaced && journal.read(operationId)?.status === 'not-dispatched') {
                 fs.copyFileSync(journalFile, journalFile + '.copy');
                 fs.renameSync(journalFile + '.copy', journalFile);
@@ -178,7 +179,7 @@ function fixture(t, fault, input = stock.stockFixture(null, stock.EAST)) {
             return { acknowledged: true, matchedCount: n, modifiedCount: n };
         },
         async deleteMany(query) {
-            if (fault?.startsWith('runtime-read')) assert.deepEqual(drains.slice().sort(), windows);
+            if (fault?.startsWith('runtime-read') || fault?.startsWith('mark-')) assert.deepEqual(drains.slice().sort(), windows);
             const n = matches(query) ? 1 : 0;
             if (n) row = null;
             return { acknowledged: true, deletedCount: n };
@@ -313,7 +314,7 @@ function fixture(t, fault, input = stock.stockFixture(null, stock.EAST)) {
             plan, journal, artifacts, adapter: fault === 'runtime-read-forged' ? injectedAdapter : adapter, verify, retain, operationId,
             async settleBusiness(terminal, check) { assert.equal(terminal.status, 'applied'); await check(); committed = true; return true; },
             async verifyBusiness(terminal) { return committed === (terminal.status === 'applied'); },
-        })), { allowStaleUnlock: false }); },
+        })), { allowStaleUnlock: false, ordinaryMembership: fault?.startsWith('mark-') }); },
         assertEstate(image) {
             for (const r of data[image]) assert.deepEqual(read(file(r.nodeId, r.profile)).bytes, r.bytes);
             assert.deepEqual(ids.map(id => read(file(id, 'bridge'))), originalBridge);
@@ -358,6 +359,28 @@ test('drift at the held opening check drains the windows before any STOP or jour
     for (const id of [relay, first, portal]) assert(!f.trace(id).includes('stop'));
     assert.deepEqual(f.proved, []);
     assert.equal(f.row, null);
+    f.assertEstate('before');
+});
+
+for (const ownerLost of [false, true]) test(`scoped mark refusal joins original held execs before owner handback; owner loss=${ownerLost}`, async t => {
+    const f = fixture(t, ownerLost ? 'mark-owner' : 'mark-ack');
+    const { drift, rows } = mainDriftWriterFixture(t, { loseMarkAck: true });
+    if (ownerLost) {
+        await assert.rejects(f.run(), { code: 'REBUILD_ORDINARY_SCOPED_OUTCOME_UNKNOWN', remoteOutcomeUncertain: true, retryAllowed: false });
+        assert.equal(f.row.allowStaleUnlock, false);
+        assert.equal(f.row.cutover, undefined);
+    } else {
+        const result = await f.run();
+        assert.deepEqual(result, { status: 'not-dispatched', retryAllowed: false, failure: { phase: null, reason: drift.MARK_UNCONFIRMED } });
+        assert.equal(noDispatchHandedBack(result), true);
+        assert.equal(f.row, null);
+    }
+    assert.deepEqual([...rows.keys()].sort(), f.windows);
+    assert.deepEqual(f.drains.slice().sort(), f.windows);
+    assert.deepEqual([...f.exits.keys()].sort(), f.windows);
+    for (const id of f.windows) assert.deepEqual(f.trace(id), ['hold']);
+    assert.equal(f.journal.read(f.operationId), null);
+    assert.equal(f.committed, false);
     f.assertEstate('before');
 });
 

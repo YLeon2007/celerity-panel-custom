@@ -376,6 +376,24 @@ test('manual classic completion exposes mode without inventing an operation id',
     assert.deepEqual(response.body, { status: 'succeeded', executionMode: 'classic', topologyRevision: 7, kind: 'link.apply' });
 });
 
+test('manual classic deployment projects only the localized MAIN mark refusal', async () => {
+    const linkId = '507f1f77bcf86cd799439011';
+    const code = 'C3_MAIN_DRIFT_MARK_UNCONFIRMED';
+    const router = createCascadeTopologyDeployRouter({
+        topologyDeploymentService: { async deploy() { throw Error('global forbidden'); },
+            async queue() { throw Object.assign(Error('transport-secret'), { code, remoteOutcomeUncertain: true }); } },
+        models: { CascadeLink: { find() { return { select() { return this; }, async lean() {
+            return [{ _id: linkId, portalNode: '507f1f77bcf86cd799439031',
+                bridgeNode: '507f1f77bcf86cd799439032', active: true, status: 'pending' }];
+        } }; } } }, ...guardHarness([]),
+    });
+    const response = await request(router, { body: { expectedTopologyRevision: 7, linkId },
+        headers: { 'x-test-auth': 'api-write', 'accept-language': 'ru' } });
+    assert.equal(response.status, 409);
+    assert.deepEqual(response.body, { error: { code,
+        message: require('../../locales/ru.json').network.rebuildPreview.operationErrors[code] } });
+});
+
 test('manual malformed classic results cannot masquerade as native queued IDs or completed work', async () => {
     const linkId = '507f1f77bcf86cd799439011';
     for (const result of [{ status: 'queued', executionMode: 'classic', topologyRevision: 7, operationId: 'fake' },

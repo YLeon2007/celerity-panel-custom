@@ -7,6 +7,8 @@ const { MODE_PATH, effectiveMode, supportsGuard, destState, isGloballyEnabled,
     RealityGuardInputError, RealityGuardConflictError, guardModeCAS, guardRoleOnUpdate,
     readPolicy, assertGuardModeAllowed, saveGuardMode } = require('../../models/realityGuardPolicy');
 const { getRealityGuardObservation, forgetRealityGuardObservation, profileProjection } = require('../../services/realityGuardService');
+const { isMainDriftEnabled, listMainDrift, readMainForDrift } = require('../../services/mainDrift');
+const { projectMainDriftRefusal } = require('../../services/rebuildOperationErrors');
 const HyUser = require('../../models/hyUserModel');
 const ServerGroup = require('../../models/serverGroupModel');
 const Settings = require('../../models/settingsModel');
@@ -269,7 +271,13 @@ router.get('/nodes', async (req, res) => {
             isGloballyEnabled(),
         ]);
 
-        const rawNodes = await readGuardProfiles(guardEnabled, nodes);
+        const showMainDrift = isMainDriftEnabled();
+        if (showMainDrift) res.set('Cache-Control', 'no-store');
+        const [rawNodes, driftRows] = await Promise.all([
+            readGuardProfiles(guardEnabled, nodes),
+            showMainDrift ? listMainDrift(nodes.filter(node => node.type === 'xray').map(node => node._id)) : [],
+        ]);
+        const mainDriftByNode = new Map(driftRows.map(row => [row.nodeId, row]));
         // Build a map of IP → protocol count so the template can show dual-protocol badges
         const ipProtocolCount = {};
         nodes.forEach(n => { ipProtocolCount[n.ip] = (ipProtocolCount[n.ip] || 0) + 1; });
@@ -288,6 +296,7 @@ router.get('/nodes', async (req, res) => {
             panelDomain: config.PANEL_DOMAIN || '',
             buildNodeUiMeta,
             realityGuardView: realityGuardView(guardEnabled, rawNodes),
+            mainDriftByNode,
             useModernMap,
             classicNodesCss: !useModernMap,
             nodesMapQuery,
@@ -1182,8 +1191,12 @@ router.get('/nodes/:id/setup-identity', requireSetupSession, async (req, res) =>
 });
 
 const executePanelNodeSetup = require('./executeNodeSetup');
+function describeSetupRefusal(error, translate) {
+    const refusal = projectMainDriftRefusal(error?.code, translate);
+    return refusal ? { status: 409, ...refusal } : describeRoleError(error, translate);
+}
 const runNodeSetup = input => executePanelNodeSetup({ HyNode, setupIdentity, describeSetupIdentityError, withNodeWrite,
-    describeRoleError, setupXrayForRole, isXrayBridge, nodeSetup, isSameVpsAsPanel, syncService, invalidateNodesCache, logger }, input);
+    describeRoleError: describeSetupRefusal, setupXrayForRole, isXrayBridge, nodeSetup, isSameVpsAsPanel, syncService, invalidateNodesCache, logger }, input);
 
 function journalSetupReceipt({ status, body, outcome, typedRefusal }) {
     if (typedRefusal) {
@@ -1353,13 +1366,20 @@ router.get('/nodes/:id/get-config', async (req, res) => {
         const xray = node.type === 'xray';
         if (xray) res.set('Cache-Control', 'no-store');
         const failure = 'Не удалось прочитать конфиг';
-        try {
+        const commandFailed = new Error(failure);
+        const read = async () => {
             const conn = await nodeSetup.connectSSH(node);
             const configPath = xray ? '/usr/local/etc/xray/config.json' : (node.paths?.config || '/etc/hysteria/config.yaml');
             let result;
             try { result = await nodeSetup.execSSH(conn, `cat ${configPath}`); }
             finally { conn.end(); }
-            if (!result.success) return res.json({ success: false, error: (!xray && result.error) || failure });
+            // Nonzero exit is a diagnostic read failure even if stdout looks like a config.
+            if (xray && !result.success) throw commandFailed;
+            return result;
+        };
+        try {
+            const result = xray ? await readMainForDrift(node._id, read, reply => reply.output) : await read();
+            if (!result.success) return res.json({ success: false, error: result.error || failure });
             if (!xray) return res.json({ success: true, config: result.output });
             try {
                 const config = require('../../services/vlessServerConfig').redactXrayConfig(result.output);
@@ -1369,6 +1389,7 @@ router.get('/nodes/:id/get-config', async (req, res) => {
                 return res.status(502).json({ success: false, error: failure });
             }
         } catch (error) {
+            if (error === commandFailed) return res.json({ success: false, error: failure });
             return res.status(500).json({ success: false, error: xray ? failure : error.message });
         }
     } catch (error) {

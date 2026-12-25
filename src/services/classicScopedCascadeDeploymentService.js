@@ -4,6 +4,7 @@ const { randomUUID } = require('node:crypto');
 const { hasClassicLifecycleGrant } = require('./classicLifecycleAuthorization');
 const { CLASSIC_KCP_REBUILD_ONLY, CLASSIC_KCP_MESSAGE, assertClassicTunnelTransport } = require('../utils/cascadeTransport');
 const { resolveL2tpExecutionAuthorization } = require('../modules/relay-l2tp/domain/l2tpExecutionAuthorization');
+const { isMainDriftEnabled, MARK_UNCONFIRMED } = require('./mainDrift');
 const ID = /^[0-9a-f]{24}$/i;
 // Health-offline is not evidence that an established physical tunnel is absent.
 const APPLIED = new Set(['deployed', 'online', 'staged', 'offline']);
@@ -500,7 +501,8 @@ function createClassicScopedCascadeDeploymentService(dependencies = {}) {
                     const method = isDelete ? 'removeScopedClassicLink' : 'deployScopedClassicLink';
                     if (typeof core[method] !== 'function') throw failure('TOPOLOGY_DEPLOYMENT_UNAVAILABLE');
                     const completion = await held.runWithHeldConfigWrites(() => core[method]({ linkId, expectedTopologyRevision,
-                        baselineLinkIds: pinned.baselineLinkIds, scopedExecutionContext, beforeRemoteMutation: held.beforeRemoteMutation }));
+                        baselineLinkIds: pinned.baselineLinkIds, scopedExecutionContext, beforeRemoteMutation: held.beforeRemoteMutation,
+                        ...(isMainDriftEnabled() && { operationId }) }));
                     const context = { linkId, expectedTopologyRevision, baselineLinkIds: pinned.baselineLinkIds, endpoints: pinned.endpoints };
                     warning = !isDelete && checkedUnconnectedCompletion(completion, context);
                     if (!warning && !(isDelete ? checkedRemoval : checkedCompletion)(completion, context)) {
@@ -554,6 +556,9 @@ function createClassicScopedCascadeDeploymentService(dependencies = {}) {
                 return result;
                 } catch (error) {
                     diagnose(error, 'independent-portal-bridge');
+                    // Diagnostic mark refusal does not authorize settlement or
+                    // claim that the dispatch ledgers are safe to hand back.
+                    if (error?.code === MARK_UNCONFIRMED) throw error;
                     if (error?.remoteOutcomeUncertain === true) throw failure('CLASSIC_DEPLOY_UNCERTAIN');
                     if (error?.code === 'NODE_OPERATION_LOCK_CONFLICT') throw failure('CLASSIC_DEPLOY_NODE_BUSY');
                     if (require('./classicPortalBridgePhase').isClassicPortalBridgePreflightError(error)) {
@@ -652,7 +657,8 @@ function createClassicScopedCascadeDeploymentService(dependencies = {}) {
             const core = dependencies.cascadeService ?? require('./cascadeService');
             const method = isDelete ? 'removeScopedClassicLink' : 'deployScopedClassicLink';
             if (typeof core[method] !== 'function') throw failure('TOPOLOGY_DEPLOYMENT_UNAVAILABLE');
-            const result = await core[method]({ linkId, expectedTopologyRevision, baselineLinkIds });
+            const result = await core[method]({ linkId, expectedTopologyRevision, baselineLinkIds,
+                ...(isMainDriftEnabled() && { operationId }) });
             const context = { linkId, expectedTopologyRevision, baselineLinkIds, endpoints };
             const unconnected = !isDelete && checkedUnconnectedCompletion(result, context);
             if (!unconnected && !(isDelete ? checkedRemoval : checkedCompletion)(result, context)) {
@@ -715,6 +721,7 @@ function createClassicScopedCascadeDeploymentService(dependencies = {}) {
             return { status: 'succeeded', executionMode: 'classic', topologyRevision: expectedTopologyRevision };
         } catch (error) {
             diagnose(error, 'held-dispatch-or-settlement');
+            if (error?.code === MARK_UNCONFIRMED) throw error;
             // A code from a held callback cannot certify a pre-dispatch refusal.
             const safeCode = !(error?.code === 'CLASSIC_DEPLOY_TUNNEL_UNCONFIRMED' && !unconnectedSettled)
                 && !['CLASSIC_DEPLOY_PORT_CONFLICT', 'CLASSIC_DEPLOY_PORT_CHECK_UNAVAILABLE'].includes(error?.code)

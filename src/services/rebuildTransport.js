@@ -18,6 +18,7 @@ const {markMainObserveFailure,markScopedReceiverRefusal}=require('./rebuildOrdin
 const {execFailureReason,isExecConnectionFailure}=require('./sshExecFailure');
 const {createIpv6PairProof}=require('./rebuildIpv6Wire');
 const { measure, hasOperationTiming, observeMainRestart }=require('./rebuildOperationTiming');
+const { readMainForDrift }=require('./mainDrift');
 const ipv6Readers=new WeakMap(), ipv6PairProof=createIpv6PairProof(ipv6Readers);
 const proveIpv6Pair=input=>measure('route-proof',undefined,()=>ipv6PairProof(input),{success:value=>value===true});
 const fail=(code,detail)=>Object.assign(new Error(code),{code,...(detail&&{detail})});
@@ -756,6 +757,8 @@ function requireMembershipAgentState(active){
         `$0 ~ /^(LoadState=loaded|ActiveState=${state}|SubState=${sub}|MainPID=${pid}|Job=0?|Result=success)$/ && !seen[$1]++ { n++; next } `+
         `{ bad=1 } END { exit (bad || n!=6) }'`;
 }
+const mainWriterNodes=new WeakMap();
+const mainWriterNode=transport=>mainWriterNodes.get(transport);
 // All shell strings are fixed or constructed from locally generated constants.
 // Profile contents (including REALITY private keys) are only passed via stdin.
 function createTransport(node, SSH=require('./nodeSSH'), authority) {
@@ -1288,20 +1291,27 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         await verify();
         return reply;
     }
-    async function readOrdinaryScopedProfile(profile,sha256){
+    async function readOrdinaryScopedProfile(profile,sha256,{observeMainDrift=false}={}){
         const refused=detail=>fail('REBUILD_MAIN_AUTHORITY_UNPROVED',detail);
         if(typeof profile!=='string'||!Object.hasOwn(paths,profile)||typeof sha256!=='string'||!scopedSha256.test(sha256))
             throw refused();
         const path=paths[profile];
         const command=`exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c '${scopedProfileProbe}' ${path}`;
-        const reply=await measure('python-probe',node,()=>runOrdinaryScopedRead(command,{timeout:12000,maxOutputBytes:scopedProfileWireLimit}),
-            {success:reply=>reply?.code===0&&reply.stderr===''});
-        if(reply?.code===70&&reply.stderr==='')throw refused(scopedProfileChecks.get(reply.stdout));
-        if(reply?.code!==0||reply.stderr!==''||typeof reply.stdout!=='string'||reply.stdout.length>scopedProfileWireLimit)
-            throw refused();
-        const data=Buffer.from(reply.stdout,'base64');
-        if(!data.length||data.length>scopedProfileLimit||reply.stdout!==`${data.toString('base64')}\n`)
-            throw refused();
+        const readBytes=async()=>{
+            const reply=await measure('python-probe',node,()=>runOrdinaryScopedRead(command,{timeout:12000,maxOutputBytes:scopedProfileWireLimit}),
+                {success:reply=>reply?.code===0&&reply.stderr===''});
+            if(reply?.code===70&&reply.stderr==='')throw refused(scopedProfileChecks.get(reply.stdout));
+            if(reply?.code!==0||reply.stderr!==''||typeof reply.stdout!=='string'||reply.stdout.length>scopedProfileWireLimit)
+                throw refused();
+            const data=Buffer.from(reply.stdout,'base64');
+            if(!data.length||data.length>scopedProfileLimit||reply.stdout!==`${data.toString('base64')}\n`)
+                throw refused();
+            return data;
+        };
+        // The bound read already delivered exact octets. Compare those for
+        // diagnostics even if stock business admission must reject their SHA.
+        const data=await (profile==='main'&&observeMainDrift===true
+            ? readMainForDrift(node._id,readBytes) : readBytes());
         if(profileSha256(data)!==sha256)throw withCoreReadbackIssue(refused(),'mismatch');
         const text=data.toString('utf8');
         if(!Buffer.from(text).equals(data))throw refused();
@@ -1734,6 +1744,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         ...(authority?.installation&&{checkActivation:options=>relayNetwork('check',undefined,options),prepareActivation}),
         readTunnelCertificate:()=>check(READ_CHAIN),verifyTunnelCertificate:input=>check(VERIFY_CHAIN,input)};
     ipv6Readers.set(transport,openIpv6Wire);
+    if(authority?.verifyMainBinding&&node._id!=null)mainWriterNodes.set(transport,String(node._id));
     return transport;
 }
 
@@ -1802,4 +1813,4 @@ async function prepareOrdinaryScopedNative(input){
     return require('./rebuildOrdinaryScopedNative').prepareOrdinaryScopedNative(input);
 }
 module.exports={createTransport,createBoundRelayTransport,createMainApplyTransport,createBridgeBindingTransport,createUnreachableTransport,
-    profileBytes,profileSha256,hasAccountMapReceiver,prepareOrdinaryScopedNative,proveIpv6Pair,coreReadbackIssue};
+    profileBytes,profileSha256,hasAccountMapReceiver,prepareOrdinaryScopedNative,proveIpv6Pair,coreReadbackIssue,mainWriterNode};

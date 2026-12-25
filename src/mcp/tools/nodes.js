@@ -14,8 +14,10 @@ const HyUser = require('../../models/hyUserModel');
 const cache = require('../../services/cacheService');
 const cryptoService = require('../../services/cryptoService');
 const logger = require('../../utils/logger');
+const { t } = require('../../middleware/i18n');
 const { isXrayBridge, setupXrayForRole } = require('../../services/xrayNodeAutoSetup');
 const { withNodeWrite, deleteStockNode, assertNodeEditAllowed, describeRoleError } = require('../../services/rebuildRelayRoleGuard');
+const { projectMainDriftRefusal } = require('../../services/rebuildOperationErrors');
 const nodeIpv6 = require('../../services/rebuildNodeIpv6');
 const { extraPublicationUnset, publicationField } = require('../../services/rebuildExtraInboundPublication');
 const { draftField: subscriberFingerprintDraft, stageSubscriberFingerprints } = require('../../services/rebuildSubscriberFingerprint');
@@ -338,6 +340,8 @@ async function manageNode(args, emit, translate) {
         if (args?.action === 'setup') {
             const refusal = require('../../services/nodeSetupIdentityErrors').describeSetupIdentityError(error);
             if (refusal) return { success: false, error: refusal.error, code: refusal.code, status: refusal.status };
+            const mainDrift = projectMainDriftRefusal(error?.code, translate ?? t);
+            if (mainDrift) return { success: false, error: mainDrift.message, code: mainDrift.code, status: 409 };
         }
         const conflict = nodeIpv6.describeNodeIpv6Error(error, translate)
             ?? describeRoleError(error, [PROTECTED, UNAVAILABLE].includes(error?.code) ? translate : undefined);

@@ -10,17 +10,18 @@ const id = 'a'.repeat(24), relayId = 'b'.repeat(24);
 const ip = '192.0.2.10';
 const session = { authenticated: true, adminUsername: 'fixture-operator' };
 
-function request(app, method, url, body = {}) {
+function request(app, method, url, body = {}, language, authenticated = true) {
     return new Promise((resolve, reject) => {
         const chunks = [];
         const socket = new Duplex({ read() {}, write(chunk, _, done) { chunks.push(chunk.toString()); done(); } });
         socket.remoteAddress = '192.0.2.1';
         const req = new IncomingMessage(socket);
         const headers = { host: 'fixture.invalid' };
+        if (language) headers['accept-language'] = language;
         if (/^\/(panel|api)\/nodes\/[a-f0-9]{24}\/setup$/.test(url)) {
             headers['x-csrf-token'] = require('../../routes/panel/csrf').issuePanelCsrfToken({ session });
         }
-        Object.assign(req, { method, url, headers, body, session, sessionID: 'fixture' });
+        Object.assign(req, { method, url, headers, body, session: authenticated ? session : undefined, sessionID: 'fixture' });
         req.push(null);
         const res = new ServerResponse(req);
         res.assignSocket(socket);
@@ -216,9 +217,12 @@ test('mounted rebuild node writers cooperate with the real Apply lock and pendin
         },
     });
     const { createPanelRouter } = require('../../routes/panel');
+    const { i18nMiddleware, t: translate } = require('../../middleware/i18n');
 
     const app = express();
+    app.use(i18nMiddleware);
     app.use('/api/nodes', require('../../middleware/auth'), require('../../routes/nodes'));
+    app.use('/api/mcp', require('../../middleware/auth'), require('../../routes/mcp'));
     app.use('/panel', createPanelRouter());
     const api = (method, n, suffix = '', body) => request(app, method, `/api/nodes/${n}${suffix}`, body);
     const panel = (n, suffix = '', body) => request(app, 'POST', `/panel/nodes/${n}${suffix}`, body);
@@ -320,6 +324,56 @@ test('mounted rebuild node writers cooperate with the real Apply lock and pendin
     assert.equal((await mcp('setup', relayId)).success, true);
     assert.deepEqual(effects, ['setupXrayNodeWithAgent', 'edit', 'setupXrayNodeWithAgent', 'edit']);
     effects.length = 0;
+    await t.test('mounted Setup projects an unacknowledged MAIN mark and keeps OFF Setup unchanged', async t => {
+        const drift = require('../mainDrift');
+        const code = 'C3_MAIN_DRIFT_MARK_UNCONFIRMED';
+        const lang = 'zh-CN';
+        const error = translate(`network.rebuildPreview.operationErrors.${code}`, lang);
+        let markReads = 0, markWrites = 0;
+        const db = { collection(name) {
+            assert.equal(name, 'c3maindrift');
+            return {
+                async findOne(filter) { markReads++; assert.deepEqual(filter, { _id: relayId }); return null; },
+                async updateMany() { markWrites++; throw new Error('private-marker-write-detail'); },
+            };
+        } };
+        drift.configureMainDrift(db, { enabled: true });
+        t.after(() => { drift.configureMainDrift(null, { enabled: false }); effects.length = 0; });
+        t.mock.method(setup, 'setupXrayNodeWithAgent', async node => {
+            await drift.beginMainWrite([node._id], { source: 'setup' });
+            observe('setup after mark');
+            return { success: true, logs: [] };
+        });
+        const restSetup = () => request(app, 'POST', `/api/nodes/${relayId}/setup`, {}, lang);
+        const mcpSetup = async () => {
+            const res = await request(app, 'POST', '/api/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/call',
+                params: { name: 'manage_node', arguments: { action: 'setup', id: relayId } } }, lang);
+            assert.equal(res.status, 200);
+            const reply = Array.from(res.body.matchAll(/^data: (\{.*\})$/gm), match => JSON.parse(match[1]))
+                .find(event => event.id === 1);
+            assert.ok(reply?.result, res.body);
+            return reply.result;
+        };
+
+        const rest = await restSetup();
+        assert.equal(rest.status, 409);
+        assert.deepEqual(rest.body, { success: false, error, code, logs: [] });
+        const mcpReply = await mcpSetup();
+        assert.equal(mcpReply.isError, true);
+        assert.deepEqual(JSON.parse(mcpReply.content[0].text), { success: false, error, code, status: 409 });
+        assert.deepEqual(effects, []);
+        assert.equal(held, null);
+        assert.deepEqual([markReads, markWrites], [2, 2]);
+
+        drift.configureMainDrift(db, { enabled: false });
+        assert.equal((await restSetup()).status, 200);
+        const mcpOff = await mcpSetup();
+        assert.equal(mcpOff.isError, undefined);
+        assert.equal(JSON.parse(mcpOff.content[0].text).success, true);
+        assert.deepEqual(effects, ['setup after mark', 'edit', 'setup after mark', 'edit']);
+        assert.deepEqual([markReads, markWrites], [2, 2]);
+        assert.equal(held, null);
+    });
     incident = { _id: rows[0]._id, active: false, rebuildDelete: true };
     await writers['REST setup']('SETUP_IDENTITY_LINKED');
     await writers['panel setup']('SETUP_IDENTITY_LINKED');
@@ -423,6 +477,136 @@ test('mounted rebuild node writers cooperate with the real Apply lock and pendin
         assert.deepEqual(effects, ['edit', '/sync', 'edit']);
         expectUserSync = false;
         pending = false;
+    });
+
+    await t.test('standalone full Sync refuses a lost MAIN mark ACK without remote mutation', async t => {
+        const prior = rows[0];
+        rows[0] = { ...prior, type: 'xray', xray: { security: 'none', transport: 'tcp', port: 443, agentToken: 'fixture' } };
+        t.after(() => { rows[0] = prior; effects.length = 0; });
+        const { generateXrayConfigWithApi } = require('../configGenerator');
+        const generatorBytes = generateXrayConfigWithApi(Node.hydrate(copy(rows[0])), []);
+        const SSH = require('../nodeSSH');
+        let uploads = 0;
+        const commands = [];
+        t.mock.method(SSH.prototype, 'connect', async () => { assert.equal(!!held, inRebuild); });
+        t.mock.method(SSH.prototype, 'disconnect', () => {});
+        t.mock.method(SSH.prototype, 'exec', async command => {
+            commands.push(command);
+            assert.match(command, /^if test -f \/usr\/local\/etc\/xray\/config\.json;/);
+            return { code: 0, stdout: generatorBytes, stderr: '' };
+        });
+        t.mock.method(SSH.prototype, 'uploadContent', async () => { uploads++; });
+        t.mock.method(sync, '_getUsersForNode', async () => []);
+        t.mock.method(sync, '_agentRequest', async (_node, _method, path) => { effects.push(path); });
+        t.mock.method(Node.collection.collection, 'updateOne', async (filter, update) => {
+            assert.equal(String(filter._id), id);
+            assert.equal(update.$set.status, 'syncing');
+            observe('edit');
+            return { acknowledged: true, matchedCount: 1 };
+        });
+        const linkCollection = require('../../models/cascadeLinkModel').collection.collection;
+        const reserveRead = linkCollection.find.bind(linkCollection);
+        t.mock.method(linkCollection, 'find', (filter, options) => {
+            if (filter.active !== true) return reserveRead(filter, options);
+            assert.equal(!!held, inRebuild);
+            return { toArray: async () => [] };
+        });
+        const stateRead = State.collection.collection.findOne.bind(State.collection.collection);
+        t.mock.method(State.collection.collection, 'findOne', (filter, options) => {
+            if (filter.desiredState !== 'installed') return stateRead(filter, options);
+            assert.equal(!!held, inRebuild);
+            return null;
+        });
+        const code = 'C3_MAIN_DRIFT_MARK_UNCONFIRMED';
+        const { mainDriftWriterFixture } = require('./helpers/mainDriftWriterFixture');
+        const marks = mainDriftWriterFixture(t, { loseMarkAck: true, beforeMark(nodeId) {
+            assert.equal(nodeId, id);
+            assert.ok(held, 'the original mark is attempted under Apply');
+            assert.equal(uploads, 0);
+        } });
+        effects.length = 0;
+        // Check the mounted, authorized synchronous route first, before the
+        // service rejection and effect-count assertions on the same path.
+        const url = `/api/nodes/${id}/update-config`;
+        assert.equal((await request(app, 'POST', url, {}, 'zh-CN', false)).status, 401);
+        assert.deepEqual(marks.events, []);
+        const response = await request(app, 'POST', url, {}, 'zh-CN');
+        assert.equal(marks.events.filter(event => event.kind === 'mark').length, 1, 'fixture must reach the actual Mongo mark');
+        assert.equal(response.status, 409, JSON.stringify(response.body));
+        assert.deepEqual(response.body, { success: false, code, error: translate(`network.rebuildPreview.operationErrors.${code}`, 'zh-CN') });
+        await assert.rejects(sync.updateNodeConfig(Node.hydrate(copy(rows[0]))), { code });
+        assert.equal(held, null);
+        assert.equal(marks.rows.get(id).status, 'unknown');
+        assert.equal(marks.events.filter(event => event.kind === 'mark').length, 2);
+        assert.equal(commands.length, 2);
+        assert.equal(uploads, 0);
+        assert.deepEqual(effects, ['edit', 'edit'], 'only local syncing status was written');
+
+        await t.test('a borrowed writer keeps its boolean outcome', async () => {
+            const { withNodeWrite } = require('../rebuildRelayRoleGuard');
+            const result = await withNodeWrite(id, (_options, current, _verify, nodeLock) => sync.updateNodeConfig(current, { nodeLock }));
+            assert.equal(result, false);
+            assert.equal(marks.events.filter(event => event.kind === 'mark').length, 3);
+            assert.equal(uploads, 0);
+            assert.equal(held, null);
+            assert.deepEqual(effects, ['edit', 'edit', 'edit']);
+        });
+
+        await t.test('sync fanout catches the rejection and the start-only REST endpoint still reports admission', async t => {
+            const node = Node.hydrate(copy(rows[0]));
+            const find = Node.find.bind(Node);
+            t.mock.method(Node, 'find', (query, ...args) => (query.active === true && Object.keys(query).length === 1) ? [node] : find(query, ...args));
+            const completed = t.mock.method(require('../webhookService'), 'emit', () => {});
+            await sync.syncAllNodes();
+            assert.equal(sync.isSyncing, false);
+            assert.equal(completed.mock.callCount(), 1);
+
+            const update = sync.updateNodeConfig.bind(sync);
+            let work;
+            t.mock.method(sync, 'updateNodeConfig', (...args) => { work = update(...args); return work; });
+            const start = await request(app, 'POST', `/api/nodes/${id}/sync`, {}, 'zh-CN');
+            assert.equal(start.status, 200);
+            assert.equal(start.body.success, true);
+            assert.equal(Object.hasOwn(start.body, 'code'), false);
+            await assert.rejects(work, { code });
+            assert.equal(held, null);
+            assert.equal(marks.events.filter(event => event.kind === 'mark').length, 5);
+            assert.equal(uploads, 0);
+            assert.deepEqual(effects, ['edit', 'edit', 'edit', 'edit', 'edit']);
+        });
+
+        await t.test('an upload failure with the same code is not a no-dispatch refusal', async t => {
+            effects.length = 0;
+            const acknowledged = mainDriftWriterFixture(t);
+            t.mock.method(SSH.prototype, 'uploadContent', async () => {
+                uploads++;
+                throw Object.assign(new Error('fixture lost upload completion'), { code });
+            });
+            const failed = await request(app, 'POST', url, {}, 'zh-CN');
+            assert.deepEqual({ status: failed.status, body: failed.body }, { status: 500, body: { error: 'Не удалось обновить конфиг' } });
+            assert.equal(uploads, 1);
+            assert.deepEqual(acknowledged.events.map(event => event.kind), ['observe', 'mark']);
+            assert.deepEqual(effects, ['edit']);
+            assert.equal(held, null);
+        });
+
+        await t.test('OFF keeps ordinary config update without diagnostic I/O', async t => {
+            effects.length = 0;
+            inRebuild = false;
+            process.env.C3_REBUILD_ENABLED = 'false';
+            t.after(() => { inRebuild = true; process.env.C3_REBUILD_ENABLED = 'true'; });
+            const db = { collection() { assert.fail('OFF must not touch diagnostic storage'); } };
+            marks.drift.configureMainDrift(db, { enabled: false });
+            t.mock.method(sync, '_topologyManagesNode', async () => false);
+            t.mock.method(sync, 'checkXrayAgentHealth', async () => ({ online: true }));
+            t.mock.method(setup, 'reloadCcAgent', async () => { effects.push('agent reload'); });
+            t.mock.method(SSH.prototype, 'uploadContent', async () => { effects.push('upload'); });
+            const updated = await request(app, 'POST', url, {}, 'zh-CN');
+            assert.equal(updated.status, 200, JSON.stringify(updated.body));
+            assert.equal(updated.body.success, true);
+            assert.deepEqual(effects, ['edit', 'upload', 'agent reload', '/restart', '/sync']);
+            assert.equal(marks.events.filter(event => event.kind === 'mark').length, 5);
+        });
     });
 
     inRebuild = false;

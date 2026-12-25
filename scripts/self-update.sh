@@ -146,6 +146,7 @@ if [ -n "$MONGO_CID" ]; then
       --password "$MONGO_PASSWORD" \
       --authenticationDatabase admin \
       --db hysteria \
+      --excludeCollection c3maindrift \
       --archive=/tmp/self-update-mongo.archive.gz \
       --gzip
     docker cp "$MONGO_CID:/tmp/self-update-mongo.archive.gz" "$BACKUP_DIR/mongo.archive.gz"

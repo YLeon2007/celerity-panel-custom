@@ -6,8 +6,31 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { promisify } = require('node:util');
 const execFile = promisify(require('node:child_process').execFile);
-const { preflightTunnelPort } = require('../classicScopedPortPreflight');
+const { preflightTunnelPort, inspectTunnelPort } = require('../classicScopedPortPreflight');
+const { mainDriftWriterFixture } = require('./helpers/mainDriftWriterFixture');
 const node = { active: true, ip: '192.0.2.1', ssh: { password: 'fixture' } };
+test('Classic port inspection independently observes MAIN, never the BRIDGE sidecar', async t => {
+    const id = '507f1f77bcf86cd799439031';
+    const { drift, events, rows } = mainDriftWriterFixture(t);
+    const oldMain = JSON.stringify({ inbounds: [], routing: { rules: [{ outboundTag: 'old' }] } });
+    const main = oldMain.replace('old', 'new');
+    const ticket = await drift.beginMainWrite([id]);
+    await drift.confirmMainWrite(ticket, id, main);
+    const inspect = image => inspectTunnelPort({ node: { ...node, _id: id }, port: 10086 }, async command => {
+        if (command.includes('cat /usr/local/etc/xray/config.json')) {
+            assert.deepEqual(events.at(-1), { kind: 'observe', id }, 'snapshot precedes the real read');
+            return image;
+        }
+        if (command.includes('cat /usr/local/etc/xray-bridge/config.json')) return oldMain;
+        assert.match(command, /^ss /);
+        return '';
+    });
+    await inspect(main);
+    assert.equal(rows.get(id)?.status, 'matched');
+    await inspect(oldMain);
+    assert.equal(rows.get(id)?.status, 'drift');
+    assert.deepEqual(events.filter(row => row.kind === 'observe'), [{ kind: 'observe', id }, { kind: 'observe', id }]);
+});
 test('read-only deadline refuses without ownership and late connection cannot dispatch a command', async () => {
     let finish, commands = 0, disconnected = 0;
     class SSH {

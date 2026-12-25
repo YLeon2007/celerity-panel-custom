@@ -7,6 +7,8 @@ const { validNodeId, identityChanged, grantConflict, grantUnavailable, grantEffe
 const { observe } = require('./rebuildL2tpObservation');
 const { ACCOUNT_EXIT_ASSIGNED } = require('../../services/rebuildAccountExitGuard');
 const { accountExitAssignedResponse } = require('./rebuildAccountExitRefusal');
+const { projectMainDriftRefusal } = require('../../services/rebuildOperationErrors');
+const { t } = require('../../middleware/i18n');
 
 // One-use, process-local tickets. A restart evicts them; keys and the private
 // estimates never enter the session store. This panel has one active instance.
@@ -121,6 +123,11 @@ async function handleRemoval(req, res, decision) {
         return html ? res.redirect(303, '/panel/l2tp') : res.json({ executionMode: 'rebuild', status: 'not_installed', nodeId: id });
     } catch (error) {
         if (error?.code === ACCOUNT_EXIT_ASSIGNED && error.outcome === undefined) return accountExitAssignedResponse(req, res, error);
+        const markRefusal = projectMainDriftRefusal(error?.code, res.locals.t ?? (key => t(key, res.locals.lang)));
+        if (markRefusal) {
+            if (html) return res.redirect(303, `${nodeUrl}?error=${encodeURIComponent(`${markRefusal.message} (${markRefusal.code})`)}`);
+            return res.status(409).json({ error: markRefusal });
+        }
         const code = publicCodes.has(error?.code) || isNetworkNotReady(error) || grantEffectStatus(error?.code)
             ? error.code : 'REBUILD_L2TP_REMOVE_FAILED';
         return conflict(code, error);

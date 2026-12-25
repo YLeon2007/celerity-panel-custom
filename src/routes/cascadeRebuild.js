@@ -2,7 +2,7 @@
 const express=require('express');
 const {requireScope}=require('../middleware/auth');
 const {issuePanelCsrfToken, originMatchesHost, requirePanelCsrf}=require('./panel/csrf');
-const {createRebuildService}=require('../services/rebuildService');
+const {createRebuildService,mainMarkRefusalAfterHandback,mainMarkRefusedBeforeDispatch}=require('../services/rebuildService');
 const {removalRefusalForError}=require('../services/rebuildRemovalPlan');
 const {deletionApplied}=require('../services/rebuildDeletionReceipt');
 const {noDispatchHandedBack}=require('../services/rebuildLocks');
@@ -18,7 +18,7 @@ const {projectAgentHealthReason}=require('../services/rebuildAgentHealth');
 const {neighborRefusalForError,componentSshUnavailable}=require('../services/rebuildNeighborRefusal');
 const {operationRefusalForError}=require('../services/rebuildKcpAdmission');
 const {firstApplyRefusalFor}=require('../services/rebuildRelayReserveScope');
-const {operationSshFailureForError,publicOperationErrorCode,operationErrorMessage}=require('../services/rebuildOperationErrors');
+const {operationSshFailureForError,publicOperationErrorCode,operationErrorMessage,projectMainDriftRefusal}=require('../services/rebuildOperationErrors');
 const {reserveSnapshotRefusalFor,reserveSnapshotMissing,snapshotProfileMismatch,snapshotAccountState,
     isSnapshotWriteUnknown,shortLinkScopeReason,predecessorProfileMismatch}=require('../services/rebuildShortLinkScope');
 const { CORE_SNAPSHOT_UNSUPPORTED, CORE_SNAPSHOT_MISMATCH, CORE_SNAPSHOT_UNKNOWN } = require('../services/rebuildCoreSnapshotStatus');
@@ -304,13 +304,16 @@ function formatTransitRefusal(req,res,error,code,{noDispatchConfirmed,activation
             message:lifecycle?t('network.rebuildPreview.portalScopedLifecycleUnavailable',lang):
                 live?t('network.rebuildPreview.liveScopedTransitionUnavailable',lang):copy('guardedPreflight')};
     }
-    let phase=null,reason=null,checks,checkId;
+    let phase=null,reason=null,checks,checkId,markRefusal;
     try {
         const failure=ownValue(error,'failure');
         if(failure){
             const rawPhase=ownValue(failure,'phase'),rawReason=ownValue(failure,'reason');
             phase=mainCutoverPhases.has(rawPhase)?rawPhase:null;
             reason=mainCutoverReasons.has(rawReason)?rawReason:null;
+            // Native MAIN reports the refused mark as a pre-phase reason.
+            // Only the existing receipt above can certify handback.
+            if(rawPhase===null)markRefusal=projectMainDriftRefusal(rawReason,key=>t(key,lang));
             if(reason===authorityReason)checks=projectManagerChecks(ownValue(failure,'checks'));
             if(reason===reconcileReason&&phase==='agent-reconcile')checkId=projectReconcileCheck(ownValue(failure,'checkId'));
         }
@@ -323,11 +326,11 @@ function formatTransitRefusal(req,res,error,code,{noDispatchConfirmed,activation
     const unavailable=reserveReason==='REBUILD_PATHS_UNAVAILABLE';
     const busctlFailed=reserveReason==='REBUILD_L2TP_XRAY_BUSCTL_FAILED';
     const reserveReceiptStopped=outcome==='not-dispatched'&&ownValue(error,'reserveReceiptStopped')===true;
-    return {code,outcome,retryAllowed:false,...(outcome==='not-dispatched'&&{handbackConfirmed:true}),...(fencePredicate&&{fencePredicate}),
+    return {code:markRefusal?.code??code,outcome,retryAllowed:false,...(outcome==='not-dispatched'&&{handbackConfirmed:true}),...(fencePredicate&&{fencePredicate}),
         ...(reserveReceiptStopped&&{reserveReceiptStopped:true}),
         ...((unavailable||busctlFailed)&&{reason:reserveReason}),
         failure:runtimeFailure||{phase,reason,...(checks&&{checks}),...(checkId&&{checkId}),...(sshNodeId&&{sshNodeId})},
-        message:[copy(reserveReceiptStopped?'reserveReceiptStopped':label),outcome==='unknown'&&phase&&copy(`phase.${phase}`),reason&&copy(`reason.${reason}`),
+        message:[copy(reserveReceiptStopped?'reserveReceiptStopped':label),markRefusal?.message,outcome==='unknown'&&phase&&copy(`phase.${phase}`),reason&&copy(`reason.${reason}`),
             checks&&`(${checks.join(', ')})`,sshNodeId&&`${copy('scopedSshUnavailable')} #${sshNodeId}`,
             unavailable&&copy('reservePrimaryUnavailable'),busctlFailed&&operationErrorMessage(reserveReason,lang)].filter(Boolean).join(' ')};
 }
@@ -423,7 +426,11 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
             ?reserveSnapshotRefusalFor(e):undefined;
         // The coordinator reserves this code for a refusal before reserve activation.
         const restartRefusal=outcome.portalRestartApply&&code===portalRestartRequired;
-        const refusal=(prerequisite?{code:prerequisite.code,message:snapshotMessages[prerequisite.code]
+        const markRefusal=projectMainDriftRefusal(rawCode,key=>t(key,lang));
+        const markHandback=!!markRefusal&&mainMarkRefusedBeforeDispatch(e,outcome.deleteInput??outcome.applyInput);
+        if(markHandback)outcome.noDispatchConfirmed=true;
+        const refusal=(markHandback?{...markRefusal,outcome:'not-dispatched',handbackConfirmed:true,retryAllowed:false}:markRefusal)
+            ??(prerequisite?{code:prerequisite.code,message:snapshotMessages[prerequisite.code]
             ?t(snapshotMessages[prerequisite.code],lang)
             :prerequisite.names.length ? t('network.relayReserve.identityRequiredNamed',lang)
                 .replace('{nodes}',()=>prerequisite.names.join(lang==='zh-CN'?'、':', '))
@@ -491,9 +498,9 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
             outcome.applyRow.status='not-dispatched';
         }
         const deleteOperation=outcome.deleteOperation;
-        const deleteRefused=deleteOperation&&(outcome.applyStarted ? outcome.removalRefusal||deleteRefusedBeforeDispatch(e,outcome.deleteInput)
-            : code==='REBUILD_INVALID_REQUEST'||code==='REBUILD_PREVIEW_REQUIRED');
-        if(deleteRefused)deleteOperation.row.status='not-dispatched';
+        const deleteRefused=(outcome.removal&&markHandback)||(deleteOperation&&(outcome.applyStarted
+            ? outcome.removalRefusal||deleteRefusedBeforeDispatch(e,outcome.deleteInput) : code==='REBUILD_INVALID_REQUEST'||code==='REBUILD_PREVIEW_REQUIRED'));
+        if(deleteOperation&&deleteRefused)deleteOperation.row.status='not-dispatched';
         if(kind==='delete')outcome.uncertain=outcome.applyStarted&&!deleteRefused&&
             !outcome.removalRefusal&&!deleteRefusedBeforeDispatch(e,outcome.deleteInput)&&code!=='REBUILD_BUSY';
         if(kind==='apply')outcome.uncertain=outcome.applyStarted&&!outcome.applySelecting&&!outcome.rolledBack&&
@@ -939,6 +946,8 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     }
     const result=await timed(outcome,()=>run(req,false,false,p==='/topology/deploy',true,outcome));
     // Also outside the owning callback for unscoped Apply.
+    const markRefusal=mainMarkRefusalAfterHandback(result,outcome.applyInput);
+    if(markRefusal)throw markRefusal;
     if(result.status==='rolled-back'||result.status==='not-dispatched'){
         outcome.noDispatchConfirmed=noDispatchHandedBack(result);
         if(result.status==='not-dispatched'&&outcome.noDispatchConfirmed){

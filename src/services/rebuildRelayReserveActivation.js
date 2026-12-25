@@ -1,12 +1,13 @@
 'use strict';
 
-const { createHash } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const { setTimeout: wait } = require('node:timers/promises');
 const { isDeepStrictEqual: equal } = require('node:util');
 const { linkSnapshotBytes } = require('./rebuildLinkSnapshot');
 const { observeSelectedProfilePins } = require('./rebuildOrdinaryLifecycle');
 const { planPathController } = require('./rebuildPathController');
 const { UNPROVED } = require('./rebuildShortLinkScope');
+const { beginMainWrite, confirmMainWrite } = require('./mainDrift');
 
 const fail = code => Object.assign(new Error(code), { code });
 const need = (condition, code = UNPROVED) => { if (!condition) throw fail(code); };
@@ -85,7 +86,9 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
         phase('profile-inspect-read', step);
         const transport = transports.get(step.nodeId);
         const { generation } = expected.get(key(step));
-        const read = await transport.readOrdinaryScopedProfile(step.profile, sha);
+        const read = step.profile === 'main'
+            ? await transport.readOrdinaryScopedProfile('main', sha, { observeMainDrift: true })
+            : await transport.readOrdinaryScopedProfile(step.profile, sha);
         need(Buffer.isBuffer(read) && read.equals(bytes));
         const role = roles.get(step.nodeId);
         const direction = sha === step.beforeSha256 ? plan.direction : inverseDirection;
@@ -196,7 +199,13 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
         need(checks.every(check => check.status === 'fulfilled' && check.value === true), 'REBUILD_PATHS_UNAVAILABLE');
     };
     let uncertain = false, committing = false, submitted = false, primaryProbeRefused = false, directEntered = false;
-    const replaceDirect = async step => {
+    const markOnce = (steps, operationId) => {
+        const ids = steps.filter(step => step.profile === 'main').map(step => step.nodeId);
+        let mark;
+        // DIRECT and Family share the same held reserve operation and write set.
+        return () => mark ??= beginMainWrite(ids, { source: 'reserve', operationId });
+    };
+    const replaceDirect = async (step, mark) => {
         phase('direct-attest-before', step);
         await attest();
         need(equal(await observeDirect(), operativeDirect), 'REBUILD_PREVIEW_CHANGED');
@@ -219,6 +228,7 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
         // No ordinary compensation can infer the outcome of this step. The
         // original DIRECT manifest owns publication, restart and finalization.
         phase('direct-publish', step);
+        const ticket = await mark();
         directEntered = submitted = true;
         await directTransport.prepareActivation();
         need(equal(await observeDirect(), operativeDirect), 'REBUILD_PREVIEW_CHANGED');
@@ -227,15 +237,19 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
         const fresh = await readReserveProfilePins(transports, new Map([[directNodeId, 'reserve']]));
         need(fresh.length === 2 && fresh[0].sha256 === step.afterSha256 && !equal(fresh[0].generation, main.generation) &&
             fresh[1].sha256 === bridge.sha256, 'REBUILD_READBACK_MISMATCH');
-        need((await directTransport.readOrdinaryScopedProfile('main', fresh[0].sha256)).equals(image.after) &&
+        // This read verifies a marked write for confirmation; it is not a
+        // comparison against a previously acknowledged baseline.
+        const readMain = await directTransport.readOrdinaryScopedProfile('main', fresh[0].sha256);
+        need(readMain.equals(image.after) &&
             (await directTransport.readOrdinaryScopedProfile('bridge', fresh[1].sha256)).equals(bridgeBytes), 'REBUILD_READBACK_MISMATCH');
         settledDirect = await observeDirect();
         need(settledDirect.proof !== operativeDirect.proof, 'REBUILD_READBACK_MISMATCH');
         // BRIDGE can rotate even when its exact octets and role did not change.
         for (const pin of fresh) expected.set(key(pin), pin);
         await attest();
+        if (ticket) await confirmMainWrite(ticket, directNodeId, readMain, 'readback');
     };
-    const replace = async (step, inverse = false) => {
+    const replace = async (step, mark, inverse = false) => {
         const slot = key(step);
         const image = originals.get(slot);
         const [before, after] = inverse ? [image.after, image.before] : [image.before, image.after];
@@ -256,6 +270,7 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
         const beforeDispatch = !inverse && direction === 'remove' && role === 'portal' ? requirePrimary : undefined;
         if (!inverse && !submitted && verifyBusySnapshotBeforeDispatch) await verifyBusySnapshotBeforeDispatch();
         phase('profile-replace', step);
+        const ticket = await mark();
         try {
             reply = await transports.get(step.nodeId).replaceFamilyProfile({ profile: step.profile, before, after, generation, verify,
                 beforeDispatch, onDispatch() { dispatched = submitted = true; }, scope: replacementScope(role, direction, step.nodeId) });
@@ -278,9 +293,10 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
         need(sha256 === (inverse ? step.beforeSha256 : step.afterSha256) &&
             stamp.join(':') === reply.generation, 'REBUILD_READBACK_MISMATCH');
         expected.set(slot, { nodeId: step.nodeId, profile: step.profile, sha256, generation: stamp });
-        await inspect(step, sha256, after);
+        const checked = await inspect(step, sha256, after);
         await verify();
         uncertain = false;
+        if (ticket && step.profile === 'main') await confirmMainWrite(ticket, step.nodeId, checked, 'readback');
         if (!inverse) {
             // The local ACK and readback identify this step even if an
             // independent pin has moved. Inverse may still CAS this slot.
@@ -289,9 +305,10 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
             await attest();
         }
     };
-    const compensate = async () => {
+    const compensate = async operationId => {
         await confirmController();
-        for (const step of changed.slice().reverse()) await replace(step, true);
+        const markInverse = markOnce(changed, operationId);
+        for (const step of changed.slice().reverse()) await replace(step, markInverse, true);
         if (receipt) {
             currentController = await controller.rollback(receipt);
             need(equal(currentController.config, beforeController.config) && currentController.running === beforeController.running &&
@@ -308,6 +325,7 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
     };
     return { binding, portalRestart, async activate() {
         need(!preview && typeof retain === 'function', 'REBUILD_LOCK_LOST');
+        const operationId = randomUUID();
         try {
             const waitForPaths = plan.controller.desired?.groups.some(group => group.groupId === plan.linkId);
             const verifyCarriers = (plan.direction === 'remove' && plan.primaryCarriers?.length) || plan.siblingCarrier;
@@ -339,11 +357,12 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
                 }
             }
             let index = 0;
+            const markForward = markOnce(plan.startup, operationId);
             for (const step of plan.startup) {
                 // DIRECT pair and native replacements both own their complete host RPC.
                 progress?.advance?.('publish', displayName?.(step.nodeId), ++index, plan.startup.length);
-                if (step.nodeId === directNodeId) await replaceDirect(step);
-                else await replace(step);
+                if (step.nodeId === directNodeId) await replaceDirect(step, markForward);
+                else await replace(step, markForward);
             }
             progress?.advance?.('verify');
             phase('profiles-attest');
@@ -412,7 +431,7 @@ async function prepareRelayReserveActivation({ plan, pins, roles, transports, po
             }
             if (!directEntered && !uncertain && !committing && changed.length) {
                 progress?.inverse?.(undefined, 1, 1);
-                try { await compensate(); }
+                try { await compensate(operationId); }
                 catch { uncertain = true; }
             }
             if (directEntered || uncertain || committing || cause?.remoteOutcomeUncertain === true) {

@@ -138,7 +138,7 @@ function fixture(t) {
         },
         ...overrides,
     });
-    return { env, events, create, nodes, links, states, users, hooks, stateHooks, userHooks, get removeInput() { return removeInput; },
+    return { env, events, create, nodes, links, states, users, hooks, stateHooks, userHooks, lockCollection, get removeInput() { return removeInput; },
         get lock() { return lock; },
         loseLock: () => { lock = undefined; } };
 }
@@ -625,6 +625,94 @@ test('final host refusal restores only the exact reservation; unknown outcomes r
     assert.equal(f.states[0].status, 'removing');
     assert.deepEqual(f.states[0].updatedAt, new Date(100));
     assert.deepEqual(f.events, ['RelayL2tpState:update', 'RelayL2tpState:update']);
+});
+
+test('DIRECT Remove restores only the original reservation on lost MAIN mark and checks lock handback', async t => {
+    const { createRelayDirect } = require('../rebuildRelayDirect');
+    const { mainDriftWriterFixture } = require('./helpers/mainDriftWriterFixture');
+    const { createRebuildRelayRemove } = require('../rebuildRelayRemove');
+    const { readDirectory } = require('../rebuildRelayDirectory');
+    for (const fault of ['none', 'mark', 'restore', 'lock-delete', 'close', 'remove-ack']) await t.test(fault, async t => {
+        const f = fixture(t);
+        const installedAt = new Date('2026-04-01T00:00:00Z'), poolStart = '10.255.16.10';
+        // Seed the admitted no-list preimage without depending on a separate
+        // graph/compiler/Install fixture to test Remove's claimed transition.
+        f.states.push({ _id: oid(), node: oid(id), status: 'installed', desiredState: 'installed',
+            routingMode: 'follow-relay', routingVersion: 1, rebuildMachineId: machineId, backupId,
+            rebuildInstallToken: '00000000-0000-4000-8000-000000000003', pskEncrypted: 'fixture',
+            secretRevision: 1, installedAt, lastVerifiedAt: installedAt, lastSyncAt: installedAt, updatedAt: installedAt,
+            clientCidr: '10.255.16.0/24', poolStart, tproxyPort: 12345, fwmark: 100, routeTable: 100 });
+        f.users.push({ _id: oid(), relayNode: oid(id), login: 'relay-bootstrap', ip: poolStart, enabled: true,
+            desiredRevision: 1, appliedRevision: 1, syncStatus: 'synced',
+            passwordEncrypted: encrypt('fixture-password', f.env.ENCRYPTION_KEY),
+            createdAt: installedAt, lastSyncedAt: installedAt, updatedAt: installedAt });
+        const prior = copy(f.states[0]), account = copy(f.users[0]);
+        f.nodes[0].ssh.username = 'root';
+        f.env.C3_REBUILD_L2TP_SSH_SHA256 = 'd'.repeat(64);
+        const census = 'e'.repeat(64), calls = [];
+        const { events } = mainDriftWriterFixture(t, { loseMarkAck: !['none', 'remove-ack'].includes(fault), beforeMark() {
+            assert.equal(f.states[0].status, 'removing');
+            assert.ok(f.lock);
+        } });
+        class SSH {
+            connect() {}
+            disconnect() {}
+            async exec(command, { stdin }, verify) {
+                await verify();
+                const frame = JSON.parse(unframeDirectStdin(command, stdin));
+                calls.push(frame.action);
+                if (frame.action === 'remove' && fault === 'remove-ack') throw Error('lost Remove ACK');
+                const reply = frame.action === 'session-count' ? { activeSessions: 0, activeIpsec: 0, census }
+                    : frame.action === 'prepare-remove' ? { ok: true, machineId, backupId, baseline: 'f'.repeat(64) }
+                        : { ok: true, backupId, removed: true };
+                return { code: 0, stdout: JSON.stringify(reply) + '\n', stderr: '' };
+            }
+        }
+        t.mock.method(User.collection, 'countDocuments', async () => f.users.length);
+        const readAccount = User.collection.findOne.bind(User.collection);
+        t.mock.method(User.collection, 'findOne', (where, options) => {
+            if (!where.$expr?.$not) return readAccount(where, options);
+            assert.deepEqual(where.$expr, { $not: [{ $in: [{ $type: '$rebuildExit' }, ['missing', 'null']] }] });
+            return f.users.some(row => where.relayNode.$in.some(ref => equal(ref, row.relayNode)) && row.rebuildExit != null)
+                ? { _id: account._id } : null;
+        });
+        let confirming = false;
+        const service = createRebuildRelayRemove({ Node, State, L2tpUser: User, env: f.env, locks: makeLocks(f.lockCollection),
+            createRelayDirect: options => {
+                const direct = createRelayDirect({ ...options, SSH: attested(SSH, machineId) });
+                return { ...direct, async close() {
+                    await direct.close();
+                    if (confirming && fault === 'close') throw Error('unconfirmed close');
+                } };
+            } });
+        const preview = await service.previewRemoveRelay(id);
+        assert.equal(preview.confirmable, true);
+        const originalDelete = f.lockCollection.deleteMany;
+        t.mock.method(f.lockCollection, 'deleteMany', async filter => {
+            const result = await originalDelete(filter);
+            if (fault === 'lock-delete') throw Error('lost Remove lock delete acknowledgement');
+            return result;
+        });
+        if (fault === 'restore') f.stateHooks.update = ({ update, apply }) => {
+            if (update.$set.status === 'installed') throw Error('lost restore ACK');
+            return apply();
+        };
+        confirming = true;
+        if (fault === 'none') assert.equal((await service.confirmRemoveRelay(id, preview)).status, 'not_installed');
+        else {
+            await assert.rejects(service.confirmRemoveRelay(id, preview), { code: {
+                mark: 'C3_MAIN_DRIFT_MARK_UNCONFIRMED', restore: 'REBUILD_L2TP_REMOVE_OUTCOME_UNKNOWN',
+                'lock-delete': 'REBUILD_LOCK_RELEASE_UNCONFIRMED', close: 'REBUILD_TRANSPORT_CLEANUP_FAILED',
+                'remove-ack': 'REBUILD_L2TP_REMOVE_OUTCOME_UNKNOWN',
+            }[fault] });
+            assert.deepEqual(f.users, [account]);
+            if (fault === 'restore' || fault === 'remove-ack') assert.equal(f.states[0].status, 'removing');
+            else assert.deepEqual(f.states, [prior]);
+        }
+        assert.deepEqual((await readDirectory(User.db)).accounts.map(row => row.id), [String(account._id)]);
+        assert.deepEqual(calls, ['session-count', 'session-count', 'prepare-remove', ...(['none', 'remove-ack'].includes(fault) ? ['remove'] : [])]);
+        assert.equal(events.filter(e => e.kind === 'mark').length, 1);
+    });
 });
 
 test('no-list Install and Remove need no transaction and retire only the exact bootstrap', async t => {

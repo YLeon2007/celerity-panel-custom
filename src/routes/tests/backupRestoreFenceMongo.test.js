@@ -21,6 +21,7 @@ const dbName = 'restore_fence_fixture';
 const uri = `mongodb://127.0.0.1:${port}/${dbName}?directConnection=true&replicaSet=restore-fence-fixture`;
 const enabled = process.env.C3_RESTORE_FIXTURE_PARENT;
 const lockName = 'c3_rebuild_locks';
+const driftName = 'c3maindrift';
 const authority = 'panel.fixture.invalid';
 const csrf = 'x'.repeat(43);
 const portal = new ObjectId('a'.repeat(24)), bridge = new ObjectId('b'.repeat(24)), link = new ObjectId('c'.repeat(24));
@@ -31,6 +32,10 @@ const upload = '/panel/restore', stored = '/panel/settings/restore-backup';
 const sha = buffer => createHash('sha256').update(buffer).digest('hex');
 const defer = () => Promise.withResolvers();
 const nativeSpawn = cp.spawn;
+const waitForGate = (gate, response, label) => Promise.race([
+    gate.arrived.promise,
+    response.then(({ status, body }) => assert.fail(`${label} returned before its gate: ${status} ${JSON.stringify(body)}`)),
+]);
 
 function call(socketPath, path, data, { method = 'POST', signed = true } = {}) {
     const multipart = Buffer.isBuffer(data);
@@ -79,11 +84,17 @@ test('stock restore routes and 1.6.49 Confirm share the native Mongo/Tools fence
     assert.deepEqual(await db.listCollections().toArray(), []);
 
     const lock = db.collection(lockName), business = db.collection('restore_business');
+    const drift = db.collection(driftName);
+    const driftId = String(portal);
+    const archivedDrift = { _id: driftId, status: 'matched', revision: 'historical', basis: 'readback', expected: 'a'.repeat(64) };
+    await drift.insertOne(archivedDrift);
     const empty = db.collection('restore_empty');
     const { collection: linkModel } = require('../../models/cascadeLinkModel');
     const { collection: nodeModel } = require('../../models/hyNodeModel');
     const links = db.collection(linkModel.name);
-    const row = { _id: link, portalNode: portal, bridgeNode: bridge, name: 'fixture', mode: 'forward', active: true };
+    // Explicitly unapplied, as in the mounted Confirm fixture; a legacy row
+    // without this evidence is conservatively blocked before Confirm.
+    const row = { _id: link, portalNode: portal, bridgeNode: bridge, name: 'fixture', mode: 'forward', active: true, rebuildApplied: null };
     await db.collection(nodeModel.name).insertMany([
         { _id: portal, name: 'fixture-P', type: 'xray', cascadeRole: 'portal', active: true, ip: '192.0.2.1' },
         { _id: bridge, name: 'fixture-B', type: 'xray', cascadeRole: 'bridge', active: true, ip: '192.0.2.2' },
@@ -107,12 +118,14 @@ test('stock restore routes and 1.6.49 Confirm share the native Mongo/Tools fence
     const tar = file => cp.execFileSync('tar', ['-tzf', file], { encoding: 'utf8' });
     assert.match(tar(historical), /c3_rebuild_locks\.bson\.gz/);
     assert.match(tar(historical), /c3_rebuild_locks\.metadata\.json\.gz/);
+    assert.match(tar(historical), /c3maindrift\.bson\.gz/);
+    assert.match(tar(historical), /c3maindrift\.metadata\.json\.gz/);
     assert.match(tar(historical), /prelude\.json\.gz/);
     const bytes = fs.readFileSync(historical);
     const stockSizes = { archive: bytes.length, tar: gunzipSync(bytes, { maxOutputLength: 1024 * 1024 }).length,
         largestSelectedBsonGzip: 0, selectedBson: 0 };
     for (const file of fs.readdirSync(join(dump, dbName))) {
-        if (!file.endsWith('.bson.gz') || file === `${lockName}.bson.gz`) continue;
+        if (!file.endsWith('.bson.gz') || [lockName, driftName].some(name => file === `${name}.bson.gz`)) continue;
         const entry = fs.readFileSync(join(dump, dbName, file));
         stockSizes.largestSelectedBsonGzip = Math.max(stockSizes.largestSelectedBsonGzip, entry.length);
         stockSizes.selectedBson += gunzipSync(entry, { maxOutputLength: 1024 * 1024 }).length;
@@ -129,11 +142,25 @@ test('stock restore routes and 1.6.49 Confirm share the native Mongo/Tools fence
     const readOwner = () => observer.collection(lockName).findOne({ _id: 'apply' }, majority);
     const expectInert = async () => assert.deepEqual(await observer.collection(lockName).findOne({ _id: 'inert' }, majority), { _id: 'inert', value: 'live' });
     const uuid = (await lockInfo()).info.uuid.toString();
+    const driftUUID = async () => (await observer.listCollections({ name: driftName }).next()).info.uuid.toString();
+    const driftCollectionUUID = await driftUUID();
+    const liveDrift = { ...archivedDrift, revision: 'live', expected: 'b'.repeat(64), operationId: 'live-op' };
+    const seedLiveDrift = () => drift.replaceOne({ _id: driftId }, liveDrift, { writeConcern: { w: 'majority' } });
+    await seedLiveDrift();
+    const readDrift = () => observer.collection(driftName).findOne({ _id: driftId }, majority);
+    const expectInvalidDrift = async () => {
+        const actual = await readDrift();
+        assert.match(actual.revision, /^[a-f0-9-]{36}$/);
+        assert.deepEqual(actual, { _id: driftId, status: 'unknown', revision: actual.revision, source: 'restore' });
+        assert.equal(await driftUUID(), driftCollectionUUID);
+    };
 
     let pause, nativeResult, lastInput;
     const childLog = [];
     t.mock.method(cp, 'spawn', (cmd, args, opts) => {
         if (cmd !== 'mongorestore') return nativeSpawn(cmd, args, opts);
+        assert.deepEqual(args.flatMap((arg, index) => arg === '--nsExclude' ? [args[index + 1]] : []),
+            [`${dbName}.${lockName}`, `${dbName}.${driftName}`]);
         const gate = pause;
         assert.ok(gate, 'unexpected (including duplicate) destructive dispatch');
         pause = null;
@@ -197,9 +224,9 @@ test('stock restore routes and 1.6.49 Confirm share the native Mongo/Tools fence
     const commands = [];
     const monitored = mongoose.connection.getClient();
     monitored.on('commandStarted', ({ commandName, command, requestId }) => {
-        if (commandName === 'commitTransaction' || command.insert === lockName || command.delete === lockName) {
+        if (commandName === 'commitTransaction' || command.insert === lockName || command.delete === lockName || command.update === driftName) {
             commands.push({ commandName, requestId, concern: command.writeConcern?.w, deleteLimit: command.deletes?.[0]?.limit,
-                restore: command.documents?.[0]?.restore === true });
+                restore: command.documents?.[0]?.restore === true, drift: command.update === driftName });
         }
     });
     monitored.on('commandSucceeded', ({ requestId, reply }) => {
@@ -237,6 +264,8 @@ test('stock restore routes and 1.6.49 Confirm share the native Mongo/Tools fence
         const result = await post(`${linkPath}/preview`, {});
         assert.equal(result.status, 200, JSON.stringify(result.body));
         assert.equal(result.body.mode, 'panel-only');
+        assert.deepEqual(result.body.dependencies, [], 'fixture must reach the confirmation gate');
+        assert.match(result.body.token, /^[a-f0-9]{64}$/);
         return { token: result.body.token, panelOnly: true };
     };
     const from = source => post(stored, { source, identifier: source === 'local' ? fixtureArchive : `backups/${fixtureArchive}` });
@@ -268,6 +297,7 @@ test('stock restore routes and 1.6.49 Confirm share the native Mongo/Tools fence
             assert.equal(commands.length, preflightCommands);
             assert.deepEqual(childLog, []);
             assert.equal(await readOwner(), null);
+            assert.deepEqual(await readDrift(), liveDrift);
             assert.equal((await lockInfo()).info.uuid.toString(), uuid);
             await expectInert();
             assert.deepEqual(await observer.collection(business.collectionName).find({}, majority).toArray(), [{ _id: 'live-row', slug: 'not in dump' }]);
@@ -281,13 +311,14 @@ test('stock restore routes and 1.6.49 Confirm share the native Mongo/Tools fence
     const one = settlement = { arrived: defer(), release: defer() };
     const confirming = post(`${linkPath}/confirm`, firstTicket);
     try {
-        await one.arrived.promise;
+        await waitForGate(one, confirming, 'first Confirm');
         const owner = await readOwner();
         assert.equal(owner.removeUnreachable.phase, 'settlement-intent');
         busy(await post(upload, bytes));
         busy(await from('local'));
         busy(await from('s3'));
         assert.deepEqual(await readOwner(), owner);
+        assert.deepEqual(await readDrift(), liveDrift);
         assert.equal(await links.countDocuments({ _id: link }), 1);
         assert.deepEqual(childLog, []);
     } finally { one.release.resolve(); }
@@ -300,11 +331,13 @@ test('stock restore routes and 1.6.49 Confirm share the native Mongo/Tools fence
     const gate = newGate();
     const restoring = from('local');
     try {
-        await gate.arrived.promise;
+        await waitForGate(gate, restoring, 'local restore');
         const owner = await readOwner();
         assert.equal(owner.restore, true);
         assert.equal(owner.allowStaleUnlock, false);
-        assert.deepEqual(lastInput.filter(name => name.includes(lockName) || name === 'prelude.json.gz'), []);
+        assert.deepEqual(lastInput.filter(name => name.includes(lockName) || name.includes(driftName) || name === 'prelude.json.gz'), []);
+        assert.deepEqual(commands.filter(c => c.drift).map(c => [c.concern, c.n]), [['majority', 1]]);
+        await expectInvalidDrift();
         assert.equal((await lockInfo()).info.uuid.toString(), uuid);
         await expectInert();
         await ownerBusy();
@@ -319,6 +352,7 @@ test('stock restore routes and 1.6.49 Confirm share the native Mongo/Tools fence
         assert.deepEqual(nativeResult, { code: 0, signal: null });
         assert.deepEqual(await readOwner(), owner);
         assert.equal((await lockInfo()).info.uuid.toString(), uuid);
+        await expectInvalidDrift();
         await expectInert();
         await ownerBusy();
         busy(await post(upload, bytes));
@@ -346,12 +380,15 @@ test('stock restore routes and 1.6.49 Confirm share the native Mongo/Tools fence
         s3Source = created.path;
         assert.equal(fs.statSync(created.path).mode & 0o777, 0o600);
         assert.ok(!tar(created.path).includes(lockName));
+        assert.ok(!tar(created.path).includes(driftName));
         assert.match(tar(created.path), /restore_business\.metadata\.json\.gz/);
     }, { allowStaleUnlock: false });
+    await seedLiveDrift();
     const second = newGate();
     const legacy = from('s3');
     try {
-        await second.arrived.promise;
+        await waitForGate(second, legacy, 'S3 restore');
+        await expectInvalidDrift();
         second.start.resolve();
         await second.exited.promise;
         assert.deepEqual(nativeResult, { code: 0, signal: null });
@@ -359,15 +396,17 @@ test('stock restore routes and 1.6.49 Confirm share the native Mongo/Tools fence
     } finally { second.start.resolve(); second.finish.resolve(); }
     assert.equal((await legacy).status, 200);
     assert.equal(await readOwner(), null);
+    await expectInvalidDrift();
 
     // Failure after handoff: a genuine native child killed before its first
     // event loop turn cannot be treated as no-dispatch. Fresh clients still
     // find the same non-expiring owner; stale-unlock is not a recovery path.
+    await seedLiveDrift();
     const last = newGate();
     const unknown = post(upload, bytes);
     let retained;
     try {
-        await last.arrived.promise;
+        await waitForGate(last, unknown, 'upload restore');
         retained = await readOwner();
         last.start.resolve();
         const proc = await last.proc.promise;
@@ -380,6 +419,7 @@ test('stock restore routes and 1.6.49 Confirm share the native Mongo/Tools fence
     assert.equal(response.body.code, 'BACKUP_RESTORE_UNCONFIRMED');
     assert.equal(response.body.retryAllowed, false);
     assert.deepEqual(await readOwner(), retained);
+    await expectInvalidDrift();
     await ownerBusy();
     await assert.rejects(makeLocks(undefined, () => Date.now() + 3600_000).unlock(retained.token), { code: 'REBUILD_LOCK_NOT_STALE' });
     await expectInert();
@@ -391,7 +431,7 @@ test('stock restore routes and 1.6.49 Confirm share the native Mongo/Tools fence
     const handbackRequest = from('local');
     let beforeHandback;
     try {
-        await handbackGate.arrived.promise;
+        await waitForGate(handbackGate, handbackRequest, 'handback restore');
         beforeHandback = await readOwner();
         handbackGate.start.resolve();
         await handbackGate.exited.promise;

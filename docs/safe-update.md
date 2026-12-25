@@ -189,6 +189,12 @@ docker logs hysteria-backend --tail 100 -f
 
 If problems occur after update:
 
+Before returning to 1.6.97 with `C3_REBUILD_ENABLED=true` after running 1.6.96,
+stop and drain the old panel writers and complete the
+[manual majority reset and readback](development/main-single-writer.md#срок-жизни-эталона-и-возврат-с-1696)
+with `resetSource = 'mode-disabled'` before starting the panel. A code/image
+rollback does not restore MongoDB.
+
 ### Option 1: Rollback to specific image version
 
 1. Edit `docker-compose.hub.yml`:
@@ -220,11 +226,35 @@ docker compose up -d
 
 ### Option 3: Database restoration
 
+Use only for an intentional destructive restore. Verify the backup and the exact
+destination and keep a verified backup of the current database. With the Compose
+file used by this installation, stop and drain `backend`, stop `updater` if
+present, and stop any other panel instances, jobs, and direct MongoDB writers.
+Keep MongoDB running. This is not a fallback for an unconfirmed panel restore.
+
+Before import, on the verified destination, run the
+[majority MAIN reset and readback](development/main-single-writer.md#срок-жизни-эталона-и-возврат-с-1696)
+with `resetSource = 'restore'`, even for backups from before 1.6.97. Do not
+continue without both confirmations. Keep that `mongosh` session open while
+running the import in another terminal. The example is for the uncompressed manual
+archive above, with source DB `hysteria`; use the exact source namespace (not
+the destination name). For the self-update `mongo.archive.gz`, use that archive
+and add `--gzip`.
+
 ```bash
 # Restore from backup
-docker cp ./backup.archive hysteria-mongo:/data/db/backup.archive
-docker exec hysteria-mongo mongorestore --archive=/data/db/backup.archive --drop --username=hysteria --password --authenticationDatabase=admin
+docker cp ./backup.archive hysteria-mongo:/data/db/backup.archive &&
+docker exec -it hysteria-mongo mongorestore \
+  --archive=/data/db/backup.archive --drop \
+  --nsInclude 'hysteria.*' \
+  --nsExclude 'hysteria.c3maindrift' --nsExclude 'hysteria.c3_rebuild_locks' \
+  --username=hysteria --authenticationDatabase=admin
 ```
+
+After `mongorestore` succeeds, rerun `checkMainDriftReset()` in the same
+`mongosh` session without issuing another reset. Restart writers only once that
+primary-majority readback passes. If import fails or its outcome is unknown,
+keep writers stopped and inspect the destination; do not retry blindly.
 
 ---
 

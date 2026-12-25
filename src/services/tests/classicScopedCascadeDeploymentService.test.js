@@ -1,4 +1,6 @@
 'use strict';
+
+const { mainDriftWriterFixture } = require('./helpers/mainDriftWriterFixture');
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { createClassicScopedCascadeDeploymentService } = require('../classicScopedCascadeDeploymentService');
@@ -203,6 +205,49 @@ function harness(overrides = {}) {
 }
 const input = (linkIds = [LINK]) => ({ expectedTopologyRevision: 7,
     scope: { kind: 'link.apply', linkId: LINK, linkIds } });
+
+test('checked scoped Classic marks just changed MAIN and confirms using its exact readback', async t => {
+    const mainPath = '/usr/local/etc/xray/config.json';
+    const h = harness({ actualCore: { t, applied: false } });
+    h.rows.HyNode[0].cascadeRole = 'portal';
+    const { rows, events } = mainDriftWriterFixture(t, { beforeMark() {
+        assert.equal(h.rows.NodeOperationLock.length, 2);
+        assert.ok(h.calls.core.commands.some(row => row.command.includes(`cat ${mainPath}`)));
+        assert.equal(h.calls.core.commands.some(row => row.command.includes('cat >')), false);
+    } });
+    assert.deepEqual(await h.service.queue(input()), { status: 'succeeded', executionMode: 'classic', topologyRevision: 7 });
+    const writes = events.filter(row => row.kind === 'mark' || row.kind === 'confirm');
+    assert.deepEqual(writes.map(row => [row.kind, row.id]), [['mark', A], ['confirm', A]]);
+    assert.match(writes[0].operationId, /^[0-9a-f-]{36}$/);
+    assert.equal(writes[0].operationId, h.calls.remote[0].operationId);
+    assert.equal(rows.get(A).status, 'awaiting');
+    assert.equal(rows.get(A).basis, 'readback');
+    assert.equal(events.at(-1).kind, 'confirm', 'post-write readback is not an independent observation');
+});
+
+test('checked scoped Classic loses the MAIN mark ACK before any stage, firewall or publication effect', async t => {
+    const h = harness({ actualCore: { t, applied: false } });
+    h.rows.HyNode[0].cascadeRole = 'portal';
+    const { rows, events } = mainDriftWriterFixture(t, { loseMarkAck: true });
+    await assert.rejects(h.service.queue(input()), { code: 'C3_MAIN_DRIFT_MARK_UNCONFIRMED' });
+    assert.equal(h.calls.core.commands.some(row => /cat >|mv --|ufw allow|restart/.test(row.command)), false);
+    assert.deepEqual(h.calls.core.files, h.calls.core.original);
+    assert.equal(rows.get(A).status, 'unknown');
+    assert.equal(events.some(row => row.kind === 'confirm'), false);
+    assert.equal(h.rows.NodeOperationLock.length, 0, 'release uses the core phase proof, not the mark error code');
+});
+
+test('reserved scoped Classic keeps the typed MAIN mark failure without handing back the reservation', async t => {
+    const h = harness({ actualCore: { t, applied: true } });
+    const { events } = mainDriftWriterFixture(t, { loseMarkAck: true });
+    await assert.rejects(h.service.deleteLink(deletion()), { code: 'C3_MAIN_DRIFT_MARK_UNCONFIRMED' });
+    assert.ok(h.state().replacementReservation);
+    assert.equal(h.state().classicLifecycleAttempt.action, 'link.delete');
+    assert.equal(h.rows.NodeOperationLock.length, 2);
+    assert.equal(h.rows.CascadeLink.length, 1);
+    assert.deepEqual(h.calls.core.files, h.calls.core.original);
+    assert.equal(events.some(row => row.kind === 'confirm'), false);
+});
 
 test('verified unconnected settlement warns without poisoning a manual retry or delete', async t => {
     const h = harness({ actualCore: { t, applied: false, established: false } });

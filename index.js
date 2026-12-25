@@ -692,6 +692,19 @@ async function startServer() {
         if (shutdownPromise !== undefined) return;
         logger.info('[MongoDB] Connected');
 
+        const { configureMainDrift, resetMainDrift } = require('./src/services/mainDrift');
+        const db = mongoose.connection.db;
+        // An OFF boot must not admit untracked writers while old comparisons
+        // might survive into the next ON boot. Fail startup on an unknown reset
+        // rather than imposing a per-writer refusal in disabled mode.
+        if (!rebuildEnabled) {
+            mainDriftModeReset = resetMainDrift(db, 'mode-disabled');
+            try { await mainDriftModeReset; }
+            finally { mainDriftModeReset = undefined; }
+        }
+        if (shutdownPromise !== undefined) return;
+        configureMainDrift(db, { enabled: rebuildEnabled });
+
         await l2tpRootLifecycle.startAfterDatabase();
         if (classicSettings || rebuildEnabled) {
             // The topology proof joins its own catalog, but classic models also
@@ -1449,12 +1462,14 @@ const SHUTDOWN_DEADLINE_MS = 30 * 60 * 1000;
 
 let shutdownPromise;
 let shutdownExitCode = 0;
+let mainDriftModeReset;
 function shutdown(signal) {
     if (signal === 'uncaughtException' || signal === 'startupFailure') shutdownExitCode = 1;
     if (shutdownPromise !== undefined) return shutdownPromise;
     // A bootstrap signal can arrive during route-import yields, before the
     // lifecycle starts. Join the same admitted automatic DDL on this path too.
     const admittedInits = Object.values(mongoose.models).map(model => model.$init).filter(Boolean);
+    const admittedModeReset = mainDriftModeReset;
     logger.info(`[Server] ${signal} received, shutting down...`);
     let expired = false;
     const deadline = setTimeout(() => {
@@ -1490,6 +1505,7 @@ function shutdown(signal) {
         // clients close. Keep Mongo/Redis open until the supervised drain joins.
         const drains = await Promise.allSettled([
             serversClosed, l2tpRootLifecycle.stop(), Promise.allSettled(admittedInits), cronStopped, restoreStopped,
+            admittedModeReset,
         ]);
         if (expired) return;
         // SSH is a dependency of the worker drain, not an independent signal

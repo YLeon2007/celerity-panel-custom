@@ -32,7 +32,7 @@ function link(n, source, target, fields = {}) {
         tunnelSecurity: 'none', tunnelTransport: 'tcp', tunnelDomain: 'reverse.tunnel.internal', priority: n, ...fields };
 }
 function fixture({ nodes = [node(1), node(2, 'bridge'), node(3), node(4, 'bridge')], links,
-    onExec, onOwnerRead, onFindLinks, installedL2tp = false } = {}) {
+    onExec, onUpload, onOwnerRead, onFindLinks, installedL2tp = false } = {}) {
     links ||= [link(10, nodes[0], nodes[1])];
     const locks = new Map(), owners = [], operations = [], events = [], files = new Map();
     const users = [{ userId: 'preserved-user', xrayUuid: '11111111-1111-4111-8111-111111111111' }];
@@ -90,6 +90,7 @@ function fixture({ nodes = [node(1), node(2, 'bridge'), node(3), node(4, 'bridge
         async uploadContent(content, file) {
             events.push({ kind: 'upload', node: this.node._id, file });
             files.set(key(this.node._id, file), content);
+            return onUpload?.({ node: this.node, file, content });
         }
         async exec(command) {
             events.push({ kind: 'exec', node: this.node._id, command });

@@ -36,6 +36,7 @@ const { linkDesiredVersion } = require('../modules/relay-l2tp/services/topologyI
 const { CASCADE_TRANSPORTS, CLASSIC_KCP_REBUILD_ONLY, CLASSIC_KCP_MESSAGE, assertClassicTunnelTransport,
     sanitizeIpVersionInput } = require('../utils/cascadeTransport');
 const { detectLanguage, t } = require('../middleware/i18n');
+const { projectMainDriftRefusal } = require('../services/rebuildOperationErrors');
 const { INVALID_KCP_LINK_SETTINGS, readKcpFields, assertKcpSecurity, publicCascadeLink } = require('../services/cascadeDraftTransport');
 
 const { exitDto } = require('../services/rebuildExit');
@@ -49,6 +50,9 @@ function sendClassicTransportRefusal(req, res, code) {
     const key = code === classicIpv6Code ? 'network.classicIpv6RebuildOnly' : 'network.classicKcpRebuildOnly';
     return res.status(409).json({ error: { code, message: t(key, res.locals.lang || detectLanguage(req)) } });
 }
+
+const mainDriftRefusal = (res, error) => projectMainDriftRefusal(error?.code,
+    key => res.locals.t?.(key) ?? t(key, res.locals.lang || detectLanguage(res.req)));
 
 function assertClassicIpVersion(body) {
     const { fields, error } = sanitizeIpVersionInput(body ?? {});
@@ -490,6 +494,8 @@ async function readLinkSnapshot({ Link, TopologyState, ClientProofOperation,
 }
 
 function sendError(res, error, operation, context = {}) {
+    const refusal = mainDriftRefusal(res, error);
+    if (refusal) return res.status(409).json({ error: refusal });
     if (['Create', 'Update', 'Delete'].includes(operation)) {
         logTopologyTestFailure({ action: `link.${operation.toLowerCase()}`,
             phase: 'draft.write', revision: context.revision,
@@ -656,7 +662,7 @@ function createCascadeLinksRouter({
     // have settled, pinning the post-maintenance revision. The result is
     // truthful: an operation id with its real queued status, or a blocked
     // reason — never a readiness claim.
-    const queueAutoDeploy = async ({ link, portalNodeId, bridgeNodeId, revision, links, action, linkCreated = false, creationCapability }) => {
+    const queueAutoDeploy = async (res, { link, portalNodeId, bridgeNodeId, revision, links, action, linkCreated = false, creationCapability }) => {
         const linkId = String(link._id);
         try {
             const scopedCoordinator = await getTopologyCoordinator();
@@ -712,7 +718,7 @@ function createCascadeLinksRouter({
         } catch (error) {
             logTopologyTestFailure({ action, phase: 'auto-deploy.queue',
                 revision, linkId, error });
-            const blocked = autoDeployBlockedError(error);
+            const blocked = mainDriftRefusal(res, error) ?? autoDeployBlockedError(error);
             logger.warn(
                 `[Cascade Links API] Auto-deploy of link ${linkId} blocked: ${blocked.code}: ${blocked.message}`,
             );
@@ -1098,7 +1104,7 @@ function createCascadeLinksRouter({
                 });
                 const snapshot = await readLinkSnapshot({ Link, TopologyState, revisions: finalRevisions });
                 const created = snapshot.links.find(candidate => String(candidate._id) === String(link._id));
-                const autoDeploy = await queueAutoDeploy({
+                const autoDeploy = await queueAutoDeploy(res, {
                     link: created || link,
                     action: 'link.create',
                     portalNodeId: portalNodeId,
@@ -1440,7 +1446,7 @@ function createCascadeLinksRouter({
                             autoDeployError: autoDeployBlockedError(preparationError),
                         });
                     } else {
-                        Object.assign(body, await queueAutoDeploy({
+                        Object.assign(body, await queueAutoDeploy(res, {
                             link,
                             action: 'link.update',
                             portalNodeId: link.portalNode,

@@ -14,6 +14,7 @@ const ServerGroup = require('../models/serverGroupModel');
 const cryptoService = require('../services/cryptoService');
 const logger = require('../utils/logger');
 const { requireScope } = require('../middleware/auth');
+const { t } = require('../middleware/i18n');
 const { invalidateNodesCache } = require('../utils/helpers');
 const nodeSetup = require('../services/nodeSetup');
 const { observePanelOperation } = require('../services/panelOperationObserver');
@@ -34,6 +35,7 @@ const { draftField: subscriberFingerprintDraft, isPortal: subscriberPortal, stag
 const { EXTRA_INBOUND_EXIT_INVALID } = require('../services/rebuildExtraInboundExits');
 const nodeIpv6 = require('../services/rebuildNodeIpv6');
 const { isRebuildEnabled } = require('../services/rebuildMode');
+const { projectMainDriftRefusal } = require('../services/rebuildOperationErrors');
 const { isLinkId: isNodeId, readNodeControllerStatus } = require('../services/rebuildPathStatus');
 
 function sendNodeWriteConflict(res, error) {
@@ -935,6 +937,7 @@ router.post('/:id/setup-port-hopping', requireScope('nodes:write'), async (req, 
  * POST /nodes/:id/update-config - Обновить конфиг на ноде через SSH
  */
 router.post('/:id/update-config', requireScope('nodes:write'), async (req, res) => {
+    let guardedXraySync = false;
     try {
         const node = await HyNode.findById(req.params.id);
         
@@ -942,7 +945,7 @@ router.post('/:id/update-config', requireScope('nodes:write'), async (req, res) 
             return res.status(404).json({ error: 'Node not found' });
         }
         
-        const syncService = require('../services/syncService');
+        guardedXraySync = node.type === 'xray' && isRebuildEnabled();
         const success = await syncService.updateNodeConfig(node);
         
         if (success) {
@@ -951,6 +954,10 @@ router.post('/:id/update-config', requireScope('nodes:write'), async (req, res) 
             res.status(500).json({ error: 'Не удалось обновить конфиг' });
         }
     } catch (error) {
+        if (guardedXraySync && syncService.isMainDriftMarkRefusal(error)) {
+            const refusal = projectMainDriftRefusal(error.code, res.locals.t ?? t);
+            if (refusal) return res.status(409).json({ success: false, code: refusal.code, error: refusal.message });
+        }
         if (sendNodeWriteConflict(res, error)) return;
         res.status(500).json({ error: error.message });
     }
@@ -973,6 +980,7 @@ router.post('/:id/update-config', requireScope('nodes:write'), async (req, res) 
  *
  * Returns:
  *   200 { success: true,  logs: string[] }
+ *   409 { success: false, code: string, error: string, logs: string[] }
  *   500/502 { success: false, error: string, logs: string[] }
  */
 const setupScope = 'nodes:write';
@@ -1062,6 +1070,12 @@ router.post('/:id/setup', requireScope(setupScope), (req, res, next) => {
         if (identityFailure) {
             const { status, ...body } = identityFailure;
             res.status(status).json({ success: false, ...body, logs: [] });
+            progress?.finish(setupStarted ? 'unknown' : 'refused');
+            return;
+        }
+        const mainDrift = projectMainDriftRefusal(error?.code, res.locals.t ?? t);
+        if (mainDrift) {
+            res.status(409).json({ success: false, code: mainDrift.code, error: mainDrift.message, logs: [] });
             progress?.finish(setupStarted ? 'unknown' : 'refused');
             return;
         }

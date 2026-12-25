@@ -1,5 +1,7 @@
 'use strict';
 
+const { beginMainWrite, confirmMainWrite, MARK_UNCONFIRMED } = require('./mainDrift');
+
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { createHash, randomUUID } = require('node:crypto');
 const { isDeepStrictEqual: equal } = require('node:util');
@@ -104,6 +106,7 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
         typeof verify !== 'function' || typeof settleBusiness !== 'function' || typeof verifyBusiness !== 'function') throw unknown();
     used.add(plan);
     const { roster, before, after, opening, actual } = admitted;
+    const lastForward = new Map(actual.map(({ step }) => [step.nodeId, step.id]));
     const { progress, displayName } = progressScope.getStore() ?? {};
     const order = progress && new Map(actual.map(({ step }, i) => [step.id, i + 1]));
     progress?.plan?.(['prepare', ...actual.flatMap(({ step }) => step.phase === 'cutover'
@@ -116,7 +119,7 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
     const manifest = Object.freeze({ ...identity, steps: plan.steps });
     let reservation, closeAttempted = false, closed = false, promoted = false, scopeLost = false;
     let detail;
-    let terminalStage;
+    let terminalStage, forwardDriftTicket, forwardMarkFailed, inverseMarkRefusal;
     const current = () => process.env.C3_REBUILD_CHAIN_APPLY === undefined && owns.every(check => check());
     const verifyLocal = async () => {
         need(current() && await (reservation ? reservation.verify() : verify()) !== false && current());
@@ -206,6 +209,11 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
             detail = { code: 'OPERATION_ID' };
             need(false);
         }
+        // The borrowed owner has proved the opening estate. Require the whole
+        // actual MAIN writer group before promotion, not one mark per step.
+        try { forwardDriftTicket = await beginMainWrite([...lastForward.keys()], { source: 'apply', operationId }); }
+        catch (error) { forwardMarkFailed = true; throw error; }
+        if (forwardDriftTicket) await verifyLocal();
         promoted = true; // a lost promotion ACK is not ordinary handback
         detail = undefined;
         reservation = await owner.promote(identity, roster.map(({ id }) => id));
@@ -270,7 +278,7 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
                 const ctx = Object.freeze({ identity, phase, nodeId, stepId: id, direction });
                 if (inverse) progress?.inverse?.(displayName?.(nodeId), order.get(id), actual.length);
                 else progress?.advance?.('publish', displayName?.(nodeId), order.get(id), actual.length);
-                let live = true, duplicate = false, attempt, native, receipt, returned;
+                let live = true, duplicate = false, attempt, native, receipt, returned, driftTicket;
                 async function submit(effect) {
                     if (!live || attempt || typeof effect !== 'function') { duplicate = true; return; }
                     attempt = (async () => {
@@ -285,6 +293,15 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
                         const original = open(idFor, 'before', opened.before), target = open(idFor, 'desired', opened.desired);
                         need(sha(original) === sourceSha && sha(target) === targetSha);
                         const incoming = preimagePin(JSON.parse(open(idFor, 'confirmed', opened.generation)), expected);
+                        if (inverse) {
+                            try { driftTicket = await beginMainWrite([nodeId], { source: 'apply', operationId }); }
+                            catch (error) { inverseMarkRefusal = error; throw error; }
+                            if (driftTicket) {
+                                await check();
+                                need(live && !duplicate);
+                                tx.assertCurrent();
+                            }
+                        }
                         native = await effect(Object.freeze({ before: original, desired: target,
                             expected, metadata: incoming.metadata,
                             expectedBridge: get(nodeId, 'bridge'), journalHead: saved.head }));
@@ -328,6 +345,9 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
                 }
                 record({ type: 'ack', confirmed: proof });
                 latest.set(key, pin);
+                // Do not spend the group revision on an intermediate image.
+                const ticket = inverse ? driftTicket : id === lastForward.get(nodeId) && forwardDriftTicket;
+                if (ticket) await confirmMainWrite(ticket, nodeId, candidate, 'readback');
                 return true;
             };
             const step = (row, inverse) => diagnose('STEP', row.step.phase, () => perform(row, inverse), row.step,
@@ -445,11 +465,14 @@ async function activateOrdinaryScoped({ plan, journal, artifacts, adapter, verif
             try {
                 await close();
                 await verifyLocal();
+                if (forwardMarkFailed) return { status: 'not-dispatched', retryAllowed: false,
+                    failure: { phase: null, reason: MARK_UNCONFIRMED } };
                 const refusal = scopeFailureDetail(error);
                 return activationNotDispatched(refusal?.code === 'SCOPE:SSH' ? refusal : detail);
             } catch { /* Unacknowledged close/ownership is not clean handback. */ }
         }
         retain();
+        if (inverseMarkRefusal) throw Object.assign(inverseMarkRefusal, { remoteOutcomeUncertain: true, retryAllowed: false });
         throw markScopeFailure(unknown(), detail);
     } finally {
         if (!closeAttempted) {

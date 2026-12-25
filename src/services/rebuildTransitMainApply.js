@@ -8,6 +8,7 @@ const { reconcileReason, projectReconcileCheck } = require('./rebuildMainReconci
 const { logTerminalCheck, terminalCheck: check, terminalCheckSync: checkSync } = require('./rebuildMainTerminalChecks');
 const { logMainFenceCheck, fenceFact, fenceProbe, fencePredicateFact } = require('./rebuildMainFenceChecks');
 const { mainSteps } = require('./rebuildOperationProgress');
+const { beginMainWrite, confirmMainWrite, readMainForDrift, MARK_UNCONFIRMED } = require('./mainDrift');
 
 const MAX = 8 * 1024 * 1024;
 const MAX_FRAME = 8 * Math.ceil(MAX / 3) + 1024;
@@ -235,8 +236,8 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
     const operationId = randomUUID(), fenceId = randomUUID();
     // The panel fences the complete roster. Only nodes with a MAIN step
     // enter the host writer protocol; the caller observes the remaining peers.
-    const writerNodes = new Set([...rows.values()].map(row => row.nodeId));
-    const writerRoster = roster.filter(nodeId => writerNodes.has(nodeId));
+    const lastForward = new Map([...rows.values()].map(row => [row.nodeId, row.id]));
+    const writerRoster = roster.filter(nodeId => lastForward.has(nodeId));
     const plan = Object.freeze({ scope: operationId, operationId, fenceId, steps: Object.freeze(steps),
         planDigest: mainPlanDigest(roster, [...rows.values()]) });
     const { steps: _, ...identity } = plan;
@@ -451,9 +452,12 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
         const beforeSha256 = cfg && (rollback ? cfg.digest : cfg.beforeSha256);
         if (rollback && cfg) need(sha(desiredAgent) === cfg.beforeSha256, drift);
         active = { row, host, ctx, sourceManaged, targetManaged, desiredAgent };
-        const baseline = image(await send(ctx, undefined, 'read', cfg ? { agentConfigTag: cfg.tag,
-            agentConfigBeforeSha256: beforeSha256, agentConfigTarget: desiredAgent.toString('base64') } : undefined), true, !!cfg);
-        active.readAcknowledged = true;
+        const baseline = await readMainForDrift(row.nodeId, async () => {
+            const result = image(await send(ctx, undefined, 'read', cfg ? { agentConfigTag: cfg.tag,
+                agentConfigBeforeSha256: beforeSha256, agentConfigTarget: desiredAgent.toString('base64') } : undefined), true, !!cfg);
+            active.readAcknowledged = true;
+            return result;
+        }, result => raw(result.data));
         if (cfg) need(baseline.agentConfig.sha256 === beforeSha256, drift);
         const latest = history(ctx, row);
         if (latest) need(equal(baseline, latest), drift);
@@ -493,7 +497,14 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
         const checkId = reason === reconcileReason && phase === 'agent-reconcile' && wireReconcileChecks.get(err);
         failure = Object.freeze({ phase, reason, ...(checks && { checks }), ...(checkId && { checkId }) });
     }
-    let verified;
+    let verified, forwardDriftTicket, inverseDriftTicket;
+    async function mark(nodeIds, source) {
+        try { return await beginMainWrite(nodeIds, { source, operationId }); }
+        catch (err) {
+            failure ??= Object.freeze({ phase: null, reason: MARK_UNCONFIRMED });
+            throw err;
+        }
+    }
     const executor = createScopedCutoverExecutor({ journal, adapter: {
         async verifyFence(ctx, diagnostic, note) {
             if (!await fenced(ctx, diagnostic, note)) return false;
@@ -510,6 +521,11 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
         async capture(ctx) {
             try {
                 const baseline = await open(ctx);
+                // Use the first existing checked MAIN read, under all writer
+                // holds. Later peers keep their stock read/STOP order; do not
+                // wait for their individual read to invalidate their baseline.
+                if (ctx.step.id === steps[0].id) forwardDriftTicket = await mark(writerRoster,
+                    active.row.agentConfig ? 'membership' : 'apply');
                 return { before: seal(ctx, 'before', bytes(baseline)), desired: seal(ctx, 'desired', active.row.after) };
             } catch (err) { remember(ctx, err); await discardRead(); throw err; }
         },
@@ -541,7 +557,7 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
                 desired: seal(ctx, pub(ctx, 'desired'), cfg ? bytes({ data: capture.desired.data, agentConfig: capture.desired.agentConfig }) : desired) };
         },
         async dispatch(ctx, submit) {
-            verified = undefined;
+            verified = inverseDriftTicket = undefined;
             const cfg = rows.get(ctx.step.id).agentConfig;
             try {
                 if (ctx.direction === 'rollback') {
@@ -551,6 +567,9 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
                     await open(ctx, inverse);
                     active.target = raw(inverse.main.data);
                     need(sameTopology(active.target, active.row.before, active.row.managed), drift);
+                    // A fresh inverse can also flush MAIN at STOP. It needs
+                    // its own revision even when this host finished forward.
+                    inverseDriftTicket = await mark([active.row.nodeId], cfg ? 'membership' : 'apply');
                 } else {
                     need(equal(active.baseline, image(json(reopen(ctx, 'before', ctx.artifacts.before)), true, !!cfg)), drift);
                     active.target = reopen(ctx, 'desired', ctx.artifacts.desired);
@@ -643,9 +662,13 @@ async function runJournaledMainApply({ journal, artifacts, retain, transitions, 
         },
         async verify(ctx, reply) {
             if (ctx.direction === 'forward') trace(ctx, 'verify');
+            const nodeId = rows.get(ctx.step.id).nodeId;
             need(verified && reply === verified && await confirmHolds(ctx) &&
-                await verifySnapshot(rows.get(ctx.step.id).nodeId, 'after', verified, ctx) === true && await confirmHolds(ctx));
+                await verifySnapshot(nodeId, 'after', verified, ctx) === true && await confirmHolds(ctx));
             const confirmed = seal(ctx, 'confirmed', bytes(verified));
+            const ticket = ctx.direction === 'rollback' ? inverseDriftTicket
+                : ctx.step.id === lastForward.get(nodeId) && forwardDriftTicket;
+            if (ticket) await confirmMainWrite(ticket, nodeId, raw(verified.data), 'readback');
             if (ctx.direction === 'rollback') progress?.success?.();
             return confirmed;
         },

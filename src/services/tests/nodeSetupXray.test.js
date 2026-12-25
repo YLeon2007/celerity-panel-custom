@@ -10,6 +10,7 @@ const Module = require('node:module');
 const { test } = require('node:test');
 const { classicWriterFixture, unlinkedSetupCard } = require('./helpers/setupClassicFixture');
 const { setupTransport } = require('./helpers/setupTransportFixture');
+const { mainDriftWriterFixture } = require('./helpers/mainDriftWriterFixture');
 
 const secret = 'fixture-secret-not-for-logs';
 const configBytes = JSON.stringify({ privateKey: secret, padding: 'ж'.repeat(80000) });
@@ -333,7 +334,7 @@ esac`);
             if (id === './configGenerator') return {
                 generateXrayConfigWithApi: () => {
                     assert.ok(!options.installOnly, 'exitOnly must not generate config');
-                    return configBytes;
+                    return options.image ?? configBytes;
                 },
                 generateXraySystemdService: () => baseUnit + 'LogsDirectory=xray\n',
             };
@@ -343,18 +344,81 @@ esac`);
     delete require.cache[source];
     t.after(() => { Module._load = original; delete require.cache[source]; });
     const setup = require(source);
-    return { dir, unit, conf, dropdir, adminDropIn, logs, home, env, agentConfig, agentUnit, locks, execCount: () => execCount,
+    return { id, dir, unit, conf, dropdir, adminDropIn, logs, home, env, agentConfig, agentUnit, locks, execCount: () => execCount,
         releaseInstaller(code) { if (installerStages.includes(code)) fs.writeFileSync(at(code), ''); },
         calls: () => fs.readFileSync(journal, 'utf8').trim().split('\n'),
         fullSetup: opts => run(row => setup.setupXrayNodeWithAgent(row, opts), { port: 8443,
             name: 'fixture', xray: { security: 'none', agentToken: 'fixture', agentTls: Boolean(options.nativeAgent) } }),
         run: (opts, xray = { security: 'none' }) => run(row => setup.setupXrayNode(row, opts), { name: 'fixture', port: 8443,
-            domain: options.acme ? 'node.invalid' : undefined, xray }) };
+            domain: options.acme ? 'node.invalid' : undefined, initScript: options.initScript, xray }) };
 }
 
 function noSecrets(f, result) {
     assert.equal(JSON.stringify([result, f.logs]).includes(secret), false, 'no config or raw systemd output');
 }
+
+test('MAIN drift keeps actual Setup publication across restart failure and distinguishes clients from restored routing', async t => {
+    const current = { inbounds: [{ tag: 'managed', protocol: 'vless', settings: { clients: [] } }],
+        routing: { rules: [{ type: 'field', inboundTag: ['managed'], outboundTag: 'exit-b' }] } };
+    const image = JSON.stringify(current, null, 2) + '\n';
+    const oldImage = image.replace('exit-b', 'exit-a');
+    const f = await fixture(t, { image, scenario: 'restart-fails', initScript: 'printf setup-init' });
+    fs.writeFileSync(f.conf, oldImage, { mode: 0o640 });
+    let checkLock = false;
+    const { drift, events, rows } = mainDriftWriterFixture(t, { beforeMark(id) {
+        if (!checkLock) return;
+        assert.equal(f.locks.get(id)?.remoteUncertain, true);
+        assert.equal(f.execCount(), 0, 'mark precedes init and external install');
+    } });
+    const predecessor = await drift.beginMainWrite([f.id], { source: 'fixture' });
+    await drift.confirmMainWrite(predecessor, f.id, oldImage);
+    let readStarted, deliverOld;
+    const readReady = new Promise(resolve => { readStarted = resolve; });
+    const late = drift.readMainForDrift(f.id, () => {
+        const prior = fs.readFileSync(f.conf, 'utf8');
+        readStarted();
+        return new Promise(resolve => { deliverOld = () => resolve(prior); });
+    });
+    await readReady;
+    checkLock = true;
+    assert.equal((await f.run()).success, false);
+    assert.ok(f.calls().includes('restart'));
+    assert.equal(fs.readFileSync(f.conf, 'utf8'), image, 'actual shell mv installed the exact stdin');
+    assert.deepEqual(events.slice(-2).map(row => row.kind), ['mark', 'confirm']);
+    assert.equal(rows.get(f.id).basis, 'publication');
+    assert.equal(rows.get(f.id).status, 'awaiting');
+    const justPublished = structuredClone(rows.get(f.id));
+    deliverOld();
+    assert.equal(await late, oldImage);
+    assert.deepEqual(rows.get(f.id), justPublished, 'an observation begun before Setup cannot supersede it');
+    const observe = () => drift.readMainForDrift(f.id, () => fs.readFileSync(f.conf));
+    current.inbounds[0].settings.clients.push({ id: 'new-fixture-user' });
+    fs.writeFileSync(f.conf, JSON.stringify(current));
+    await observe();
+    assert.equal(rows.get(f.id).status, 'matched');
+    current.routing.rules[0].outboundTag = 'exit-a';
+    fs.writeFileSync(f.conf, JSON.stringify(current));
+    await observe();
+    assert.equal(rows.get(f.id).status, 'drift');
+});
+
+test('a lost MAIN mark ACK stops exit Setup before init, bridge seed or install', async t => {
+    const f = await fixture(t, { installOnly: true, initScript: 'printf should-not-run' });
+    const { rows } = mainDriftWriterFixture(t, { loseMarkAck: true });
+    const guard = require('../rebuildRelayRoleGuard');
+    const realWriter = guard.withClassicSetupWriter;
+    let writerError;
+    t.mock.method(guard, 'withClassicSetupWriter', (node, ids, work) => realWriter(node, ids, async (...held) => {
+        try { return await work(...held); }
+        catch (error) { writerError = error; throw error; }
+    }));
+    await assert.rejects(f.run({ exitOnly: true, restartService: false }));
+    assert.equal(writerError?.code, 'C3_MAIN_DRIFT_MARK_UNCONFIRMED');
+    assert.equal(rows.get(f.id)?.status, 'unknown');
+    assert.equal(f.execCount(), 0);
+    assert.equal(fs.existsSync(f.conf), false);
+    assert.equal(f.locks.get(f.id)?.remoteUncertain, true, 'the existing Setup effects ledger is not handed back');
+});
 
 test('actual Xray installer shell publishes both progress markers through SSH before either stub returns', async t => {
     const f = await fixture(t, { nativeInstaller: true });
@@ -528,6 +592,7 @@ test('bridge without a normal unit prepares one but leaves config absent and def
 
 test('first bridge setup supplies an idle MAIN that Rebuild can read', async t => {
     const f = await fixture(t, { noUnit: true, installOnly: true, freshBridgeInstaller: true });
+    const { rows, events } = mainDriftWriterFixture(t);
     fs.unlinkSync(path.join(f.dir, 'unrelated'));
     fs.rmdirSync(f.dir);
     const result = await f.run({ exitOnly: true });
@@ -540,6 +605,9 @@ test('first bridge setup supplies an idle MAIN that Rebuild can read', async t =
     assert.deepEqual(config.inbounds, []);
     assert.deepEqual(config.routing.rules, []);
     assert.deepEqual(config.outbounds.map(({ protocol }) => protocol), ['blackhole']);
+    assert.equal(rows.get(f.id)?.status, 'unknown');
+    assert.equal(Object.hasOwn(rows.get(f.id), 'expected'), false, 'the seed offers no publication receipt');
+    assert.equal(events.some(row => row.kind === 'confirm'), false);
     assert.equal(mode(f.conf), 0o640);
     const first = { inode: fs.statSync(f.conf).ino, bytes: fs.readFileSync(f.conf) };
     assert.equal((await f.run({ exitOnly: true })).success, true);
@@ -670,11 +738,14 @@ test('a unit reading a different config is preserved and rejected', async t => {
 });
 
 test('incomplete stdin does not replace the existing config or leave a stage', async t => {
-    const f = await fixture(t, { truncate: true });
+    const f = await fixture(t, { truncate: true, image: JSON.stringify({ ...JSON.parse(configBytes), routing: { rules: [] } }) });
+    const { rows, events } = mainDriftWriterFixture(t);
     fs.writeFileSync(f.conf, 'old config', { mode: 0o640 });
     const r = await f.run();
     assert.equal(r.success, false);
     assert.match(r.error, /записать config.json/);
+    assert.equal(rows.get(f.id).status, 'unknown');
+    assert.equal(events.some(row => row.kind === 'confirm'), false);
     assert.equal(fs.readFileSync(f.conf, 'utf8'), 'old config');
     assert.deepEqual(fs.readdirSync(f.dir), ['config.json', 'unrelated']);
     assert.ok(!f.calls().includes('restart'));

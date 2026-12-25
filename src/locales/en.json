@@ -782,6 +782,14 @@
     "realityGuardStatusFailing": "Failing {n}/{max}",
     "realityGuardStatusDead": "Dest is down",
     "realityGuardNotChecked": "Not checked yet",
+    "mainDrift": {
+      "unknown": "MAIN: baseline unknown",
+      "awaiting": "MAIN: awaiting an independent read",
+      "matched": "MAIN: routing matches the baseline",
+      "read_failed": "MAIN: read failed",
+      "drift": "MAIN routing drift: node {nodeId}, baseline operation {operationId}, observed {time}",
+      "historical": "Previous MAIN drift detected at {time} (baseline operation {operationId})"
+    },
     "realityGuardLastCheck": "Last check",
     "realityGuardLastError": "Reason",
     "realityGuardWarningTitle": "Dest without HTTP/2",
@@ -2340,6 +2348,7 @@
         "REBUILD_PUBLICATION_UNSUPPORTED": "This portal or its reverse exits do not support subscription publication with these settings.",
         "REBUILD_PUBLICATION_STALE": "The publication draft or its eligible exits have changed. Reload the draft and open a fresh Preview before applying.",
         "REBUILD_FAILED": "Could not confirm the Rebuild operation. Refresh the topology and check its current state.",
+        "C3_MAIN_DRIFT_MARK_UNCONFIRMED": "MAIN write blocked: could not confirm the pre-write drift marker.",
         "REBUILD_COMPONENT_SSH_UNAVAILABLE": "Could not connect to a node over SSH. Check SSH access from the panel.",
         "REBUILD_XRAY_VERSION_UNKNOWN": "Could not verify the Xray version. Check the Xray installation and version on the nodes.",
         "REBUILD_XRAY_VERSION_TOO_OLD": "A node is running an unsupported Xray version. Update Xray to 25.9.11 or newer.",

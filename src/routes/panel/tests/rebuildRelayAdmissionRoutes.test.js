@@ -283,6 +283,16 @@ test('install, remove and accounts return stable grant errors without internal d
     error = refuse(registryCode);
     assert.deepEqual(checked(await send(removalPath, { body: { decision: 'confirm', ticket: preview() } }), 503),
         { error: { code: registryCode } });
+    const markCode = 'C3_MAIN_DRIFT_MARK_UNCONFIRMED';
+    error = refuse(markCode);
+    const message = require('../../../middleware/i18n').t(`network.rebuildPreview.operationErrors.${markCode}`);
+    assert.notEqual(message, `network.rebuildPreview.operationErrors.${markCode}`);
+    assert.deepEqual(checked(await send(removalPath, { body: { decision: 'confirm', ticket: preview() } }), 409),
+        { error: { code: markCode, message } });
+    const markHtml = await send(removalPath, { headers: { 'content-type': 'application/json', accept: 'text/html' },
+        body: { decision: 'confirm', ticket: preview() } });
+    assert.equal(markHtml.status, 303);
+    assert.equal(new URL(markHtml.headers.location, 'http://fixture').searchParams.get('error'), `${message} (${markCode})`);
     error = Object.assign(refuse('REBUILD_L2TP_GRANT_CONFLICT'), { field: 'endpoint', sources: ['db', 'env'] });
     const code = error.code;
     assert.deepEqual(checked(await send(installPath), 409), { error: { code, retryAllowed: false } });

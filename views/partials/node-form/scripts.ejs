@@ -444,6 +444,7 @@
 const lastInitScript = <%- JSON.stringify(lastInitScript || '').replace(/</g, '\\u003c') %>;
 const i18n = {
     setupOutcomeUnconfirmed: <%- JSON.stringify(t("network.rebuildProgress.error.unconfirmed")) %>,
+    setupMainDriftRefused: <%- JSON.stringify(t("network.rebuildPreview.operationErrors.C3_MAIN_DRIFT_MARK_UNCONFIRMED")).replace(/</g, '\\u003c') %>,
     setupComplete: <%- JSON.stringify(t("nodes.setupComplete")) %>,
     setupRunning: <%- JSON.stringify(t("nodes.setupRunning")) %>,
     setupObservationUnavailable: <%- JSON.stringify(t("nodes.setupObservationUnavailable")) %>,
@@ -1542,6 +1543,8 @@ async function setupNode() {
             renderSetupResult(i18n.setupComplete, 'success');
         } else if (res.ok && data?.success === true) {
             renderSetupResult(i18n.setupOutcomeUnconfirmed, 'warning');
+        } else if (res.status === 409 && code === 'C3_MAIN_DRIFT_MARK_UNCONFIRMED') {
+            renderSetupResult(i18n.setupMainDriftRefused, 'error');
         } else if (typeof code === 'string' && code.startsWith('SETUP_IDENTITY_')) {
             renderSetupResult(setupIdentity.reason(code, data) ?? i18n.setupOutcomeUnconfirmed, 'error');
         } else {

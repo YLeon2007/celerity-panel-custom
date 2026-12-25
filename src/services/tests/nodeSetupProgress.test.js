@@ -278,7 +278,7 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
             if (['nodeSetup', 'xrayNodeAutoSetup', 'nodeSetupIdentity', 'rebuildRelayRoleGuard'].includes(leaf)) {
                 return load(`src/services/${leaf}.js`);
             }
-            if (['xraySetupRuntime', 'sshExecStdin', 'sftpWrite', 'nodeSetupIdentityErrors', 'rebuildRelayAuthorization', 'rebuildMode',
+            if (['xraySetupRuntime', 'mainDrift', 'sshExecStdin', 'sftpWrite', 'nodeSetupIdentityErrors', 'rebuildRelayAuthorization', 'rebuildMode',
                 'rebuildLocks', 'rebuildPortalIdentityReferences', 'classicPortalBridgeAdmission', 'l2tpExecutionAuthorization',
                 'topologyConfigOwnership', 'rebuildNodeDeleteGuard', 'rebuildExit', 'rebuildAccountExitGuard', 'rebuildClientConfigOwnership',
                 'rebuildExtraInboundExitStore', 'i18n', 'csrf'].includes(leaf) || !spec.startsWith('.')) return nativeRequire(spec);

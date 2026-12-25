@@ -69,15 +69,15 @@ function source(name, dependencies) {
     return mod.exports;
 }
 function query(value) {
-    return {read(){return this;},readConcern(){return this;},select(){return this;},maxTimeMS(){return this;},session(){return this;},
+    return {read(){return this;},readConcern(){return this;},select(){return this;},sort(){return this;},maxTimeMS(){return this;},session(){return this;},
         async lean(){return structuredClone(value);},async exec(){return this.lean();}};
 }
 
 // Run the actual service/coordinator, stock transport and stock authenticated
 // sync, with no listeners or live SSH/Mongo. File, manager and commit effects
 // are explicit state transitions at the wire and model boundaries.
-function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, productionTopology=false, retainedScoped=false,
-    dedicatedCarrier=retainedScoped, onRelayConnect, removal=false}={}) {
+function fixture(t, {fault, flag, edited=false, unchanged=false, healthProbe, durable=false, productionTopology=false, retainedScoped=false,
+    dedicatedCarrier=retainedScoped, onRelayConnect, removal=false, ordinaryLock=false}={}) {
     const env={C3_REBUILD_ENABLED:'true',ENCRYPTION_KEY:'fixture-root'.repeat(4)};
     if(flag!==undefined)env.C3_REBUILD_CHAIN_APPLY=flag;
     // Do not load the panel's dotenv or log files from the fixture.
@@ -242,7 +242,7 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
                     'recovery-health-refused'].includes(fault)?'0'.repeat(64):digest(config);
                 return ok(`${sha}  /etc/cc-agent/config.json\n`);
             }
-            assert.ok(!recoveringPanel&&!reader&&(removal||edited||n===P),'only the stock writers may write');
+            assert.ok(!recoveringPanel&&!reader&&(removal||edited||unchanged||n===P),'only the stock writers may write');
             if(cmd.includes(' stop cc-agent.service;')){
                 if(fault==='stop-unconfirmed-before-effect')throw Error('modeled lost unexecuted STOP');
                 events.push('stop');active=false;
@@ -274,7 +274,7 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
             if(cmd.startsWith('systemctl show -p LoadState'))return ok('loaded\n');
             if(cmd.startsWith('systemctl show -p ExecStart'))return ok(`{ path=/usr/local/bin/xray ; argv[]=/usr/local/bin/xray run -config ${ports[p]} ; }`);
             if(cmd.includes('xray run -test -config')){
-                assert.ok(edited||!active||removal&&n===B);events.push(`stage-${p}`);
+                assert.ok(edited||unchanged||!active||removal&&n===B);events.push(`stage-${p}`);
                 if(removal&&n===P&&fault==='remove-stage')return {code:1};
                 stages.set(`${n}:${p}`,String(opts.stdin));
                 if(fault==='same-tag-health-drift'){
@@ -304,6 +304,7 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
             }
             if(cmd.startsWith('systemctl enable xray-bridge')||cmd.startsWith('systemctl disable xray-bridge'))return ok();
             if(cmd.startsWith('rm -f -- ')){
+                if(fault==='mark-cleanup-lost'&&n===P)throw Error('private stage cleanup reply lost');
                 stages.delete(`${n}:main`);stages.delete(`${n}:bridge`);events.push('dispose');return ok();
             }
             assert.fail('unexpected fixture SSH command');
@@ -347,6 +348,16 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
             }};
     };
     const lockCollection=collection(lockRows), journalCollection=collection(journalRows), legacyCollection=collection(legacyRows);
+    const release=lockCollection.deleteMany;
+    lockCollection.deleteMany=async (filter,options)=>{
+        if(fault==='mark-release-lost'){
+            assert.equal(stages.size,0);
+            assert.equal(carrier,false);
+            await release(filter,options); // Release can land without an ACK.
+            throw Error('private lost release ACK');
+        }
+        return release(filter,options);
+    };
     const mainRecoveryCollection=collection(new Map());
     const chainDraftCollection=collection(new Map());
     const db={
@@ -403,7 +414,7 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
         return {acknowledged:true,matchedCount:1,modifiedCount:1};
     };
     let ownerRow;
-    const realLock=sniDrift&&makeLocks({
+    const realLock=ordinaryLock?makeLocks(lockCollection):sniDrift&&makeLocks({
         async insertOne(row){assert.equal(ownerRow,undefined);ownerRow=row;return {acknowledged:true};},
         async findOne(filter){return ownerRow?._id===filter._id&&ownerRow.token===filter.token?ownerRow:null;},
         async deleteMany(filter,options){
@@ -501,11 +512,96 @@ function fixture(t, {fault, flag, edited=false, healthProbe, durable=false, prod
         }}})});
     const consent=preview=>({expectedPreview:preview.previewId,acceptClientChanges:preview.acceptClientChanges});
     if(removal)card.xray.extraInbounds=[];
-    else if(edited)card.port=444;else card.xray.extraInbounds.push(addedExtra);
+    else if(edited)card.port=444;else if(!unchanged)card.xray.extraInbounds.push(addedExtra);
     return {run,consent,card,cards,links,events,acquisitions,originalPeer,oldMain,initialConfig,file,pin,stages,publishedMain,users,warnings,trust,stageRoster,
         context,journalRows,lockRows,legacyRows,legacyOplog,liveService:service,setProbe:fn=>{recoveryProbe=fn;},setFault:value=>{fault=value;},composition,
         restart:()=>{recoveringPanel=true;return newService();},
         peer:()=>[...files].filter(([name])=>!name.startsWith(`${P}:`)),config:()=>config,retained:()=>retained,active:()=>active};
+}
+
+for(const scenario of ['all ACKs','peer mark lost','release ACK lost']){
+    test(`mounted exact Membership DELETE MAIN roster: ${scenario}`,async t=>{
+        const {configureMainDrift}=require('../mainDrift');
+        const {base,mount,persistence}=require('./helpers/rebuildOperationFixture');
+        const f=fixture(t,{removal:true});
+        const app=await mount(t,f.liveService,persistence().operations);
+        const preview=await app.send(`${base}/rebuild/preview`,{method:'POST',body:{linkId:L,remove:true}}).result;
+        assert.equal(preview.status,200);
+        assert.equal(preview.body.clientChangesConfirmable,true);
+        const roster=[P,B].sort(), attempts=[], confirmed=[], revisions=new Map();
+        const preimages=roster.map(id=>[f.pin(id),f.pin(id,'bridge')]);
+        configureMainDrift({collection(){return {
+            async findOne(){return null;},
+            async updateMany({_id,$expr},{$set},options){
+                if(!options.upsert){
+                    confirmed.push([_id,$expr.$eq[1].$literal,$set.basis]);
+                    return {acknowledged:true,matchedCount:1,modifiedCount:1,upsertedCount:0,upsertedId:null};
+                }
+                attempts.push([_id,[...f.events],options.writeConcern.w]);
+                revisions.set(_id,$set.revision);
+                if(_id===B&&scenario!=='all ACKs')throw Error('private lost peer mark ACK');
+                return {acknowledged:true,matchedCount:0,modifiedCount:0,upsertedCount:1,upsertedId:_id};
+            },
+        };}},{enabled:true});
+        t.after(()=>configureMainDrift());
+        if(scenario==='release ACK lost')f.setFault('mark-release-lost');
+        const response=await app.send(`${base}/links/${L}`,{method:'DELETE',id:randomUUID(),body:f.consent(preview.body)}).result;
+        assert.deepEqual(attempts.sort(([a],[b])=>a.localeCompare(b)),roster.map(id=>[id,[],'majority']));
+        assert.equal(new Set(revisions.values()).size,1);
+        assert.equal(f.lockRows.size,0);
+        assert.equal(f.stages.size,0);
+        if(scenario==='all ACKs'){
+            assert.equal(response.status,200);
+            assert.equal(response.body.deleteOutcome,'applied');
+            assert.deepEqual(confirmed, [B,P].map(id=>[id,revisions.get(id),'readback']));
+            assert.deepEqual(f.links,[]);
+        }else{
+            assert.deepEqual(f.events,[]);
+            assert.deepEqual(confirmed,[]);
+            assert.deepEqual(roster.map(id=>[f.pin(id),f.pin(id,'bridge')]),preimages);
+            assert.deepEqual(f.links.map(row=>row._id),[L]);
+            assert.equal(response.status,409);
+            assert.deepEqual([response.body.error.code,response.body.deleteOutcome,response.body.error.handbackConfirmed],scenario==='peer mark lost'
+                ?['C3_MAIN_DRIFT_MARK_UNCONFIRMED','not-dispatched',true]:['REBUILD_LOCK_RELEASE_UNCONFIRMED','unknown',undefined]);
+        }
+    });
+}
+
+for(const scenario of ['acknowledged handback','unconfirmed handback','unconfirmed cleanup','borrowed lock']){
+    test(`mounted ordinary Apply MAIN mark refusal: ${scenario}`,async t=>{
+        const {configureMainDrift}=require('../mainDrift');
+        const {base,mount,persistence}=require('./helpers/rebuildOperationFixture');
+        const borrowed=scenario==='borrowed lock',cleanupLost=scenario==='unconfirmed cleanup';
+        const f=fixture(t,{edited:!borrowed,unchanged:borrowed,ordinaryLock:true});
+        const app=await mount(t,f.liveService,persistence().operations,{find:()=>query(f.links)});
+        const selector=borrowed?{}:{nodeId:P};
+        const preview=await app.send(`${base}/rebuild/preview`,{method:'POST',body:selector}).result;
+        assert.equal(preview.status,200,preview.body.error?.code);
+        if(borrowed)assert.equal(preview.body.allowed,true);
+        else assert.equal(preview.body.clientChangesConfirmable,true);
+        const attempts=[];
+        configureMainDrift({collection(){return {
+            async findOne(){return null;},
+            async updateMany({_id}){
+                attempts.push(_id);
+                if(_id===P)throw Error('private lost mark ACK');
+                return {acknowledged:true,matchedCount:0,modifiedCount:0,upsertedCount:1,upsertedId:_id};
+            },
+        };}},{enabled:true});
+        t.after(()=>configureMainDrift());
+        if(scenario==='unconfirmed handback')f.setFault('mark-release-lost');
+        if(cleanupLost)f.setFault('mark-cleanup-lost');
+        const response=await app.send(`${base}/topology/deploy`,{method:'POST',id:randomUUID(),
+            body:{...selector,...(borrowed?{expectedPreview:preview.body.previewId}:f.consent(preview.body))}}).result;
+        assert.equal(response.status,409);
+        assert.deepEqual(attempts.sort(),[...ids].sort(),JSON.stringify([response.body.error?.code,f.events]));
+        const uncertainCode=scenario==='unconfirmed handback'?'REBUILD_LOCK_RELEASE_UNCONFIRMED':cleanupLost?'REBUILD_TRANSPORT_CLEANUP_FAILED':null;
+        assert.deepEqual([response.body.error.code,response.body.applyOutcome,response.body.error.handbackConfirmed],uncertainCode
+            ?[uncertainCode,'unknown',undefined]:['C3_MAIN_DRIFT_MARK_UNCONFIRMED','not-dispatched',true]);
+        assert.deepEqual(f.events,[...ids.flatMap(()=>['stage-main','stage-bridge']),...ids.filter(id=>!cleanupLost||id!==P).map(()=>'dispose')]);
+        assert.deepEqual([...f.stages.keys()],cleanupLost?[`${P}:main`,`${P}:bridge`]:[]);
+        assert.equal(f.lockRows.size,0);
+    });
 }
 
 for(const fault of [undefined,'remove-stage','put-lost','lost-commit','drop-readback']){
@@ -1377,6 +1473,57 @@ test('unset same-tag Apply refuses stock health drift after staging and before l
     assert.deepEqual(ids.map(id=>[f.pin(id),f.pin(id,'bridge')]),pins);
     assert.equal(f.config(),f.initialConfig);assert.deepEqual(f.links,links);
     assert.equal(Object.hasOwn(f.card,publicationField),false);
+});
+
+test('ordinary Apply refuses a partial MAIN drift mark after staging and disposes every native stage',async t=>{
+    const {configureMainDrift}=require('../mainDrift');
+    const f=fixture(t,{edited:true}), p=await f.run(true);
+    const links=structuredClone(f.links), pins=ids.map(id=>[f.pin(id),f.pin(id,'bridge')]);
+    const durable=new Set(), attempts=[];
+    configureMainDrift({collection(){return {
+        async findOne(){return null;},
+        async updateMany({_id},{$set},options){
+            assert.equal(options.writeConcern.w,'majority');
+            assert.equal(options.upsert,true);
+            assert.equal($set.source,'apply');
+            assert.equal(f.stages.size,ids.length*2);
+            assert.ok(!f.events.includes('put'));
+            attempts.push(_id);
+            durable.add(_id);
+            if(_id===P)throw Error('private lost majority ACK after update');
+            return {acknowledged:true,matchedCount:0,modifiedCount:0,upsertedCount:1,upsertedId:_id};
+        },
+    };}},{enabled:true});
+    t.after(()=>configureMainDrift());
+    await assert.rejects(f.run(false,f.consent(p)),{code:'C3_MAIN_DRIFT_MARK_UNCONFIRMED',message:'C3_MAIN_DRIFT_MARK_UNCONFIRMED'});
+    assert.deepEqual(attempts.sort(),[...ids].sort());
+    assert.deepEqual([...durable].sort(),[...ids].sort());
+    assert.deepEqual(f.events,[...ids.flatMap(()=>['stage-main','stage-bridge']),...ids.map(()=>'dispose')]);
+    assert.equal(f.stages.size,0);
+    assert.deepEqual(f.links,links);
+    assert.deepEqual(ids.map(id=>[f.pin(id),f.pin(id,'bridge')]),pins);
+});
+
+test('membership MAIN drift refusal never sends STOP and settles the durable no-dispatch journal',async t=>{
+    const {configureMainDrift}=require('../mainDrift');
+    const f=fixture(t,{durable:true}), p=await f.run(true);
+    const pins=ids.map(id=>[f.pin(id),f.pin(id,'bridge')]);
+    const attempts=[];
+    configureMainDrift({collection(){return {
+        async findOne(){return null;},
+        async updateMany({_id},{$set},options){
+            attempts.push([_id,$set.source,$set.operationId,options.upsert,options.writeConcern.w]);
+            throw Error('private lost mark ACK');
+        },
+    };}},{enabled:true});
+    t.after(()=>configureMainDrift());
+    await assert.rejects(f.run(false,f.consent(p)),{code:'C3_MAIN_DRIFT_MARK_UNCONFIRMED',message:'C3_MAIN_DRIFT_MARK_UNCONFIRMED'});
+    assert.deepEqual(attempts,[[P,'membership',f.context.id,true,'majority']]);
+    assert.ok(!f.events.some(e=>['stop','stage-main','put','start'].includes(e)));
+    assert.equal(f.journalRows.get(f.context.id).status,'not-dispatched');
+    assert.equal(f.lockRows.size,0);
+    assert.equal(f.stages.size,0);
+    assert.deepEqual(ids.map(id=>[f.pin(id),f.pin(id,'bridge')]),pins);
 });
 
 test('unset Drop does not infer applied receipt from MAIN alone',async t=>{

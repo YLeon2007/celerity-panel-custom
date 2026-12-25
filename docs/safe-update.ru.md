@@ -206,6 +206,12 @@ docker compose -f docker-compose.yml up -d --build
 
 ## Откат
 
+Перед возвратом на 1.6.97 с `C3_REBUILD_ENABLED=true` после работы под 1.6.96
+остановите прежнюю панель, дождитесь завершения всех её писателей и выполните
+[ручной сброс и majority-сверку](development/main-single-writer.md#срок-жизни-эталона-и-возврат-с-1696)
+с `resetSource = 'mode-disabled'` до запуска панели. Откат кода или образа не
+восстанавливает MongoDB.
+
 ### Вариант 1: откат на предыдущий git commit
 
 ```bash
@@ -233,22 +239,42 @@ docker compose -f docker-compose.yml up -d --build
 
 ### Вариант 3: восстановить MongoDB из backup
 
-Делайте это только если изменилась/повредилась сама база и вы точно готовы потерять более новые данные.
+Делайте это только если изменилась или повредилась сама БД и вы готовы потерять
+более новые данные. Проверьте архив и точную целевую БД, сохраните проверенную
+резервную копию текущего состояния. Используйте Compose-файл этой установки:
+остановите `backend` и дождитесь завершения его писателей, остановите `updater`,
+если он есть, и все другие экземпляры панели, задания и прямые записи в MongoDB.
+Саму MongoDB не останавливайте. Не используйте этот путь как обход после
+неподтверждённого восстановления из панели.
+
+Перед импортом выполните на проверенной целевой БД
+[сброс эталонов MAIN и majority-сверку](development/main-single-writer.md#срок-жизни-эталона-и-возврат-с-1696)
+с `resetSource = 'restore'`, даже для архива до 1.6.97. Без обоих подтверждений
+не продолжайте. Оставьте эту сессию `mongosh` открытой, а импорт запускайте в
+другом терминале. Пример ниже — для несжатого ручного архива с исходной БД
+`hysteria`; для исключения используйте точное имя исходной БД, не целевой.
+Для `mongo.archive.gz` автообновления укажите этот архив и добавьте `--gzip`.
 
 ```bash
 cd /opt/hysteria-panel
 set -a
 . ./.env
 set +a
-docker cp ./backups/hysteria-YYYYMMDD-HHMMSS.archive hysteria-mongo:/tmp/restore.archive
-docker exec hysteria-mongo mongorestore \
+docker cp ./backups/hysteria-YYYYMMDD-HHMMSS.archive hysteria-mongo:/tmp/restore.archive &&
+docker exec -it hysteria-mongo mongorestore \
   --archive=/tmp/restore.archive \
   --drop \
+  --nsInclude 'hysteria.*' \
+  --nsExclude 'hysteria.c3maindrift' --nsExclude 'hysteria.c3_rebuild_locks' \
   --username "$MONGO_USER" \
-  --password "$MONGO_PASSWORD" \
-  --authenticationDatabase=admin
-docker exec hysteria-mongo rm -f /tmp/restore.archive
+  --authenticationDatabase=admin && docker exec hysteria-mongo rm -f /tmp/restore.archive
 ```
+
+После успешного завершения `mongorestore` повторите только
+`checkMainDriftReset()` в той же сессии `mongosh`. Запускайте писателей только
+после успешной majority-сверки на primary. При ошибке или неизвестном результате
+оставьте писателей остановленными и проверьте целевую БД; не повторяйте импорт
+вслепую.
 
 ---
 

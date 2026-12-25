@@ -160,6 +160,30 @@ test('Preview upgrades a healthy legacy controller with unchanged config and rol
     assert.deepEqual(frames.map(frame => frame.op), ['preflight', 'change', 'change']);
 });
 
+test('a stock 1.6.96 grouped controller previews an unchanged-config upgrade and supports inverse', async () => {
+    const config = groupedConfig();
+    const before = { bootId, generation: '1'.repeat(32), config, running: true, enabled: true, release: '1.6.96' };
+    const plan = planPathController(before, config);
+    assert.deepEqual(plan, { action: 'update', before, config, release: panelRelease });
+
+    let state = before;
+    const client = createPathController({ machineId, verify: async () => true, async execPinned(_command, { stdin }, handoff) {
+        const frame = JSON.parse(stdin);
+        if (frame.op === 'preflight') return ok(state);
+        assert.equal(await handoff(), true);
+        assert.deepEqual(frame.expected, state);
+        state = { bootId, ...frame.target };
+        return ok(state);
+    } });
+    assert.deepEqual(await client.preflight(), before);
+    const applied = await client.apply(plan);
+    assert.equal(applied.after.release, panelRelease);
+    assert.equal(planPathController(applied.after, config).action, 'keep');
+    const restored = await client.rollback(applied);
+    assert.notEqual(restored.generation, before.generation);
+    assert.deepEqual({ ...restored, generation: before.generation }, before);
+});
+
 test('versionless synthetic plans remain compatible and real replies require an explicit release', async () => {
     const { release, ...oldAbsent } = absent;
     const oldInstalled = { ...oldAbsent, generation: '1'.repeat(32), config, running: true, enabled: true };
@@ -398,7 +422,8 @@ test('the packaged receiver resolves the exact artifacts installed by supported 
     ];
     const expected = Object.fromEntries(pairs.flatMap(([first, last, runtime, unit]) =>
         Array.from({ length: last - first + 1 }, (_, i) => [`1.6.${first + i}`, [runtime, unit]])));
-    const refused = ['1.6.61.1', '99.0.0'];
+    expected['1.6.96'] = ['c27fa23866aa4add1a666389c66088c04ffe3d742723bd7157f3efa6ded42222', newUnit];
+    const refused = ['1.6.61.1', '1.6.96+unknown', '99.0.0'];
     let command;
     const client = createPathController({ machineId, verify: async () => true, async execPinned(receiver) {
         command = receiver;

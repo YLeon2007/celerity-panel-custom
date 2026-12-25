@@ -18,6 +18,7 @@ const { APPLIED_LINK_STATUSES, usesTestTopologyConfig, topologyManagesNodeConfig
 const NodeSSH = require('./nodeSSH');
 const { withClassicNodeConfigWrite, assertClassicNodeConfigWriteHeld,
     assertHeldL2tpNodeConfigWrite } = require('./classicNodeConfigWrite');
+const { beginMainWrite, confirmMainWrite, readMainForDrift, MARK_UNCONFIRMED } = require('./mainDrift');
 const cache = require('./cacheService');
 const logger = require('../utils/logger');
 const webhook = require('./webhookService');
@@ -229,6 +230,21 @@ const SCOPED_MAIN = '/usr/local/etc/xray/config.json';
 const SCOPED_BRIDGE = '/usr/local/etc/xray-bridge/config.json';
 const SCOPED_PRESERVED_STATUSES = Object.freeze([...APPLIED_LINK_STATUSES, 'offline']);
 const scopedFailure = code => Object.assign(new Error(code), { code });
+
+// The upstream installer can write MAIN even when the caller only plans to
+// publish a bridge profile. Preserve the existing checked SSH probe and ACK.
+async function ensureLegacyXrayInstalled(ssh, node, label, requireCompletion = false) {
+    const result = await ssh.exec('command -v xray');
+    if (result.stdout.trim()) return;
+    if (requireCompletion) throw undeployUncertain('Legacy undeploy cannot join an Xray installer');
+    await beginMainWrite([node._id], { source: 'classic-cascade' });
+    logger.info(`[Cascade] Installing Xray on ${label} ${node.name}`);
+    await ssh.exec(
+        'curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh -o /tmp/xray-install.sh ' +
+        '&& chmod +x /tmp/xray-install.sh && bash /tmp/xray-install.sh install 2>&1 && rm -f /tmp/xray-install.sh'
+    );
+    // Completion of the installer is not evidence of particular MAIN bytes.
+}
 const scopedHash = text => createHash('sha256').update(text).digest('hex');
 const scopedId = value => String(value?._id || value);
 const shellQuote = text => `'${text.replace(/'/g, `'\\''`)}'`;
@@ -298,8 +314,8 @@ class CascadeService {
      * active APPLIED/offline connected-component preservation baseline.
      * This entry never acquires topology adoption or native operation identity.
      */
-    async deployScopedClassicLink({ linkId, expectedTopologyRevision, baselineLinkIds, beforeRemoteMutation, scopedExecutionContext } = {}) {
-        return this.#scopedClassicLink({ linkId, expectedTopologyRevision, baselineLinkIds, beforeRemoteMutation, scopedExecutionContext });
+    async deployScopedClassicLink({ linkId, expectedTopologyRevision, baselineLinkIds, beforeRemoteMutation, scopedExecutionContext, operationId } = {}) {
+        return this.#scopedClassicLink({ linkId, expectedTopologyRevision, baselineLinkIds, beforeRemoteMutation, scopedExecutionContext, operationId });
     }
 
     /**
@@ -308,11 +324,11 @@ class CascadeService {
      * deletion, retaining it on every throw. No DB row/status is changed here.
      * An absent/partial target is NOT an idempotent removal proof.
      */
-    async removeScopedClassicLink({ linkId, expectedTopologyRevision, baselineLinkIds, beforeRemoteMutation, scopedExecutionContext } = {}) {
-        return this.#scopedClassicLink({ linkId, expectedTopologyRevision, baselineLinkIds, remove: true, beforeRemoteMutation, scopedExecutionContext });
+    async removeScopedClassicLink({ linkId, expectedTopologyRevision, baselineLinkIds, beforeRemoteMutation, scopedExecutionContext, operationId } = {}) {
+        return this.#scopedClassicLink({ linkId, expectedTopologyRevision, baselineLinkIds, remove: true, beforeRemoteMutation, scopedExecutionContext, operationId });
     }
 
-    async #scopedClassicLink({ linkId, expectedTopologyRevision, baselineLinkIds, remove = false, beforeRemoteMutation, scopedExecutionContext }) {
+    async #scopedClassicLink({ linkId, expectedTopologyRevision, baselineLinkIds, remove = false, beforeRemoteMutation, scopedExecutionContext, operationId }) {
         // INTERNAL capability, never accepted by public request allowlists.
         const phase = require('./classicPortalBridgePhase').createClassicPortalBridgePhase({ beforeRemoteMutation });
         const id = value => typeof value === 'string' && /^[a-f0-9]{24}$/.test(value);
@@ -343,7 +359,7 @@ class CascadeService {
             await withClassicNodeConfigWrite({ nodeId: ids[0], kind: 'scoped-reverse', env, leaseMs: 120000 }, async () => {
                 await withClassicNodeConfigWrite({ nodeId: ids[1], kind: 'scoped-reverse', env, leaseMs: 120000 }, async () => {
                     try {
-                        result = await this.#deployScopedClassicHeld({ linkId, expectedTopologyRevision, baseline, ids, remove, phase, scopedExecutionContext });
+                        result = await this.#deployScopedClassicHeld({ linkId, expectedTopologyRevision, baseline, ids, remove, phase, scopedExecutionContext, operationId });
                     } catch (error) {
                         // Brand before unwinding either held-node scope. The
                         // node-lock owner may consume this private provenance.
@@ -356,6 +372,11 @@ class CascadeService {
             return result;
         } catch (error) {
             // Never forward transport, generated config, credential or journal text.
+            if (error?.code === MARK_UNCONFIRMED) {
+                const refusal = scopedFailure(MARK_UNCONFIRMED);
+                if (error.remoteOutcomeUncertain === true) refusal.remoteOutcomeUncertain = true;
+                throw phase.failure(refusal);
+            }
             if (error?.code === CLASSIC_KCP_REBUILD_ONLY) {
                 throw phase.failure(Object.assign(new Error(CLASSIC_KCP_MESSAGE), { code: CLASSIC_KCP_REBUILD_ONLY }));
             }
@@ -366,7 +387,7 @@ class CascadeService {
         }
     }
 
-    async #deployScopedClassicHeld({ linkId, expectedTopologyRevision, baseline, ids, remove, phase, scopedExecutionContext }) {
+    async #deployScopedClassicHeld({ linkId, expectedTopologyRevision, baseline, ids, remove, phase, scopedExecutionContext, operationId }) {
         const started = performance.now();
         const checkHeld = async () => {
             if (performance.now() - started >= 100000) throw scopedFailure('CLASSIC_SCOPED_DEADLINE');
@@ -476,8 +497,9 @@ class CascadeService {
             return result.stdout.slice(0, -suffix.length);
         };
         const readConfig = (node, file) => exec(node, `# C3_READ_CONFIG\nif test -e ${file}; then\n test -f ${file} && test ! -L ${file} && test "$(stat -c %s ${file})" -le 1048576 && cat ${file}\nelse\n printf C3_CONFIG_ABSENT\nfi`);
-        const readProfile = async (node, file) => {
-            const bytes = await readConfig(node, file);
+        const readProfile = async (node, file, observe = false) => {
+            const bytes = observe && file === SCOPED_MAIN
+                ? await readMainForDrift(node._id, () => readConfig(node, file)) : await readConfig(node, file);
             const service = file === SCOPED_MAIN ? 'xray' : 'xray-bridge';
             const observed = bytes === 'C3_CONFIG_ABSENT' ? null
                 : await exec(node, `systemctl show ${service} --property=ActiveState --property=MainPID --property=ExecMainStartTimestampMonotonic --property=FragmentPath --property=DropInPaths --property=NeedDaemonReload --property=ExecStart && systemctl cat ${service}`);
@@ -510,11 +532,11 @@ class CascadeService {
                 catch (error) { throw scopedFailure(error?.code === 'TUNNEL_PORT_IN_USE'
                     ? 'CLASSIC_SCOPED_LISTENER_OR_TAG_CONFLICT' : 'CLASSIC_SCOPED_COMPLETION_UNCERTAIN'); }
             }
-            const mainBefore = await readProfile(source, SCOPED_MAIN);
+            const mainBefore = await readProfile(source, SCOPED_MAIN, true);
             let bridgeBefore = await readProfile(bridge, SCOPED_BRIDGE);
             const preserved = [
                 { node: source, file: SCOPED_BRIDGE, profile: await readProfile(source, SCOPED_BRIDGE) },
-                { node: bridge, file: SCOPED_MAIN, profile: await readProfile(bridge, SCOPED_MAIN) },
+                { node: bridge, file: SCOPED_MAIN, profile: await readProfile(bridge, SCOPED_MAIN, true) },
             ];
             const bootstrap = !remove && source.cascadeRole === 'portal' && bridge.cascadeRole === 'bridge'
                 && bridgeBefore.bytes === 'C3_CONFIG_ABSENT';
@@ -804,6 +826,10 @@ class CascadeService {
             for (const item of [...plans.map(plan => ({ ...plan, profile: plan.before })), ...preserved]) {
                 if (scopedCanonical(await readProfile(item.node, item.file)) !== scopedCanonical(item.profile)) throw scopedFailure('CLASSIC_SCOPED_PHYSICAL_BASELINE_DRIFT');
             }
+            const mainNodes = changedPlans.filter(plan => plan.file === SCOPED_MAIN).map(plan => plan.node._id);
+            // Complete the MAIN marks together under the existing lock scope,
+            // before bootstrap, staging or any other remote mutation.
+            const mainWrite = mainNodes.length ? await beginMainWrite(mainNodes, { source: 'classic-scoped', operationId }) : null;
             if (bootstrap) {
                 if (await exec(bridge, bootstrapper.bootstrapCommand(bootstrapPin), undefined, 'bootstrap') !== 'C3_BRIDGE_READY') {
                     throw scopedFailure('CLASSIC_SCOPED_BRIDGE_BOOTSTRAP_UNCONFIRMED');
@@ -868,6 +894,7 @@ class CascadeService {
                 const after = await readProfile(plan.node, plan.file);
                 if (after.bytes !== plan.bytes || after.unit !== plan.before.unit
                     || (plan.bytes === plan.before.bytes && scopedCanonical(after.runtime) !== scopedCanonical(plan.before.runtime))) throw scopedFailure('CLASSIC_SCOPED_CONFIG_READBACK_MISMATCH');
+                if (plan.file === SCOPED_MAIN) await confirmMainWrite(mainWrite, plan.node._id, after.bytes, 'readback');
             }
             for (const item of preserved) {
                 if (scopedCanonical(await readProfile(item.node, item.file)) !== scopedCanonical(item.profile)) throw scopedFailure('CLASSIC_SCOPED_PRESERVED_PROFILE_DRIFT');
@@ -1000,7 +1027,7 @@ class CascadeService {
             await CascadeLink.updateOne({ _id: linkId }, {
                 $set: { status: 'error', lastError: error.message },
             });
-            return { success: false, error: error.message };
+            return { success: false, ...(error?.code === MARK_UNCONFIRMED && { code: MARK_UNCONFIRMED }), error: error.message };
         }
     }
 
@@ -1096,9 +1123,11 @@ class CascadeService {
         }).populate('portalNode bridgeNode');
 
         for (const link of links) {
-            await this.deployLink(link).catch(err => {
+            const result = await this.deployLink(link).catch(err => {
                 logger.error(`[Cascade] Redeploy link ${link.name}: ${err.message}`);
+                if (err?.code === MARK_UNCONFIRMED) throw err;
             });
+            if (result?.code === MARK_UNCONFIRMED) throw scopedFailure(MARK_UNCONFIRMED);
         }
     }
 
@@ -1159,6 +1188,7 @@ class CascadeService {
             } catch (err) {
                 errors.push(`${node.name}: ${err.message}`);
                 logger.error(`[Cascade] Failed to deploy ${node.name}: ${err.message}`);
+                if (err?.code === MARK_UNCONFIRMED) return { success: false, code: MARK_UNCONFIRMED, deployed, errors };
             }
         }
 
@@ -1346,15 +1376,7 @@ class CascadeService {
         try {
             await ssh.connect();
 
-            // Ensure Xray is installed
-            const xrayCheck = await ssh.exec('command -v xray');
-            if (!xrayCheck.stdout || !xrayCheck.stdout.trim()) {
-                logger.info(`[Cascade] Installing Xray on relay ${node.name}`);
-                await ssh.exec(
-                    'curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh -o /tmp/xray-install.sh ' +
-                    '&& chmod +x /tmp/xray-install.sh && bash /tmp/xray-install.sh install 2>&1 && rm -f /tmp/xray-install.sh'
-                );
-            }
+            await ensureLegacyXrayInstalled(ssh, node, 'relay');
 
             await ssh.exec('mkdir -p /usr/local/etc/xray-bridge');
             await ssh.uploadContent(relayConfig, '/usr/local/etc/xray-bridge/config.json');
@@ -1392,15 +1414,7 @@ class CascadeService {
         try {
             await ssh.connect();
 
-            // Ensure Xray is installed
-            const xrayCheck = await ssh.exec('command -v xray');
-            if (!xrayCheck.stdout || !xrayCheck.stdout.trim()) {
-                logger.info(`[Cascade] Installing Xray on bridge ${node.name}`);
-                await ssh.exec(
-                    'curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh -o /tmp/xray-install.sh ' +
-                    '&& chmod +x /tmp/xray-install.sh && bash /tmp/xray-install.sh install 2>&1 && rm -f /tmp/xray-install.sh'
-                );
-            }
+            await ensureLegacyXrayInstalled(ssh, node, 'bridge');
 
             await ssh.exec('mkdir -p /usr/local/etc/xray-bridge');
             await ssh.uploadContent(bridgeConfig, '/usr/local/etc/xray-bridge/config.json');
@@ -1455,15 +1469,7 @@ class CascadeService {
             }
             const hopConfig = JSON.stringify(composed, null, 2);
 
-            const xrayCheck = await ssh.exec('command -v xray');
-            if (!xrayCheck.stdout || !xrayCheck.stdout.trim()) {
-                if (opts.requireCompletion) throw undeployUncertain('Legacy undeploy cannot join an Xray installer');
-                logger.info(`[Cascade] Installing Xray on forward-hop ${node.name}`);
-                await ssh.exec(
-                    'curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh -o /tmp/xray-install.sh ' +
-                    '&& chmod +x /tmp/xray-install.sh && bash /tmp/xray-install.sh install 2>&1 && rm -f /tmp/xray-install.sh'
-                );
-            }
+            await ensureLegacyXrayInstalled(ssh, node, 'forward-hop', opts.requireCompletion);
 
             await ssh.exec('mkdir -p /usr/local/etc/xray-bridge');
             await ssh.uploadContent(hopConfig, '/usr/local/etc/xray-bridge/config.json');
@@ -2005,11 +2011,11 @@ class CascadeService {
                 await ssh.connect();
                 // Xray nodes use different config path than Hysteria
                 const configPath = portalNode.type === 'xray'
-                    ? '/usr/local/etc/xray/config.json'
+                    ? SCOPED_MAIN
                     : (portalNode.paths?.config || '/etc/hysteria/config.yaml');
                 if (!allowedStatuses && portalNode.type === 'xray') {
                     const { BRIDGE, readClassicProfile, selectClassicMain } = require('./classicAppliedConfig');
-                    const current = await readClassicProfile(ssh, configPath);
+                    const current = await readMainForDrift(portalNode._id, () => readClassicProfile(ssh, configPath));
                     // Recognition includes removed rows: cleanup needs their
                     // exact old artifacts, not a status-based absence guess.
                     const portalLinks = await CascadeLink.find({ portalNode: portalNode._id, active: true }).populate('bridgeNode');
@@ -2027,7 +2033,8 @@ class CascadeService {
                 if (allowedStatuses && portalNode.type === 'xray' && portalNode.cascadeRole === 'relay') {
                     const RelayL2tpState = require('../modules/relay-l2tp/models/relayL2tpStateModel');
                     if (await RelayL2tpState.exists({ node: portalNode._id, desiredState: 'installed' })) {
-                        const live = await ssh.exec('cat /usr/local/etc/xray/config.json');
+                        const live = await readMainForDrift(portalNode._id, () => ssh.exec('cat /usr/local/etc/xray/config.json'),
+                            result => result?.code === 0 ? result.stdout : undefined);
                         if (live?.code !== 0) throw new Error('Cannot preserve installed L2TP Xray sections');
                         const current = JSON.parse(live.stdout);
                         if (!Array.isArray(current?.inbounds) || !Array.isArray(current?.outbounds)
@@ -2040,7 +2047,11 @@ class CascadeService {
                         finalConfig = JSON.stringify(merged, null, 2);
                     }
                 }
+                const mainWrite = configPath === SCOPED_MAIN
+                    ? await beginMainWrite([portalNode._id], { source: 'classic-cascade' }) : null;
                 await ssh.uploadContent(finalConfig, configPath);
+                // completionCheckedSSH already requires the void WRITE+CLOSE acknowledgement.
+                if (mainWrite) await confirmMainWrite(mainWrite, portalNode._id, finalConfig, 'publication');
                 logger.info(`[Cascade] Portal config uploaded to ${portalNode.name} at ${configPath}`);
             } finally {
                 ssh.disconnect();
@@ -2108,16 +2119,7 @@ class CascadeService {
             const bridgeConfig = JSON.stringify(composed, null, 2);
             const isRelay = !!composed.reverse?.portals?.length;
 
-            // Ensure Xray is installed
-            const xrayCheck = await ssh.exec('command -v xray');
-            if (!xrayCheck.stdout || !xrayCheck.stdout.trim()) {
-                if (opts.requireCompletion) throw undeployUncertain('Legacy undeploy cannot join an Xray installer');
-                logger.info(`[Cascade] Installing Xray on bridge ${bridgeNode.name}`);
-                await ssh.exec(
-                    'curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh -o /tmp/xray-install.sh ' +
-                    '&& chmod +x /tmp/xray-install.sh && bash /tmp/xray-install.sh install 2>&1 && rm -f /tmp/xray-install.sh'
-                );
-            }
+            await ensureLegacyXrayInstalled(ssh, bridgeNode, 'bridge', opts.requireCompletion);
 
             await ssh.exec('mkdir -p /usr/local/etc/xray-bridge');
             await ssh.uploadContent(bridgeConfig, '/usr/local/etc/xray-bridge/config.json');

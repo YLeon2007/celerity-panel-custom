@@ -948,6 +948,14 @@
     "realityGuardStatusFailing": "失败 {n}/{max}",
     "realityGuardStatusDead": "Dest 不可用",
     "realityGuardNotChecked": "尚未检查",
+    "mainDrift": {
+      "unknown": "MAIN：基准未知",
+      "awaiting": "MAIN：等待独立读取",
+      "matched": "MAIN：路由与基准一致",
+      "read_failed": "MAIN：读取失败",
+      "drift": "MAIN 路由偏离基准：节点 {nodeId}，基准操作 {operationId}，发现时间 {time}",
+      "historical": "此前发现的 MAIN 路由偏差：发现时间 {time}，基准操作 {operationId}"
+    },
     "realityGuardLastCheck": "上次检查",
     "realityGuardLastError": "原因",
     "realityGuardWarningTitle": "Dest 不支持 HTTP/2",
@@ -2497,6 +2505,7 @@
         "REBUILD_PUBLICATION_UNSUPPORTED": "此门户或其反向出口不支持使用这些设置发布订阅条目。",
         "REBUILD_PUBLICATION_STALE": "发布草稿或符合条件的出口已更改。请重新加载草稿并打开新的预览后再应用。",
         "REBUILD_FAILED": "无法确认 Rebuild 操作结果。请刷新拓扑并检查当前状态。",
+        "C3_MAIN_DRIFT_MARK_UNCONFIRMED": "已阻止写入 MAIN：无法确认写入前的偏差检测标记。",
         "REBUILD_COMPONENT_SSH_UNAVAILABLE": "无法通过 SSH 连接到其中一个节点。请检查面板到节点的 SSH 访问。",
         "REBUILD_XRAY_VERSION_UNKNOWN": "无法确认 Xray 版本。请检查节点上的 Xray 安装及版本。",
         "REBUILD_XRAY_VERSION_TOO_OLD": "其中一个节点的 Xray 版本不受支持。请将 Xray 更新至 25.9.11 或更高版本。",

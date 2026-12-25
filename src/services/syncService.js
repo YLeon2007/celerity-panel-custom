@@ -19,6 +19,7 @@ const RelayL2tpState = require('../modules/relay-l2tp/models/relayL2tpStateModel
 const { mergePreservedL2tpConfig } = require('../modules/relay-l2tp/domain/l2tpXrayConfigMerge');
 const { APPLIED_LINK_STATUSES, usesTestTopologyConfig, topologyManagesNodeConfig } = require('./topologyConfigOwnership');
 const { withClassicNodeConfigWrite } = require('./classicNodeConfigWrite');
+const { beginMainWrite, confirmMainWrite, readMainForDrift, MARK_UNCONFIRMED } = require('./mainDrift');
 const { finishClassicConfigRouting } = require('./classicL2tpConfigComposition');
 const { resolveL2tpExecutionAuthorization } = require('../modules/relay-l2tp/domain/l2tpExecutionAuthorization');
 const NodeSSH = require('./nodeSSH');
@@ -277,6 +278,7 @@ async function checkPanelCertRotation(syncInstance) {
 }
 
 class SyncService {
+    #mainDriftMarkRefusals = new WeakSet();
     #clientConnections = new Map();
     #clientRequests = new Map();
     #clientConnectionsRun;
@@ -840,6 +842,9 @@ class SyncService {
             const { rebuildManagesClientConfig: manages } = require('./rebuildClientConfigOwnership');
             const sync = (current, topologyManaged, token) => this.#updateXrayNodeConfig(current, {
                 topologyManaged, allowedStatuses: undefined, fenced: true, nodeLock: token, onStarted,
+                // Borrowed writers keep their existing result; this Sync's
+                // refusal cannot establish the enclosing operation's outcome.
+                reportMainMarkRefusal: nodeLock === undefined,
             });
             const syncUnderApply = (current, verify, token) => withClassicAgentWriter(current._id, async lease => {
                 if (canPush && !canPush(current)) return backgroundPushSkipped;
@@ -887,7 +892,11 @@ class SyncService {
         }, update);
     }
 
-    async #updateXrayNodeConfig(node, { topologyManaged, allowedStatuses, fenced, nodeLock, onStarted }) {
+    isMainDriftMarkRefusal(error) {
+        return this.#mainDriftMarkRefusals.has(error);
+    }
+
+    async #updateXrayNodeConfig(node, { topologyManaged, allowedStatuses, fenced, reportMainMarkRefusal, nodeLock, onStarted }) {
         // Keep the old best-effort behavior dormant, but never turn a swallowed
         // error/nonzero/unknown remote completion into verified fence release.
         let completionFailed = false;
@@ -966,6 +975,7 @@ class SyncService {
         }
         if (!topologyManaged && (node.ssh?.password || node.ssh?.privateKey)) {
             const ssh = createSSH();
+            let markRefusal;
             try {
                 await ssh.connect();
 
@@ -974,7 +984,7 @@ class SyncService {
                     const CascadeLink = require('../models/cascadeLinkModel');
                     if (!allowedStatuses) {
                         const { MAIN, BRIDGE, readClassicProfile, selectClassicMain } = require('./classicAppliedConfig');
-                        const current = await readClassicProfile(ssh, MAIN);
+                        const current = await readMainForDrift(node._id, () => readClassicProfile(ssh, MAIN));
                         const portalLinks = await CascadeLink.find({ portalNode: node._id, active: true }).populate('bridgeNode');
                         const hopLinks = await CascadeLink.find({ bridgeNode: node._id, active: true }).populate('portalNode');
                         const forwardLinks = await CascadeLink.find({ mode: 'forward', active: true }).populate('bridgeNode');
@@ -1082,6 +1092,10 @@ class SyncService {
                     logger.warn(`[Xray Sync] Node ${node.name}: L2TP section preservation skipped: ${l2tpErr.message}`);
                 }
 
+                const mainWrite = await beginMainWrite([node._id], { source: 'sync' }).catch(error => {
+                    if (reportMainMarkRefusal && error?.code === MARK_UNCONFIRMED) markRefusal = error;
+                    throw error;
+                });
                 // When access logging is enabled, the log directory must exist
                 // and be writable by the Xray service user (User=nobody in the
                 // systemd unit) BEFORE Xray restarts with the new config —
@@ -1102,7 +1116,9 @@ class SyncService {
 
                 // Xray config always goes to /usr/local/etc/xray/config.json
                 const xrayConfigPath = '/usr/local/etc/xray/config.json';
-                await ssh.uploadContent(configContent, xrayConfigPath);
+                const upload = await ssh.uploadContent(configContent, xrayConfigPath);
+                // NodeSSH resolves void only after both SFTP WRITE and CLOSE.
+                if (upload === undefined) await confirmMainWrite(mainWrite, node._id, configContent, 'publication');
                 logger.info(`[Xray Sync] Node ${node.name}: config uploaded to ${xrayConfigPath}`);
 
                 // Also refresh cc-agent config when extra inbounds may have
@@ -1117,8 +1133,15 @@ class SyncService {
                     }
                 }
             } catch (error) {
+                // Only failure of this original mark proves that Sync never
+                // dispatched a remote mutation. A later error with the same
+                // code (e.g. after an upload) is not such a refusal.
+                if (markRefusal && error === markRefusal) {
+                    this.#mainDriftMarkRefusals.add(error);
+                    throw error;
+                }
                 if (error?.code?.startsWith('CLASSIC_APPLIED_')) throw error;
-                if (!allowedStatuses || fenced) return false;
+                if (!allowedStatuses || fenced || error?.code === MARK_UNCONFIRMED) return false;
                 logger.warn(`[Xray Sync] Node ${node.name}: config upload failed (SSH): ${redactVlessDiagnostics(error.message)}`);
             } finally {
                 ssh.disconnect();

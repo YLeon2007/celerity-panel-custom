@@ -1,0 +1,11 @@
+<% if (observation) {
+    const { status, lastDrift } = observation;
+    const text = t(`nodes.mainDrift.${status}`).replace(/\{(nodeId|operationId|time)\}/g, (_, key) => observation[key]);
+%>
+<span class="node-info-badge<%= status === 'drift' ? ' badge-warning' : '' %>" data-main-drift-status="<%= status %>"><%= text %></span>
+<% if (status !== 'drift' && lastDrift) {
+    const history = t('nodes.mainDrift.historical').replace(/\{(operationId|time)\}/g, (_, key) => lastDrift[key]);
+%>
+<span class="node-info-badge" data-main-drift-history><%= history %></span>
+<% } %>
+<% } %>

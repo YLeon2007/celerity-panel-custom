@@ -8,7 +8,8 @@ const { read, isPristine } = require('./rebuildRelayBackendStore');
 const { readRelayAuthority, captureRelayEffect } = require('./rebuildRelayEffectAuthority');
 const { relayInstallEnabled } = require('./rebuildRelayAuthorization');
 const { assertNoPendingRelayAccounts } = require('./rebuildRelayAccountsStore');
-const { installRecoveryWasNotSent } = require('./rebuildRelayDirect');
+const { installRecoveryWasNotSent, directMainMarkWasNotSent } = require('./rebuildRelayDirect');
+const { MARK_UNCONFIRMED } = require('./mainDrift');
 const { BLOCKED, changed, createRecoveryStore, grantIdentity, plain, validActor } = require('./rebuildRelayInstallRecoveryStore');
 const { transactOnce, AcknowledgedCommitCleanupError } = require('./rebuildRelayInstallTransaction');
 const { AccountExitAssignedError } = require('./rebuildAccountExitGuard');
@@ -17,6 +18,8 @@ const UNCONFIRMED = 'REBUILD_L2TP_INSTALL_RECOVERY_UNCONFIRMED';
 const RECHECK = 'REBUILD_L2TP_INSTALL_RECOVERY_RECHECK';
 const NO_STATE = 'REBUILD_L2TP_INSTALL_RECOVERY_NO_STATE';
 const fail = code => Object.assign(new Error(code), { code, retryAllowed: false });
+const markHandbacks = new WeakSet();
+const isRecoveryMainMarkRefusal = error => markHandbacks.has(error);
 const defaultDriver = options => require('./rebuildRelayDirect').createRelayDirect(options);
 
 // The authenticated actor is composition input, never a recovery request field.
@@ -33,7 +36,8 @@ function createRebuildRelayInstallRecovery({ Node, State, L2tpUser, locks, env, 
         }
         const store = createRecoveryStore(State, L2tpUser);
         const getNode = session => read(Node.findById(id).select('ip domain active type cascadeRole useCustomConfig ssh').maxTimeMS(5000), session);
-        let held, stagedClaim, remote, noState, mayHaveDispatched = false, closing = false, drained = false, commitAttempted = false;
+        let held, stagedClaim, remote, noState, markRefusal;
+        let mayHaveDispatched = false, closing = false, drained = false, commitAttempted = false;
         // Claim the global fence before entering the process-local node queue.
         // An active Install or another claimant is refused, not queued behind.
         try {
@@ -103,13 +107,16 @@ function createRebuildRelayInstallRecovery({ Node, State, L2tpUser, locks, env, 
                 const network = { clientCidr, tproxyPort: Number(tproxyPort), fwmark: Number(fwmark), routeTable: Number(routeTable) };
                 await check();
                 journal?.advance('l2tp-recover', node.name);
+                const input = { nodeId: id, backupId, network, ...(packagePreparation !== null && { packagePreparation }) };
                 mayHaveDispatched = true;
                 let result;
                 try {
-                    result = await remote.reconcileInstall({ nodeId: id, backupId, network,
-                        ...(packagePreparation !== null && { packagePreparation }) }, verifyLock);
+                    result = await remote.reconcileInstall(input, verifyLock);
                 } catch (error) {
-                    if (installRecoveryWasNotSent(error)) mayHaveDispatched = false;
+                    if (installRecoveryWasNotSent(error)) {
+                        mayHaveDispatched = false;
+                        if (directMainMarkWasNotSent(error, 'reconcile-install', input)) markRefusal = error;
+                    }
                     throw error;
                 }
                 if (!verified || revoked || (result !== 'absent' && result !== 'rolled_back')) throw changed();
@@ -139,7 +146,15 @@ function createRebuildRelayInstallRecovery({ Node, State, L2tpUser, locks, env, 
             // The next DIRECT command must take its flock and prove the same
             // host receipt afresh. Do not reclassify an unknown DB settlement.
             if (held && !mayHaveDispatched) {
+                if (markRefusal && !drained) throw fail(UNCONFIRMED);
                 try { await held.releaseClaim(); } catch { throw fail(UNCONFIRMED); }
+                if (markRefusal === error && markRefusal) {
+                    // Only the temporary claim was handed back. The original
+                    // Install receipt remains pending and never permits replay.
+                    const refusal = Object.freeze(fail(MARK_UNCONFIRMED));
+                    markHandbacks.add(refusal);
+                    throw refusal;
+                }
             } else if (held && drained && !commitAttempted) {
                 try { await held.allowRecheck(); } catch { throw fail(UNCONFIRMED); }
                 throw fail(RECHECK);
@@ -153,4 +168,4 @@ function createRebuildRelayInstallRecovery({ Node, State, L2tpUser, locks, env, 
     };
 }
 
-module.exports = { createRebuildRelayInstallRecovery };
+module.exports = { createRebuildRelayInstallRecovery, isRecoveryMainMarkRefusal };

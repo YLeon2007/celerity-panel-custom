@@ -6,11 +6,12 @@ const vm = require('node:vm');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const { createRequire } = require('node:module');
+const { validateRebuildMode } = require('../src/services/rebuildMode');
 const root = path.resolve(__dirname, '..');
 const source = fs.readFileSync(path.join(root, 'index.js'), 'utf8');
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
 function deferred() { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; }
-function harness({ httpPending = false, httpError = null, realPool = false } = {}) {
+function harness({ httpPending = false, httpError = null, realPool = false, env = {} } = {}) {
     const drain = deferred();
     const calls = [];
     const timers = new Set();
@@ -20,6 +21,7 @@ function harness({ httpPending = false, httpError = null, realPool = false } = {
         clearTimeout(handle) { timers.delete(handle); },
     };
     const process = new EventEmitter();
+    process.env = { ...env };
     process.exit = code => calls.push(`exit:${code}`);
     const server = { close(done) { calls.push('http-close'); if (!httpPending) done(httpError); }, closeAllConnections() { calls.push('http-force'); } };
     const poolModule = { exports: {} };
@@ -48,6 +50,7 @@ function harness({ httpPending = false, httpError = null, realPool = false } = {
         cacheService: { isConnected: () => true, redis: { async quit() { calls.push('redis-quit'); } } },
         mongoose: { models: {}, async disconnect() { calls.push('mongo-disconnect'); } },
         startServer() {}, databaseReady: null, bootstrapSignal: undefined,
+        rebuildEnabled: validateRebuildMode(process.env),
         bootstrapSignalHandlers: new Map(),
     };
     vm.createContext(context);
@@ -106,6 +109,93 @@ test('shutdown during database connect does not start runtime or HTTP preparatio
     assert.equal(h.calls.includes('http-prepare'), false);
     h.drain.resolve(); await flush();
 });
+test('no secondary MAIN flag can bypass the majority reset when Rebuild is disabled', async () => {
+    const h = harness({ env: { C3_REBUILD_ENABLED: 'false', C3_MAIN_DRIFT: '1' } }); const reset = deferred();
+    const drift = require('../src/services/mainDrift');
+    h.context.connectMongo = async () => h.calls.push('connect');
+    h.context.mongoose.connection = { db: { collection(name) {
+        assert.equal(name, 'c3maindrift');
+        return { updateMany(filter, update, options) {
+            assert.deepEqual(filter, {});
+            assert.equal(options.writeConcern.w, 'majority');
+            assert.equal(update.$set.source, 'mode-disabled');
+            h.calls.push('reset');
+            return reset.promise;
+        } };
+    } } };
+    h.context.l2tpRootLifecycle.startAfterDatabase = async () => {
+        assert.equal(await drift.beginMainWrite(['node']), null);
+        h.calls.push('runtime-start');
+        throw new Error('end offline startup probe');
+    };
+    const start = h.start();
+    await flush();
+    try { assert.deepEqual(h.calls, ['connect', 'reset']); }
+    finally {
+        reset.resolve({ acknowledged: true, matchedCount: 1, modifiedCount: 1, upsertedCount: 0, upsertedId: null });
+        h.drain.resolve(); await start;
+    }
+    assert.ok(h.calls.includes('runtime-start'));
+});
+
+test('failed disabled-mode reset keeps startup closed', async () => {
+    const h = harness();
+    h.context.connectMongo = async () => {};
+    h.context.mongoose.connection = { db: { collection() { return { updateMany() { return { acknowledged: false }; } }; } } };
+    h.context.l2tpRootLifecycle.startAfterDatabase = async () => h.calls.push('runtime-start');
+    h.context.cacheService.connect = async () => h.calls.push('http-prepare');
+    h.drain.resolve(); await h.start();
+    assert.ok(h.calls.some(call => call.includes('C3_MAIN_DRIFT_MARK_UNCONFIRMED')));
+    assert.equal(h.calls.includes('runtime-start'), false);
+    assert.equal(h.calls.includes('http-prepare'), false);
+    assert.equal(h.calls.at(-1), 'exit:1');
+});
+
+test('the validated stock Rebuild flag preserves the prior MAIN baseline on restart', async () => {
+    const h = harness({ env: { C3_REBUILD_ENABLED: 'true' } });
+    const drift = require('../src/services/mainDrift');
+    h.context.connectMongo = async () => {
+        h.calls.push('connect');
+        // The startup barrier consumes the value selected during assembly.
+        delete h.process.env.C3_REBUILD_ENABLED;
+    };
+    h.context.mongoose.connection = { db: { collection(name) {
+        assert.equal(name, 'c3maindrift');
+        return { find() { return { toArray: async () => [{ _id: 'node', status: 'matched' }] }; } };
+    } } };
+    h.context.l2tpRootLifecycle.startAfterDatabase = async () => {
+        h.calls.push((await drift.listMainDrift(['node']))[0].status);
+        throw new Error('end offline startup probe');
+    };
+    h.drain.resolve();
+    try { await h.start(); }
+    finally { drift.configureMainDrift(undefined, { enabled: false }); }
+    assert.deepEqual(h.calls.slice(0, 2), ['connect', 'matched']);
+});
+
+test('shutdown during an admitted disabled-mode reset waits before disconnecting Mongo', async () => {
+    const h = harness(); const reset = deferred();
+    h.context.connectMongo = async () => {};
+    h.context.mongoose.connection = { db: { collection() { return { updateMany() {
+        h.calls.push('reset');
+        return reset.promise;
+    } }; } } };
+    h.context.l2tpRootLifecycle.startAfterDatabase = async () => h.calls.push('runtime-start');
+    const start = h.start();
+    await flush();
+    assert.deepEqual(h.calls, ['reset']);
+    try {
+        h.process.emit('SIGTERM'); h.drain.resolve(); await flush();
+        assert.equal(h.calls.includes('mongo-disconnect'), false);
+        assert.equal(h.calls.some(call => call.startsWith('exit:')), false);
+    } finally {
+        reset.resolve({ acknowledged: true, matchedCount: 0, modifiedCount: 0, upsertedCount: 0, upsertedId: null });
+        await start; await flush();
+    }
+    assert.equal(h.calls.includes('runtime-start'), false);
+    assert.deepEqual(h.calls.slice(-2), ['mongo-disconnect', 'exit:0']);
+});
+
 test('the hard deadline exits nonzero without disconnecting stores or authorizing lock cleanup', async () => {
     const h = harness(); h.process.emit('SIGTERM'); await flush();
     await h.advance(30 * 60 * 1000);

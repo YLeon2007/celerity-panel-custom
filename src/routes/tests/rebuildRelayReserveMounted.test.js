@@ -1232,6 +1232,21 @@ for (const restoredPrimaryDown of [false,true]) {
 
 test('mounted reserve Add and Remove preserve the settled dual exit and P sibling', async t => {
     const f = await fixture(t, { dualPrimary:true, anchorFamily:6 });
+    const { mainDriftWriterFixture } = require('../../services/tests/helpers/mainDriftWriterFixture');
+    const marks = [];
+    let priorDispatches = 0;
+    const { events: driftEvents } = mainDriftWriterFixture(t, {
+        beforeMark(id) { marks.push([id, f.dispatches.length - priorDispatches]); },
+    });
+    const assertMainCoverage = () => {
+        assert.deepEqual(marks.splice(0).sort(), [[P, 0], [R, 0]]);
+        const events = driftEvents.splice(0);
+        assert.deepEqual(events.filter(event => event.kind === 'mark').map(({id, source}) => [id, source]).sort(),
+            [[P, 'reserve'], [R, 'reserve']]);
+        assert.deepEqual(events.filter(event => event.kind === 'confirm').map(({id, basis}) => [id, basis]).sort(),
+            [[P, 'readback'], [R, 'readback']]);
+        priorDispatches = f.dispatches.length;
+    };
     const before = reserveEstate(f);
     const add = allowed(await f.preview());
     const probes = [...fixedIpv6Probe(INGRESS,P,R,'2001:db8::1'), ...fixedIpv6Probe(EGRESS,R,G,'2001:db8::3')];
@@ -1244,6 +1259,7 @@ test('mounted reserve Add and Remove preserve the settled dual exit and P siblin
     const addId = 'bc51ab5c-7fb0-4129-a6d4-98eae34c358b';
     const added = await f.applyTopology(add, addId);
     assert.equal(allowed(added), add);
+    assertMainCoverage();
     assert.equal(added.body.operationId, addId);
     assert.deepEqual(await f.status(addId), { status:200, body:{ operationId:addId, status:'succeeded' } });
     assert.equal((await f.status(addId, {sessionID:'other-session'})).status, 404);
@@ -1274,6 +1290,7 @@ test('mounted reserve Add and Remove preserve the settled dual exit and P siblin
     assert.deepEqual(reserveEstate(f), withdrawn);
     const removeId = '30057315-0d3c-4bb5-ab80-a7cf878ab849';
     assert.equal(allowed(await f.apply(remove, removeId)), remove);
+    assertMainCoverage();
     assert.deepEqual(await f.status(removeId), { status:200, body:{ operationId:removeId, status:'succeeded' } });
     assert.deepEqual(f.probes, [...probes,...probes]);
     assert.deepEqual(f.dispatches, [slot(G,'bridge'),slot(R,'main'),slot(P,'main'),'controller',

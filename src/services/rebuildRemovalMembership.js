@@ -302,6 +302,9 @@ async function prepareRemovalMembership({ nodes, links, desired, removed, preima
                         // peers. Keep the availability-only restart disabled.
                         verify, verifyOwner: owner, owned: () => false, verifyBindings: () => false, verifyTrust: trust, verifyOptions,
                         verifyProfiles, observeMain, observeProfilePins, readMain: () => reader.read('main'), retain,
+                        // Exact DELETE also rewrites every peer pair. Mark them
+                        // together with the portal, after beforeStop's pinned checks.
+                        mainWriteNodeIds: ids,
                         async beforeStop() {
                             fence = await reader.openMembershipWriterFence(owner);
                             writer.bindMembershipWriterFence(fence.fence, verify);
@@ -309,13 +312,13 @@ async function prepareRemovalMembership({ nodes, links, desired, removed, preima
                             need(equal(await observeMain(reader, card, true), original));
                             await verifyListeners(reader, original, inbound.port, retainedPorts, true);
                         }, closeWriter, closeReaders: closeFence, settledByFinish: true,
-                        async verifyPeers() {
+                        async verifyPeers(driftTicket) {
                             await closeFence();
                             await provePortal(true);
                             await verify();
                             for (const peerId of ids) if (peerId !== nodeId)
                                 need(equal(await sample(peerId, old.get(peerId)), pins.get(peerId)));
-                            need(await publishPeers({ nodeId }) !== false);
+                            need(await publishPeers({ nodeId, driftTicket }) !== false);
                             for (const peerId of ids) if (peerId !== nodeId) await sample(peerId, next.get(peerId));
                             await provePortal(true);
                         }, async finish({ mainSha256 }) {

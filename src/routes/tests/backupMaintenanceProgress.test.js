@@ -147,7 +147,13 @@ test('mounted backup/restore keep the stock wire and effects with observation of
     });
     let row, reads, handback, failHandback = false;
     const oldDb = mongoose.connection.db;
-    mongoose.connection.db = { databaseName: dbName };
+    mongoose.connection.db = { databaseName: dbName, collection(name) {
+        assert.equal(name, 'c3maindrift');
+        return { async updateMany(_filter, _update, opts) {
+            assert.equal(opts.writeConcern.w, 'majority');
+            return { acknowledged: true, matchedCount: 0, modifiedCount: 0, upsertedCount: 0, upsertedId: null };
+        } };
+    } };
     t.after(() => { mongoose.connection.db = oldDb; });
     const collection = mongoose.connection.collection;
     t.mock.method(mongoose.connection, 'collection', function (name, ...args) {
@@ -181,7 +187,7 @@ test('mounted backup/restore keep the stock wire and effects with observation of
         assert.equal(cmd, 'mongorestore');
         effects.push('restore');
         assert.deepEqual(argv, ['--uri', mongoUri, '--drop', '--gzip', '--stopOnError', '--writeConcern', '{"w":"majority"}',
-            '--nsExclude', `${dbName}.c3_rebuild_locks`, '--db', dbName, argv.at(-1)]);
+            '--nsExclude', `${dbName}.c3_rebuild_locks`, '--nsExclude', `${dbName}.c3maindrift`, '--db', dbName, argv.at(-1)]);
         assert.deepEqual(opts, { stdio: 'ignore' });
         assert.deepEqual(fs.readdirSync(argv.at(-1)).sort(), ['ordinary.bson.gz', 'ordinary.metadata.json.gz']);
         assert.deepEqual(fs.readFileSync(path.join(argv.at(-1), 'ordinary.bson.gz')), bson);

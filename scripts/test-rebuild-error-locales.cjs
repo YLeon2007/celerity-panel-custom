@@ -72,6 +72,58 @@ function preview(lang, canRemoveUnreachable, document = {}, globals = {}) {
     return window.C3RebuildPreview;
 }
 
+test('MAIN diagnostics have an exact locale vocabulary and Apply uses fixed copy', () => {
+    const code = 'C3_MAIN_DRIFT_MARK_UNCONFIRMED';
+    const states = { awaiting: [], drift: ['{nodeId}', '{operationId}', '{time}'], historical: ['{operationId}', '{time}'],
+        matched: [], read_failed: [], unknown: [] };
+    const translated = new Set();
+    for (const lang of languages) {
+        const labels = copy[lang].nodes.mainDrift;
+        assert.deepEqual(Object.keys(labels).sort(), Object.keys(states));
+        assert.equal(new Set(Object.values(labels)).size, Object.keys(states).length);
+        for (const [state, placeholders] of Object.entries(states)) {
+            assert.ok(typeof labels[state] === 'string' && labels[state].trim());
+            assert.deepEqual((labels[state].match(/\{\w+\}/g) || []).sort(), placeholders);
+        }
+        const message = copy[lang].network.rebuildPreview.operationErrors[code];
+        assert.ok(message?.trim());
+        assert.deepEqual(params(message), []);
+        translated.add(message);
+        const browser = preview(lang, false);
+        assert.equal(browser.describeOperationFailure(409, { code, message: marker }).message, message);
+    }
+    assert.equal(translated.size, languages.length);
+});
+
+test('the node Setup click displays localized MAIN refusal without clearing the pending receipt', async () => {
+    const template = read('views/partials/node-form/scripts.ejs');
+    const labels = template.match(/const i18n = \{[^]*?\n\};/)[0];
+    const handler = template.slice(template.indexOf('function renderSetupResult('), template.indexOf('async function getNodeLogs('));
+    const code = 'C3_MAIN_DRIFT_MARK_UNCONFIRMED';
+    for (const lang of languages) {
+        const rendered = [];
+        let pendingId, posts = 0;
+        const context = vm.createContext({
+            setupButton: { disabled: false, lastElementChild: {} }, setupCsrf: 'fixture', setupMarker: 'marker', setupNodeId: id,
+            setupSending: false, setupConfirming: false, setupPending: undefined, setupIdentity: { confirm: async () => ({ cardTag: 'fixture' }) },
+            setupProgress: { watchSetup() {}, newId: () => 'fixture-operation', headers: value => ({ 'X-Rebuild-Operation-Id': value }) },
+            sessionStorage: { setItem(_key, value) { pendingId = value; } }, updateSetupButton() {}, refreshSetupIdentity() {},
+            observeSetup: () => () => assert.fail('a refusal is not a success receipt'),
+            document: { createElement: () => ({}), getElementById: () => ({ replaceChildren(child) { rendered.push(child.textContent); } }) },
+            fetch: async (_url, options) => {
+                posts++;
+                assert.equal(options.headers['X-Rebuild-Operation-Id'], pendingId);
+                return { ok: false, status: 409, json: async () => ({ success: false, code, error: marker }) };
+            },
+        });
+        vm.runInContext(`${ejs.render(labels, { t: key => t(key, lang) })}\n${handler}`, context);
+        await vm.runInContext('setupNode()', context);
+        assert.equal(posts, 1);
+        assert.equal(pendingId, 'fixture-operation');
+        assert.equal(rendered.at(-1), copy[lang].network.rebuildPreview.operationErrors[code]);
+    }
+});
+
 for (const lang of languages) test(`subscriber naming has two localized confirmation steps (${lang})`, async () => {
     const labels = copy[lang].network.rebuildPreview.clientChanges;
     for (const text of [labels.fields.label, labels.fields.uniqueName, labels.namingWarning, labels.enabled, labels.disabled]) {

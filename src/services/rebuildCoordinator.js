@@ -1,6 +1,7 @@
 'use strict';
 const { isDeepStrictEqual: equal } = require('node:util');
 const {createHmac,randomBytes,timingSafeEqual}=require('node:crypto');
+const {beginMainWrite,confirmMainWrite}=require('./mainDrift');
 const {linkSnapshotBytes}=require('./rebuildLinkSnapshot');
 const {isIpv6Link}=require('../utils/cascadeTransport');
 const {publishObservers,projectObservation,targetDigest}=require('./rebuildOrdinaryApplyObservation');
@@ -1009,11 +1010,11 @@ async function runGraph(d, req, retire = false) {
             if(exactRemoval){
                 const memberId=removalMembership&&memberships[0].nodeId;
                 const peers=new Map([...pairs].filter(([nodeId])=>nodeId!==memberId));
-                const membership=memberId&&progress?.advance&&require('./rebuildOrdinaryMembershipApply');
+                const membership=memberId&&require('./rebuildOrdinaryMembershipApply');
                 progress?.plan?.(['recheck',...(membership?['prepare',...membership.membershipWriteSteps]:[]),
                     'prepare',...Array(peers.size).fill('publish'),...Array(peers.size).fill('verify'),
                     ...(membership?['verify']:[]),'settle','finish']);
-                let publishing=false, published=false, finished=false;
+                let publishing=false, published=false, finished=false, peerMarkRefusal;
                 const recheck=async()=>{
                     await verify();
                     await checkSnapshot();
@@ -1027,7 +1028,7 @@ async function runGraph(d, req, retire = false) {
                 for(const {nodeId,profile,config} of preimages)
                     if(!equal(await d.read(nodeId,profile,true),config))throw fail('REBUILD_PREVIEW_CHANGED');
                 await recheck();
-                const publishPeers=async()=>{
+                const publishPeers=async({driftTicket}={})=>{
                     if(publishing||finished)throw fail('REBUILD_LINK_CHANGED');
                     // The selected MAIN may already have changed through the
                     // membership writer. Its peers must still be the preimage.
@@ -1043,6 +1044,10 @@ async function runGraph(d, req, retire = false) {
                     await recheck();
                     for(const {nodeId,profile,config} of preimages)
                         if(nodeId!==memberId&&!equal(await d.read(nodeId,profile,true),config))throw fail('REBUILD_PREVIEW_CHANGED');
+                    // Membership's forward ticket already covers these peers.
+                    if(!membership)try { driftTicket=await beginMainWrite([...peers.keys()],{source:'apply'}); }
+                    catch(error){peerMarkRefusal=error;throw error;}
+                    if(driftTicket)await verify();
                     await d.prepareActivation?.([...peers.keys()]);
                     await recheck();
                     let index=0;
@@ -1054,10 +1059,7 @@ async function runGraph(d, req, retire = false) {
                     index=0;
                     for(const [nodeId,pair] of peers){
                         progress?.advance?.('verify',progressNodeName?.(nodeId),++index,peers.size);
-                        for(const p of pair)if(!equal(await d.read(nodeId,p.profile,false,p.config),p.config)){
-                            progress?.readbackMismatch?.();
-                            throw fail('REBUILD_READBACK_MISMATCH');
-                        }
+                        await verifyAppliedPair(d,nodeId,pair,driftTicket,progress);
                     }
                     published=true;
                 };
@@ -1072,7 +1074,13 @@ async function runGraph(d, req, retire = false) {
                 removalStarted=true;
                 const activate=()=>(removalMembership?.activate??d.activateRemoval)({publishPeers,finish,verify:recheck});
                 if(membership)progress?.advance?.('prepare',progressNodeName?.(memberId));
-                const outcome=await (membership?membership.withRemovalMembershipProgress(progress,activate):activate());
+                let outcome;
+                try { outcome=await (membership?membership.withRemovalMembershipProgress(progress,activate,d.noteMainMarkRefusal):activate()); }
+                catch(error){
+                    if(!peerMarkRefusal||error!==peerMarkRefusal||!d.notePairMarkRefusal?.(error))throw error;
+                    await verify();
+                    return {...result,allowed:false,status:'not-dispatched'};
+                }
                 const status=typeof outcome==='string'?outcome:outcome?.status;
                 if(status==='rolled-back'){
                     if(d.removalPeersAttempted?.()??publishing)throw fail('REBUILD_DELETE_OUTCOME_UNKNOWN');
@@ -1191,6 +1199,16 @@ async function runGraph(d, req, retire = false) {
             await checkIpv6Fresh();
             if(writeKeys)progress?.advance?.('keys');
             await verify();
+            // Every putPair rewrites MAIN, even when the generated JSON is unchanged.
+            // Await the entire group's majority ACKs before keys or any live pair.
+            let driftTicket;
+            try { driftTicket=await beginMainWrite([...pairs.keys()],{source:'apply'}); }
+            catch(error){
+                if(!d.notePairMarkRefusal?.(error))throw error;
+                await verify();
+                return {...result,allowed:false,status:'not-dispatched'};
+            }
+            if(driftTicket)await verify();
             if(!publicationChanged)await d.persistKeys?.(verify);
             if(req.remove && !explicitAnchor?.rebuildDelete) await d.markDelete?.(req.linkId);
             // A connection loss is reported as failure even if only a restart
@@ -1217,10 +1235,7 @@ async function runGraph(d, req, retire = false) {
             index=0;
             for(const [nodeId,pair] of pairs) {
                 progress?.advance?.('verify',progressNodeName?.(nodeId),++index,pairs.size);
-                for(const p of pair) if(!equal(await d.read(nodeId,p.profile,false,p.config),p.config)){
-                    progress?.readbackMismatch?.();
-                    throw fail('REBUILD_READBACK_MISMATCH');
-                }
+                await verifyAppliedPair(d,nodeId,pair,driftTicket,progress);
                 if(idleRelayProof)await d.checkIdleRelayBridgeInactive(nodeId);
             }
             if(!pairControllers)progress?.advance?.('settle');
@@ -1240,5 +1255,17 @@ async function runGraph(d, req, retire = false) {
             return refuseRemoval(removalBlock(detail.code,detail.nodeId,detail.nodeName));
         throw beforeDeleteDispatch(error);
     }
+}
+async function verifyAppliedPair(d,nodeId,pair,driftTicket,progress) {
+    let installedMain;
+    for(const p of pair){
+        const current=await d.read(nodeId,p.profile,false,p.config);
+        if(!equal(current,p.config)){
+            progress?.readbackMismatch?.();
+            throw fail('REBUILD_READBACK_MISMATCH');
+        }
+        if(p.profile==='main')installedMain=current;
+    }
+    if(driftTicket)await confirmMainWrite(driftTicket,nodeId,installedMain,'readback');
 }
 module.exports={runRebuild,runRetireGraph,retirementScope,fingerprintLinks,componentFor,profilePreview,hasProtectedClientInbound,previewForError,deleteRefusedBeforeDispatch,defaultExitRefusedBeforeDispatch,exactRemovalRequest,liveScopedTransitionUnavailable,guardedTransitRefusal,portalIdentityRequired,peerIdentityRequired,isOrdinaryMembershipConsent,isOrdinaryScopedPreview,isCascadePublicationPreview,isRelayReservePreview,incidentLinkHintForError,exactScopedPreview,uniqueIncidentLink,unappliedDraft,installDraftLink,installDraftEndpoints};
