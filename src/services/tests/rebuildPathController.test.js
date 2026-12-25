@@ -422,7 +422,9 @@ test('the packaged receiver resolves the exact artifacts installed by supported 
     ];
     const expected = Object.fromEntries(pairs.flatMap(([first, last, runtime, unit]) =>
         Array.from({ length: last - first + 1 }, (_, i) => [`1.6.${first + i}`, [runtime, unit]])));
-    expected['1.6.96'] = ['c27fa23866aa4add1a666389c66088c04ffe3d742723bd7157f3efa6ded42222', newUnit];
+    for (const release of ['1.6.96', '1.6.97', '1.6.98']) {
+        expected[release] = ['c27fa23866aa4add1a666389c66088c04ffe3d742723bd7157f3efa6ded42222', newUnit];
+    }
     const refused = ['1.6.61.1', '1.6.96+unknown', '99.0.0'];
     let command;
     const client = createPathController({ machineId, verify: async () => true, async execPinned(receiver) {
