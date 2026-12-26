@@ -196,6 +196,8 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false, certMtime }
             selectClassicMain: () => ({ compose: v => v, forward: [] }),
         },
         './cascadeService': { async _applyClassicL2tpPathIngress() {} },
+        // This fixture checks the existing writer with unavailable metadata.
+        './classicCardMainOwnership': { prepareCardMain: async () => null },
         '../modules/relay-l2tp/domain/l2tpExecutionAuthorization': {},
         './nodeSSH': class {
             async connect() { event('SSH connect'); }

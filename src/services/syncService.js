@@ -18,7 +18,7 @@ const Settings = require('../models/settingsModel');
 const RelayL2tpState = require('../modules/relay-l2tp/models/relayL2tpStateModel');
 const { mergePreservedL2tpConfig } = require('../modules/relay-l2tp/domain/l2tpXrayConfigMerge');
 const { APPLIED_LINK_STATUSES, usesTestTopologyConfig, topologyManagesNodeConfig } = require('./topologyConfigOwnership');
-const { withClassicNodeConfigWrite } = require('./classicNodeConfigWrite');
+const { withClassicNodeConfigWrite, assertClassicNodeConfigWriteHeld } = require('./classicNodeConfigWrite');
 const { beginMainWrite, confirmMainWrite, readMainForDrift, isMainDriftEnabled, MARK_UNCONFIRMED } = require('./mainDrift');
 const { finishClassicConfigRouting } = require('./classicL2tpConfigComposition');
 const { resolveL2tpExecutionAuthorization } = require('../modules/relay-l2tp/domain/l2tpExecutionAuthorization');
@@ -961,8 +961,8 @@ class SyncService {
             const { withClassicAgentWriter } = require('./rebuildLocks');
             const { withNodeWrite, nodeWriteVerifier, assertRelaySetupAllowed } = require('./rebuildRelayRoleGuard');
             const { rebuildManagesClientConfig: manages } = require('./rebuildClientConfigOwnership');
-            const sync = (current, topologyManaged, token) => this.#updateXrayNodeConfig(current, {
-                topologyManaged, allowedStatuses: undefined, fenced: true, nodeLock: token, onStarted, onUsersSynced,
+            const sync = (current, topologyManaged, token, verifyCardWrite) => this.#updateXrayNodeConfig(current, {
+                topologyManaged, allowedStatuses: undefined, fenced: true, nodeLock: token, onStarted, onUsersSynced, verifyCardWrite,
                 // Borrowed writers keep their existing result; this Sync's
                 // refusal cannot establish the enclosing operation's outcome.
                 reportMainMarkRefusal: nodeLock === undefined,
@@ -973,7 +973,7 @@ class SyncService {
                 const managed = await manages(current);
                 if (!managed) await assertRelaySetupAllowed(current);
                 await verify();
-                return sync(current, managed, lease);
+                return sync(current, managed, lease, verify);
             }, token);
             // Enable/Restart already own Apply and the node lock and supplied
             // the fresh, fenced card. Do not try to acquire Apply underneath it.
@@ -1005,7 +1005,8 @@ class SyncService {
         // ownership read must not authorize a classic rewrite.
         const topologyManaged = await this._topologyManagesNode(node);
         const fenced = !topologyManaged && resolveL2tpExecutionAuthorization(writerEnv).enableInstallAdmission;
-        const update = () => this.#updateXrayNodeConfig(node, { topologyManaged, allowedStatuses, fenced, onUsersSynced });
+        const update = () => this.#updateXrayNodeConfig(node, { topologyManaged, allowedStatuses, fenced, onUsersSynced,
+            verifyCardWrite: () => assertClassicNodeConfigWriteHeld(node._id) });
         // Managed nodes keep their existing user-only path. Classic writers
         // recheck the durable veto inside the acquired generation before work.
         return this.#withRosterWriter(node._id, () => topologyManaged ? update() : withClassicNodeConfigWrite({
@@ -1017,14 +1018,17 @@ class SyncService {
         return this.#mainDriftMarkRefusals.has(error);
     }
 
-    async #updateXrayNodeConfig(node, { topologyManaged, allowedStatuses, fenced, reportMainMarkRefusal, nodeLock, onStarted, onUsersSynced }) {
+    async #updateXrayNodeConfig(node, { topologyManaged, allowedStatuses, fenced, reportMainMarkRefusal, nodeLock, onStarted, onUsersSynced, verifyCardWrite }) {
         // Keep the old best-effort behavior dormant, but never turn a swallowed
         // error/nonzero/unknown remote completion into verified fence release.
         let completionFailed = false;
-        const createSSH = () => {
+        const createSSH = observation => {
             const ssh = new NodeSSH(node);
+            const exec = ssh.exec?.bind(ssh);
+            // Optional read-only observation cannot poison the stock writer's
+            // completion ledger; failed observation only retains ownership.
+            if (observation) observation.exec = exec;
             if (fenced) {
-                const exec = ssh.exec.bind(ssh);
                 ssh.exec = async (...args) => {
                     try {
                         const result = await exec(...args);
@@ -1097,8 +1101,10 @@ class SyncService {
             logger.info(`[Xray Sync] Node ${node.name}: config upload and restart skipped (topology-managed node)`);
         }
         if (writesMain) {
-            const ssh = createSSH();
+            const observation = {};
+            const ssh = createSSH(observation);
             let markRefusal;
+            let cardImage;
             try {
                 await ssh.connect();
 
@@ -1114,9 +1120,11 @@ class SyncService {
                         const bridgeCurrent = portalLinks.some(link => link.mode !== 'forward') && hopLinks.some(link => link.mode !== 'forward')
                             ? await readClassicProfile(ssh, BRIDGE, { allowAbsent: true }) : null;
                         const selection = selectClassicMain({ node, current, bridgeCurrent, portalLinks, hopLinks, forwardLinks });
-                        const composed = selection.compose(JSON.parse(configContent));
+                        const base = JSON.parse(configContent);
+                        const composed = selection.compose(base);
                         await require('./cascadeService')._applyClassicL2tpPathIngress(composed, node, { mode: 'forward',
                             appliedLinkIds: selection.forward.map(link => String(link._id)) });
+                        cardImage = { node, base, current, stock: composed };
                         configContent = JSON.stringify(composed, null, 2);
                     } else {
                     // Preserve the existing exact paired-TEST compatibility
@@ -1243,9 +1251,20 @@ class SyncService {
 
                 // Xray config always goes to /usr/local/etc/xray/config.json
                 const xrayConfigPath = '/usr/local/etc/xray/config.json';
+                const cardWrite = cardImage && await require('./classicCardMainOwnership').prepareCardMain(cardImage);
+                if (cardWrite) {
+                    configContent = JSON.stringify(cardWrite.config, null, 2);
+                    await verifyCardWrite?.();
+                }
                 const upload = await ssh.uploadContent(configContent, xrayConfigPath);
                 // NodeSSH resolves void only after both SFTP WRITE and CLOSE.
-                if (upload === undefined) await confirmMainWrite(mainWrite, node._id, configContent, 'publication');
+                if (upload === undefined) {
+                    if (cardWrite?.confirm && !cardWrite.needsReadback) {
+                        await verifyCardWrite?.();
+                        await cardWrite.confirm();
+                    }
+                    await confirmMainWrite(mainWrite, node._id, configContent, 'publication');
+                }
                 logger.info(`[Xray Sync] Node ${node.name}: config uploaded to ${xrayConfigPath}`);
 
                 // Also refresh cc-agent config when extra inbounds may have
@@ -1253,7 +1272,20 @@ class SyncService {
                 // helper restarts cc-agent via systemctl; safe to call always.
                 if (node.xray?.agentToken) {
                     try {
-                        await nodeSetup.reloadCcAgent(node, ssh, nodeLock);
+                        const reloaded = await nodeSetup.reloadCcAgent(node, ssh, nodeLock);
+                        if (upload === undefined && cardWrite?.needsReadback && reloaded === true) {
+                            // The stock restart drained the previous cc-agent.
+                            // A stale final flush could still have won after
+                            // SFTP. Check only a pending ownership change, in
+                            // this SSH scope, not every classic Sync.
+                            const { readClassicProfile } = require('./classicAppliedConfig');
+                            await verifyCardWrite?.();
+                            const observed = await readClassicProfile(observation, xrayConfigPath).catch(() => null);
+                            if (observed) {
+                                await verifyCardWrite?.();
+                                await cardWrite.confirm(observed);
+                            }
+                        }
                     } catch (reloadErr) {
                         if (fenced) throw reloadErr;
                         logger.warn(`[Xray Sync] Node ${node.name}: cc-agent reload failed: ${reloadErr.message}`);

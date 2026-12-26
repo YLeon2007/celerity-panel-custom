@@ -241,6 +241,7 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
             if (spec === 'ssh2') return { Client };
             if (leaf === 'auth' && file === 'src/routes/nodes.js') return load('src/middleware/auth.js');
             if (leaf === 'logger') return logger;
+            if (file === 'src/services/classicCardMainOwnership.js' && spec === 'mongoose') return { connection: {} };
             if (leaf === 'hyNodeModel') return model;
             if (leaf === 'settingsModel') return { get: async () => ({}), update: async () => {} };
             if (leaf === 'config') return { SESSION_SECRET: 'fixture', PANEL_DOMAIN: 'fixture.invalid',
@@ -275,7 +276,7 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
             if (leaf === 'rebuildCoreSnapshotRecheck') return { mountCoreSnapshotRecheck(target) { assert.equal(target, router); } };
             // Load the real Classic writer; unused Rebuild dependencies must
             // not pull an application logger/config into this fixture.
-            if (['nodeSetup', 'xrayNodeAutoSetup', 'nodeSetupIdentity', 'rebuildRelayRoleGuard'].includes(leaf)) {
+            if (['nodeSetup', 'xrayNodeAutoSetup', 'nodeSetupIdentity', 'rebuildRelayRoleGuard', 'classicCardMainOwnership'].includes(leaf)) {
                 return load(`src/services/${leaf}.js`);
             }
             if (['xraySetupRuntime', 'mainDrift', 'sshExecStdin', 'sftpWrite', 'nodeSetupIdentityErrors', 'rebuildRelayAuthorization', 'rebuildMode',

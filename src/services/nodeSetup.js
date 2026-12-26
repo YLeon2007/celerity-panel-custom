@@ -1340,8 +1340,12 @@ async function setupXrayNodeLocked(node, options) {
 
         // Stream bytes into a private same-filesystem stage; publish config.json
         // only once the complete upload and private permissions are in place.
+        const cardWrite = await require('./classicCardMainOwnership').prepareCardMain({ node, base: JSON.parse(configContent) });
         await checkedExec(exec, writeConfigCommand(gid, Buffer.byteLength(configContent)),
             'Не удалось безопасно записать config.json для Xray.', { stdin: configContent });
+        // No extra agent stop/restart here. An existing writer may still
+        // flush; a later checked Sync can settle the retained union.
+        if (!cardWrite?.needsReadback) await cardWrite?.confirm?.();
         await confirmMainWrite(mainWrite, node._id, configContent, 'publication');
         if (inlineTls) report?.('node-tls-ready');
         report?.('node-config-ready');
@@ -1904,6 +1908,9 @@ async function refreshAgentConfigLocked(node, ssh) {
     // Probe only TCP readiness: never retry an ambiguous mutating HTTP request.
     await waitForCcAgentSocket(host, agentPort);
     logger.info(`[Agent] Node ${node.name}: cc-agent config refreshed (${agentConfig.inbounds.length} inbound(s))`);
+    // Stock best-effort callers still proceed on warning. Ownership settlement
+    // additionally needs the checked original systemctl restart result.
+    return waitResult?.code === 0;
 }
 
 module.exports = {

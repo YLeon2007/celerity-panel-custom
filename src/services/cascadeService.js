@@ -1924,8 +1924,15 @@ class CascadeService {
      * excludeLinkIds is used by undeploy; no removed cascade is preserved.
      */
     async _deployPortalConfig(portalNode, opts = {}) {
-        return withClassicNodeConfigWrite({ nodeId: portalNode._id, kind: '_deployPortalConfig' }, () =>
+        const { resolveL2tpExecutionAuthorization } = require('../modules/relay-l2tp/domain/l2tpExecutionAuthorization');
+        const env = Object.freeze({ ...process.env });
+        const publish = () => withClassicNodeConfigWrite({ nodeId: portalNode._id, kind: '_deployPortalConfig', env }, () =>
             this.#deployPortalConfigUnfenced(portalNode, opts));
+        // Dormant Classic bypasses the DB fence. Join the same single-panel
+        // node queue as Sync, before reading MAIN and through upload/ACK.
+        // With the DB fence enabled, preserve the existing nested lock order.
+        return portalNode.type === 'xray' && !resolveL2tpExecutionAuthorization(env).enableInstallAdmission
+            ? require('./rebuildLocks').withNode(portalNode._id, publish) : publish();
     }
 
     async #deployPortalConfigUnfenced(portalNode, opts = {}) {
@@ -2007,6 +2014,7 @@ class CascadeService {
 
         if (portalNode.ssh?.password || portalNode.ssh?.privateKey) {
             const ssh = createSSH(portalNode);
+            let cardImage;
             try {
                 await ssh.connect();
                 // Xray nodes use different config path than Hysteria
@@ -2025,9 +2033,11 @@ class CascadeService {
                         ? await readClassicProfile(ssh, BRIDGE, { allowAbsent: true }) : null;
                     const selection = selectClassicMain({ node: portalNode, current, bridgeCurrent, portalLinks, hopLinks,
                         forwardLinks: candidates, ...opts });
-                    const composed = selection.compose(JSON.parse(configStr));
+                    const base = JSON.parse(configStr);
+                    const composed = selection.compose(base);
                     await this._applyClassicL2tpPathIngress(composed, portalNode, { ...opts, mode: 'forward',
                         appliedLinkIds: selection.forward.map(link => String(link._id)) });
+                    cardImage = { node: portalNode, base, current, stock: composed };
                     finalConfig = JSON.stringify(composed, null, 2);
                 }
                 if (allowedStatuses && portalNode.type === 'xray' && portalNode.cascadeRole === 'relay') {
@@ -2049,8 +2059,12 @@ class CascadeService {
                 }
                 const mainWrite = configPath === SCOPED_MAIN
                     ? await beginMainWrite([portalNode._id], { source: 'classic-cascade' }) : null;
+                const cardWrite = cardImage && await require('./classicCardMainOwnership').prepareCardMain(cardImage);
+                if (cardWrite) finalConfig = JSON.stringify(cardWrite.config, null, 2);
                 await ssh.uploadContent(finalConfig, configPath);
-                // completionCheckedSSH already requires the void WRITE+CLOSE acknowledgement.
+                // completionCheckedSSH requires void WRITE+CLOSE. This path
+                // does not drain cc-agent, so retain the union if it may flush.
+                if (!cardWrite?.needsReadback) await cardWrite?.confirm?.();
                 if (mainWrite) await confirmMainWrite(mainWrite, portalNode._id, finalConfig, 'publication');
                 logger.info(`[Cascade] Portal config uploaded to ${portalNode.name} at ${configPath}`);
             } finally {

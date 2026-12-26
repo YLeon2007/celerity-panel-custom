@@ -362,6 +362,50 @@ function noSecrets(f, result) {
     assert.equal(JSON.stringify([result, f.logs]).includes(secret), false, 'no config or raw systemd output');
 }
 
+test('normal Setup writes a fresh card, narrowing ownership only after checked stdin/rename', async t => {
+    const { generateXrayConfigWithApi } = require('../configGenerator');
+    const users = [{ userId: 'local-user', xrayUuid: '11111111-1111-4111-8111-111111111111' }];
+    const card = { type: 'xray', xray: { security: 'none', transport: 'tcp',
+        extraInbounds: [{ inboundTag: 'revoked', port: 7443, security: 'none', transport: 'tcp' }] },
+    outbounds: [{ name: 'revoked-proxy', type: 'socks5', addr: '192.0.2.10:1080' }], aclRules: ['revoked-proxy(all)'] };
+    const old = generateXrayConfigWithApi(card, users);
+    const fresh = generateXrayConfigWithApi({ ...card, xray: { ...card.xray, extraInbounds: [] }, outbounds: [], aclRules: [] }, users);
+    const options = { image: old };
+    const f = await fixture(t, options);
+    const db = require('mongoose').connection.db;
+    const other = db.collection.bind(db);
+    const writes = [];
+    let row = null;
+    t.mock.method(db, 'collection', name => name !== 'c3classiccardmainownership' ? other(name) : {
+        findOne: async () => structuredClone(row),
+        async insertOne(doc) {
+            assert.ok(f.locks.get(f.id)?.remoteUncertain);
+            row = structuredClone(doc);
+            writes.push({ oldOnDisk: fs.existsSync(f.conf), roster: row.roster });
+            return { acknowledged: true, insertedId: doc._id };
+        },
+        async replaceOne(filter, doc) {
+            assert.ok(f.locks.get(f.id)?.remoteUncertain);
+            assert.deepEqual(filter, { _id: row._id, revision: row.revision });
+            row = structuredClone(doc);
+            writes.push({ oldOnDisk: fs.readFileSync(f.conf, 'utf8') === old, roster: row.roster });
+            return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
+        },
+    });
+    const run = () => f.run();
+    assert.equal((await run()).success, true);
+    assert.equal(fs.readFileSync(f.conf, 'utf8'), old);
+    const inode = fs.statSync(f.conf).ino;
+    options.image = fresh;
+    assert.equal((await run()).success, true);
+    assert.equal(fs.readFileSync(f.conf, 'utf8'), fresh);
+    assert.notEqual(fs.statSync(f.conf).ino, inode);
+    assert.deepEqual(writes.map(({ oldOnDisk }) => oldOnDisk), [false, true, true, false]);
+    assert.deepEqual(writes.map(({ roster }) => [roster.inbounds.length, roster.outbounds.length, roster.rules.length]),
+        [[2, 1, 1], [2, 1, 1], [2, 1, 1], [1, 0, 0]]);
+    assert.equal(f.locks.size, 0);
+});
+
 test('MAIN drift keeps actual Setup publication across restart failure and distinguishes clients from restored routing', async t => {
     const current = { inbounds: [{ tag: 'managed', protocol: 'vless', settings: { clients: [] } }],
         routing: { rules: [{ type: 'field', inboundTag: ['managed'], outboundTag: 'exit-b' }] } };

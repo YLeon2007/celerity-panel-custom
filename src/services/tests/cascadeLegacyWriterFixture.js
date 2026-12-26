@@ -32,7 +32,7 @@ function link(n, source, target, fields = {}) {
         tunnelSecurity: 'none', tunnelTransport: 'tcp', tunnelDomain: 'reverse.tunnel.internal', priority: n, ...fields };
 }
 function fixture({ nodes = [node(1), node(2, 'bridge'), node(3), node(4, 'bridge')], links,
-    onExec, onUpload, onOwnerRead, onFindLinks, installedL2tp = false } = {}) {
+    onExec, onUpload, onOwnerRead, onFindLinks, installedL2tp = false, cardStore, onWarn, nodeSetup = {} } = {}) {
     links ||= [link(10, nodes[0], nodes[1])];
     const locks = new Map(), owners = [], operations = [], events = [], files = new Map();
     const users = [{ userId: 'preserved-user', xrayUuid: '11111111-1111-4111-8111-111111111111' }];
@@ -81,7 +81,7 @@ function fixture({ nodes = [node(1), node(2, 'bridge'), node(3), node(4, 'bridge
     };
     const Node = { findById: nodeId => query(() => row(nodeId)), updateOne: async () => ({ acknowledged: true, matchedCount: 1 }) };
     const noop = () => {};
-    const logger = { info: noop, warn: noop, error: noop, debug: noop };
+    const logger = { info: noop, warn: onWarn ?? noop, error: noop, debug: noop };
     const cache = { invalidateNodes: async () => {}, invalidateAllSubscriptions: async () => {}, invalidateDashboardCounts: async () => {} };
     class SSH {
         constructor(target) { this.node = target; }
@@ -105,6 +105,7 @@ function fixture({ nodes = [node(1), node(2, 'bridge'), node(3), node(4, 'bridge
         }
     }
     const native = { Types, connection: { db: { collection(name) {
+        if (name === 'c3classiccardmainownership' && cardStore) return cardStore;
         assert.equal(name, 'topologyconfigowners');
         return { find(filter, options) { return { toArray: async () => {
             events.push({ kind: 'owners', node: String(filter.node), options });
@@ -124,9 +125,10 @@ function fixture({ nodes = [node(1), node(2, 'bridge'), node(3), node(4, 'bridge
             if (request === '../utils/logger') return logger;
             if (request === '../utils/helpers') return { invalidateNodesCache: async () => {} };
             if (request === './cacheService') return cache;
-            if (request === './webhookService' || request === './nodeSetup') return {};
+            if (request === './webhookService') return {};
+            if (request === './nodeSetup') return nodeSetup;
             if (request === './nodeSSH') return SSH;
-            if (['./cascadeService', './syncService', './configGenerator', './classicAppliedConfig', './classicL2tpConfigComposition', './topologyConfigOwnership', './classicNodeConfigWrite'].includes(request)) return load(request.slice(2));
+            if (['./cascadeService', './syncService', './configGenerator', './classicAppliedConfig', './classicL2tpConfigComposition', './topologyConfigOwnership', './classicNodeConfigWrite', './classicCardMainOwnership'].includes(request)) return load(request.slice(2));
             if (request.endsWith('/nodeOperationLockModel')) return Lock;
             if (request.endsWith('/topologyOperationModel')) return { exists: filter => query(() => operations.find(sift(filter)) || null) };
             if (request.endsWith('/cascadeLinkModel')) return Link;
