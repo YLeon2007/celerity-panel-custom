@@ -13,6 +13,8 @@ const { test } = require('node:test');
 const ejs = require('ejs');
 const { Firefox } = require('../browser-assets-wave8/firefox-bidi.cjs');
 const { getLocale, t } = require('../src/middleware/i18n');
+const { assertBrokenPreviewStyleReads, assertNoEscapedBrokenPreviewStyleReads, STYLE_READ_HEADER } =
+    require('./rebuild-preview-graph-wire-proof.cjs');
 
 const root = resolve(__dirname, '..');
 const mapBaseline = process.env.C3_PREVIEW_MAP_BASE;
@@ -85,13 +87,70 @@ function planned(kind, lang, abandon = false) {
             ...(kind === 'add-reserve' ? [{ id: extra, source: reserve, target: gateway, state: 'reserve-added' }] : [])] };
 }
 
-test('native Preview renders only the returned graph; fallbacks and cancel send no mutation', { timeout: 125_000 }, async () => {
+test('native Preview renders only the returned graph; fallbacks and cancel send no mutation', { timeout: 125_000 }, async testContext => {
     assert.deepEqual(Object.keys(networkInterfaces()), ['lo']);
     assert.ok(process.env.TMPDIR);
     const scratch = mkdtempSync(join(process.env.TMPDIR, 'preview-graph-'));
     const browser = new Firefox();
-    const previews = [], retireReads = [], mutations = [], errors = [], assets = [];
+    const previews = [], retireReads = [], mutations = [], errors = [], assets = [], styleRequests = [];
     let mode = 'present', lang = 'en', releaseAsset, exit, topologyReads = 0, styleReads = 0, pageRoot = root;
+    let retireClose, failed = false;
+    const diagnostic = (label, detail) => {
+        try { testContext.diagnostic(`${label}: ${quote(detail)}`); } catch { /* never replace the test error */ }
+    };
+    // Observe the stock driver's integer viewport point without adding pointer actions.
+    const mouse = browser.mouse.bind(browser);
+    browser.mouse = actions => {
+        if (retireClose) {
+            const move = actions.find(action => action.type === 'pointerMove');
+            if (move) retireClose.point = [move.x, move.y];
+            if (actions.some(action => action.type === 'pointerDown')) retireClose.pressRequested = true;
+        }
+        return mouse(actions);
+    };
+    const recordRetireCloseFailure = async () => {
+        const state = { ...retireClose, context: browser.context };
+        const deadline = Error('Retire close diagnostic snapshot deadline');
+        let timer, evaluationId, evaluationRequest;
+        try {
+            if (browser.socket?.readyState !== 1 || !browser.context) throw Error('browser context unavailable');
+            const snapshot = browser.evaluate(`(() => {
+                const dlg = document.querySelector('#relay-retire-dialog');
+                const graph = document.querySelector('#relayRetireGraph');
+                const button = document.querySelector('[data-retire-close]');
+                const rect = button?.getBoundingClientRect();
+                const center = rect ? [Math.round(rect.x + rect.width / 2), Math.round(rect.y + rect.height / 2)] : null;
+                const info = el => el ? { tag: el.tagName, id: el.id, className: el.getAttribute('class'),
+                    retireClose: !!el.closest('[data-retire-close]') } : null;
+                const hit = point => point ? info(document.elementFromPoint(...point)) : null;
+                return { url: location.href, readyState: document.readyState, focused: document.hasFocus(),
+                    viewport: [innerWidth, innerHeight], dialogOpen: dlg?.open ?? null,
+                    openDialogs: Array.from(document.querySelectorAll('dialog[open]'), info),
+                    graphHidden: graph?.hidden ?? null, graphChildren: graph?.childElementCount ?? null,
+                    button: info(button), buttonBox: rect?.toJSON() ?? null, buttonDisabled: button?.disabled ?? null,
+                    activeElement: info(document.activeElement), hitAtPoint: hit(${quote(state.point)}), center, hitAtCenter: hit(center) };
+            })()`);
+            evaluationId = browser.seq;
+            evaluationRequest = browser.pending.get(evaluationId);
+            state.page = await Promise.race([snapshot, new Promise((_, reject) => {
+                timer = setTimeout(() => reject(deadline), 1750);
+            })]);
+        } catch (error) { state.pageUnavailable = String(error); }
+        finally {
+            clearTimeout(timer);
+            // Do not leave the driver's 30s command timer armed if diagnostics time out.
+            // Clear only the failure observer's own request, never the original wait.
+            if (evaluationRequest && browser.pending.get(evaluationId) === evaluationRequest) {
+                browser.pending.delete(evaluationId);
+                clearTimeout(evaluationRequest.timer);
+                evaluationRequest.reject(deadline);
+            }
+        }
+        diagnostic('Retire close failure', state);
+        if (process.env.C3_PREVIEW_GRAPH_SCREENSHOTS) {
+            writeFileSync(join(process.env.C3_PREVIEW_GRAPH_SCREENSHOTS, 'retire-close-failure.json'), quote(state), { flag: 'wx', mode: 0o600 });
+        }
+    };
     const server = createServer(async (req, res) => {
         const { pathname, searchParams } = new URL(req.url, 'http://fixture.invalid');
         const send = (body, status = 200, type = 'application/json') => {
@@ -183,7 +242,16 @@ test('native Preview renders only the returned graph; fallbacks and cancel send 
                     if (assetPins.has(pathname)) assert.equal(searchParams.get('v'), digest(bytes), pathname);
                     if (pathname === '/css/network-map.css') {
                         styleReads++;
-                        if (searchParams.get('fixture') === 'broken') return send('', 404, 'text/plain');
+                        const broken = searchParams.get('fixture') === 'broken';
+                        const read = { id: String(styleReads), url: `http://${req.headers.host}${req.url}`,
+                            referer: req.headers.referer, method: req.method, destination: req.headers['sec-fetch-dest'], status: null };
+                        styleRequests.push(read);
+                        if (mode === 'styles-broken') {
+                            // Exact per-response join to the server's counted request, not a clock match.
+                            res.setHeader(STYLE_READ_HEADER, read.id);
+                            res.once('finish', () => { read.status = res.statusCode; });
+                        }
+                        if (broken) return send('', 404, 'text/plain');
                     }
                     return send(bytes, 200, type);
                 } catch (err) { if (err.code !== 'ENOENT') throw err; }
@@ -196,12 +264,16 @@ test('native Preview renders only the returned graph; fallbacks and cancel send 
         await once(server, 'listening');
         await browser.start(scratch);
         assert.match(await browser.evaluate('navigator.userAgent'), /Firefox\//);
-        await browser.send('session.subscribe', { events: ['network.beforeRequestSent'] });
+        await browser.send('session.subscribe', { events: [
+            'network.beforeRequestSent', 'browsingContext.navigationStarted', 'browsingContext.domContentLoaded',
+        ] });
         const origin = `http://127.0.0.1:${server.address().port}`;
         const page = async (locale, map = true) => {
             lang = locale;
-            await browser.navigate(`${origin}/panel/nodes?lang=${locale}${map ? '&map=modern' : '&classic=1'}`);
-
+            // Give only this document a unique Referer so null-navigation CSS events can be attributed exactly.
+            const fixtureNav = mode === 'styles-broken' ? '&fixtureNav=broken-preview' : '';
+            const pageUrl = `${origin}/panel/nodes?lang=${locale}${map ? '&map=modern' : '&classic=1'}${fixtureNav}`;
+            return { pageUrl, result: await browser.navigate(pageUrl) };
         };
         const choose = async lang => {
             const selector = `.nmc-pill[data-link="link-${linkId}"]`;
@@ -470,15 +542,17 @@ test('native Preview renders only the returned graph; fallbacks and cancel send 
 
         mode = 'styles-broken';
         await setViewport(1440, 1000);
+        const stylesheetUrl = `${origin}/css/network-map.css?v=${digest(readFileSync(join(pageRoot, 'public/css/network-map.css')))}&fixture=broken`;
         const stylesBeforeFailure = styleReads;
-        await page('en');
+        const eventsBeforeFailure = browser.events.length;
+        const { pageUrl, result } = await page('en');
+        assert.equal(result.url, pageUrl);
         // The stock map action remains wired even though the fixture has denied its CSS.
         await browser.wait(`!!${q(`.nmc-pill[data-link="link-${linkId}"]`)}`);
         await browser.evaluate(`${q(`.nmc-pill[data-link="link-${linkId}"]`)}.click()`);
         await browser.wait(`!!${q('.nm-link-actions button.primary')}`);
         const modulesBefore = assets.length;
         const css = q('#networkMapStyles');
-        assert.equal(styleReads, stylesBeforeFailure + 1);
         assert.equal(await browser.evaluate(`!Array.from(${css}.sheet?.cssRules ?? []).some(r => r.selectorText?.includes('.nmg-card'))`), true);
         await browser.evaluate(`${q('.nm-link-actions button.primary')}.click()`);
         await browser.wait(`${dialog}.open && !${q(apply)}.hidden`);
@@ -487,6 +561,11 @@ test('native Preview renders only the returned graph; fallbacks and cancel send 
         assert.ok((await browser.evaluate(`${q('#rebuildPreviewDetails')}.textContent`)).includes(t('network.rebuildPreview.routing', 'en')));
         assert.equal(assets.length, modulesBefore);
         await close();
+        const stylesAfterFailure = styleReads;
+        const eventsAfterFailure = browser.events.length;
+        assertBrokenPreviewStyleReads({ reads: styleRequests.slice(stylesBeforeFailure),
+            events: browser.events.slice(eventsBeforeFailure, eventsAfterFailure),
+            context: browser.context, navigation: result.navigation, pageUrl, stylesheetUrl });
 
         const retireHost = '#relayRetireGraph';
         const retireButton = `[data-retire-node="${relay}"]`;
@@ -507,10 +586,15 @@ test('native Preview renders only the returned graph; fallbacks and cancel send 
                 await plannedUI('retire-node', 'en', retireHost, retireMode === 'retire-abandon');
                 await screenshot(`${retireMode}-en`);
             }
+            retireClose = { mode, step: 'click', point: null, pressRequested: false };
             await browser.click('[data-retire-close]');
+            retireClose.step = 'wait';
             await browser.wait(`!${q('#relay-retire-dialog')}.open && ${q(retireHost)}.hidden && !${q(retireHost)}.childElementCount`);
+            retireClose = undefined;
         }
         assert.deepEqual(retireReads, ['retire-delete', 'retire-force', 'retire-abandon']);
+        assertNoEscapedBrokenPreviewStyleReads({ reads: styleRequests.slice(stylesAfterFailure),
+            events: browser.events.slice(eventsAfterFailure), pageUrl });
         assert.deepEqual(mutations, []);
         assert.deepEqual(errors, []);
         const responses = browser.events.filter(evt => evt.method === 'network.responseCompleted');
@@ -519,17 +603,33 @@ test('native Preview renders only the returned graph; fallbacks and cancel send 
             .map(evt => evt.params.request.url).filter(url => /^https?:/.test(url));
         assert.ok(internetRequests.includes(`${origin}${graphModule}?v=${graphRev}`));
         assert.deepEqual(internetRequests.filter(url => !url.startsWith(`${origin}/`)), []);
-    } finally {
-        releaseAsset?.();
-        if (browser.child?.exitCode === null && browser.socket?.readyState === 1) {
-            await browser.send('browser.close').catch(() => {});
-            if (browser.child.exitCode === null) await once(browser.child, 'exit', { signal: AbortSignal.timeout(5000) }).catch(() => {});
+    } catch (error) {
+        failed = true;
+        if (retireClose) {
+            try { await recordRetireCloseFailure(); }
+            catch (observerError) { diagnostic('Retire close failure observer', String(observerError)); }
         }
-        exit = await browser.close();
-        if (process.env.C3_PREVIEW_GRAPH_SCREENSHOTS) writeFileSync(
-            join(process.env.C3_PREVIEW_GRAPH_SCREENSHOTS, 'firefox.log'), browser.log || '', { flag: 'wx' });
-        await new Promise(done => server.close(done));
-        rmSync(scratch, { recursive: true, force: true });
+        throw error;
+    } finally {
+        let cleanupError;
+        try {
+            releaseAsset?.();
+            if (browser.child?.exitCode === null && browser.socket?.readyState === 1) {
+                await browser.send('browser.close').catch(() => {});
+                if (browser.child.exitCode === null) await once(browser.child, 'exit', { signal: AbortSignal.timeout(5000) }).catch(() => {});
+            }
+            exit = await browser.close();
+            if (process.env.C3_PREVIEW_GRAPH_SCREENSHOTS) writeFileSync(
+                join(process.env.C3_PREVIEW_GRAPH_SCREENSHOTS, 'firefox.log'), browser.log || '', { flag: 'wx' });
+        } catch (error) { cleanupError = error; }
+        try {
+            await new Promise(done => server.close(done));
+            rmSync(scratch, { recursive: true, force: true });
+        } catch (error) { cleanupError ??= error; }
+        if (cleanupError) {
+            if (!failed) throw cleanupError;
+            diagnostic('Preview fixture cleanup failed', String(cleanupError));
+        }
     }
     assert.ok(exit.pid && exit.exitCode === 0 && exit.signalCode === null && exit.profileRemoved, quote(exit));
     console.log(`PREVIEW_GRAPH_FIREFOX_PASS: ${previews.length} link/reserve Preview receipts, ${retireReads.length} Retire receipts, ${mutations.length} mutations, browser exit ${exit.exitCode}`);
