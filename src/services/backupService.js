@@ -15,7 +15,7 @@ const { tmpdir } = require('node:os');
 const { pipeline } = require('node:stream/promises');
 const { makeLocks, REBUILD_LOCK_COLLECTION } = require('./rebuildLocks');
 const { resetMainDrift } = require('./mainDrift');
-const { stageDump, validDatabase, archiveByteLimit, EXCLUDED_COLLECTIONS } = require('./backupRestoreArchive');
+const { stageDump, validDatabase, archiveByteLimit, EXCLUDED_COLLECTIONS, RESTORE_EXCLUDED_COLLECTIONS } = require('./backupRestoreArchive');
 
 const execFileAsync = promisify(execFile);
 const BACKUP_FILE_PREFIX = 'celerity-backup-';
@@ -580,7 +580,7 @@ async function restoreArchive(archivePath, observation) {
             await resetMainDrift(db, 'restore');
             return runRestoreChild(['--uri', config.MONGO_URI, '--drop', '--gzip', '--stopOnError',
                 '--writeConcern', '{"w":"majority"}',
-                ...EXCLUDED_COLLECTIONS.flatMap(collection => ['--nsExclude', `${dbName}.${collection}`]),
+                ...RESTORE_EXCLUDED_COLLECTIONS.flatMap(collection => ['--nsExclude', `${dbName}.${collection}`]),
                 '--db', dbName, dbDir], notStarted);
         });
         restoreWriters.add(writer);

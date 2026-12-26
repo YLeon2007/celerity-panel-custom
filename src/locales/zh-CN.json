@@ -240,7 +240,7 @@
     "backupError": "备份错误",
     "restoringDb": "正在恢复数据库...",
     "dbRestored": "数据库已恢复！正在重新加载...",
-    "restoreConfirm": "从 \"{filename}\" 恢复数据库？\n\n⚠️ 当前数据将被替换！",
+    "restoreConfirm": "从 \"{filename}\" 恢复数据库？\n\n⚠️ 恢复的集合中的数据将被替换。管理员账号、密码和双重身份验证（2FA）保持不变。",
     "backupDb": "备份数据库",
     "restoreDb": "恢复数据库",
     "showAll": "显示全部",
@@ -1598,7 +1598,7 @@
     "noBackups": "暂无可用备份",
     "localBackups": "本地",
     "s3Backups": "S3（云端）",
-    "restoreConfirm": "从此备份恢复？\n\n⚠️ 当前数据将被替换！",
+    "restoreConfirm": "从此备份恢复？\n\n⚠️ 恢复的集合中的数据将被替换。管理员账号、密码和双重身份验证（2FA）保持不变。",
     "restoring": "恢复中...",
     "restored": "数据库已恢复！正在重新加载...",
     "restoreError": "恢复错误",
@@ -1896,7 +1896,7 @@
     "restoring": "恢复中...",
     "restored": "数据库已恢复",
     "selectFile": "选择备份文件（.tar.gz）",
-    "confirmRestore": "这将替换所有数据。继续？"
+    "confirmRestore": "恢复的集合中的数据将被替换。管理员账号、密码和双重身份验证（2FA）保持不变。是否继续？"
   },
   "errors": {
     "SETUP_IDENTITY_INVALID": "SSH 身份请求无效。",

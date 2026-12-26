@@ -52,7 +52,8 @@ for (const [lang, [tab, fullAccess]] of Object.entries(languageLabels)) {
         assert.ok(html.includes(`/js/panel-admins.js?v=${digest}"`));
         assert.match(html, /max-height:\s*calc\(100dvh\s*-\s*2rem\)/);
         assert.match(html, /@media\s*\(max-width:\s*600px\)/);
-        assert.match(section, /@media\s*\(prefers-color-scheme:\s*light\)\s*\{\s*#tab-admins\s*\{/);
+        assert.doesNotMatch(section, /prefers-color-scheme|\bcolor-scheme\s*:/,
+            'Administrators must inherit the dark panel palette regardless of the OS scheme');
         assert.match(html, /\.panel-admin-dialog\s*\{[^}]*var\(--bg-secondary\)/);
     });
 }

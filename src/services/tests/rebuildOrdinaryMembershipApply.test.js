@@ -514,7 +514,7 @@ function fixture(t, {fault, flag, edited=false, unchanged=false, healthProbe, du
     if(removal)card.xray.extraInbounds=[];
     else if(edited)card.port=444;else if(!unchanged)card.xray.extraInbounds.push(addedExtra);
     return {run,consent,card,cards,links,events,acquisitions,originalPeer,oldMain,initialConfig,file,pin,stages,publishedMain,users,warnings,trust,stageRoster,
-        context,journalRows,lockRows,legacyRows,legacyOplog,liveService:service,setProbe:fn=>{recoveryProbe=fn;},setFault:value=>{fault=value;},composition,
+        context,journalRows,lockRows,lockCollection,legacyRows,legacyOplog,liveService:service,setProbe:fn=>{recoveryProbe=fn;},setFault:value=>{fault=value;},composition,
         restart:()=>{recoveringPanel=true;return newService();},
         peer:()=>[...files].filter(([name])=>!name.startsWith(`${P}:`)),config:()=>config,retained:()=>retained,active:()=>active};
 }
@@ -1146,6 +1146,226 @@ test('mounted membership resolution survives a fresh service and keeps its sessi
     assert.deepEqual(await waitForResolution(restarted,absentId),{
         operationId:absentId,kind:'apply',recovery:'resolve',status:'unknown',applyOutcome:'unknown',reason:'evidence-missing',
     });
+});
+
+test('mounted stock Add remains resolvable by another admin after the initiator is deleted', { timeout: 10000 }, async t => {
+    const f = fixture(t, { fault: 'sync-lost', durable: true });
+    const express = require('express');
+    const session = require('express-session');
+    const RedisStore = require('connect-redis').default;
+    const { sign } = createRequire(require.resolve('express-session'))('cookie-signature');
+    const { once } = require('node:events');
+    const { request } = require('node:http');
+    const bcrypt = require('bcryptjs');
+    const Admin = require('../../models/adminModel');
+    const requireAuth = require('../../middleware/auth');
+    const { routerForRebuild } = require('../../routes/cascadeRebuild');
+    const { createAdminAccountsRouter } = require('../../routes/panel/admins');
+    const { createAdminAccounts } = require('../panelAdminAccounts');
+    const { createAdminAdmission } = require('../panelAdminAdmission');
+    const { guardPanelSessionWrites, readAdmin, validatePanelSession } = require('../panelAdminSessions');
+    const { panelSessionSerializer } = require('../panelSessionRollback');
+    const { sessionBinding } = require('../rebuildOperationProgress');
+    const { base, pathFor, persistence, waitForResolution } = require('./helpers/rebuildOperationFixture');
+
+    const id = randomUUID(), sidA = randomUUID(), sidB = randomUUID();
+    const a = 'a00000000000000000000001', b = 'b00000000000000000000002';
+    const adminPath = `/panel/settings/admins/${a}`;
+    const secret = 'membership-admin-fixture-session-secret';
+    const currentPassword = 'fixture-admin-b-password';
+    const adminRows = new Map([[a, 'initiator'], [b, 'successor']].map(([key, username]) => [key, {
+        _id: new Admin.base.Types.ObjectId(key), username, authVersion: 3,
+        passwordHash: bcrypt.hashSync(key === b ? currentPassword : 'fixture-admin-a-password', 4),
+        twoFactor: { enabled: false },
+    }]));
+    const adminReads = [], admissionReads = [], deleted = [];
+    const currentPrimary = options => {
+        assert.equal(options.readPreference?.mode ?? options.readPreference, 'primary');
+        assert.equal(options.readConcern.level, 'majority');
+    };
+    t.mock.method(Admin.collection, 'findOne', async (filter, options) => {
+        currentPrimary(options);
+        const key = String(filter._id);
+        adminReads.push(key);
+        const row = adminRows.get(key);
+        return row ? { ...row } : null;
+    });
+    t.mock.method(Admin.collection, 'countDocuments', async (filter, options) => {
+        currentPrimary(options);
+        assert.deepEqual(filter, {});
+        return adminRows.size;
+    });
+    t.mock.method(Admin.collection, 'deleteOne', async (filter, options) => {
+        assert.equal(options.writeConcern.w, 'majority');
+        assert.equal(String(filter._id), a);
+        const row = adminRows.get(a);
+        assert.ok(row);
+        assert.deepEqual(filter, { _id: row._id, username: row.username, passwordHash: row.passwordHash, authVersion: row.authVersion });
+        deleted.push(a);
+        adminRows.delete(a);
+        return { acknowledged: true, deletedCount: 1 };
+    });
+    const admission = createAdminAdmission({
+        async readAdmin(principal) {
+            const current = await readAdmin(principal);
+            admissionReads.push(current && String(current._id));
+            return current;
+        },
+        readLock: () => f.lockCollection.findOne({ _id: 'apply' }, { readPreference: 'primary', readConcern: { level: 'majority' } }),
+    });
+    function assertCurrentReads(since, key) {
+        const reads = adminReads.slice(since);
+        // A response may also revalidate a Redis touch. That is not admission.
+        assert.ok(reads.length >= 2 && reads.every(id => id === key), 'session ingress and admission reread the current admin');
+    }
+
+    // Keep real RedisStore, cookie signatures, session validation and account
+    // revocation. Only the disposable session rows are pre-enrolled.
+    const sessionRows = new Map([[sidA, a], [sidB, b]].map(([sid, key]) => {
+        const row = adminRows.get(key);
+        return [`sess:${sid}`, panelSessionSerializer.stringify({ cookie: { path: '/', httpOnly: true },
+            authenticated: true, adminId: key, adminUsername: row.username, authVersion: row.authVersion })];
+    }));
+    const cookies = new Map([sidA, sidB].map(sid => [sid, `connect.sid=${encodeURIComponent('s:' + sign(sid, secret))}`]));
+    const store = new RedisStore({ prefix: 'sess:', serializer: panelSessionSerializer, client: {
+        status: 'ready',
+        async get(key) { return sessionRows.get(key); },
+        async set(key, value) { sessionRows.set(key, value); },
+        async del(keys) { keys.forEach(key => sessionRows.delete(key)); },
+        async expire() {},
+        async *scanIterator() { yield* [...sessionRows.keys()]; },
+    } });
+    guardPanelSessionWrites(store);
+    const requests = [];
+    async function mountAuthenticated(service, operations) {
+        const app = express();
+        app.use(express.json(), session({ store, secret, resave: false, saveUninitialized: false }), validatePanelSession);
+        app.use((req, _res, next) => { requests.push([req.method, req.path, req.session?.adminId]); next(); });
+        app.use(base, requireAuth, routerForRebuild({ service, operations, Link: {}, Node: {}, State: {},
+            env: { C3_REBUILD_ENABLED: 'true' }, admitPanel: admission.startPanelOperation, operationSessionSecret: secret }));
+        app.use('/panel/settings/admins', requireAuth,
+            createAdminAccountsRouter({ accounts: createAdminAccounts({ admission }) }));
+        const dir = mkdtempSync(join(tmpdir(), 'rjad-'));
+        const socketPath = join(dir, 'p');
+        const server = app.listen(socketPath);
+        t.after(async () => {
+            try { if (server.listening) await new Promise((resolve, reject) => server.close(err => err ? reject(err) : resolve())); }
+            finally { rmSync(dir, { recursive: true, force: true }); }
+        });
+        await once(server, 'listening');
+        const send = (path, { sid, method = 'GET', csrf, operation, body } = {}) => new Promise((resolve, reject) => {
+            const bytes = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
+            const headers = { host: 'panel.test', origin: 'http://panel.test', 'sec-fetch-site': 'same-origin',
+                cookie: cookies.get(sid),
+                ...(csrf && { 'x-csrf-token': csrf }),
+                ...(operation && { 'x-rebuild-operation-id': operation, 'x-rebuild-operation-journal': '1' }),
+                ...(bytes && { 'content-type': 'application/json', 'content-length': bytes.length }) };
+            const req = request({ socketPath, agent: false, path, method, headers }, async res => {
+                try {
+                    let text = '';
+                    for await (const chunk of res) text += chunk;
+                    resolve({ status: res.statusCode, headers: res.headers,
+                        body: res.headers['content-type']?.includes('json') ? JSON.parse(text) : text });
+                } catch (error) { reject(error); }
+            });
+            req.on('error', reject).end(bytes);
+        });
+        return { send, status: (operation, sid) => send(pathFor(operation), { sid }) };
+    }
+    async function csrfFor(app, sid) {
+        const reply = await app.send(base + '/rebuild/csrf-token', { sid });
+        assert.equal(reply.status, 200);
+        assert.equal(reply.headers['cache-control'], 'no-store');
+        assert.equal(reply.body.csrfRequired, true);
+        assert.match(reply.body.csrfToken, /^[A-Za-z0-9_-]{43}$/);
+        assert.equal(panelSessionSerializer.parse(sessionRows.get(`sess:${sid}`)).panelCsrfToken, reply.body.csrfToken);
+        return reply.body.csrfToken;
+    }
+
+    const advisory = persistence();
+    const original = await mountAuthenticated(f.liveService, advisory.operations);
+    const csrfA = await csrfFor(original, sidA);
+    const preview = await original.send(base + '/rebuild/preview', { sid: sidA, csrf: csrfA, method: 'POST', body: { nodeId: P } });
+    assert.equal(preview.status, 200);
+    assert.deepEqual(preview.body.clientChanges[0].inbounds[0].changes, [{ field: 'added' }]);
+    const applyPath = base + '/topology/deploy';
+    const beforeAddReads = adminReads.length;
+    const write = await original.send(applyPath, { sid: sidA, csrf: csrfA, method: 'POST', operation: id,
+        body: { nodeId: P, ...f.consent(preview.body) } });
+    assert.equal(write.status, 409);
+    assert.equal(write.body.operationId, id);
+    assert.equal(write.body.applyOutcome, 'unknown');
+    assert.equal(write.body.error.code, 'REBUILD_MEMBERSHIP_OUTCOME_UNKNOWN');
+    assert.equal(write.body.error.retryAllowed, false);
+    assertCurrentReads(beforeAddReads, a);
+    assert.deepEqual(admissionReads, [a]);
+    const binding = sessionBinding(sidA, adminRows.get(a).username, secret);
+    const unknown = structuredClone(f.journalRows.get(id));
+    const lock = structuredClone(f.lockRows.get('apply'));
+    assert.equal(unknown.status, 'unknown');
+    assert.equal(unknown.binding, binding);
+    assert.equal(unknown.evidence.publication.kind, 'add');
+    assert.equal(lock.membershipOperation, id);
+    assert.equal(lock.allowStaleUnlock, false);
+    assert.equal((await original.send(pathFor(id) + '/journal', { sid: sidA })).body.status, 'unknown');
+
+    const replacement = await mountAuthenticated(f.restart(), advisory.newStore());
+    const csrfB = await csrfFor(replacement, sidB);
+    assert.notEqual(csrfA, csrfB);
+    const lockPath = base + '/rebuild/lock';
+    const pendingLock = { locked: true, stale: false, membershipOperation: { operationId: id } };
+    assert.deepEqual((await replacement.send(lockPath, { sid: sidB })).body, pendingLock);
+    const deleteReply = await replacement.send(adminPath, { sid: sidB, csrf: csrfB, method: 'DELETE', body: { currentPassword } });
+    assert.equal(deleteReply.status, 200);
+    assert.deepEqual(deleteReply.body, { ok: true, _id: a });
+    assert.deepEqual(deleted, [a]);
+    assert.deepEqual([...adminRows.keys()], [b]);
+    assert.equal(sessionRows.has(`sess:${sidA}`), false);
+    assert.equal(sessionRows.has(`sess:${sidB}`), true);
+    assert.deepEqual(f.journalRows.get(id), unknown);
+    assert.deepEqual(f.lockRows.get('apply'), lock);
+
+    const resolvePath = pathFor(id) + '/resolve';
+    const resolve = (sid, csrf) => replacement.send(resolvePath, { sid, csrf, method: 'POST', body: {} });
+    const denied = await resolve(sidA, csrfA);
+    assert.equal(denied.status, 401, 'the old signed cookie cannot Resolve');
+    assert.equal((await replacement.send(pathFor(id) + '/journal', { sid: sidA })).status, 401);
+    assert.equal((await replacement.send(pathFor(id) + '/journal', { sid: sidB })).status, 404,
+        'B cannot read A’s private journal even though B can recover the exact operation via the lock');
+    assert.deepEqual((await replacement.send(lockPath, { sid: sidB })).body, pendingLock);
+    assert.deepEqual(f.journalRows.get(id), unknown);
+    const beforeResolveReads = adminReads.length;
+    const beforeResolveEvents = f.events.length;
+    assert.equal(f.events.filter(event => event === 'commit').length, 1, 'only the unknown receipt and lock have committed');
+    assert.equal(f.events.includes('save-receipt'), false);
+    const accepted = await resolve(sidB, csrfB);
+    assert.equal(accepted.status, 202);
+    assert.equal(accepted.headers['cache-control'], 'no-store');
+    assert.deepEqual(accepted.body, { operationId: id, status: 'running' });
+    assertCurrentReads(beforeResolveReads, b);
+    assert.deepEqual(admissionReads, [a, b]);
+    assert.deepEqual(await waitForResolution(replacement, id, sidB), {
+        operationId: id, kind: 'apply', recovery: 'resolve', status: 'succeeded', applyOutcome: 'applied',
+    });
+    const terminal = f.journalRows.get(id);
+    assert.equal(f.journalRows.size, 1);
+    assert.equal(terminal.status, 'succeeded');
+    assert.equal(terminal.binding, binding);
+    assert.equal(terminal.ownerDigest, unknown.ownerDigest);
+    assert.equal(Object.hasOwn(terminal, 'evidence'), false);
+    assert.ok(terminal.finishedAt instanceof Date);
+    assert.equal(f.lockRows.size, 0);
+    assert.deepEqual((await replacement.send(lockPath, { sid: sidB })).body, { locked: false });
+    assert.ok(f.card[publicationField]);
+    assert.deepEqual(f.events.slice(0, beforeResolveEvents).filter(event => event === 'stop' || event === 'sync'), ['stop', 'sync']);
+    assert.deepEqual(f.events.slice(beforeResolveEvents).filter(event =>
+        ['stop', 'stage-main', 'stage-bridge', 'put', 'agent-config', 'start', 'sync', 'dispose'].includes(event)), []);
+    assert.equal(f.events.slice(beforeResolveEvents).filter(event => event === 'commit').length, 1, 'Resolve commits only settlement');
+    assert.equal(f.events.filter(event => event === 'save-receipt').length, 1);
+    assert.deepEqual(requests.filter(([method]) => method !== 'GET'), [
+        ['POST', base + '/rebuild/preview', a], ['POST', applyPath, a], ['DELETE', adminPath, b],
+        ['POST', resolvePath, undefined], ['POST', resolvePath, b],
+    ]);
 });
 
 for (const change of ['id','ownerDigest','evidence']) test(`new session cannot settle membership with changed ${change}`,async t=>{

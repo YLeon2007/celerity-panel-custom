@@ -24,7 +24,7 @@ const panelSessionSerializer = Object.freeze({
 
 const writeTails = new WeakMap();
 
-// Shared by a sweep and the actual store.set write edge. No call back into
+// Shared by a sweep and the guarded set/touch write edge. No call back into
 // this gate from store.get/store.destroy (including RedisStore.set expiry).
 function serializePanelSessionWrite(store, callback) {
     const work = (writeTails.get(store) ?? Promise.resolve()).then(callback);
@@ -86,10 +86,20 @@ async function getSession(store, sid, budget) {
     }
 }
 
+function hasOldLoginFields(row) {
+    if (!row || typeof row !== 'object') return false;
+    if (Object.hasOwn(row, 'apiLogin2faPending')) return true;
+    if (!Object.hasOwn(row, 'panelTotpPending')) return false;
+    const pending = row.panelTotpPending;
+    return !pending || typeof pending !== 'object' || Array.isArray(pending)
+        || !['setup', 'settings'].includes(pending.type);
+}
+
 async function selected(row, rollback, budget) {
     if (!row || typeof row !== 'object') return false;
     if (!row.authenticated) return rollback && ['panelTotpPending', 'apiLogin2faPending'].some(key => Object.hasOwn(row, key));
-    const pendingLogin = row.panelTotpPending?.type === 'login' || !!row.apiLogin2faPending;
+    // OLD can see this continuation even on an otherwise current SID.
+    if (rollback && hasOldLoginFields(row)) return true;
     // OLD accepts a truthy authenticated flag without checking identity.
     // Without the panel's username, we cannot selectively remove that row.
     if (typeof row.adminUsername !== 'string' || row.adminUsername.length === 0) {
@@ -97,9 +107,6 @@ async function selected(row, rollback, budget) {
         return false;
     }
     const admin = await budget.observe(() => require('./panelAdminSessions').readCompatibleAdmin(row));
-    // Keep a usable admin SID, but refuse a downgrade if it also carries
-    // a login continuation OLD could use without rechecking credentials.
-    if (admin && rollback && pendingLogin) throw unconfirmed();
     return !admin;
 }
 
@@ -229,6 +236,6 @@ function claimPanelRollback() {
 }
 
 module.exports = {
-    purgePanelSessions, pruneRevokedSessions, serializePanelSessionWrite, panelSessionSerializer,
+    purgePanelSessions, pruneRevokedSessions, serializePanelSessionWrite, panelSessionSerializer, hasOldLoginFields,
     assertNoPanelRollback, claimPanelRollback, PanelRollbackRunningError,
 };

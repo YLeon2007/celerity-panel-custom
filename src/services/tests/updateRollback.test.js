@@ -223,15 +223,15 @@ test('a refused rollback leaves no mark and the same backend can retry after Red
 });
 
 test('the real panel no-journal flow cleans using the request store and fences only by its private exact sidecar ID', async t => {
-    let payload, startedAt;
+    let payload, startedAt, rowsAtDispatch;
     let status = 'missing';
     const wrongId = randomUUID();
     const f = fixture(t, {
         async onPost(request, rollback, admin) {
             payload = request;
             startedAt = Date.now();
+            rowsAtDispatch = [...f.data];
             await assert.rejects(admin.withAdminBoundary(rollback.assertNoPanelRollback), { code: 'PANEL_ROLLBACK_RUNNING' });
-            assert.deepEqual([...f.data.keys()], ['sess:valid', 'sess:damaged', 'unrelated-key']);
             // Missing launch response does not mean the sidecar refused it.
             throw new Error('fixture lost acceptance');
         },
@@ -245,9 +245,14 @@ test('the real panel no-journal flow cleans using the request store and fences o
                 finishedAt: status === 'malformed' ? startedAt - 1 : Date.now() });
         },
     });
+    f.data.set('sess:residual', JSON.stringify({ authenticated: true, adminUsername: actor.username, apiLogin2faPending: false }));
+    f.data.set('sess:new-panel', JSON.stringify({ panelLoginChallenge: { type: 'login' } }));
+    f.data.set('sess:new-api', JSON.stringify({ apiLoginChallenge: { username: actor.username } }));
+    const expectedAtDispatch = [...f.data].filter(([key]) => !['sess:revoked', 'sess:pending', 'sess:residual'].includes(key));
     const flow = await f.updater.startPanelUpdate(f.req, 'v1.6.100');
     assert.equal(flow.state, 'running');
     assert.equal((await finish(f.updater)).state, 'error');
+    assert.deepEqual(rowsAtDispatch, expectedAtDispatch);
     assert.deepEqual(f.timeline, ['backup', 'sweep:request-store', 'mark', 'dispatch']);
     assert.deepEqual(f.cacheOps, ['scan', 'scan']);
     assert.equal(payload.operationJournal, 1);

@@ -77,7 +77,7 @@
 
 <div id="toast" class="toast"></div>
 
-<script defer src="/js/backup-actions.js?v=5f5c673d2b6732a6"></script>
+<script defer src="/js/backup-actions.js?v=610b73609cbd10da"></script>
 <script defer src="/js/panel-admins.js?v=96ce4ea749896f2f"></script>
 <script>
 const i18n = {
@@ -103,11 +103,11 @@ const i18n = {
     backupCreated: <%- JSON.stringify(t("settings.backupCreated")) %>,
     backupError: <%- JSON.stringify(t("settings.backupError")) %>,
     backupDownloaded: <%- JSON.stringify(t("dashboard.backupDownloaded") || "Backup downloaded") %>,
-    restoreUploadConfirm: <%- JSON.stringify(t("dashboard.restoreConfirm") || "Restore database from \"{filename}\"?") %>,
+    restoreUploadConfirm: <%- JSON.stringify(t("dashboard.restoreConfirm") || "Restore database from \"{filename}\"?\n\nData in the restored collections will be replaced. Administrators, their passwords and two-factor authentication (2FA) will not change.") %>,
     restoringDb: <%- JSON.stringify(t("dashboard.restoringDb") || "Restoring DB...") %>,
     dbRestored: <%- JSON.stringify(t("dashboard.dbRestored") || "Database restored! Reloading...") %>,
     s3UploadFailed: <%- JSON.stringify(t("settings.s3UploadFailed") || "S3 upload failed: {error}") %>,
-    restoreConfirm: <%- JSON.stringify(t("settings.restoreConfirm") || "Восстановить из этого бэкапа? Текущие данные будут заменены!") %>,
+    restoreConfirm: <%- JSON.stringify(t("settings.restoreConfirm") || "Restore from this backup?\n\nData in the restored collections will be replaced. Administrators, their passwords and two-factor authentication (2FA) will not change.") %>,
     restoring: <%- JSON.stringify(t("settings.restoring") || "Восстановление...") %>,
     restored: <%- JSON.stringify(t("settings.restored") || "✓ База данных восстановлена! Перезагрузка...") %>,
     restoreError: <%- JSON.stringify(t("settings.restoreError") || "Ошибка восстановления") %>,

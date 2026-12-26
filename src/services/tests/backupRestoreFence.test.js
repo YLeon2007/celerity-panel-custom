@@ -232,6 +232,19 @@ test('existing Rebuild owner blocks historical upload before destructive dispatc
     }, { allowStaleUnlock: false });
 }));
 
+test('restore omits historical admins BSON and metadata but still stages other collections', async t => fixture(t, async f => {
+    const archiveMember = name => join(f.dump, name);
+    const adminMetadata = gzipSync(JSON.stringify({ collectionName: 'admins' }));
+    fs.writeFileSync(archiveMember('admins.metadata.json.gz'), adminMetadata);
+    fs.copyFileSync(archiveMember('ordinary.bson.gz'), archiveMember('admins.bson.gz'));
+    f.pack();
+    await f.restore();
+    const [{ leafs, args }] = f.state.dispatch;
+    assert.equal(leafs.some(name => name.startsWith('admins.')), false, 'protected files must not reach the child');
+    assert.ok(leafs.includes('ordinary.bson.gz'));
+    assert.ok(args.flatMap((arg, i) => arg === '--nsExclude' ? [args[i + 1]] : []).includes(`${dbName}.admins`));
+}));
+
 test('restore wins under the shared owner and physically strips historical admission even for a child ignoring filters', async t => fixture(t, async f => {
     fs.copyFileSync(join(f.dump, `${lockName}.bson.gz`), join(f.dump, `${driftName}.bson.gz`));
     fs.writeFileSync(join(f.dump, `${driftName}.metadata.json.gz`), gzipSync(JSON.stringify({ collectionName: driftName })));

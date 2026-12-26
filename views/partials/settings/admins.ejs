@@ -21,26 +21,6 @@
         .panel-admin-dialog p, .panel-admin-dialog a { overflow-wrap: anywhere; }
         .panel-admin-dialog fieldset { min-width: 0; border: 0; padding: 0; margin: 14px 0 0; }
         .panel-admin-dialog .panel-admin-actions { justify-content: flex-end; margin-top: 16px; }
-        @media (prefers-color-scheme: light) {
-            #tab-admins {
-                color-scheme: light;
-                --bg-secondary: #fff;
-                --bg-tertiary: #f3f4f6;
-                --bg-elevated: #f3f4f6;
-                --bg-hover: #e8eaf0;
-                --border: #d2d7e0;
-                --border-light: #b4bece;
-                --glass-border: var(--border);
-                --text-primary: #171a27;
-                --text-secondary: #445067;
-                --text-muted: #48556c;
-                --accent: #4537b5;
-                --danger: #96243c;
-                --success: #146447;
-            }
-            #tab-admins > .card { background: var(--bg-secondary); color: var(--text-primary); }
-            #tab-admins > .card > .card-header { background: transparent; }
-        }
         @media (max-width: 600px) {
             .panel-admin-row { grid-template-columns: minmax(0, 1fr); gap: 8px; }
             .panel-admin-dialog { padding: 16px; }

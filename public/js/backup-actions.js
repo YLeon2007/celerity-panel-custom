@@ -85,7 +85,7 @@
         const confirmTemplate = getMessage(
             i18n,
             ['restoreUploadConfirm', 'restoreConfirm'],
-            'Restore database from "{filename}"?\n\nCurrent data will be replaced!'
+            'Restore database from "{filename}"?\n\nData in the restored collections will be replaced. Administrators, their passwords and two-factor authentication (2FA) will not change.'
         );
         if (!confirm(confirmTemplate.replace('{filename}', file.name))) {
             input.value = '';

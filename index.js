@@ -401,21 +401,6 @@ const Admin = require('./src/models/adminModel');
 const totpService = require('./src/services/totpService');
 const rateLimit = require('express-rate-limit');
 
-const API_LOGIN_2FA_PENDING_TTL_MS = 10 * 60 * 1000;
-
-function clearApiLogin2faPending(req) {
-    if (req.session) {
-        delete req.session.apiLogin2faPending;
-    }
-}
-
-function isApiLogin2faPendingValid(req) {
-    const pending = req.session?.apiLogin2faPending;
-    const age = Date.now() - pending?.createdAt;
-    return !!(panelAdminSessions.proofBinding(pending) && pending.factorEnabled === true && pending.secretEncrypted
-        && age >= 0 && age < API_LOGIN_2FA_PENDING_TTL_MS);
-}
-
 const apiLoginLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     max: 10,
@@ -444,7 +429,7 @@ app.post('/api/login', apiLoginLimiter, async (req, res) => {
         }
 
         if (proof.factorEnabled) {
-            if (!await panelAdminSessions.beginTotpLogin(req, 'apiLogin2faPending', { ...proof, createdAt: Date.now() }, admin.passwordHash)) {
+            if (!await panelAdminSessions.beginTotpLogin(req, 'api', { ...proof, createdAt: Date.now() }, admin.passwordHash)) {
                 return res.status(401).json({ error: 'Invalid username or password' });
             }
 
@@ -473,8 +458,9 @@ app.post('/api/login', apiLoginLimiter, async (req, res) => {
 
 app.post('/api/login/totp', apiTotpVerifyLimiter, async (req, res) => {
     try {
-        if (!isApiLogin2faPendingValid(req)) {
-            clearApiLogin2faPending(req);
+        const pending = panelAdminSessions.getLoginChallenge(req.session, 'api');
+        if (!pending) {
+            panelAdminSessions.clearLoginChallenge(req, 'api');
             return res.status(401).json({ error: 'Invalid username or password' });
         }
 
@@ -483,7 +469,6 @@ app.post('/api/login/totp', apiTotpVerifyLimiter, async (req, res) => {
             return res.status(400).json({ error: 'Verification code required' });
         }
 
-        const pending = req.session.apiLogin2faPending;
         const secret = totpService.decryptSecret(pending.secretEncrypted);
         const isValid = await totpService.verifyToken({ secret, token });
         if (!isValid) {
@@ -491,8 +476,8 @@ app.post('/api/login/totp', apiTotpVerifyLimiter, async (req, res) => {
             return res.status(401).json({ error: 'Invalid username or password' });
         }
 
-        if (!await panelAdminSessions.completeLogin(req, pending)) {
-            clearApiLogin2faPending(req);
+        if (!await panelAdminSessions.completeLogin(req, pending, { surface: 'api' })) {
+            panelAdminSessions.clearLoginChallenge(req, 'api');
             return res.status(401).json({ error: 'Invalid username or password' });
         }
 
@@ -509,7 +494,6 @@ app.post('/api/login/totp', apiTotpVerifyLimiter, async (req, res) => {
 
 app.post('/api/logout', (req, res) => {
     const username = req.session?.adminUsername;
-    if (!req.session) return res.json({ success: true });
     panelAdminSessions.destroyPanelSession(req, (err) => {
         if (err) logger.error('[API] Session destroy error on logout:', err.message);
         if (username) {

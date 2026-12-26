@@ -241,7 +241,7 @@
     "backupError": "Backup error",
     "restoringDb": "Restoring database...",
     "dbRestored": "Database restored! Reloading...",
-    "restoreConfirm": "Restore database from \"{filename}\"?\n\n⚠️ Current data will be replaced!",
+    "restoreConfirm": "Restore database from \"{filename}\"?\n\n⚠️ Data in the restored collections will be replaced. Administrators, their passwords and two-factor authentication (2FA) will not change.",
     "backupDb": "Backup DB",
     "restoreDb": "Restore DB",
     "showAll": "Show all",
@@ -1432,7 +1432,7 @@
     "noBackups": "No backups available",
     "localBackups": "Local",
     "s3Backups": "S3 (cloud)",
-    "restoreConfirm": "Restore from this backup?\n\n⚠️ Current data will be replaced!",
+    "restoreConfirm": "Restore from this backup?\n\n⚠️ Data in the restored collections will be replaced. Administrators, their passwords and two-factor authentication (2FA) will not change.",
     "restoring": "Restoring...",
     "restored": "Database restored! Reloading...",
     "restoreError": "Restore error",
@@ -1730,7 +1730,7 @@
     "restoring": "Restoring...",
     "restored": "Database restored",
     "selectFile": "Select backup file (.tar.gz)",
-    "confirmRestore": "This will replace all data. Continue?"
+    "confirmRestore": "Data in the restored collections will be replaced. Administrators, their passwords and two-factor authentication (2FA) will not change. Continue?"
   },
   "errors": {
     "SETUP_IDENTITY_INVALID": "The SSH identity request is invalid.",

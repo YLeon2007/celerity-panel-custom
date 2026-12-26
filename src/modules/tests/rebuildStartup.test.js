@@ -15,10 +15,11 @@ net.Server.prototype.listen = noIO('network listen');
 const http = require('node:http');
 const { EventEmitter } = require('node:events');
 const admin = { _id: 'b'.repeat(24), username: 'startup-fixture', authVersion: 3 };
-const requests = (app, method, url, headers = {}, body) => new Promise(resolve => {
+const adminSession = { authenticated: true, adminId: admin._id, adminUsername: admin.username, authVersion: admin.authVersion };
+const requests = (app, method, url, headers = {}, body, session = adminSession) => new Promise(resolve => {
     const req = new http.IncomingMessage(new net.Socket());
     Object.assign(req, { url, method, headers, sessionID: 'startup-fixture',
-        session: { authenticated: true, adminId: admin._id, adminUsername: admin.username, authVersion: admin.authVersion } });
+        session: { ...session } });
     if (body) req.push(body);
     req.push(null);
     const res = new http.ServerResponse(req);
@@ -180,7 +181,20 @@ async function verify(app) {
         assert.equal(result.status, 403); assert.equal(result.body.code, 'CSRF_TOKEN_INVALID');
     }
     assert.deepEqual((await requests(app,'GET','/api/cascade/rebuild/mode')).body,{mode:'rebuild'});
-    const journal = await requests(app, 'GET', '/api/cascade/rebuild/operations/11111111-1111-4111-8111-111111111111/journal',
+    const journalPath = '/api/cascade/rebuild/operations/11111111-1111-4111-8111-111111111111/journal';
+    const actorless = { authenticated: true };
+    // The entrypoint now rejects actorless sessions before mounting. Keep the
+    // original 403/no-store assertion at the journal's own mounted boundary.
+    assert.equal((await requests(app, 'GET', journalPath, {}, undefined, actorless)).status, 401);
+    const fromRoot = Module.createRequire(process.argv[1]);
+    const journalMount = fromRoot('express')();
+    journalMount.use('/api/cascade', fromRoot('./src/middleware/auth'),
+        fromRoot('./src/routes/cascadeRebuild').routerForRebuild({ service: {},
+            operations: { get: noIO('actorless journal lookup') } }));
+    const withoutActor = await requests(journalMount, 'GET', journalPath, {}, undefined, actorless);
+    assert.equal(withoutActor.cacheControl, 'no-store');
+    assert.equal(withoutActor.status, 403);
+    const journal = await requests(app, 'GET', journalPath,
         { 'sec-fetch-site': 'cross-site' });
     assert.equal(journal.cacheControl, 'no-store');
     assert.equal(journal.status, 403); // authenticated, but outside the journal's session read scope

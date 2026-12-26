@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const { panelAdminFixture } = require('../../services/tests/helpers/panelAdminFixture');
 const cp = require('node:child_process');
-const { randomUUID } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const { EventEmitter, once } = require('node:events');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -193,7 +193,8 @@ test('mounted backup/restore keep the stock wire and effects with observation of
         assert.equal(cmd, 'mongorestore');
         effects.push('restore');
         assert.deepEqual(argv, ['--uri', mongoUri, '--drop', '--gzip', '--stopOnError', '--writeConcern', '{"w":"majority"}',
-            '--nsExclude', `${dbName}.c3_rebuild_locks`, '--nsExclude', `${dbName}.c3maindrift`, '--db', dbName, argv.at(-1)]);
+            '--nsExclude', `${dbName}.c3_rebuild_locks`, '--nsExclude', `${dbName}.c3maindrift`, '--nsExclude', `${dbName}.admins`,
+            '--db', dbName, argv.at(-1)]);
         assert.deepEqual(opts, { stdio: 'ignore' });
         assert.deepEqual(fs.readdirSync(argv.at(-1)).sort(), ['ordinary.bson.gz', 'ordinary.metadata.json.gz']);
         assert.deepEqual(fs.readFileSync(path.join(argv.at(-1), 'ordinary.bson.gz')), bson);
@@ -391,4 +392,42 @@ test('both shipped backup UIs send the journal ID on their stock requests only',
         ] : []);
         for (const r of requests) assert.equal(r.headers?.['X-Rebuild-Operation-Id'], enabled ? id : undefined);
     }
+});
+
+test('restore confirmations explain admin preservation in every locale and in the upload fallback', async () => {
+    const root = path.join(__dirname, '../../..');
+    const browser = fs.readFileSync(path.join(root, 'public/js/backup-actions.js'), 'utf8');
+    const assetTag = `/js/backup-actions.js?v=${createHash('sha256').update(browser).digest('hex').slice(0, 16)}`;
+    const { renderFile } = require('ejs');
+    for (const [lang, message] of Object.entries({
+        en: /Administrators, their passwords and two-factor authentication \(2FA\) will not change\./,
+        ru: /Учётные записи администраторов, их пароли и двухфакторная аутентификация \(2FA\) не изменятся\./,
+        'zh-CN': /管理员账号、密码和双重身份验证（2FA）保持不变。/,
+    })) {
+        const locales = require(`../../locales/${lang}.json`);
+        assert.match(locales.dashboard.restoreConfirm, message);
+        assert.match(locales.settings.restoreConfirm, message);
+        assert.match(locales.backup.confirmRestore, message);
+        assert.match(locales.dashboard.restoreConfirm, /\{filename\}/);
+        const t = key => key.split('.').reduce((value, segment) => value?.[segment], locales) || key;
+        const dashboard = await renderFile(path.join(root, 'views/dashboard.ejs'), { t, lang, locales, stats: { nodes: {}, users: {} }, nodes: [] });
+        const settings = await renderFile(path.join(root, 'views/settings.ejs'), {
+            lang, locales, t, title: locales.settings.title, page: 'settings', message: null, error: null, appVersion: 'fixture',
+            admin: { username: 'fixture', twoFactor: { enabled: false } }, csrfToken: 'fixture-csrf',
+            settings: {}, config: { MONGO_URI: 'mongodb://fixture/' }, ssl: {}, apiKeys: [], validScopes: [], webhookEvents: [],
+            baseUrl: 'http://panel.test', topHwidUsers: [], homepageInfo: {}, migrationGroups: [], marzbanCfg: {}, accessLogNodes: [], realityGuardEnabled: false,
+        });
+        for (const html of [dashboard, settings]) assert.ok(html.includes(`${assetTag}"`));
+        assert.ok(dashboard.includes(`restoreConfirm: ${JSON.stringify(locales.dashboard.restoreConfirm)}`));
+        assert.ok(settings.includes(`restoreUploadConfirm: ${JSON.stringify(locales.dashboard.restoreConfirm)}`));
+        assert.ok(settings.includes(`restoreConfirm: ${JSON.stringify(locales.settings.restoreConfirm)}`));
+    }
+    const window = {};
+    const ctx = vm.createContext({ window, confirm(message) {
+        assert.match(message, /"example\.tgz"/);
+        assert.match(message, /Administrators, their passwords and two-factor authentication \(2FA\) will not change\./);
+        return false;
+    } });
+    vm.runInContext(browser, ctx);
+    assert.equal(await window.CelerityBackupActions.restoreBackupFromFile({ files: [{ name: 'example.tgz' }] }), false);
 });

@@ -11,6 +11,9 @@ const { checkGzip } = require('./backupRestoreGzip');
 const { bsonReader } = require('./backupRestoreBson');
 
 const EXCLUDED_COLLECTIONS = Object.freeze([REBUILD_LOCK_COLLECTION, MAIN_DRIFT_COLLECTION]);
+// Backups still contain admins. Panel restores must not roll back credentials
+// or session revocation state, or re-create a deleted administrator.
+const RESTORE_EXCLUDED_COLLECTIONS = Object.freeze([...EXCLUDED_COLLECTIONS, 'admins']);
 const block = 512;
 const MiB = 1024 * 1024;
 // Match the stock multipart cap and bound decompression at each layer.
@@ -87,8 +90,8 @@ function header(bytes) {
 
 // Never extract the supplied tar tree. Read only normal directories/files with
 // canonical names; materialize only the chosen DB's ordinary dump members.
-// No historical lock or MAIN diagnostic BSON/metadata reaches disk in the
-// tool's input. Neither the original archive nor another DB is passed.
+// No historical lock, MAIN diagnostic or admin BSON/metadata reaches disk in
+// the tool's input. Neither the original archive nor another DB is passed.
 async function stageDump(archivePath, dbName, dbDir) {
     // Reject special files/symlinks. Open nonblocking so a FIFO cannot hold
     // preflight; check and read the same descriptor even if its name changes.
@@ -181,7 +184,7 @@ async function stageArchive(archive, dbName, dbDir) {
                         const member = /^([A-Za-z0-9_][A-Za-z0-9_.-]*)\.(bson|metadata\.json)\.gz$/.exec(leaf);
                         if (!member || member[1].startsWith('system.') || size < 1) throw invalid();
                         const [, collection, kind] = member;
-                        if (!EXCLUDED_COLLECTIONS.includes(collection)) {
+                        if (!RESTORE_EXCLUDED_COLLECTIONS.includes(collection)) {
                             dst = join(dbDir, leaf);
                             if (!copied.has(collection)) copied.set(collection, new Set());
                             copied.get(collection).add(kind);
@@ -237,4 +240,4 @@ async function stageArchive(archive, dbName, dbDir) {
 const validDatabase = name => typeof name === 'string' && /^[A-Za-z0-9_-]+$/.test(name) &&
     !['admin', 'config', 'local'].includes(name.toLowerCase());
 
-module.exports = { stageDump, validDatabase, archiveByteLimit, EXCLUDED_COLLECTIONS };
+module.exports = { stageDump, validDatabase, archiveByteLimit, EXCLUDED_COLLECTIONS, RESTORE_EXCLUDED_COLLECTIONS };

@@ -181,16 +181,31 @@ test('rollback does not accept an arbitrary store codec as proof of what OLD can
     assert.deepEqual([...db.values()], [pending]);
 });
 
-test('rollback refuses to classify old-authenticated rows without panel identity or delete a live SID carrying a login proof', async t => {
+test('rollback refuses to classify old-authenticated rows without panel identity', async t => {
     const { purgePanelSessions } = require('../panelSessionRollback');
     modelAdmin(t);
-    for (const opaque of [{ cookie, authenticated: 'truthy' }, { ...active, ...apiPending }, { ...active, ...pending }]) {
-        const { store, db, calls } = fixture({ pending, opaque });
-        await assert.rejects(purgePanelSessions(store, { rollback: true }), safeRefusal);
-        assert.equal(calls.ids, 3);
-        assert.deepEqual(calls.destroy, []);
-        assert.deepEqual([...db.values()], [pending, opaque]);
-    }
+    const opaque = { cookie, authenticated: 'truthy' };
+    const { store, db, calls } = fixture({ pending, opaque });
+    await assert.rejects(purgePanelSessions(store, { rollback: true }), safeRefusal);
+    assert.equal(calls.ids, 3);
+    assert.deepEqual(calls.destroy, []);
+    assert.deepEqual([...db.values()], [pending, opaque]);
+});
+
+test('rollback deletes authenticated residual OLD login fields and preserves NEW-only and settings rows', async t => {
+    const { purgePanelSessions } = require('../panelSessionRollback');
+    modelAdmin(t);
+    const oldPanel = { ...active, ...pending };
+    const oldApi = { ...active, ...apiPending };
+    const oldApiNull = { ...active, apiLogin2faPending: null };
+    const oldPanelMalformed = { ...active, panelTotpPending: false };
+    const settings = { ...active, panelTotpPending: { type: 'settings' } };
+    const newPanel = { cookie, panelLoginChallenge: pending.panelTotpPending };
+    const newApi = { cookie, apiLoginChallenge: apiPending.apiLogin2faPending };
+    const { store, db, calls } = fixture({ oldPanel, oldApi, oldApiNull, oldPanelMalformed, settings, newPanel, newApi, foreign });
+    await purgePanelSessions(store, { rollback: true });
+    assert.deepEqual(calls.destroy, ['oldPanel', 'oldApi', 'oldApiNull', 'oldPanelMalformed']);
+    assert.deepEqual([...db.values()], [settings, newPanel, newApi, foreign]);
 });
 
 test('rollback claims are generation-scoped and only exact false or explicit release clears the marker', async t => {
@@ -293,9 +308,12 @@ test('standalone node -e sweeps real Redis and closes its dedicated connection',
     t.diagnostic(`Redis ${version}`);
     const fixtures = { 'sess:live': JSON.stringify(legacy), 'sess:stale': JSON.stringify(stale),
         'sess:pending-panel': JSON.stringify(pending), 'sess:pending-api': JSON.stringify(apiPending),
+        'sess:old-login-residue': JSON.stringify({ ...legacy, apiLogin2faPending: false }),
+        'sess:new-panel': JSON.stringify({ cookie, panelLoginChallenge: { type: 'login' } }),
+        'sess:new-api': JSON.stringify({ cookie, apiLoginChallenge: { username: legacy.adminUsername } }),
         'sess:malformed': '{', 'sess:foreign': JSON.stringify(foreign), 'other:stale': JSON.stringify(stale) };
     for (const [key, value] of Object.entries(fixtures)) await client.set(key, value, 'EX', 120);
-    const retained = ['sess:live', 'sess:malformed', 'sess:foreign', 'other:stale'];
+    const retained = ['sess:live', 'sess:malformed', 'sess:foreign', 'sess:new-panel', 'sess:new-api', 'other:stale'];
     const expirations = new Map();
     for (const key of retained) expirations.set(key, await client.pexpiretime(key));
     const cwd = resolve(__dirname, '../../..');

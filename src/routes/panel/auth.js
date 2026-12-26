@@ -1,5 +1,6 @@
 const router = require('express').Router();
 const bcrypt = require('bcryptjs');
+const rateLimit = require('express-rate-limit');
 
 const Admin = require('../../models/adminModel');
 const totpService = require('../../services/totpService');
@@ -8,7 +9,6 @@ const { originMatchesHost } = require('./csrf');
 const logger = require('../../utils/logger');
 const {
     loginLimiter,
-    totpVerifyLimiter,
     clearPanelTotpPending,
     clearPanelLoginTotpLockout,
     setPanelLoginTotpLockout,
@@ -18,6 +18,36 @@ const {
     renderPanelTotpPage,
     redirectSettingsSecurity,
 } = require('./helpers');
+
+function getPending(req, { clearInvalid = true } = {}) {
+    const login = panelAdminSessions.getLoginChallenge(req.session, 'panel');
+    if (login) return login;
+    if (clearInvalid) panelAdminSessions.clearLoginChallenge(req, 'panel');
+    // Keep the shared legacy slot only for setup and settings, never login.
+    if (['setup', 'settings'].includes(req.session?.panelTotpPending?.type)) return getPanelTotpPending(req, { clearInvalid });
+    return null;
+}
+
+const totpVerifyLimiter = rateLimit({
+    windowMs: 10 * 60 * 1000,
+    max: 8,
+    standardHeaders: true,
+    legacyHeaders: false,
+    handler: async (req, res) => {
+        logger.warn(`[Panel] TOTP verify rate limit exceeded (IP: ${req.ip})`);
+        const message = res.locals.t?.('auth.tooManyTotpAttempts') || 'Too many verification attempts. Try again later.';
+        const pending = getPending(req, { clearInvalid: false });
+        if (pending?.type === 'login') {
+            setPanelLoginTotpLockout(req, req.rateLimit?.resetTime);
+            panelAdminSessions.clearLoginChallenge(req, 'panel');
+            return res.redirect('/panel/login');
+        }
+        if (pending?.type === 'settings') return redirectSettingsSecurity(res, { error: message });
+        if (pending) return renderPanelTotpPage(res, pending, message);
+        if (req.session?.authenticated) return redirectSettingsSecurity(res, { error: message });
+        return res.redirect('/panel/login');
+    },
+});
 
 function renderSetupPage(res, { error = null, enableTotp = false, formData = {} } = {}) {
     return res.render('setup', {
@@ -36,15 +66,11 @@ router.get('/login', async (req, res) => {
 
         const loginLockout = getPanelLoginTotpLockout(req);
         if (loginLockout) {
-            const pendingForLockout = getPanelTotpPending(req, { clearInvalid: false });
-            if (pendingForLockout?.type === 'login') {
-                clearPanelTotpPending(req);
-            }
-
+            panelAdminSessions.clearLoginChallenge(req, 'panel');
             return renderPanelLoginPage(req, res, { status: 429 });
         }
 
-        const pending = getPanelTotpPending(req);
+        const pending = getPending(req);
         if (pending && (pending.type === 'login' || pending.type === 'setup')) {
             return res.redirect('/panel/totp');
         }
@@ -151,11 +177,7 @@ router.post('/login', loginLimiter, async (req, res) => {
     try {
         const lockout = getPanelLoginTotpLockout(req);
         if (lockout) {
-            const pendingForLockout = getPanelTotpPending(req, { clearInvalid: false });
-            if (pendingForLockout?.type === 'login') {
-                clearPanelTotpPending(req);
-            }
-
+            panelAdminSessions.clearLoginChallenge(req, 'panel');
             return renderPanelLoginPage(req, res, { status: 429 });
         }
 
@@ -189,7 +211,7 @@ router.post('/login', loginLimiter, async (req, res) => {
                 type: 'login',
                 createdAt: Date.now(),
             };
-            if (!await panelAdminSessions.beginTotpLogin(req, 'panelTotpPending', pending, admin.passwordHash)) {
+            if (!await panelAdminSessions.beginTotpLogin(req, 'panel', pending, admin.passwordHash)) {
                 return renderPanelLoginPage(req, res, {
                     error: res.locals.t?.('auth.invalidCredentials') || 'Invalid username or password',
                 });
@@ -218,7 +240,7 @@ router.post('/login', loginLimiter, async (req, res) => {
 // GET /panel/totp - Universal TOTP confirmation page
 router.get('/totp', async (req, res) => {
     try {
-        const pending = getPanelTotpPending(req);
+        const pending = getPending(req);
         if (!pending) {
             if (req.session?.authenticated) {
                 return redirectSettingsSecurity(res, { error: res.locals.t?.('auth.totpPendingExpired') || 'TOTP session expired' });
@@ -243,7 +265,7 @@ router.get('/totp', async (req, res) => {
 
 // POST /panel/totp - Universal TOTP confirmation handler
 router.post('/totp', totpVerifyLimiter, async (req, res) => {
-    const pending = getPanelTotpPending(req);
+    const pending = getPending(req);
     if (!pending) {
         if (req.session?.authenticated) {
             return redirectSettingsSecurity(res, { error: res.locals.t?.('auth.totpPendingExpired') || 'TOTP session expired' });
@@ -295,8 +317,8 @@ router.post('/totp', totpVerifyLimiter, async (req, res) => {
                 return renderPanelTotpPage(res, pending, res.locals.t?.('auth.invalidTotp') || 'Invalid verification code');
             }
 
-            if (!await panelAdminSessions.completeLogin(req, pending)) {
-                clearPanelTotpPending(req);
+            if (!await panelAdminSessions.completeLogin(req, pending, { surface: 'panel' })) {
+                panelAdminSessions.clearLoginChallenge(req, 'panel');
                 return res.redirect('/panel/login');
             }
 
@@ -403,7 +425,6 @@ router.post('/totp', totpVerifyLimiter, async (req, res) => {
 // GET /panel/logout
 router.get('/logout', (req, res) => {
     const username = req.session?.adminUsername;
-    if (!req.session) return res.redirect('/panel/login');
     panelAdminSessions.destroyPanelSession(req, (err) => {
         if (err) logger.error('[Panel] Session destroy error on logout:', err.message);
         if (username) {

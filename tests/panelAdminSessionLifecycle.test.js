@@ -82,23 +82,34 @@ function fixtures(t, { sessionsReady = true } = {}) {
         async changePassword(_username, next) { admin.passwordHash = await bcrypt.hash(next, 4); },
     };
     const totp = { decryptSecret: value => value, generateSecret: () => 'setup-secret', encryptSecret: value => value,
-        verifyToken: async () => { await gate?.(); return true; } };
+        verifyToken: async () => await gate?.() ?? true };
     const apiLogger = { ...quiet, logEmitter: new EventEmitter(), getRecentLogs: () => ['fixture-history'] };
     const app = express();
     const listener = require('node:http').createServer(app);
+    const sockets = new Set();
+    listener.on('connection', socket => {
+        sockets.add(socket);
+        socket.once('close', () => sockets.delete(socket));
+    });
     app.use(express.json());
     const rows = new Map();
-    let store, generations = 0, sessionWrites = 0, readFails = false, writeFails = false, loseSessionWrite = false;
+    let store, generations = 0, sessionWrites = 0, sessionTouches = 0, readFails = false, writeFails = false, loseSessionWrite = false;
+    let readSessionGate, destroySessionGate;
     const redis = {
         status: 'ready',
-        async get(key) { if (readFails) throw new Error('fixture Redis read failure'); return rows.get(key); },
+        async get(key) {
+            if (readFails) throw new Error('fixture Redis read failure');
+            const snapshot = rows.get(key);
+            await readSessionGate?.(key);
+            return snapshot;
+        },
         async set(key, value) {
             if (writeFails) throw new Error('fixture Redis write failure');
             sessionWrites++;
             if (!loseSessionWrite) rows.set(key, value);
         },
-        async del(keys) { keys.forEach(key => rows.delete(key)); },
-        async expire() {},
+        async del(keys) { await destroySessionGate?.(keys); keys.forEach(key => rows.delete(key)); },
+        async expire() { sessionTouches++; },
         async *scanIterator() { yield* [...rows.keys()]; },
     };
     app.use((req, res, next) => { res.render = (view, body) => res.json({ view, ...body }); next(); });
@@ -168,7 +179,10 @@ function fixtures(t, { sessionsReady = true } = {}) {
             renderSettings: (_req, res, locals) => res.render('settings', locals) });
     app.use('/panel', settings);
     listener.listen(0, '127.0.0.1');
-    t.after(() => { listener.closeAllConnections(); return new Promise(resolve => listener.close(resolve)); });
+    t.after(() => {
+        for (const socket of sockets) socket.destroy(); // Includes upgraded sockets.
+        return new Promise(resolve => listener.close(resolve));
+    });
     const ready = once(listener, 'listening');
     async function request(path, { body, cookie, headers = {}, method = body === undefined ? 'GET' : 'POST' } = {}) {
         await ready;
@@ -186,10 +200,11 @@ function fixtures(t, { sessionsReady = true } = {}) {
     }
     return { app, listener, ready, request, seed, get store() { return store; }, writes, events, panelSessions, apiLogger, rollback,
         startSessions, generations: () => generations, sessionWrites: () => sessionWrites, credentialWrites: () => credentialWrites,
+        sessionTouches: () => sessionTouches, pauseSessionRead(fn) { readSessionGate = fn; }, pauseSessionDestroy(fn) { destroySessionGate = fn; },
         redisStatus(next) { redis.status = next; },
         readFails(next = true) { readFails = next; }, writeFails() { writeFails = true; },
         loseSessionWrite() { loseSessionWrite = true; },
-        current: fresh, change(next) { admin = next; }, fail() { unavailable = true; }, pauseTotp(p) { gate = p; },
+        current: fresh, change(next) { admin = next; }, fail(next = true) { unavailable = next; }, pauseTotp(p) { gate = p; },
         addAdmin(row) { additionalAdmins.set(row._id, row); },
         pauseLookup(p) { lookupGate = p; }, pauseNameLookup(p) { usernameGate = p; },
         loseWriteAck() { loseWriteAck = true; } };
@@ -198,7 +213,9 @@ function cookie(r) { return r.headers.get('set-cookie')?.split(';', 1)[0]; }
 const body = { username: 'owner', password };
 const legacy = { authenticated: true, adminUsername: 'owner' };
 const getStored = (f, sid) => f.panelSessions.getStoredSession(f.store, sid);
+const storedSid = signed => decodeURIComponent(signed.slice('connect.sid='.length)).split('.')[0].slice(2);
 const putStored = (f, sid, row) => new Promise((resolve, reject) => f.store.set(sid, row, error => error ? reject(error) : resolve()));
+const touchStored = (f, sid, row) => new Promise((resolve, reject) => f.store.touch(sid, row, error => error ? reject(error) : resolve()));
 const destroyStored = (f, sid) => new Promise((resolve, reject) => f.store.destroy(sid, error => error ? reject(error) : resolve()));
 const probe = (f, identity) => f.request('/panel/settings/update-status',
     { ...identity, method: 'HEAD', headers: { 'X-Panel-Update-Session': '1' } });
@@ -330,6 +347,19 @@ for (const surface of ['panel', 'api']) {
         const f = fixtures(t);
         const start = await f.request(`/${surface}/login`, { body });
         const pending = cookie(start);
+        assert.ok(pending);
+        const stored = await getStored(f, storedSid(pending));
+        assert.equal(Object.hasOwn(stored, 'panelTotpPending'), false);
+        assert.equal(Object.hasOwn(stored, 'apiLogin2faPending'), false);
+        const key = surface === 'api' ? 'apiLoginChallenge' : 'panelLoginChallenge';
+        assert.equal(stored[key]?.adminId, adminId);
+        if (surface === 'api') {
+            assert.equal(start.status, 202);
+            assert.deepEqual(await start.json(), { success: false, requiresTwoFactor: true, message: 'Two-factor verification required' });
+        } else {
+            assert.equal(start.headers.get('location'), '/panel/totp');
+            assert.equal((await (await f.request('/panel/totp', { cookie: pending })).json()).mode, 'login');
+        }
         const completed = await f.request(surface === 'api' ? '/api/login/totp' : '/panel/totp', { cookie: pending, body: { token: '123456' } });
         const loggedIn = cookie(completed);
         assert.ok(loggedIn && loggedIn !== pending, 'successful completion issues a fresh SID');
@@ -338,6 +368,27 @@ for (const surface of ['panel', 'api']) {
         assert.equal(row.version, 0);
         assert.equal((await f.request('/early', { cookie: pending })).status, 401);
         assert.equal((await f.request('/early', { cookie: loggedIn })).status, 200);
+    });
+
+    test(`${surface}: upgrading requires a new password step for an old login challenge`, async t => {
+        const f = fixtures(t);
+        const old = { ...f.panelSessions.proofFor(f.current()), type: 'login', createdAt: Date.now() };
+        const key = surface === 'api' ? 'apiLogin2faPending' : 'panelTotpPending';
+        const identity = await f.seed({ [key]: old });
+        let verifications = 0;
+        f.pauseTotp(() => { verifications++; throw new Error('Must refuse before verification'); });
+        const response = await f.request(surface === 'api' ? '/api/login/totp' : '/panel/totp', { ...identity, body: { token: '123456' } });
+        assert.equal(verifications, 0);
+        if (surface === 'api') assert.deepEqual(await response.json(), { error: 'Invalid username or password' });
+        else assert.equal(response.headers.get('location'), '/panel/login');
+        assert.equal(response.status, surface === 'api' ? 401 : 302);
+        assert.equal((await f.request('/early', identity)).status, 401);
+        f.pauseTotp(undefined);
+        const replacement = cookie(await f.request(`/${surface}/login`, { ...identity, body }));
+        assert.ok(replacement && replacement !== identity.cookie);
+        const completed = await f.request(surface === 'api' ? '/api/login/totp' : '/panel/totp',
+            { cookie: replacement, body: { token: '123456' } });
+        assert.equal((await f.request('/early', { cookie: cookie(completed) })).status, 200);
     });
 
     test(`${surface}: rollback does not prevent a fresh TOTP login`, async t => {
@@ -363,6 +414,19 @@ for (const surface of ['panel', 'api']) {
     });
 }
 
+test('panel TOTP rate limiting consumes the NEW challenge and preserves the login lockout', async t => {
+    const f = fixtures(t);
+    const start = cookie(await f.request('/panel/login', { body }));
+    f.pauseTotp(() => false);
+    const attempt = () => f.request('/panel/totp', { cookie: start, body: { token: '123456' } });
+    for (let i = 0; i < 8; i++) assert.equal((await attempt()).status, 200);
+    assert.equal((await attempt()).headers.get('location'), '/panel/login');
+    const row = await getStored(f, storedSid(start));
+    assert.equal(Object.hasOwn(row, 'panelLoginChallenge'), false);
+    assert.ok(row.panelLoginTotpLockout.blockedUntil > Date.now());
+    assert.equal((await f.request('/panel/login', { cookie: start, body })).status, 429);
+});
+
 test('new installations admit exactly one no-TOTP bootstrap', async t => {
     const f = fixtures(t);
     f.change(null);
@@ -376,6 +440,9 @@ test('a verified bootstrap TOTP cannot create a second account after plain boots
     const f = fixtures(t);
     f.change(null);
     const first = await f.request('/panel/setup', { body: { ...body, username: 'first', passwordConfirm: password, enableTotp: 'on' } });
+    const setup = await getStored(f, storedSid(cookie(first)));
+    assert.equal(setup.panelTotpPending.type, 'setup');
+    assert.equal(Object.hasOwn(setup, 'panelLoginChallenge'), false);
     let entered, release;
     const started = new Promise(resolve => { entered = resolve; });
     const held = new Promise(resolve => { release = resolve; });
@@ -467,6 +534,122 @@ test('node Setup SSE stops and unsubscribes synchronously after admin revocation
         assert.equal(unsubscribed, 1);
         assert.equal((await reader.read()).done, true);
     } finally { await reader.cancel(); }
+});
+
+function deferred() {
+    let resolve;
+    const promise = new Promise(done => { resolve = done; });
+    return { promise, resolve };
+}
+
+function connectLogs(f, owner, t) {
+    const ws = new WebSocket(`ws://127.0.0.1:${f.listener.address().port}/ws/logs`,
+        { headers: { Cookie: owner.cookie }, handshakeTimeout: 1500 });
+    ws.on('error', () => {});
+    t.after(() => ws.terminate());
+    const status = new Promise((resolve, reject) => {
+        ws.once('unexpected-response', (request, response) => { response.resume(); request.destroy(); resolve(response.statusCode); });
+        ws.once('open', () => resolve(101));
+        ws.once('error', reject);
+    });
+    return { ws, status };
+}
+
+for (const transport of ['SSE', 'WebSocket']) {
+    for (const point of ['before lease creation', 'during the lease authority read']) {
+        test(`${transport}: logout refuses an in-flight admission ${point}`, { timeout: 4000 }, async t => {
+            const f = fixtures(t);
+            const owner = await f.seed();
+            const reached = deferred(), release = deferred();
+            const beforeLease = point === 'before lease creation';
+            if (beforeLease) {
+                let captured = false;
+                f.pauseSessionRead(key => {
+                    if (key === `sess:${owner.sid}` && !captured) {
+                        captured = true;
+                        reached.resolve();
+                        return release.promise;
+                    }
+                });
+            } else {
+                let reads = 0;
+                // HTTP first validates the cookie, then the actual SSE handler opens a lease.
+                f.pauseLookup(() => {
+                    if (++reads === (transport === 'SSE' ? 2 : 1)) {
+                        reached.resolve();
+                        return release.promise;
+                    }
+                });
+            }
+            let reads = 0, subscriptions = 0;
+            const startSse = () => {
+                f.app.get('/events', f.events.setupOperationEvents(async () => { reads++; return { status: 'finished' }; },
+                    { subscribe: () => { subscriptions++; } }));
+                return f.request('/events', owner).then(async response => { await response.text(); return response.status; });
+            };
+            const admission = transport === 'SSE' ? startSse() : connectLogs(f, owner, t).status;
+            await Promise.race([reached.promise, admission.then(() => assert.fail('Transport did not reach the selected barrier'))]);
+            try {
+                const logout = await f.request('/api/logout', { ...owner, method: 'POST' });
+                assert.equal(logout.status, 200);
+                assert.equal(await getStored(f, owner.sid), undefined);
+            } finally { release.resolve(); }
+            assert.equal(await admission, transport === 'SSE' ? 404 : 401);
+            assert.equal(reads, 0);
+            assert.equal(subscriptions, 0);
+            assert.equal(f.apiLogger.logEmitter.listenerCount('log'), 0);
+        });
+    }
+}
+
+test('logout closes admitted SSE and WebSocket leases before Redis deletion acknowledges, without closing other SIDs', { timeout: 4000 }, async t => {
+    const f = fixtures(t);
+    const owner = await f.seed(), other = await f.seed();
+    let unsubscribed = 0;
+    f.app.get('/events', f.events.setupOperationEvents(async () => ({ status: 'running' }),
+        { subscribe: () => () => { unsubscribed++; } }));
+    const response = await f.request('/events', owner);
+    assert.equal(response.status, 200);
+    const reader = response.body.getReader();
+    assert.match(Buffer.from((await reader.read()).value).toString(), /setup-progress/);
+    const { ws, status } = connectLogs(f, owner, t);
+    assert.equal(await status, 101);
+    const socketClosed = once(ws, 'close');
+    const reached = deferred(), release = deferred();
+    f.pauseSessionDestroy(keys => {
+        if (keys.includes(`sess:${owner.sid}`)) { reached.resolve(); return release.promise; }
+    });
+    const logout = f.request('/panel/logout', owner);
+    await Promise.race([reached.promise, logout.then(() => assert.fail('Logout did not reach the destroy barrier'))]);
+    try {
+        await socketClosed;
+        assert.equal((await reader.read()).done, true);
+        assert.equal(unsubscribed, 1);
+        assert.equal(f.apiLogger.logEmitter.listenerCount('log'), 0);
+        const retry = connectLogs(f, owner, t);
+        assert.equal(await retry.status, 401, 'a signed cookie still stored while deleting cannot start a lease');
+        assert.equal((await connectLogs(f, other, t).status), 101);
+    } finally { release.resolve(); await reader.cancel(); }
+    assert.equal((await logout).headers.get('location'), '/panel/login');
+    assert.equal(await getStored(f, owner.sid), undefined);
+});
+
+test('logout closes a persisted SID even if its snapshot failed the HTTP authority check', { timeout: 4000 }, async t => {
+    const f = fixtures(t);
+    const owner = await f.seed();
+    const { ws, status } = connectLogs(f, owner, t);
+    assert.equal(await status, 101);
+    const closed = once(ws, 'close');
+    f.fail();
+    f.pauseSessionDestroy(() => { throw new Error('fixture Redis destroy failure'); });
+    assert.equal((await f.request('/api/logout', { ...owner, method: 'POST' })).status, 200);
+    await closed;
+    assert.equal((await getStored(f, owner.sid)).adminId, adminId, 'the failed delete was not treated as a durable removal');
+    f.fail(false);
+    const before = f.sessionTouches();
+    await touchStored(f, owner.sid, await getStored(f, owner.sid));
+    assert.equal(f.sessionTouches(), before);
+    assert.equal((await connectLogs(f, owner, t).status), 401);
 });
 
 test('migration SSE revocation detaches the observer without ending the import', async t => {
@@ -640,18 +823,66 @@ test('a confirmed password commit requires the same-SID save to succeed', async 
     assert.equal(await getStored(f, other.sid), undefined, 'advisory prune still follows the credential commit');
 });
 
-test('joined rollback sweep and guarded late saves cannot resurrect a revoked SID or an old TOTP proof', async t => {
+test('store set and touch refuse OLD login fields even when falsey, malformed, or only in the latest row', async t => {
+    const f = fixtures(t);
+    const clean = await f.seed({ language: 'ru' });
+    const cleanRow = await getStored(f, clean.sid);
+    const dirty = await f.seed({ apiLogin2faPending: null });
+    const dirtyBound = await f.seed({ ...valid, panelTotpPending: false });
+    const expired = await f.seed({ ...valid, cookie: { expires: '2000-01-01T00:00:00.000Z' } });
+    const before = [f.sessionWrites(), f.sessionTouches()];
+    for (const key of ['panelTotpPending', 'apiLogin2faPending']) {
+        for (const value of [null, false, 0, '', undefined, [], {}, { type: 'login' }]) {
+            const attempt = { ...cleanRow, [key]: value };
+            await assert.rejects(putStored(f, clean.sid, attempt), /Panel session write refused/);
+            await touchStored(f, clean.sid, attempt);
+        }
+    }
+    for (const [target, snapshot] of [[dirty, cleanRow], [dirtyBound, { ...cleanRow, ...valid }], [expired, { ...cleanRow, ...valid }]]) {
+        await assert.rejects(putStored(f, target.sid, snapshot), /Panel session write refused/);
+        await touchStored(f, target.sid, snapshot);
+    }
+    assert.deepEqual([f.sessionWrites(), f.sessionTouches()], before);
+    assert.deepEqual(await getStored(f, clean.sid), cleanRow);
+    assert.equal((await getStored(f, dirty.sid)).apiLogin2faPending, null);
+    assert.equal((await getStored(f, dirtyBound.sid)).panelTotpPending, false);
+    await putStored(f, clean.sid, { ...cleanRow, language: 'en' });
+    await touchStored(f, clean.sid, cleanRow);
+    assert.deepEqual([f.sessionWrites(), f.sessionTouches()], [before[0] + 1, before[1] + 1]);
+});
+
+test('expired NEW challenge is neither verifiable nor eligible for a late set or touch', async t => {
+    const f = fixtures(t);
+    const expired = { ...f.panelSessions.proofFor(f.current()), createdAt: Date.now() - 11 * 60 * 1000 };
+    const identity = await f.seed({ apiLoginChallenge: expired });
+    const snapshot = await getStored(f, identity.sid);
+    const before = [f.sessionWrites(), f.sessionTouches()];
+    let verified = false;
+    f.pauseTotp(() => { verified = true; return false; });
+    await assert.rejects(putStored(f, identity.sid, snapshot), /Panel session write refused/);
+    await touchStored(f, identity.sid, snapshot);
+    assert.deepEqual([f.sessionWrites(), f.sessionTouches()], before);
+    const refusal = await f.request('/api/login/totp', { ...identity, body: { token: '123456' } });
+    assert.equal(refusal.status, 401);
+    assert.equal(verified, false);
+});
+
+test('joined rollback sweep, marker, and late set/touch distinguish OLD and NEW challenges', async t => {
     const f = fixtures(t);
     const revoked = await f.seed();
     const survivor = await f.seed({ ...valid, authVersion: 1 });
     const oldProof = { username: 'owner', secretEncrypted: 'fixture-totp', createdAt: Date.now() };
     const oldPanel = await f.seed({ panelTotpPending: { ...oldProof, type: 'login' } });
     const oldApi = await f.seed({ apiLogin2faPending: oldProof });
-    const currentProof = { ...f.panelSessions.proofFor({ ...f.current(), authVersion: 1 }), type: 'login', createdAt: Date.now() };
-    const pending = await f.seed({ panelTotpPending: currentProof });
-    const removed = [revoked, oldPanel, oldApi, pending];
-    const snapshots = await Promise.all(removed.map(row => getStored(f, row.sid)));
+    const residual = await f.seed({ ...valid, authVersion: 1, panelTotpPending: { ...oldProof, type: 'login' } });
     f.change({ ...f.current(), authVersion: 1 });
+    const pending = await Promise.all(['panel', 'api'].map(async surface => {
+        const signed = cookie(await f.request(`/${surface}/login`, { body }));
+        return { cookie: signed, sid: storedSid(signed), surface };
+    }));
+    const survivingPending = await Promise.all(pending.map(row => getStored(f, row.sid)));
+    const removed = [revoked, oldPanel, oldApi, residual];
+    const snapshots = await Promise.all(removed.map(row => getStored(f, row.sid)));
     let entered, release;
     const started = new Promise(resolve => { entered = resolve; });
     const held = new Promise(resolve => { release = resolve; });
@@ -659,12 +890,33 @@ test('joined rollback sweep and guarded late saves cannot resurrect a revoked SI
     const sweep = f.rollback.purgePanelSessions(f.store, { rollback: true });
     await Promise.race([started, sweep.then(() => assert.fail('sweep did not hold the write gate'))]);
     const before = f.sessionWrites();
+    const refreshes = f.sessionTouches();
     const attempts = removed.map((row, index) => assert.rejects(putStored(f, row.sid, snapshots[index]), /Panel session write refused/));
+    const touches = removed.map((row, index) => touchStored(f, row.sid, snapshots[index]));
     release();
     await sweep;
-    await Promise.all(attempts);
+    await Promise.all([...attempts, ...touches]);
     assert.equal(f.sessionWrites(), before);
+    assert.equal(f.sessionTouches(), refreshes);
     for (const row of removed) assert.equal(await getStored(f, row.sid), undefined);
+    assert.deepEqual(await Promise.all(pending.map(row => getStored(f, row.sid))), survivingPending);
+    const claim = await require('../src/services/panelAdminAdmission').withAdminBoundary(f.rollback.claimPanelRollback);
+    t.after(claim.release);
+    for (const [i, proof] of survivingPending.entries()) {
+        const { sid, cookie: signed, surface } = pending[i];
+        const endpoint = surface === 'api' ? '/api/login/totp' : '/panel/totp';
+        const otherEndpoint = surface === 'api' ? '/panel/totp' : '/api/login/totp';
+        const token = { cookie: signed, body: { token: '123456' } };
+        assert.equal((await f.request(otherEndpoint, token)).status, surface === 'api' ? 302 : 401);
+        const activated = cookie(await f.request(endpoint, token));
+        assert.ok(activated);
+        assert.equal((await f.request('/early', { cookie: activated })).status, 200);
+        const touched = f.sessionTouches();
+        await assert.rejects(putStored(f, sid, proof), /Panel session write refused/);
+        await touchStored(f, sid, proof);
+        assert.equal(f.sessionTouches(), touched);
+        assert.equal(await getStored(f, sid), undefined);
+    }
     assert.equal((await f.request('/early', survivor)).status, 200);
 });
 

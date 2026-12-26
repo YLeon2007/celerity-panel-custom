@@ -3,6 +3,7 @@
 const Admin = require('../models/adminModel');
 const logger = require('../utils/logger');
 const { isDeepStrictEqual } = require('node:util');
+const { buildSessionCookieOptions } = require('../utils/sessionCookie');
 
 const idPattern = /^[a-f0-9]{24}(?![\s\S])/;
 const validVersion = value => Number.isSafeInteger(value) && value >= 0;
@@ -58,9 +59,24 @@ async function assertPanelAdminAuthorityAvailable() {
 }
 
 const leases = new Map();
+const closedSids = new Set();
+const sessionCookieLifetimeMs = buildSessionCookieOptions({}).maxAge;
+
+function closeSid(sid) {
+    if (typeof sid !== 'string' || !sid) return;
+    // Middleware may already have loaded the SID for another request even
+    // when that request has not registered a provisional lease yet.
+    if (!closedSids.has(sid)) {
+        closedSids.add(sid);
+        setTimeout(() => closedSids.delete(sid), sessionCookieLifetimeMs).unref();
+    }
+    for (const group of leases.values()) {
+        for (const lease of group) if (lease.sid === sid) lease.close();
+    }
+}
 
 function openLease(pin, sid) {
-    if (!pin || typeof sid !== 'string' || !sid) return null;
+    if (!pin || closedSids.has(sid)) return null;
     const controller = new AbortController();
     const group = leases.get(pin.id) || new Set();
     const lease = {
@@ -79,10 +95,11 @@ function openLease(pin, sid) {
 // Register before the read. A revocation arriving while a stale DB snapshot is
 // in flight must invalidate the provisional lease before it can admit anything.
 async function openAdminLease(session, sid, transportSignal) {
-    if (transportSignal?.aborted || typeof sid !== 'string' || !sid || sessionExpired(session)) return null;
+    const live = () => !transportSignal?.aborted && !closedSids.has(sid) && !sessionExpired(session);
+    if (typeof sid !== 'string' || !sid || !live()) return null;
     const username = legacyUsername(session);
     const legacy = username ? await readLegacyAdmin(username) : null;
-    if (transportSignal?.aborted) return null;
+    if (!live()) return null;
     const pin = legacy ? { id: normalizeId(legacy._id), username, version: 0 } : binding(session);
     const lease = openLease(pin, sid);
     if (!lease) return null;
@@ -91,7 +108,7 @@ async function openAdminLease(session, sid, transportSignal) {
     else transportSignal?.addEventListener('abort', disconnect, { once: true });
     try {
         const admin = lease.signal.aborted ? null : await readById(pin.id);
-        if (!lease.signal.aborted && !sessionExpired(session) && matchesAdmin(pin, admin) && (!legacy || !hasVersion(admin))) {
+        if (live() && !lease.signal.aborted && matchesAdmin(pin, admin) && (!legacy || !hasVersion(admin))) {
             // A legacy lease remains provisional until same-SID persistence.
             lease.admitted = !legacy;
             return lease;
@@ -205,7 +222,7 @@ async function readLoginProof(proof, { passwordHash } = {}) {
     return matchesProof(admin, proof) && (passwordHash === undefined || passwordHash === admin.passwordHash) ? admin : null;
 }
 
-function regenerate(req) {
+function regenerate(req, challenge) {
     const sid = req.sessionID;
     const id = req.session?.adminId;
     const regenerateSession = () => new Promise((resolve, reject) => req.session.regenerate(error => {
@@ -213,9 +230,20 @@ function regenerate(req) {
         if (error) {
             delete req.session;
             reject(new Error('Panel session regeneration unavailable'));
-        } else resolve();
+        } else if (closedSids.has(sid)) {
+            delete req.session;
+            resolve(false);
+        } else resolve(true);
     }));
-    return withGuardedStore(req.sessionStore, regenerateSession);
+    return withGuardedStore(req.sessionStore, async () => {
+        if (closedSids.has(sid)) return false;
+        if (challenge) {
+            const { surface, proof } = challenge;
+            const current = await getStoredSession(req.sessionStore, sid);
+            if (closedSids.has(sid) || !isDeepStrictEqual(getLoginChallenge(current, surface), proof)) return false;
+        }
+        return regenerateSession();
+    });
 }
 
 function save(req) {
@@ -232,8 +260,34 @@ function getStoredSession(store, sid) {
 const rollback = () => require('./panelSessionRollback');
 const serializeWrite = (store, work) => rollback().serializePanelSessionWrite(store, work);
 const rawStoreWrites = new WeakMap();
+const loadedSids = new WeakMap();
 const newAuthority = new WeakSet();
-const pendingKeys = ['panelTotpPending', 'apiLogin2faPending'];
+// Neither field is interpreted by the predecessor's login endpoints.
+const challengeKeys = Object.freeze({ panel: 'panelLoginChallenge', api: 'apiLoginChallenge' });
+const pendingKeys = Object.values(challengeKeys);
+const hasOldLoginFields = row => rollback().hasOldLoginFields(row);
+const isRecord = row => !!row && typeof row === 'object' && !Array.isArray(row);
+const hasAdminFields = row => ['authenticated', 'adminId', 'authVersion', 'adminUsername'].some(key => Object.hasOwn(row, key));
+const presentChallenges = row => pendingKeys.filter(key => Object.hasOwn(row, key));
+
+function validLoginChallenge(proof, key) {
+    if (!isRecord(proof) || typeof proof.createdAt !== 'number') return false;
+    const age = Date.now() - proof.createdAt;
+    return (key !== challengeKeys.panel || proof.type === 'login') && age >= 0 && age < 10 * 60 * 1000
+        && proof.factorEnabled === true && typeof proof.secretEncrypted === 'string' && !!proof.secretEncrypted && !!proofBinding(proof);
+}
+
+function getLoginChallenge(session, surface) {
+    const key = challengeKeys[surface];
+    if (!isRecord(session) || !pendingKeys.includes(key) || sessionExpired(session)
+        || hasAdminFields(session) || Object.hasOwn(session, 'panelTotpPending') || hasOldLoginFields(session)
+        || presentChallenges(session).length !== 1 || !Object.hasOwn(session, key) || !validLoginChallenge(session[key], key)) return null;
+    return session[key];
+}
+
+function clearLoginChallenge(req, surface) {
+    if (req.session && Object.hasOwn(challengeKeys, surface)) delete req.session[challengeKeys[surface]];
+}
 
 function sessionExpired(session) {
     const expires = session?.cookie?.expires;
@@ -252,45 +306,68 @@ function sameAdmin(pin, session) {
     return current?.id === pin.id && current.username === pin.username;
 }
 
-async function verifyPanelWrite(store, sid, session, fresh) {
-    const pending = pendingKeys.filter(key => Object.hasOwn(session, key)
-        && !(key === 'panelTotpPending' && ['setup', 'settings'].includes(session[key]?.type)));
-    if (session.authenticated !== undefined || Object.hasOwn(session, 'adminId') || hasVersion(session) || Object.hasOwn(session, 'adminUsername')) {
+async function verifyPanelWrite(store, sid, session, { fresh, touch }) {
+    const current = await getStoredSession(store, sid);
+    const live = () => !closedSids.has(sid) && !sessionExpired(session) && !sessionExpired(current);
+    if (!live() || (current != null && (!isRecord(current) || hasOldLoginFields(current)))) return false;
+    if (touch && !current) return false;
+    const pending = presentChallenges(session);
+    if (hasAdminFields(session)) {
         const pin = binding(session);
         if (!pin || pending.length) return false;
-        const current = await getStoredSession(store, sid);
-        if (current ? sessionExpired(current) || !sameAdmin(pin, current) : !fresh) return false;
-        return !!await readAdmin(session);
+        if (current ? !sameAdmin(pin, current) || presentChallenges(current).length || (touch && current.authVersion !== pin.version) : !fresh) return false;
+        return !!await readAdmin(session) && live();
     }
-    if (!pending.length) return true;
-    if (pending.length !== 1) return false;
+    if (current && hasAdminFields(current)) return false;
+    if (!pending.length) return !touch || !presentChallenges(current).length;
+    if (pending.length !== 1 || Object.hasOwn(session, 'panelTotpPending')) return false;
     const [key] = pending;
     const proof = session[key];
-    const age = Date.now() - proof?.createdAt;
-    if ((key === 'panelTotpPending' && proof?.type !== 'login') || typeof proof?.createdAt !== 'number'
-        || !(age >= 0 && age < 10 * 60 * 1000) || proof.factorEnabled !== true || !proof.secretEncrypted) return false;
-    const current = await getStoredSession(store, sid);
-    if (current ? sessionExpired(current) || !isDeepStrictEqual(current[key], proof) : !fresh) return false;
-    return !!await readLoginProof(proof);
+    if (!validLoginChallenge(proof, key)) return false;
+    if (current ? presentChallenges(current).length !== 1 || Object.hasOwn(current, 'panelTotpPending')
+        || !isDeepStrictEqual(current[key], proof) : !fresh) return false;
+    return !!await readLoginProof(proof) && live() && validLoginChallenge(proof, key);
 }
 
 function guardPanelSessionWrites(store) {
     if (rawStoreWrites.has(store)) return;
     const write = store.set.bind(store);
     rawStoreWrites.set(store, write);
-    store.set = (sid, session, callback = () => {}) => {
+    if (typeof store.createSession === 'function') {
+        const inflate = store.createSession.bind(store);
+        store.createSession = (req, value) => {
+            const session = inflate(req, value);
+            loadedSids.set(req, req.sessionID);
+            return session;
+        };
+    }
+    const guard = (raw, touch = false) => (sid, session, callback = () => {}) => {
         // Validate the exact payload to be persisted, not a session object
         // which another continuation may modify across awaits.
-        let snapshot;
-        try { snapshot = JSON.parse(JSON.stringify(session)); }
+        const refused = () => new Error('Panel session write refused');
+        let snapshot, valid = false;
+        try {
+            if (isRecord(session) && !hasOldLoginFields(session)) {
+                snapshot = JSON.parse(JSON.stringify(session));
+                valid = isRecord(snapshot) && !hasOldLoginFields(snapshot)
+                    && presentChallenges(session).every(key => Object.hasOwn(snapshot, key));
+            }
+        }
         catch { return callback(new Error('Invalid panel session snapshot')); }
+        if (!valid) return callback(touch ? undefined : refused());
         return serializeWrite(store, async () => {
             try {
-                if (!await verifyPanelWrite(store, sid, snapshot, newAuthority.has(session))) throw new Error('Panel session write refused');
-                await writeStoredSession(write, sid, snapshot);
-            } finally { newAuthority.delete(session); }
+                if (closedSids.has(sid) || !await verifyPanelWrite(store, sid, snapshot, { fresh: !touch && newAuthority.has(session), touch })
+                    || closedSids.has(sid)) {
+                    if (touch) return; // Do not refresh TTL on a refused snapshot.
+                    throw refused();
+                }
+                await writeStoredSession(raw, sid, snapshot);
+            } finally { if (!touch) newAuthority.delete(session); }
         }).then(() => callback(), error => callback(error));
     };
+    store.set = guard(write);
+    if (typeof store.touch === 'function') store.touch = guard(store.touch.bind(store), true);
 }
 
 function withGuardedStore(store, work) {
@@ -298,18 +375,29 @@ function withGuardedStore(store, work) {
 }
 
 function destroyPanelSession(req, callback) {
-    const session = req.session;
-    revokeSid(session.adminId, req.sessionID);
-    const destroy = () => new Promise((resolve, reject) => session.destroy(error => error ? reject(error) : resolve()));
+    const { session, sessionID: sid, sessionStore: store } = req;
+    const loaded = typeof sid === 'string' && loadedSids.get(req) === sid;
+    if (!loaded && !session) return callback();
+    // Don't accumulate tombstones for newly generated, unsaved anonymous SIDs.
+    if (loaded || session?.authenticated) closeSid(sid);
+    const destroy = () => new Promise((resolve, reject) => {
+        const done = error => error ? reject(error) : resolve();
+        if (session) session.destroy(done);
+        else store.destroy(sid, done); // The authority middleware dropped the local snapshot.
+    });
     return withGuardedStore(req.sessionStore, destroy).then(() => callback(), () => callback(new Error('Panel session destroy unavailable')));
 }
 
 async function acquireRequestLease(req, transportSignal) {
     const { session, sessionStore: store, sessionID: sid } = req;
     const lease = await openAdminLease(session, sid, transportSignal);
+    if (lease && (closedSids.has(sid) || lease.signal.aborted || transportSignal?.aborted)) {
+        lease.close();
+        return null;
+    }
     if (!lease || lease.admitted) return lease;
     const { pin } = lease;
-    const live = () => !transportSignal?.aborted && !lease.signal.aborted && req.session === session && req.sessionID === sid;
+    const live = () => !transportSignal?.aborted && !lease.signal.aborted && !closedSids.has(sid) && req.session === session && req.sessionID === sid;
     try {
         if (!store || !live()) return null;
         const adopted = await serializeWrite(store, async () => {
@@ -318,7 +406,7 @@ async function acquireRequestLease(req, transportSignal) {
             if (!current || sessionExpired(current)) return false;
             const stillLegacy = legacyUsername(current) === pin.username;
             if (!stillLegacy && (!sameAdmin(pin, current) || current.authVersion !== pin.version)) return false;
-            if (current.panelTotpPending?.type === 'login' || current.apiLogin2faPending) return false;
+            if (hasOldLoginFields(current) || presentChallenges(current).length) return false;
             // Check again at the write edge: neither a synthesized 0 nor a
             // late read of an explicitly versioned row proves legacy identity.
             const admin = await readById(pin.id);
@@ -341,17 +429,18 @@ async function acquireRequestLease(req, transportSignal) {
     }
 }
 
-async function activate(req, admin) {
+async function activate(req, admin, challenge) {
     const proof = proofFor(admin);
     if (!proof) throw new Error('Invalid administrator identity');
     const lang = req.session?.language;
+    if (!await regenerate(req, challenge)) return false;
     await Admin.recordSuccessfulLoginById(proof.adminId);
-    await regenerate(req);
     if (lang) req.session.language = lang;
     Object.assign(req.session, { authenticated: true, adminId: proof.adminId, adminUsername: proof.username, authVersion: proof.authVersion });
     newAuthority.add(req.session);
     try { await save(req); }
     catch (error) { delete req.session; throw error; }
+    return true;
 }
 
 // Lazy import: the operation coordinator itself reads admin session identity.
@@ -365,18 +454,18 @@ function completeLogin(req, proof, options) {
         }
         const admin = await readLoginProof(proof, options);
         if (!admin) return false;
-        await activate(req, admin);
-        return true;
+        return activate(req, admin, options?.surface ? { surface: options.surface, proof } : undefined);
     });
 }
 
-function beginTotpLogin(req, key, pending, passwordHash) {
+function beginTotpLogin(req, surface, pending, passwordHash) {
     return boundary(async () => {
-        if (!pending.factorEnabled || !pending.secretEncrypted || !await readLoginProof(pending, { passwordHash })) return false;
+        const key = challengeKeys[surface];
+        if (!pendingKeys.includes(key) || !validLoginChallenge(pending, key) || !await readLoginProof(pending, { passwordHash })) return false;
         // Only the fresh password step may create a pending SID. A loaded
         // snapshot must never recreate a proof after consumption or a sweep.
         const lang = req.session.language;
-        await regenerate(req);
+        if (!await regenerate(req)) return false;
         if (lang) req.session.language = lang;
         req.session[key] = pending;
         newAuthority.add(req.session);
@@ -404,7 +493,7 @@ function bootstrap(req, username, passwordHash, options) {
                 || (found.twoFactor?.secretEncrypted ?? null) !== (options?.twoFactor?.secretEncrypted ?? null)) throw error;
             admin = found;
         }
-        await activate(req, admin);
+        if (!await activate(req, admin)) throw new Error('Administrator session is no longer available');
         return true;
     });
 }
@@ -458,6 +547,7 @@ function changeOwnPassword(req, proof, passwordHash, { confirmedTotp = false } =
             req.session.authVersion = newVersion;
             delete req.session.panelTotpPending;
             delete req.session.apiLogin2faPending;
+            for (const key of pendingKeys) delete req.session[key];
             await save(req);
             const persisted = await getStoredSession(req.sessionStore, sid);
             if (req.sessionID !== sid || !ownProofMatches(persisted, { ...proof, authVersion: newVersion })) throw new Error('Session save could not be confirmed');
@@ -519,5 +609,5 @@ async function acquireResponseLease(req, res) {
 module.exports = { binding, readAdmin, readCompatibleAdmin, assertPanelAdminAuthorityAvailable,
     validatePanelSession, isUpdateSessionProbe, createUpdateSessionProbe,
     guardPanelSessionWrites, destroyPanelSession, revokeAdmin, revokeSid, acquireRequestLease, acquireResponseLease, closeWithLease,
-    proofFor, proofBinding, ownProofMatches, readOwnProof, completeLogin, beginTotpLogin, bootstrap,
+    proofFor, proofBinding, ownProofMatches, readOwnProof, completeLogin, beginTotpLogin, getLoginChallenge, clearLoginChallenge, bootstrap,
     changeOwnPassword, changeOwnFactor, getStoredSession };
