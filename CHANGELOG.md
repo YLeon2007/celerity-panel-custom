@@ -1,5 +1,31 @@
 # Changelog
 
+## v1.6.100 · Доставка прав доступа и очистка Classic MAIN / Access updates and Classic MAIN cleanup
+
+### RU
+
+- Панель отправляет изменения прав доступа Xray на затронутые узлы. При обновлении списка пользователей учитываются актуальные назначения, в том числе после удаления группы.
+- Sync в режиме Classic удаляет из MAIN устаревшие входы, выходы и правила карточки узла, если панель может подтвердить, что сама их записала. Чужие записи и записи, принадлежность которых не подтверждена, сохраняются.
+- Панель отклоняет создание пользователя, если Xray считает его имя совпадающим с существующим без учёта регистра. Существующие имена не меняются.
+
+Ограничение: после назначения учётной записи L2TP отдельного выхода и изменения пользователей Xray может не подняться при перезапуске. Исправление выйдет позже.
+
+### EN
+
+- The panel sends Xray access changes to the affected nodes. User list updates use current assignments, including after a group is deleted.
+- In Classic mode, Sync removes obsolete inbounds, outbounds, and rules from MAIN only when the panel can verify that it wrote them from the node settings. Entries written by others or whose ownership cannot be verified are kept.
+- The panel rejects new usernames that Xray treats as a case-insensitive match for an existing name. Existing names are unchanged.
+
+Known limitation: after assigning a separate outbound to an L2TP account and changing users, Xray may fail to start on restart. A fix will follow in a later release.
+
+### zh-CN
+
+- 面板将 Xray 访问权限变更发送到受影响的节点。更新用户列表时以当前分配为准，删除用户组后也是如此。
+- 在 Classic 模式下，同步仅从 MAIN 中移除面板确认由节点设置写入且已不再使用的入站、出站和规则。其他来源或无法确认归属的条目会保留。
+- 如果新用户名与现有用户名在 Xray 中忽略大小写后相同，面板会拒绝创建。现有用户名不会更改。
+
+已知限制：为 L2TP 账户指定独立出站并更改用户后，Xray 可能在重启时无法启动。此问题将在后续版本修复。
+
 ## v1.6.99 · Наблюдение за Setup и поиск IPv6 / Setup observation and IPv6 detection
 
 ### RU
