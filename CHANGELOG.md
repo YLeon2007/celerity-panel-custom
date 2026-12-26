@@ -1,5 +1,28 @@
 # Changelog
 
+## v1.6.101 · Администраторы панели / Panel administrators
+
+### RU
+
+- В настройках можно добавлять и удалять администраторов с равными правами и сбрасывать их пароли. Удаление или смена пароля отзывает прежние сессии. После выхода из панели её терминал и потоки событий закрываются.
+- Восстановление из локального файла, S3 или загруженного архива сохраняет текущих администраторов, их пароли и 2FA. Новые резервные копии по-прежнему содержат записи администраторов.
+- Другой администратор может проверить исход незавершённой операции Add или Drop после смены сессии либо принять незавершённую задачу мастера. Проверка не запускает операцию заново, а передача задачи не повторяет Setup.
+- Открытая вкладка 1.6.100 может прочитать точный итог своего обновления. Если перед откатом не удаётся подтвердить очистку старых сессий, панель остаётся на текущей версии. Вход с 2FA, начатый в 1.6.100 и не законченный к моменту обновления, нужно начать заново.
+
+### EN
+
+- Settings lets you add and remove administrators with equal privileges and reset their passwords. Removing an administrator or changing their password revokes earlier sessions. Signing out closes the panel terminal and event streams.
+- Restoring from a local file, S3, or an uploaded archive keeps the current administrators, their passwords, and two-factor authentication (2FA). New backups still include administrator records.
+- Another administrator can check the outcome of an unfinished Add or Drop after a session change, or take over an unfinished setup wizard task. Checking the outcome does not replay the operation, and taking over does not rerun Setup.
+- An open 1.6.100 tab can read the exact outcome of its update. If cleanup of old sessions cannot be confirmed before a rollback, the panel stays on its current version. A 2FA sign-in started in 1.6.100 but not completed before the upgrade must be started again.
+
+### zh-CN
+
+- 可在设置中添加和删除权限相同的管理员，也可以重置其密码。删除管理员或更改密码会撤销此前的会话。退出面板后，终端和事件流会关闭。
+- 从本地文件、S3 或上传的归档恢复时，当前管理员、其密码和双重身份验证（2FA）保持不变。新备份仍包含管理员记录。
+- 会话变更后，其他管理员可以核实尚未完成的添加或移除操作的结果，也可以接管未完成的设置向导任务。核实结果不会重做操作，接管任务也不会重新运行 Setup。
+- 已打开的 1.6.100 标签页可以读取本次更新的确切结果。如果回滚前无法确认旧会话已清理，面板会保留当前版本。在 1.6.100 中开始但升级前尚未完成的双重身份验证登录需要重新开始。
+
 ## v1.6.100 · Доставка прав доступа и очистка Classic MAIN / Access updates and Classic MAIN cleanup
 
 ### RU
