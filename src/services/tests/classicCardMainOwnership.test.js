@@ -51,7 +51,7 @@ function rig(options = {}) {
     const target = f.nodes[0], key = f.key(target._id, MAIN);
     return { f, target, cardStore, events, main: () => JSON.parse(f.files.get(key)), put(config) {
         f.files.set(key, JSON.stringify(config));
-    }, sync: () => f.sync.updateXrayNodeConfig(target), cascade: () => f.cascade._deployPortalConfig(target) };
+    }, sync: () => f.sync.updateXrayNodeConfig(target), cascade: opts => f.cascade._deployPortalConfig(target, opts) };
 }
 
 for (const writer of ['sync', 'cascade']) {
@@ -349,6 +349,96 @@ test('changing the subscriber-tag set on a verified installed cascade retains th
     assert.equal(r.events.length, operations);
     assert.deepEqual(r.main(), before);
 }));
+
+const duplicateAcl = 'reject(duplicate.invalid)';
+const countAcl = (r, domain) => r.main().routing.rules.filter(row => row.domain?.includes(`full:${domain}`)).length;
+const countMainReads = r => r.f.events.filter(row => row.command?.includes(`cat ${MAIN}`)).length;
+const record = r => [...r.cardStore.docs.values()][0];
+
+for (const restart of ['checked', 'lost', 'checked SSH']) {
+    test(`HOLD: Cascade ACL count 2→1 with ${restart} restart ACK`, async () => withEnv({ L2TP_EXECUTION_ENABLED: 'false' }, async () => {
+        const r = rig({ nodeSetup: { reloadCcAgent: async () => true } });
+        const { f, target } = r;
+        target.aclRules = [duplicateAcl, duplicateAcl, 'reject(retired.invalid)'];
+        assert.equal(await r.sync(), true);
+        assert.equal(countAcl(r, 'duplicate.invalid'), 2);
+        assert.equal(record(r).roster.rules.length, 3);
+        const preimage = r.main();
+        preimage.routing.rules.unshift(legacyRule);
+        r.put(preimage);
+        target.xray.agentToken = 'local-fixture';
+        const lostRestart = restart === 'lost';
+        let lose = lostRestart;
+        f.sync._agentRequest = async (_node, method, route) => {
+            f.events.push({ kind: 'wire', method, route });
+            if (route === '/restart' && lose) throw new Error('fixture lost restart ACK');
+            return { status: 200 };
+        };
+        target.aclRules = [duplicateAcl, 'reject(retired.invalid)'];
+        const before = countMainReads(r);
+        if (lostRestart) await assert.rejects(r.cascade(), /fixture lost restart ACK/);
+        else assert.equal(await r.cascade(restart === 'checked SSH' ? { requireCompletion: true } : undefined), true);
+        lose = false;
+        assert.equal(countMainReads(r) - before, lostRestart ? 1 : 2);
+        assert.equal(f.events.filter(row => row.kind === 'wire' && row.route === '/restart').length, restart === 'checked SSH' ? 0 : 1);
+        assert.equal(f.events.filter(row => row.command?.includes('systemctl restart xray')).length, restart === 'checked SSH' ? 2 : 1);
+        assert.equal(countAcl(r, 'duplicate.invalid'), 1);
+        assert.equal(record(r).roster.rules.length, lostRestart ? 3 : 2);
+        target.aclRules = [];
+        assert.equal(await r.sync(), true);
+        assert.equal(await r.sync(), true);
+        assert.equal(countAcl(r, 'duplicate.invalid'), lostRestart ? 1 : 0, 'do not infer ownership from a bare count');
+        assert.equal(countAcl(r, 'retired.invalid'), 0, 'a pending rule must not block subsequent Sync of proven ACL');
+        assert.deepEqual(r.main().routing.rules[0], legacyRule);
+    }));
+}
+
+test('HOLD: byte-equivalent legacy reject(all) adds no external observation or restart', async () => withEnv({}, async () => {
+    let reloads = 0;
+    const r = rig({ nodeSetup: { async reloadCcAgent() { reloads++; return true; } } });
+    const { f, target } = r;
+    target.aclRules = ['reject(all)'];
+    target.xray.agentToken = 'local-fixture';
+    const current = r.main();
+    current.routing.rules.push(cardRules(f, target)[0]);
+    r.put(current);
+    const wire = [];
+    f.sync._agentRequest = async (_node, method, route) => { wire.push([method, route]); return { status: 200 }; };
+    assert.equal(await r.sync(), true);
+    assert.deepEqual(r.main(), current);
+    assert.equal(countMainReads(r), 1);
+    assert.equal(r.events.filter(event => event === 'upload').length, 1);
+    assert.equal(reloads, 1);
+    assert.deepEqual(wire, [['POST', '/restart'], ['POST', '/sync']]);
+}));
+
+for (const lostUpload of [false, true]) {
+    test(`HOLD: Sync cannot claim an identical ACL copy ${lostUpload ? 'on a lost upload ACK' : 'added outside the card'}`, async () =>
+        withEnv({ L2TP_EXECUTION_ENABLED: 'false' }, async () => {
+            let lose = false;
+            const r = rig({ onUpload() { if (lose) throw new Error('fixture lost upload ACK'); } });
+            r.target.aclRules = [duplicateAcl, 'reject(retired.invalid)'];
+            assert.equal(await r.sync(), true);
+            if (lostUpload) {
+                // Candidate bytes reached MAIN, but no checked publication
+                // authorizes the second occurrence; the live count is the union count.
+                lose = true;
+                r.target.aclRules.unshift(duplicateAcl);
+                assert.equal(await r.sync(), false);
+                lose = false;
+            } else {
+                const main = r.main();
+                const rule = main.routing.rules.find(row => row.domain?.includes('full:duplicate.invalid'));
+                main.routing.rules.push(copy(rule));
+                r.put(main);
+            }
+            assert.equal(countAcl(r, 'duplicate.invalid'), 2);
+            r.target.aclRules = [];
+            assert.equal(await r.sync(), true);
+            assert.equal(countAcl(r, 'duplicate.invalid'), 2);
+            assert.equal(countAcl(r, 'retired.invalid'), 0);
+        }));
+}
 
 test('a stale cc-agent flush after SFTP ACK leaves the union until changed MAIN survives stock agent reload', async () => withEnv({}, async () => {
     let stale;

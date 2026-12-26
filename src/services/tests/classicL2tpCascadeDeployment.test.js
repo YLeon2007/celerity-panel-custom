@@ -18,6 +18,7 @@ let live = '{}';
 let sidecar = null;
 let groups = [group];
 let links = [upstream, down];
+let storedNode = relay;
 const query = rows => Object.assign(Promise.resolve(rows), { populate: () => query(rows), lean: async () => rows });
 const matches = (row, filter) => Object.entries(filter).every(([key, value]) => {
     if (key === '_id' && value?.$in) return value.$in.map(String).includes(String(row._id));
@@ -51,7 +52,11 @@ const original = Module._load;
 Module._load = function(request, parent, isMain) {
     if (parent?.filename.endsWith('/syncService.js')) {
         if (request === '../models/cascadeLinkModel') return { find: filter => query(links.filter(row => matches(row, filter))) };
-        if (request === '../models/hyNodeModel') return { updateOne: async () => ({}) };
+        if (request === '../models/hyNodeModel') return {
+            findById: id => ({ read() { return this; }, readConcern() { return this; }, maxTimeMS() { return this; },
+                lean: async () => storedNode._id === id ? structuredClone(storedNode) : null }),
+            updateOne: async () => ({}),
+        };
         if (request === '../models/hyUserModel' || request === '../models/settingsModel') return {};
         if (request.endsWith('/relayL2tpStateModel')) return { exists: async () => true };
         if (request === './nodeSSH') return SSH;
@@ -76,6 +81,12 @@ Module._load = function(request, parent, isMain) {
 };
 const cascade = require('../cascadeService');
 const sync = require('../syncService');
+async function deploy(writer, node) {
+    if (writer === 'cascade') return cascade._deployPortalConfig(node);
+    storedNode = structuredClone(node);
+    try { return await sync.updateXrayNodeConfig(node); }
+    finally { storedNode = relay; }
+}
 // Dynamic dependencies are loaded during each call as well.
 process.on('exit', () => { Module._load = original; });
 
@@ -126,7 +137,7 @@ for (const writer of ['sync', 'cascade']) test(`${writer}: mixed transit relay l
         const sidecarBefore = JSON.stringify(secondary);
         for (let repeat = 0; repeat < 2; repeat++) {
             uploads.length = 0;
-            assert.equal(await (writer === 'sync' ? sync.updateXrayNodeConfig(node) : cascade._deployPortalConfig(node)), true);
+            assert.equal(await deploy(writer, node), true);
             assert.deepEqual(uploads.map(row => row.path), ['/usr/local/etc/xray/config.json']);
             const main = JSON.parse(uploads[0].content);
             assert.equal(main.inbounds.filter(row => [10086, 10087].includes(row.port)).length, 0,
@@ -170,7 +181,7 @@ for (const writer of ['sync', 'cascade']) test(`${writer}: actual upstream mode,
                 live = JSON.stringify(installed);
                 sidecar = reverseTransit ? generator.generateRelayConfig(incoming, incoming.portalNode, [down]) : null;
                 uploads.length = 0;
-                assert.equal(await (writer === 'sync' ? sync.updateXrayNodeConfig(node) : cascade._deployPortalConfig(node)), true);
+                assert.equal(await deploy(writer, node), true);
                 const main = JSON.parse(uploads[0].content);
                 assert.equal(main.inbounds.some(row => row.tag === 'bridge-conn-down0001'), !reverseTransit,
                     `${role}: only a real active reverse upstream transfers downstream listeners to sidecar`);

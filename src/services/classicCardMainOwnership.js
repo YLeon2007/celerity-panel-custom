@@ -154,10 +154,10 @@ function spliceAcl(config, liveRules, dropLive, stockRules, desired, roster, leg
     config.routing.rules = rules;
 }
 
-function plan(current, stock, base, old, legacy) {
+function plan(current, stock, base, old, legacy, unconfirmed) {
     const desired = baseRows(base);
     if (!current) return { config: stock, roster: Object.fromEntries(SECTIONS.map(section =>
-        [section, hashes(section, desired[section])])) }; // Setup's exact fresh candidate.
+        [section, hashes(section, desired[section])])), blocked: [] }; // Setup's exact fresh candidate.
 
     const config = structuredClone(stock), roster = empty(), removed = [];
     for (const section of ['inbounds', 'outbounds']) {
@@ -199,11 +199,17 @@ function plan(current, stock, base, old, legacy) {
     const beforeCounts = counts(hashes('rules', liveRules));
     const ownedCounts = counts(old.rules);
     const desiredHashes = new Set(hashes('rules', desired.rules));
-    const replaced = key => beforeCounts.has(key) && beforeCounts.get(key) === ownedCounts.get(key);
-    // For an identical extra copy we cannot know which occurrence is ours.
-    // Do not narrow evidence across that ambiguity.
-    if ([...ownedCounts].some(([key, count]) => beforeCounts.has(key) && beforeCounts.get(key) !== count)) return null;
-    const dropLive = rule => replaced(image('rules', rule)) || legacy && catchAll(rule);
+    // Quarantine only the ambiguous key, not the whole profile. Never infer
+    // ownership of an equal-looking occurrence from a mismatching live count,
+    // or from an unacknowledged change in multiplicity even if counts match.
+    const blocked = new Set(unconfirmed.filter(key => beforeCounts.has(key)));
+    for (const [key, count] of ownedCounts) {
+        if (beforeCounts.has(key) && beforeCounts.get(key) !== count) blocked.add(key);
+    }
+    const dropLive = rule => {
+        const key = image('rules', rule);
+        return !blocked.has(key) && (ownedCounts.has(key) || legacy && catchAll(rule));
+    };
     // Stock appends each missing base ACL once (and moves catch-alls across
     // the private guard). Strip those additions and the provably owned old
     // rows, leaving the stock protection/cascade/foreign sequence untouched.
@@ -212,8 +218,12 @@ function plan(current, stock, base, old, legacy) {
         return !dropLive(rule) && !(desiredHashes.has(key) && !beforeCounts.has(key));
     });
     spliceAcl(config, liveRules, dropLive, stockRules, desired.rules, roster.rules, legacy);
+    // Carry the historical budget, not the observed ambiguous multiplicity.
+    // Because these live entries were retained as foreign, spliceAcl cannot
+    // claim them again on an unrelated successful publish.
+    roster.rules.push(...old.rules.filter(key => blocked.has(key)));
     if (removed.some(([section, tag]) => dependsOn(config, section, tag))) return null;
-    return { config, roster };
+    return { config, roster, blocked: [...blocked] };
 }
 
 async function storeExact(collection, previous, next) {
@@ -236,33 +246,44 @@ async function prepareCardMain({ node, base, stock = base, current }) {
         const previous = await collection.findOne({ _id }, READ);
         if (previous !== null && (previous?._id !== _id || previous.version !== 1 || !validHex(previous.target)
             || typeof previous.revision !== 'string' || !UUID.test(previous.revision) || !validRoster(previous.roster)
-            || typeof previous.legacyPending !== 'boolean')) {
+            || typeof previous.legacyPending !== 'boolean' || previous.uncertainRules !== undefined && (
+                !Array.isArray(previous.uncertainRules) || previous.uncertainRules.length > MAX_ROWS
+                || !previous.uncertainRules.every(key => validHex(key) && previous.roster.rules.includes(key))))) {
             throw new Error('invalid card record');
         }
         const sameTarget = previous?.target === target;
         const old = sameTarget ? previous.roster : empty();
         const legacyPending = previous === null || sameTarget && previous.legacyPending;
         const legacy = current !== undefined && legacyPending;
-        const proposed = plan(current, stock, base, old, legacy);
+        const uncertain = sameTarget ? previous.uncertainRules ?? [] : [];
+        const proposed = plan(current, stock, base, old, legacy, uncertain);
         if (!proposed) {
             log('existing references or duplicates prevent card cleanup; using stock');
             return null;
         }
-        const { config, roster } = proposed;
-        const prepared = { _id, version: 1, target, revision: randomUUID(), legacyPending, roster: union(old, roster) };
+        const { config, roster, blocked } = proposed;
+        const oldCounts = counts(old.rules), nextCounts = counts(roster.rules);
+        const pending = union(old, roster);
+        const uncertainRules = [...new Set([...blocked, ...uncertain, ...pending.rules.filter(key => {
+            const a = oldCounts.get(key) || 0, b = nextCounts.get(key) || 0;
+            return a !== b && Math.max(a, b) > 1;
+        })])];
+        const prepared = { _id, version: 1, target, revision: randomUUID(), legacyPending, roster: pending, uncertainRules };
         if (!validRoster(prepared.roster) || !validRoster(roster)) throw new Error('card roster limit exceeded');
         if (legacy) log('legacy MAIN: retaining unmarked rules and unknown listeners/outbounds');
-        if (sameTarget && !legacyPending && equal(previous.roster, roster)) return { config };
+        if (sameTarget && !legacyPending && equal(old, roster) && equal(uncertain, blocked)) return { config };
         // The stock agent can flush an older whole-file snapshot on shutdown.
         // An upload ACK closes our write, not that earlier independent one.
         const needsReadback = !!node.xray?.agentToken && (!equal(prepared.roster, roster)
-            || legacyPending && (!current || sameTarget || current.routing.rules.some(catchAll)));
+            || legacyPending && (!current || current.routing.rules.some(catchAll)
+                && !equal(cardSections(current), cardSections(config))));
         const expected = needsReadback ? cardSections(config) : undefined;
         await storeExact(collection, previous, prepared);
         return { config, needsReadback, async confirm(observed) {
             try {
                 if (expected && (!observed || !equal(cardSections(observed), expected))) return;
-                await storeExact(collection, prepared, { ...prepared, revision: randomUUID(), legacyPending: false, roster });
+                await storeExact(collection, prepared, { ...prepared, revision: randomUUID(), legacyPending: false,
+                    roster, uncertainRules: blocked });
             } catch { log('post-publication record unavailable; not retrying MAIN'); }
         } };
     } catch (error) {

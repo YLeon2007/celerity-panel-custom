@@ -2011,6 +2011,22 @@ class CascadeService {
         configGenerator.ensurePrivateIpBlock(config);
 
         let finalConfig = JSON.stringify(config, null, 2);
+        let restartedWithReadback = false;
+        const restartViaAgent = async () => {
+            try {
+                const restarted = await syncService._agentRequest(portalNode, 'POST', '/restart');
+                if (!Number.isInteger(restarted?.status) || restarted.status < 200 || restarted.status >= 300
+                    || restarted.data?.ok === false || restarted.data?.success === false) {
+                    throw undeployUncertain('Agent restart completion is unconfirmed');
+                }
+                logger.info(`[Cascade] Portal ${portalNode.name} restarted via agent`);
+            } catch (err) {
+                logger.warn(`[Cascade] Portal agent restart: ${err.message}`);
+                // A deliberate agent HTTP refusal must not be overridden by SSH.
+                // The earlier config upload is separate; deployment still fails here.
+                throw err;
+            }
+        };
 
         if (portalNode.ssh?.password || portalNode.ssh?.privateKey) {
             const ssh = createSSH(portalNode);
@@ -2062,31 +2078,33 @@ class CascadeService {
                 const cardWrite = cardImage && await require('./classicCardMainOwnership').prepareCardMain(cardImage);
                 if (cardWrite) finalConfig = JSON.stringify(cardWrite.config, null, 2);
                 await ssh.uploadContent(finalConfig, configPath);
-                // completionCheckedSSH requires void WRITE+CLOSE. This path
-                // does not drain cc-agent, so retain the union if it may flush.
+                // completionCheckedSSH requires void WRITE+CLOSE.
                 if (!cardWrite?.needsReadback) await cardWrite?.confirm?.();
                 if (mainWrite) await confirmMainWrite(mainWrite, portalNode._id, finalConfig, 'publication');
                 logger.info(`[Cascade] Portal config uploaded to ${portalNode.name} at ${configPath}`);
+                if (cardWrite?.needsReadback) {
+                    // Reuse the stock restart, including the checked SSH path
+                    // selected up front by undeploy. The agent may flush MAIN;
+                    // independently observe the ordered profile before closing.
+                    if (hasAgent) await restartViaAgent();
+                    else await ssh.exec('systemctl restart xray');
+                    restartedWithReadback = true;
+                    const { readClassicProfile } = require('./classicAppliedConfig');
+                    const observed = await readClassicProfile(ssh, configPath).catch(() => null);
+                    if (observed) {
+                        await assertClassicNodeConfigWriteHeld(portalNode._id);
+                        await cardWrite.confirm(observed);
+                    }
+                }
             } finally {
                 ssh.disconnect();
             }
         }
 
         if (!portalNode.ssh?.password && !portalNode.ssh?.privateKey) return false;
+        if (restartedWithReadback) return true;
         if (hasAgent) {
-            try {
-                const restarted = await syncService._agentRequest(portalNode, 'POST', '/restart');
-                if (!Number.isInteger(restarted?.status) || restarted.status < 200 || restarted.status >= 300
-                    || restarted.data?.ok === false || restarted.data?.success === false) {
-                    throw undeployUncertain('Agent restart completion is unconfirmed');
-                }
-                logger.info(`[Cascade] Portal ${portalNode.name} restarted via agent`);
-            } catch (err) {
-                logger.warn(`[Cascade] Portal agent restart: ${err.message}`);
-                // A deliberate agent HTTP refusal must not be overridden by SSH.
-                // The earlier config upload is separate; deployment still fails here.
-                throw err;
-            }
+            await restartViaAgent();
         } else if (portalNode.ssh?.password || portalNode.ssh?.privateKey) {
             const ssh = createSSH(portalNode);
             try {
