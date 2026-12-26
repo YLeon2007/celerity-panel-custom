@@ -1023,6 +1023,7 @@
     "editUser": "Редактировать пользователя",
     "newUser": "Новый пользователь",
     "userId": "User ID *",
+    "userIdCaseConflict": "Такой ID пользователя уже существует (регистр не учитывается). Выберите другой ID.",
     "userIdPlaceholder": "Telegram ID или уникальный ID",
     "userIdHint": "Уникальный идентификатор пользователя",
     "username": "Username",

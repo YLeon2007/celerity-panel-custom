@@ -6,6 +6,7 @@ const { SESSION_SECRET } = require('../../../config');
 const { operationId, setupReadSession } = require('../../services/panelOperationObserver');
 const { sessionBinding, isSetupNodeId, unit, results } = require('../../services/rebuildOperationProgress');
 const { createSetupLog, projectSetupLog, isoTime } = require('../../services/setupOperationLog');
+const { CONFLICT_CODE } = require('../../services/hyUserCreation');
 
 const key = 'deployment.setupTask';
 const writing = { writeConcern: { w: 'majority' }, timeoutMS: 5000 };
@@ -190,6 +191,7 @@ function view(task) {
     const progress = latest ? latest.journal(status, latest === exact) : projectProgress(task, status, saved, current);
     return { taskId: task.id, state, nodes, progress,
         ...((ready || task.phase === 'publishing') && !completing && { finishRetryAllowed: true }),
+        ...(ready && !completing && task.finishCode === CONFLICT_CODE && { finishCode: CONFLICT_CODE }),
         ...(state === 'succeeded' && { subscription: task.subscription }) };
 }
 

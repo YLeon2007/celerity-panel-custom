@@ -258,7 +258,7 @@ async function callTool(name, args, apiKey, emit, translate) {
         }
 
         case 'manage_user':
-            return await usersTools.manageUser(args, emit);
+            return await usersTools.manageUser(args, emit, translate);
 
         case 'manage_hwid_devices':
             return await usersTools.manageHwidDevices(args, emit);

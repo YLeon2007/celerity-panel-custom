@@ -23,6 +23,8 @@ const crypto = require('crypto');
 const https = require('https');
 
 const HyUser = require('../models/hyUserModel');
+const { CONFLICT_CODE, withUserCreation, readUserIds, validUserId } = require('./hyUserCreation');
+const { xrayUserKey } = require('./protectedXrayUserKey');
 const logger = require('../utils/logger');
 
 // Concurrency for paged /api/users fetches. Marzban backs to SQLite or MySQL
@@ -182,13 +184,6 @@ async function _runImport(task, opts) {
         return;
     }
 
-    // Pre-load existing userIds so we can detect collisions without an extra
-    // round-trip per page. For panels with >100k users this is still <10MB.
-    _log(task, 'Loading existing Celerity userIds…');
-    const existingDocs = await HyUser.find({}, { userId: 1 }).lean();
-    const existingIds = new Set(existingDocs.map(d => d.userId));
-    _log(task, `Found ${existingIds.size} existing Celerity users.`);
-
     const onlyActive = opts.options?.onlyActive !== false;
     const importVless = opts.options?.importVlessUuid !== false;
     const groupMap = opts.groupMap || {};
@@ -202,18 +197,40 @@ async function _runImport(task, opts) {
     let fetched = 0;
 
     let pending = [];
+    const skipConflict = marzbanUsername => {
+        task.skipped++;
+        if (task.conflicts.length < 200) task.conflicts.push({ marzbanUsername, code: CONFLICT_CODE });
+    };
     const flush = async () => {
         if (pending.length === 0) return;
         const batch = pending;
         pending = [];
+        const admitted = [];
+        let censusComplete = false;
         try {
-            const res = await HyUser.bulkWrite(batch, { ordered: false });
-            // bulkWrite returns upserted count; matched-but-not-modified counts
-            // as a no-op which is fine — duplicate import is idempotent.
-            task.imported += (res.upsertedCount || 0) + (res.modifiedCount || 0);
+            await withUserCreation(async () => {
+                const stored = await readUserIds(HyUser);
+                const keys = new Set(stored.filter(row => typeof row.userId === 'string').map(row => xrayUserKey(row.userId)));
+                for (const op of batch) {
+                    const key = xrayUserKey(op.updateOne.filter.userId);
+                    if (keys.has(key)) skipConflict(op.updateOne.update.$setOnInsert.username);
+                    else { keys.add(key); admitted.push(op); }
+                }
+                censusComplete = true;
+                if (!admitted.length) return;
+                const res = await HyUser.bulkWrite(admitted, { ordered: false });
+                task.imported += res.upsertedCount || 0;
+                // An out-of-process exact insert can match our insert-only
+                // upsert after the census. It must not modify the incumbent.
+                if (res.matchedCount && res.upsertedIds) {
+                    for (const [index, op] of admitted.entries()) {
+                        if (!Object.hasOwn(res.upsertedIds, index)) skipConflict(op.updateOne.update.$setOnInsert.username);
+                    }
+                }
+            });
         } catch (err) {
-            task.errors += batch.length;
-            _log(task, `bulkWrite error: ${err.message}`);
+            task.errors += censusComplete ? admitted.length : batch.length;
+            _log(task, `${censusComplete ? 'bulkWrite' : 'user ID check'} error: ${err.message}`);
         } finally {
             // Include matched no-ops and failed writes as processed, not imported.
             if (meter) meter.settled += batch.length;
@@ -252,7 +269,6 @@ async function _runImport(task, opts) {
                     importVless,
                     groupMap,
                     defaultGroupId,
-                    existingIds,
                     task,
                 });
                 if (op) pending.push(op);
@@ -369,27 +385,18 @@ function _newSubscriptionToken(userId) {
 
 /**
  * Convert a Marzban UserResponse into a Mongoose bulkWrite operation.
- * Returns null when the user is skipped (status filter / collision).
- *
- * Skipped users are recorded on the task so the wizard can show a table
- * to the operator at the finalize step.
+ * Returns null for invalid rows or users excluded by the status filter.
+ * Collision checks happen with a fresh view at the write boundary.
  */
 function _mapMarzbanUser(u, ctx) {
     if (!u || typeof u.username !== 'string') return null;
 
     const userId = _toUserId(u.username);
     if (!userId) return null;
+    if (!validUserId(userId)) { ctx.task.errors++; return null; }
 
     if (ctx.onlyActive && !ACCEPTED_STATUSES.has(u.status)) {
         ctx.task.skipped += 1;
-        return null;
-    }
-
-    if (ctx.existingIds.has(userId)) {
-        ctx.task.skipped += 1;
-        if (ctx.task.conflicts.length < 200) {
-            ctx.task.conflicts.push({ marzbanUsername: u.username, reason: 'userId already exists' });
-        }
         return null;
     }
 
@@ -402,25 +409,23 @@ function _mapMarzbanUser(u, ctx) {
     const usedTraffic = Number(u.used_traffic || 0);
     const dataLimit = Number(u.data_limit || 0);
 
-    // $set carries data that should be refreshed on every re-import (so the
-    // operator can re-run the wizard after manually editing groups).
-    // $setOnInsert seeds the secret/identity fields that must not change once
-    // the user is materialised.
+    // Never refresh an existing row, even if one appeared after admission.
+    const now = new Date();
     return {
         updateOne: {
             filter: { userId },
             update: {
-                $set: {
+                $setOnInsert: {
                     username: u.username,
                     enabled: ACCEPTED_STATUSES.has(u.status),
                     trafficLimit: dataLimit > 0 ? dataLimit : 0,
                     expireAt: u.expire ? new Date(u.expire * 1000) : null,
                     'traffic.rx': usedTraffic,
                     'traffic.tx': 0,
-                    'traffic.lastUpdate': new Date(),
+                    'traffic.lastUpdate': now,
                     ...(groups.length > 0 ? { groups } : {}),
-                },
-                $setOnInsert: {
+                    createdAt: now,
+                    updatedAt: now,
                     userId,
                     nodes: [],
                     subscriptionToken: _newSubscriptionToken(userId),
@@ -429,6 +434,7 @@ function _mapMarzbanUser(u, ctx) {
                 },
             },
             upsert: true,
+            timestamps: false,
         },
     };
 }

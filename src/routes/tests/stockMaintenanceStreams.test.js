@@ -5,6 +5,7 @@ const { once } = require('node:events');
 const fs = require('node:fs');
 const http = require('node:http');
 const Module = require('node:module');
+const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const express = require('express');
@@ -47,7 +48,7 @@ async function mount(t, { router, auth }) {
         next();
     });
     app.use('/panel', auth, router);
-    const dir = fs.mkdtempSync(path.join(__dirname, '../../../.stream-'));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stream-'));
     // Short, private pathname Unix socket; no network or DNS.
     const socketPath = path.join(dir, 's');
     const server = app.listen(socketPath);
@@ -114,7 +115,11 @@ test('Marzban SSE preserves the legacy receipt and measures settled fetched rows
         axios: { post: async () => { effects.push('auth'); return { data: { access_token: 'fixture-token' } }; }, create: () => client },
         '../utils/logger': silent,
         '../models/hyUserModel': {
-            find: () => ({ lean: async () => { effects.push('existing'); return []; } }),
+            find: (_filter, projection) => ({ read(preference) {
+                assert.equal(preference, 'primary');
+                assert.deepEqual(projection, { userId: 1, _id: 0 });
+                return this;
+            }, readConcern(level) { assert.equal(level, 'local'); return this; }, lean: async () => { effects.push('existing'); return []; } }),
             bulkWrite: async (batch, opt) => {
                 effects.push(['write', batch.map(op => op.updateOne.filter.userId), opt]);
                 if (batch.length === 1) await finalWrite.promise;
@@ -160,5 +165,6 @@ test('Marzban SSE preserves the legacy receipt and measures settled fetched rows
     }
     assert.deepEqual(terminal(newWire.events), [{ type: 'done', success: true, error: null, imported: 100, skipped: 1, errors: 1, conflicts: [] }]);
     assert.deepEqual(effects.map(e => Array.isArray(e) && e[0] === 'write' ? [e[0], e[1].length, e[2]] : e),
-        ['auth', ['fetch', 0, 1], 'existing', ['fetch', 0, 200], ['fetch', 200, 200], ['fetch', 400, 200], ['write', 100, { ordered: false }], ['write', 1, { ordered: false }]]);
+        ['auth', ['fetch', 0, 1], ['fetch', 0, 200], ['fetch', 200, 200], ['fetch', 400, 200],
+            'existing', ['write', 100, { ordered: false }], 'existing', ['write', 1, { ordered: false }]]);
 });

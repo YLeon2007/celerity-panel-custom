@@ -17,6 +17,8 @@ const expireScheduler = require('../services/expireScheduler');
 const { requireScope } = require('../middleware/auth');
 const webhook = require('../services/webhookService');
 const { observeMaintenance } = require('../services/maintenanceProgress');
+const { CONFLICT_CODE, UserIdConflict, conflictMessage, validUserId, createUser,
+    withUserCreation, assertNewUserId, insertUser } = require('../services/hyUserCreation');
 
 /**
  * Lazy-load syncService to avoid circular dependency
@@ -261,7 +263,7 @@ router.post('/', requireScope('users:write'), async (req, res) => {
     try {
         const { userId, username, groups, enabled, trafficLimit, expireAt, maxDevices } = req.body;
         
-        if (!userId) {
+        if (!validUserId(userId)) {
             return res.status(400).json({ error: 'userId обязателен' });
         }
 
@@ -270,12 +272,6 @@ router.post('/', requireScope('users:write'), async (req, res) => {
         if (maxDevices !== undefined) {
             const parsed = parseInt(maxDevices, 10);
             maxDevicesValue = Number.isFinite(parsed) ? Math.max(-1, parsed) : 0;
-        }
-        
-        // Проверяем существование
-        const existing = await HyUser.findOne({ userId });
-        if (existing) {
-            return res.status(409).json({ error: 'Пользователь уже существует', user: existing });
         }
         
         // Генерируем пароль
@@ -296,7 +292,7 @@ router.post('/', requireScope('users:write'), async (req, res) => {
             nodes: [], // Ноды автоматически по группам
         });
         
-        await user.save();
+        await createUser(HyUser, userId, () => user.save());
 
         await invalidateUserCache(userId, user.subscriptionToken);
 
@@ -311,6 +307,9 @@ router.post('/', requireScope('users:write'), async (req, res) => {
 
         res.status(201).json(user);
     } catch (error) {
+        if (error instanceof UserIdConflict) {
+            return res.status(409).json({ code: CONFLICT_CODE, error: conflictMessage(res.locals.t) });
+        }
         logger.error(`[Users API] Create user error: ${error.message}`);
         res.status(500).json({ error: error.message });
     }
@@ -642,14 +641,29 @@ router.post('/sync-from-main', requireScope('users:write'), async (req, res) => 
         
         let created = 0, updated = 0, errors = 0;
         const changed = [];
+        const conflicts = [];
         
         for (const userData of users) {
             try {
                 const { userId, username, enabled, groups } = userData;
                 
                 if (!userId) continue;
-                
-                const existing = await HyUser.findOne({ userId });
+                if (!validUserId(userId)) { errors++; continue; }
+
+                const { existing, createdUser } = await withUserCreation(async () => {
+                    const existing = await HyUser.findOne({ userId }).read('primary').readConcern('local');
+                    if (existing) return { existing };
+                    await assertNewUserId(HyUser, userId);
+                    const createdUser = await insertUser(userId, () => HyUser.create({
+                        userId,
+                        username: username || '',
+                        password: cryptoService.generatePassword(userId),
+                        groups: groups || [],
+                        enabled: enabled || false,
+                        nodes: [],
+                    }));
+                    return { createdUser };
+                });
                 
                 if (existing) {
                     // Обновляем
@@ -677,17 +691,6 @@ router.post('/sync-from-main', requireScope('users:write'), async (req, res) => 
                         }
                     }
                 } else {
-                    // Создаём нового
-                    const password = cryptoService.generatePassword(userId);
-                    
-                    const createdUser = await HyUser.create({
-                        userId,
-                        username: username || '',
-                        password,
-                        groups: groups || [],
-                        enabled: enabled || false,
-                        nodes: [],
-                    });
                     changed.push({ userId, subscriptionToken: createdUser.subscriptionToken });
                     created++;
 
@@ -697,7 +700,8 @@ router.post('/sync-from-main', requireScope('users:write'), async (req, res) => 
                     }
                 }
             } catch (err) {
-                logger.error(`[Sync] Error for userId ${userData.userId}: ${err.message}`);
+                if (err instanceof UserIdConflict) conflicts.push(userData.userId);
+                else logger.error(`[Sync] Error for userId ${userData?.userId}: ${err.message}`);
                 errors++;
             }
         }
@@ -707,6 +711,11 @@ router.post('/sync-from-main', requireScope('users:write'), async (req, res) => 
         }
         
         logger.info(`[Sync] Sync: created ${created}, updated ${updated}, errors ${errors}`);
+
+        if (conflicts.length) {
+            return res.status(409).json({ created, updated, errors, code: CONFLICT_CODE,
+                error: conflictMessage(res.locals.t), conflicts });
+        }
         
         res.json({ created, updated, errors });
     } catch (error) {

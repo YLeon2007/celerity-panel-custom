@@ -18,7 +18,8 @@ function dom(html, { widget = true, fetch } = {}) {
         return {
             listeners, style: {}, dataset: {}, parentElement: {}, children: [],
             classList: { toggle() {}, add() {}, remove() {} }, addEventListener: (event, fn) => listeners.set(event, fn),
-            appendChild(child) { this.children.push(child); }, querySelectorAll: () => [], querySelector: selector => find(selector.slice(1)),
+            appendChild(child) { this.children.push(child); }, append(...children) { this.children.push(...children); },
+            replaceChildren(...children) { this.children = children; }, querySelectorAll: () => [], querySelector: selector => find(selector.slice(1)),
         };
     }
     function find(id) {
@@ -82,6 +83,25 @@ test('rendered Marzban client paints only the accepted task, with one unchanged 
         allPosts.push(posts[0]);
     }
     assert.deepEqual(allPosts[0], allPosts[1]);
+});
+
+test('rendered Marzban wizard shows each localized conflict as text', async () => {
+    const html = await ejs.renderFile(path.join(views, 'partials/settings/migration.ejs'), { t, marzbanCfg: null, migrationGroups: [] });
+    const page = dom(html, { fetch: async () => ({ ok: true, json: async () => ({ taskId: id }) }) });
+    for (const [id, value] of Object.entries({ 'mig-baseUrl': 'https://fixture.invalid', 'mig-username': 'fixture',
+        'mig-password': 'fixture', 'mig-path': 'sub', 'mig-defaultGroup': '', 'mig-onlyActive': '', 'mig-importVless': '' })) {
+        Object.assign(page.find(id), { value, checked: true });
+    }
+    await page.find('migBtnStart').listeners.get('click')();
+    const marzbanUsername = '<img src=x onerror=fixture()>', reason = '此用户 ID 已存在（不区分大小写）。请选择其他 ID。';
+    page.streams[0].send({ type: 'done', success: true, imported: 1, skipped: 1, errors: 0,
+        conflicts: [{ marzbanUsername, code: 'USER_ID_CASE_CONFLICT', reason }] });
+    const body = page.find('migConflictsBody');
+    assert.equal(body.innerHTML, undefined, 'conflict rows must not interpret imported IDs as HTML');
+    const [row] = body.children;
+    assert.equal(row.children[0].children[0].textContent, marzbanUsername);
+    assert.equal(row.children[1].textContent, reason);
+    assert.equal(page.find('migFConflicts').textContent, 1);
 });
 
 test('rendered wizard submits only its native save-cards form', async () => {

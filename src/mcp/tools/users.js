@@ -14,6 +14,7 @@ const logger = require('../../utils/logger');
 const webhook = require('../../services/webhookService');
 const expireScheduler = require('../../services/expireScheduler');
 const { recomputeEnabled, isExpired, isOverLimit } = require('../../utils/userActivity');
+const { CONFLICT_CODE, UserIdConflict, conflictMessage, validUserId, createUser } = require('../../services/hyUserCreation');
 
 async function invalidateUserCache(userId, subscriptionToken) {
     await cache.invalidateUser(userId);
@@ -120,16 +121,14 @@ async function queryUsers(args) {
     };
 }
 
-async function manageUser(args, emit) {
+async function manageUser(args, emit, translate) {
     const parsed = manageUserSchema.parse(args);
     const { action, userId, data = {} } = parsed;
 
     switch (action) {
         case 'create': {
             if (!userId) throw new Error('userId is required for create');
-            const existing = await HyUser.findOne({ userId });
-            if (existing) return { error: 'User already exists', code: 409, user: existing };
-
+            if (!validUserId(userId)) return { error: 'userId must be a nonempty Unicode string', code: 400 };
             const password = cryptoService.generatePassword(userId);
             const hm = data.hwidMode;
             const hwidMode = ['inherit', 'off', 'strict'].includes(String(hm)) ? hm : 'inherit';
@@ -151,7 +150,14 @@ async function manageUser(args, emit) {
                 hwidEnforceFrom,
                 nodes: [],
             });
-            await user.save();
+            try {
+                await createUser(HyUser, userId, () => user.save());
+            } catch (error) {
+                if (error instanceof UserIdConflict) {
+                    return { error: conflictMessage(translate), code: 409, errorCode: CONFLICT_CODE };
+                }
+                throw error;
+            }
             logger.info(`[MCP] Created user ${userId}`);
             webhook.emit(webhook.EVENTS.USER_CREATED, { userId, username: data.username || '', groups: data.groups || [] });
             if (user.enabled) getSyncService().addUserToAllXrayNodes(user.toObject()).catch(() => {});

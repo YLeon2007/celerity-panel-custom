@@ -1728,7 +1728,7 @@ These endpoints are not under \`/api\` and are not part of this specification:
             post: {
                 tags: ['Users'],
                 summary: 'Create user',
-                description: 'Auto-generates `password` and `xrayUuid` on first save. Returns the new user; `groups` and `nodes` are returned as ObjectId strings (no populate).',
+                description: 'Auto-generates `password` and `xrayUuid` on first save. New IDs must be unique using the same Unicode lowercase comparison as Xray. Returns the new user; `groups` and `nodes` are returned as ObjectId strings (no populate).',
                 requestBody: {
                     required: true,
                     content: {
@@ -1747,14 +1747,15 @@ These endpoints are not under \`/api\` and are not part of this specification:
                         content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' }, examples: { missing: { value: { error: 'userId обязателен' } } } } },
                     },
                     409: {
-                        description: 'User already exists',
+                        description: 'The requested user ID matches an existing Xray user key.',
                         content: {
                             'application/json': {
                                 schema: {
                                     type: 'object',
+                                    required: ['code', 'error'],
                                     properties: {
-                                        error: { type: 'string', example: 'Пользователь уже существует' },
-                                        user: { $ref: '#/components/schemas/User' },
+                                        code: { type: 'string', enum: ['USER_ID_CASE_CONFLICT'] },
+                                        error: { type: 'string', description: 'Localized explanation' },
                                     },
                                 },
                             },
@@ -1984,7 +1985,7 @@ These endpoints are not under \`/api\` and are not part of this specification:
             post: {
                 tags: ['Users'],
                 summary: 'Bulk sync users from external source',
-                description: 'Creates or updates users from an external/main database payload.',
+                description: 'Updates by exact user ID and creates new users. New IDs that match an existing Xray user key are rejected. A 409 can report partial success: other rows have already been applied.',
                 requestBody: {
                     required: true,
                     content: {
@@ -2012,6 +2013,18 @@ These endpoints are not under \`/api\` and are not part of this specification:
                 },
                 responses: {
                     200: { description: 'Sync result', content: { 'application/json': { schema: { type: 'object', properties: { created: { type: 'integer' }, updated: { type: 'integer' }, errors: { type: 'integer' } } } } } },
+                    409: {
+                        description: 'At least one new user ID collided. Unrelated rows may already be applied; errors includes rejected rows.',
+                        content: { 'application/json': { schema: {
+                            type: 'object', required: ['created', 'updated', 'errors', 'code', 'error', 'conflicts'],
+                            properties: {
+                                created: { type: 'integer' }, updated: { type: 'integer' }, errors: { type: 'integer' },
+                                code: { type: 'string', enum: ['USER_ID_CASE_CONFLICT'] },
+                                error: { type: 'string', description: 'Localized explanation' },
+                                conflicts: { type: 'array', items: { type: 'string' }, description: 'Rejected IDs from the request' },
+                            },
+                        } } },
+                    },
                     400: { description: '`users` must be an array' },
                     401: { $ref: '#/components/responses/Unauthorized' },
                     403: { $ref: '#/components/responses/Forbidden' },

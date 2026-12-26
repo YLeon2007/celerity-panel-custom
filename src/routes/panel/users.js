@@ -16,6 +16,7 @@ const { render } = require('./helpers');
 const { getActiveGroups, invalidateGroupsCache, getSettings, invalidateUserCache, invalidateNodesCache } = require('../../utils/helpers');
 const { recomputeEnabled } = require('../../utils/userActivity');
 const logger = require('../../utils/logger');
+const { UserIdConflict, conflictMessage, validUserId, createUser } = require('../../services/hyUserCreation');
 
 // Whether the global HWID feature is enabled (permissive/strict).
 // Controls visibility of HWID UI in user form and detail.
@@ -180,15 +181,9 @@ router.get('/users/:userId/edit', async (req, res) => {
 // POST /users - Create user
 router.post('/users', async (req, res) => {
     try {
-        const { userId, username, trafficLimitGB, expireDays, expireAt: expireAtRaw, enabled, maxDevices } = req.body;
-        
-        if (!userId) {
+        const { userId, username, trafficLimitGB, expireDays, expireAt: expireAtRaw, enabled, maxDevices } = req.body || {};
+        if (!validUserId(userId)) {
             return res.status(400).send('userId обязателен');
-        }
-        
-        const existing = await HyUser.findOne({ userId });
-        if (existing) {
-            return res.status(409).send('Пользователь уже существует');
         }
         
         const password = cryptoService.generatePassword(userId);
@@ -230,7 +225,7 @@ router.post('/users', async (req, res) => {
             if (!Number.isNaN(d.getTime())) hwidEnforceFrom = d;
         }
         
-        const newUser = await HyUser.create({
+        const newUser = await createUser(HyUser, userId, () => HyUser.create({
             userId,
             username: username || '',
             password,
@@ -242,7 +237,19 @@ router.post('/users', async (req, res) => {
             hwidEnforceFrom,
             expireAt,
             nodes: [],
+        })).catch(error => {
+            if (!(error instanceof UserIdConflict)) throw error;
+            return null;
         });
+        if (!newUser) {
+            const [availableGroups, hwidEnabled] = await Promise.all([getActiveGroups(), isHwidFeatureEnabled()]);
+            res.status(409);
+            return render(res, 'user-form', {
+                title: res.locals.t('users.newUser'), page: 'users', groups: availableGroups, hwidEnabled,
+                isEdit: false, user: null, error: conflictMessage(res.locals.t),
+                createDraft: { userId, username: typeof username === 'string' ? username : '' },
+            });
+        }
 
         await invalidateUserCache(userId, newUser.subscriptionToken);
 

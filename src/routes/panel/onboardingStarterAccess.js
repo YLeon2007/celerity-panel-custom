@@ -13,6 +13,7 @@ const cryptoService = require('../../services/cryptoService');
 const { buildAgentConfig } = require('../../services/buildAgentConfig');
 const { withNodeWriterFence, assertRelaySetupAllowed } = require('../../services/rebuildRelayRoleGuard');
 const { withNodes } = require('../../services/rebuildLocks');
+const { CONFLICT_CODE, UserIdConflict, withUserCreation, assertNewUserId, insertUser } = require('../../services/hyUserCreation');
 const { invalidateNodesCache, invalidateGroupsCache, invalidateUserCache } = require('../../utils/helpers');
 const { invalidateOnboardingCache } = require('./helpers');
 const tasks = require('./onboardingSetupTask');
@@ -57,7 +58,7 @@ const readUser = () => tasks.primary(HyUser.findOne({ userId })).lean();
 const readGroup = () => tasks.primary(ServerGroup.findOne({ name: groupName, active: true })).lean();
 const userPin = user => pin([idOf(user), user.userId, user.xrayUuid, user.password, user.subscriptionToken, user.enabled]);
 
-async function prepareAccess(task, verify) {
+async function prepareGroup(task, verify) {
     const ids = task.nodes.map(node => node.id);
     await verify();
     const group = await ServerGroup.findOneAndUpdate({ name: groupName }, {
@@ -68,21 +69,22 @@ async function prepareAccess(task, verify) {
     await verify();
     requireAck(await HyNode.updateMany({ _id: { $in: ids }, active: false }, { $addToSet: { groups: group._id } }, tasks.writing));
     await verify();
+    return group;
+}
+
+async function prepareExistingAccess(task, verify) {
+    const group = await prepareGroup(task, verify);
     const existing = await readUser();
-    if (!existing) {
-        await new HyUser({ userId, username: 'Administrator', password: cryptoService.generatePassword(userId), xrayUuid: randomUUID(),
-            subscriptionToken: randomBytes(8).toString('hex'), groups: [group._id], nodes: [], enabled: true, trafficLimit: 0, maxDevices: 0 }).save(tasks.writing);
-    } else {
-        const update = { $set: { enabled: true, username: existing.username || 'Administrator' }, $addToSet: { groups: group._id } };
-        // Explicit assignments override groups. Preserve the roster and add
-        // only the nodes that the wizard actually installed.
-        if (existing.nodes?.length) update.$addToSet.nodes = { $each: ids };
-        if (!existing.xrayUuid) update.$set.xrayUuid = randomUUID();
-        if (!existing.subscriptionToken) update.$set.subscriptionToken = randomBytes(8).toString('hex');
-        const result = await HyUser.updateOne({ _id: existing._id, updatedAt: existing.updatedAt }, update, tasks.writing);
-        requireAck(result);
-        if (result.matchedCount) sync.scheduleUserAssignmentChange(userId, existing);
-    }
+    if (!existing) throw tasks.unavailable();
+    const update = { $set: { enabled: true, username: existing.username || 'Administrator' }, $addToSet: { groups: group._id } };
+    // Explicit assignments override groups. Preserve the roster and add
+    // only the nodes that the wizard actually installed.
+    if (existing.nodes?.length) update.$addToSet.nodes = { $each: task.nodes.map(node => node.id) };
+    if (!existing.xrayUuid) update.$set.xrayUuid = randomUUID();
+    if (!existing.subscriptionToken) update.$set.subscriptionToken = randomBytes(8).toString('hex');
+    const result = await HyUser.updateOne({ _id: existing._id, updatedAt: existing.updatedAt }, update, tasks.writing);
+    requireAck(result);
+    if (result.matchedCount) sync.scheduleUserAssignmentChange(userId, existing);
     return checkedAccess(task, { groupId: idOf(group) });
 }
 
@@ -181,7 +183,7 @@ async function publish(task, verify, activating) {
 }
 
 async function finish(task, onAdmitted) {
-    let current = task, progress, issued = false;
+    let current = task, progress, issued = false, unconfirmedInsert = false;
     try {
         await withNodeWriterFence(async (options, verify) => {
             if (!options.writeConcern) throw tasks.unavailable();
@@ -192,9 +194,28 @@ async function finish(task, onAdmitted) {
                 if (task.phase !== 'publishing') {
                     const rev = randomUUID();
                     progress = tasks.monitor({ ...task, rev }, 'starter-access');
-                    current = await tasks.replace(task, { ...task, phase: 'finalizing' }, {}, rev);
-                    onAdmitted?.();
-                    const access = await attemptDb(() => prepareAccess(current, verify));
+                    const { finishCode: _previousFinishCode, ...retry } = task;
+                    current = await tasks.replace(task, { ...retry, phase: 'finalizing' }, {}, rev);
+                    const group = await withUserCreation(async () => {
+                        // Check the latest primary view for admission, then
+                        // retain the strict majority proof on the access path.
+                        const exact = await attemptDb(() => HyUser.findOne({ userId }).read('primary').readConcern('local').maxTimeMS(5000).lean());
+                        if (exact) return null;
+                        await assertNewUserId(HyUser, userId);
+                        onAdmitted?.();
+                        const group = await attemptDb(() => prepareGroup(current, verify));
+                        const user = new HyUser({ userId, username: 'Administrator', password: cryptoService.generatePassword(userId),
+                            xrayUuid: randomUUID(), subscriptionToken: randomBytes(8).toString('hex'), groups: [group._id],
+                            nodes: [], enabled: true, trafficLimit: 0, maxDevices: 0 });
+                        // Do not retry an insert whose outcome is not known.
+                        unconfirmedInsert = true;
+                        await insertUser(userId, () => user.save(tasks.writing));
+                        unconfirmedInsert = false;
+                        return group;
+                    });
+                    if (!group) onAdmitted?.();
+                    const access = group ? await attemptDb(() => checkedAccess(current, { groupId: idOf(group) }))
+                        : await attemptDb(() => prepareExistingAccess(current, verify));
                     await invalidateGroupsCache();
                     await invalidateUserCache(access.user.userId, access.user.subscriptionToken);
                     progress.advance('verify-access');
@@ -233,8 +254,12 @@ async function finish(task, onAdmitted) {
         if (current.phase === 'finalizing') {
             // If an agent write may have started, there is no blind retry.
             // A strictly prewrite failure can be retried without Setup.
-            progress.finish(issued ? 'unknown' : 'refused');
-            await tasks.replace(current, { ...current, phase: issued ? 'unknown' : 'ready', journal: progress.snapshot() }).catch(() => {});
+            const conflict = error instanceof UserIdConflict;
+            const unknown = issued || (unconfirmedInsert && !conflict);
+            progress.finish(unknown ? 'unknown' : 'refused');
+            const settled = { ...current, phase: unknown ? 'unknown' : 'ready', journal: progress.snapshot() };
+            if (conflict) await tasks.replace(current, { ...settled, finishCode: CONFLICT_CODE });
+            else await tasks.replace(current, settled).catch(() => {});
         }
         throw error;
     } finally { progress?.close(); }

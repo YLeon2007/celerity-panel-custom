@@ -153,8 +153,9 @@
     function render() {
         const view = snapshot?.state;
         const next = nextNode();
+        const finishReason = view === 'failed' ? label(words.finishReasons, snapshot.finishCode) : '';
         const notice = !storageOkay || (pending && expired) ? words.unconfirmed :
-            !reachable ? words.unavailable : (pending && view === 'awaiting' ? words.running : words[view]);
+            !reachable ? words.unavailable : (pending && view === 'awaiting' ? words.running : (finishReason || words[view]));
         if (status.textContent !== notice) status.textContent = notice;
         refresh.hidden = !(expired || !reachable || !storageOkay || view === 'unknown');
         refresh.disabled = Boolean(reading || confirming);
@@ -327,7 +328,16 @@
             watch();
             await request;
         } catch { /* Only the status endpoint can confirm completion. */ }
-        finally { sending = false; if (!paused) watch(); }
+        finally {
+            sending = false;
+            if (!paused) {
+                // Re-read after the finish response. A GET started before
+                // it cannot confirm a persisted refusal or accepted retry.
+                reading?.abort();
+                reading = undefined;
+                watch();
+            }
+        }
     });
     refresh.addEventListener('click', () => { if (!confirming) watch(); });
     window.addEventListener('pagehide', () => {

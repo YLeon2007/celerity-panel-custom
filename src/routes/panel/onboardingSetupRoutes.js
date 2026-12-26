@@ -7,6 +7,7 @@ const { isRebuildEnabled } = require('../../services/rebuildMode');
 const { describeSetupIdentityError, identityError } = require('../../services/nodeSetupIdentityErrors');
 const { parseSetupApproval, readSetupIdentity } = require('../../services/nodeSetupIdentity');
 const { setupOperationEvents } = require('./setupOperationEvents');
+const { CONFLICT_CODE, UserIdConflict, conflictMessage } = require('../../services/hyUserCreation');
 const logger = require('../../utils/logger');
 const config = require('../../../config');
 
@@ -37,8 +38,11 @@ const scoped = (nodeRequired, handler) => async (req, res) => {
         return await handler(req, res, task);
     } catch (cause) {
         if (res.headersSent) {
-            logger.error('[Wizard Setup] Accepted operation could not confirm its outcome');
+            if (!(cause instanceof UserIdConflict)) logger.error('[Wizard Setup] Accepted operation could not confirm its outcome');
             return;
+        }
+        if (cause instanceof UserIdConflict) {
+            return res.status(409).json({ code: CONFLICT_CODE, error: conflictMessage(res.locals.t) });
         }
         const details = describeSetupIdentityError(cause);
         if (details) {

@@ -2,6 +2,7 @@
 const w = key => t('wizard.setupProgress.' + key);
 const words = Object.fromEntries(['loading', 'awaiting', 'running', 'succeeded', 'failed', 'unknown',
     'unavailable', 'unconfirmed', 'start', 'node'].map(key => [key, w(key)]));
+words.finishReasons = { USER_ID_CASE_CONFLICT: t('users.userIdCaseConflict') };
 %>
 <section id="wizard-setup" class="onboarding-stack" aria-labelledby="wizard-setup-title"
          data-task-id="<%= taskId %>" data-csrf="<%= typeof csrfToken === 'undefined' ? '' : csrfToken %>"
@@ -42,4 +43,4 @@ const words = Object.fromEntries(['loading', 'awaiting', 'running', 'succeeded',
     </div>
 </section>
 <%- include('node-form/setup-identity', { setupIdentityWizard: true }) %>
-<script src="/js/wizard-setup.js?v=bbec8f956ee662cb"></script>
+<script src="/js/wizard-setup.js?v=cadf25a952cac05b"></script>

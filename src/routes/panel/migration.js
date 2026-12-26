@@ -18,6 +18,7 @@ const Settings = require('../../models/settingsModel');
 const cacheService = require('../../services/cacheService');
 const cryptoService = require('../../services/cryptoService');
 const migrationService = require('../../services/marzbanMigrationService');
+const { conflictMessage } = require('../../services/hyUserCreation');
 const { panelOperationSession } = require('../../services/panelOperationObserver');
 const syncService = require('../../services/syncService');
 const logger = require('../../utils/logger');
@@ -185,7 +186,7 @@ router.get('/migration/status/:taskId', (req, res) => {
                 imported:  task.imported,
                 skipped:   task.skipped,
                 errors:    task.errors,
-                conflicts: task.conflicts || [],
+                conflicts: task.conflicts.map(row => ({ ...row, reason: conflictMessage(res.locals.t) })),
                 ...(progress && { progress }),
             });
             clearInterval(intervalId);

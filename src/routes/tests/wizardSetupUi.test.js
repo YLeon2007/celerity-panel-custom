@@ -130,3 +130,36 @@ test('shipped wizard on reload never treats SSE or unverified status as an ackno
     assert.deepEqual(painted, ['running', 'running', 'succeeded']);
     assert.deepEqual(requests, Array.from({ length: 2 }, () => ['GET', `${origin}${path}/status`]));
 });
+
+test('shipped wizard renders an allowlisted finish code from task status, not server-supplied text', async () => {
+    const lang = 'zh-CN';
+    const html = await renderFile(wizard, { lang, t: key => t(key, lang), csrfToken: 'fixture-csrf', step: 'progress', taskId });
+    const rawWords = html.match(/id="wizard-setup"[^>]*data-words="([^"]+)"/s)[1]
+        .replaceAll('&#34;', '"').replaceAll('&#39;', "'").replaceAll('&amp;', '&');
+    const control = () => ({ dataset: {}, addEventListener() {}, appendChild() {}, replaceChildren() {}, removeAttribute() {}, remove() {},
+        querySelector: () => control() });
+    const children = new Map();
+    const rootElement = { dataset: { taskId, csrf: 'fixture-csrf', words: rawWords }, querySelector(key) {
+        if (!children.has(key)) children.set(key, control());
+        return children.get(key);
+    } };
+    rootElement.querySelector('[data-wizard-node-template]').content = { firstElementChild: { cloneNode: control } };
+    const requests = [];
+    runInNewContext(readFileSync(join(root, 'public/js/wizard-setup.js'), 'utf8'), {
+        AbortController, AbortSignal, URL, location: { origin: 'http://wizard.fixture.invalid' }, performance: { now: () => 0 },
+        clearTimeout() {}, setTimeout() {}, window: { addEventListener() {} }, sessionStorage: { getItem() {} },
+        document: { getElementById: id => id === 'wizard-setup' ? rootElement : null },
+        async fetch(url, { method }) {
+            requests.push(method);
+            return { url, status: 200, headers: { get: () => 'application/json' }, json: async () => ({
+                taskId, state: 'failed', nodes: [{ id: 'a'.repeat(24), type: 'xray', state: 'succeeded' }],
+                finishCode: 'USER_ID_CASE_CONFLICT', finishRetryAllowed: true, error: 'not-for-rendering',
+            }) };
+        },
+    });
+    await tick();
+    assert.equal(children.get('[data-wizard-status]').textContent, '此用户 ID 已存在（不区分大小写）。请选择其他 ID。');
+    assert.equal(children.get('[data-wizard-finish]').hidden, false);
+    assert.equal(children.get('[data-wizard-subscription]').hidden, true);
+    assert.deepEqual(requests, ['GET']);
+});

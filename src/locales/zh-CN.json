@@ -1189,6 +1189,7 @@
     "editUser": "编辑用户",
     "newUser": "新用户",
     "userId": "用户 ID *",
+    "userIdCaseConflict": "此用户 ID 已存在（不区分大小写）。请选择其他 ID。",
     "userIdPlaceholder": "Telegram ID 或唯一 ID",
     "userIdHint": "唯一用户标识符",
     "username": "用户名",

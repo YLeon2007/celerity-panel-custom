@@ -1,5 +1,6 @@
 <%
 const isEditMode = Boolean(isEdit && user);
+const draft = typeof createDraft === 'undefined' ? null : createDraft;
 const formAction = isEditMode ? `/panel/users/${user.userId}` : '/panel/users';
 const selectedGroupIds = new Set(
     (isEditMode && Array.isArray(user.groups) ? user.groups : []).map((group) => String(group._id || group))
@@ -32,13 +33,13 @@ const expireAtIso = hasExpireAt ? new Date(user.expireAt).toISOString() : '';
             <div class="form-row">
                 <div class="form-group">
                     <label for="userId"><%= t('users.userId') %></label>
-                    <input type="text" id="userId" name="userId" placeholder="<%= t('users.userIdPlaceholder') %>" value="<%= isEditMode ? user.userId : '' %>" <%= isEditMode ? 'readonly' : 'required' %>>
+                    <input type="text" id="userId" name="userId" placeholder="<%= t('users.userIdPlaceholder') %>" value="<%= isEditMode ? user.userId : (draft?.userId || '') %>" <%= isEditMode ? 'readonly' : 'required' %>>
                     <small><%= t('users.userIdHint') %></small>
                 </div>
 
                 <div class="form-group">
                     <label for="username"><%= t('users.username') %></label>
-                    <input type="text" id="username" name="username" placeholder="<%= t('users.usernamePlaceholder') %>" value="<%= isEditMode ? (user.username || '') : '' %>">
+                    <input type="text" id="username" name="username" placeholder="<%= t('users.usernamePlaceholder') %>" value="<%= isEditMode ? (user.username || '') : (draft?.username || '') %>">
                     <small><%= t('users.usernameHint') %></small>
                 </div>
             </div>

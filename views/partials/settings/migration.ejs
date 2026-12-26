@@ -501,9 +501,17 @@ PY</pre>
                 $('#migFConflicts').textContent = (msg.conflicts || []).length;
                 if (msg.conflicts && msg.conflicts.length > 0) {
                     $('#migConflictsBox').style.display = '';
-                    $('#migConflictsBody').innerHTML = msg.conflicts.map(c =>
-                        '<tr><td><code>' + c.marzbanUsername + '</code></td><td>' + c.reason + '</td></tr>'
-                    ).join('');
+                    $('#migConflictsBody').replaceChildren(...msg.conflicts.map(c => {
+                        const row = document.createElement('tr');
+                        const id = document.createElement('td');
+                        const name = document.createElement('code');
+                        const reason = document.createElement('td');
+                        name.textContent = c.marzbanUsername;
+                        reason.textContent = c.reason;
+                        id.appendChild(name);
+                        row.append(id, reason);
+                        return row;
+                    }));
                 }
                 es.close();
                 goto(4);

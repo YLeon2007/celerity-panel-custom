@@ -15,7 +15,7 @@ const { i18nMiddleware } = require('../../middleware/i18n');
 const { cards, pair } = require('../../services/tests/helpers/setupIdentityFixture');
 const { identityError } = require('../../services/nodeSetupIdentityErrors');
 
-async function mount(t, { rebuild, modeledInstaller = false, mongo }) {
+async function mount(t, { rebuild, modeledInstaller = false, mongo, userModel }) {
     const id = 'a'.repeat(24);
     const hyId = 'b'.repeat(24);
     const setTimeout = global.setTimeout;
@@ -24,11 +24,17 @@ async function mount(t, { rebuild, modeledInstaller = false, mongo }) {
         return ms === 600000 ? timer.unref() : timer;
     });
     const state = { rows: new Map(), deployment: { completed: false }, reads: [], missingReadback: false, ssh: 0, installs: [], agent: [], activeWrites: 0, cardReads: 0, user: null, group: null };
+    const users = new Map();
+    Object.defineProperty(state, 'user', {
+        get: () => users.get('admin') ?? null,
+        set: row => { if (row) users.set('admin', { ...row, userId: 'admin' }); else users.delete('admin'); },
+    });
+    state.users = users;
     const silent = { info() {}, warn() {}, error() {}, debug() {} };
     let underFence = false;
-    const query = read => ({
+    const query = (read, concern = 'majority') => ({
         read(pref) { assert.equal(pref, 'primary'); return this; },
-        readConcern(level) { assert.equal(level, 'majority'); return this; },
+        readConcern(level) { assert.ok([concern].flat().includes(level)); return this; },
         maxTimeMS(ms) { assert.equal(ms, 5000); return this; },
         select() { return this; }, populate() { return this; }, sort() { return this; }, lean() { return this; },
         then(resolve, reject) { return Promise.resolve().then(read).then(resolve, reject); },
@@ -67,15 +73,17 @@ async function mount(t, { rebuild, modeledInstaller = false, mongo }) {
         static create() { assert.fail('unfenced card creation'); }
     };
     if (!mongo) Object.assign(Node, cards(id => { state.cardReads++; return state.rows.get(id); }));
-    const User = class {
+    const User = userModel ?? class {
         constructor(doc) { Object.assign(this, doc, { _id: 'd'.repeat(24) }); }
-        async save() { assert.ok(underFence); state.user = { ...this }; return this; }
-        static findOne() { return query(() => state.user); }
-        static find() { return query(() => state.user ? [state.user] : []); }
-        static async updateOne(_filter, update) {
-            Object.assign(state.user, update.$set);
-            state.user.groups = [...new Set([...state.user.groups, update.$addToSet.groups])];
-            return { acknowledged: true };
+        async save() { assert.ok(underFence); users.set(this.userId, { ...this }); return this; }
+        static findOne({ userId }) { return query(() => users.get(userId), ['local', 'majority']); }
+        static find() { return query(() => [...users.values()], 'local'); }
+        static async updateOne(filter, update) {
+            const row = [...users.values()].find(user => filter._id === user._id && filter.updatedAt === user.updatedAt);
+            if (!row) return { acknowledged: true, matchedCount: 0 };
+            Object.assign(row, update.$set);
+            row.groups = [...new Set([...row.groups, update.$addToSet.groups])];
+            return { acknowledged: true, matchedCount: 1 };
         }
     };
     const Group = {
@@ -154,8 +162,9 @@ async function mount(t, { rebuild, modeledInstaller = false, mongo }) {
     const setupRoutesPath = require.resolve('../panel/onboardingSetupRoutes');
     const accessPath = require.resolve('../panel/onboardingStarterAccess');
     const authPath = require.resolve('../auth');
+    const usersPath = require.resolve('../panel/users');
     const identityPath = require.resolve('../../services/nodeSetupIdentity');
-    const previous = new Map([route, helpersPath, nodesPath, taskPath, setupRoutesPath, accessPath, authPath, identityPath].map(key => [key, require.cache[key]]));
+    const previous = new Map([route, helpersPath, nodesPath, taskPath, setupRoutesPath, accessPath, authPath, identityPath, usersPath].map(key => [key, require.cache[key]]));
     for (const key of previous.keys()) delete require.cache[key];
     t.after(() => { for (const [key, prior] of previous) { delete require.cache[key]; if (prior) require.cache[key] = prior; } });
     const original = Module._load;
@@ -190,7 +199,13 @@ async function mount(t, { rebuild, modeledInstaller = false, mongo }) {
                 return work();
             }, connectSetupSSH: async () => ({}), verifySetupIdentity: async () => {} };
         }
-        const deps = [route, nodesPath, taskPath, setupRoutesPath, accessPath].includes(parent?.filename) ? {
+        const deps = parent?.filename === usersPath ? {
+            '../../models/hyUserModel': User, '../../models/hyNodeModel': Node, '../../models/serverGroupModel': Group,
+            '../../models/userDeviceModel': {}, '../../services/syncService': { addUserToAllXrayNodes: remote },
+            '../../services/expireScheduler': {}, '../../services/hwidDeviceService': {}, '../../services/cacheService': {},
+            '../../services/webhookService': { EVENTS: { USER_CREATED: 'created' }, emit() {} },
+            '../../utils/helpers': { getSettings: async () => ({}), invalidateUserCache: async () => {} },
+        } : [route, nodesPath, taskPath, setupRoutesPath, accessPath].includes(parent?.filename) ? {
             '../../models/hyNodeModel': Node, '../../models/hyUserModel': User, '../../models/serverGroupModel': Group,
             '../../models/cascadeLinkModel': { find: () => query(() => []), countDocuments: async () => 0 },
             '../../models/settingsModel': Settings, '../../services/rebuildMode': fixtures.mode,
@@ -198,6 +213,7 @@ async function mount(t, { rebuild, modeledInstaller = false, mongo }) {
                 ? original.call(this, name, parent, ...args) : fixtures.crypto,
             '../../services/syncService': {
                 finishXraySetup: modeledInstaller ? finished : remote, _agentRequest: agent,
+                scheduleUserAssignmentChange() {},
                 _getUsersForNode: () => User.find(),
                 async syncNodeAssignments(id, { nodeLock, isCurrent, verify }) {
                     assert.ok(underFence);
@@ -205,7 +221,8 @@ async function mount(t, { rebuild, modeledInstaller = false, mongo }) {
                     const node = state.rows.get(id);
                     if (!node.active) return;
                     const flow = require('../../services/buildAgentConfig').buildAgentConfig(node).inbounds[0].flow;
-                    const users = (await User.find()).map(row => ({ id: row.xrayUuid, email: row.userId, flow }));
+                    const users = (await User.find()).filter(row => row.enabled && row.groups?.some(group => node.groups?.includes(group)))
+                        .map(row => ({ id: row.xrayUuid, email: row.userId, flow }));
                     if (isCurrent?.(users)) return;
                     await verify();
                     await agent(node, 'POST', '/sync', { users }, nodeLock);
@@ -264,6 +281,7 @@ async function mount(t, { rebuild, modeledInstaller = false, mongo }) {
     require(setupRoutesPath).mountEvents(setupEvents);
     app.use('/panel', setupEvents);
     app.use('/panel', requireAuth, router);
+    if (userModel) app.use('/panel', requireAuth, require(usersPath));
     app.use('/api/auth', require(authPath));
     app.use('/panel', requireAuth, requireOnboarding, nodes);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wizard-'));
@@ -413,6 +431,87 @@ test('existing active cards are not staged by Setup (explicit save-only remains 
     assert.equal(manual.location, `/panel/nodes/${id}`);
     assert.deepEqual(state.rows.get(id), before);
     assert.equal(state.ssh, 0);
+});
+
+test('starter user conflict is session-bound after auto-finish and rejects explicit finish before assignments', async t => {
+    const { request, state, id, csrf } = await mount(t, { rebuild: true, modeledInstaller: true });
+    const legacy = { _id: 'c'.repeat(24), userId: 'Admin', password: 'fixture-legacy-not-for-status' };
+    state.users.set('Admin', legacy);
+    state.agentAcceptsDelta = true;
+    const { location } = await request(wizard, { ...submission, _csrf: csrf });
+    const { route, options } = await approval(request, location, id, csrf);
+    assert.equal((await request(route, { identity: { trustOnFirstUse: true } }, options)).status, 202);
+    const view = await (async () => {
+        for (let i = 0; i < 70; i++) {
+            const status = JSON.parse((await request(`${location}/status`)).text);
+            if (['failed', 'succeeded', 'unknown'].includes(status.state)) return status;
+            await new Promise(resolve => setTimeout(resolve, 4));
+        }
+        assert.fail('no terminal finish status');
+    })();
+    assert.equal(view.state, 'failed', 'a case-equivalent legacy ID must refuse starter creation');
+    assert.equal(view.finishCode, 'USER_ID_CASE_CONFLICT');
+    assert.equal(view.finishRetryAllowed, true);
+    assert.equal(view.subscription, undefined);
+    assert.equal(state.deployment.setupTask.phase, 'ready');
+    assert.equal((await request(`${location}/status`, null, { sid: 'foreign' })).status, 404);
+    const finish = opts => request(`${location}/finish`, {}, { json: true, token: csrf, ...opts });
+    const response = await finish({ lang: 'zh-CN' });
+    assert.equal(response.status, 409);
+    assert.deepEqual(JSON.parse(response.text), { code: 'USER_ID_CASE_CONFLICT', error: '此用户 ID 已存在（不区分大小写）。请选择其他 ID。' });
+    assert.deepEqual([...state.users.values()], [legacy]);
+    assert.equal(state.group, null);
+    assert.equal((state.rows.get(id).groups ?? []).length, 0);
+    assert.deepEqual(state.agent, []);
+    assert.equal(state.activeWrites, 0);
+    // An existing exact admin may resume, even beside the old Admin. No reinstall.
+    state.user = { _id: 'd'.repeat(24), username: 'existing exact', password: 'exact-pass', groups: [], enabled: false };
+    assert.equal((await finish()).status, 202);
+    const recovered = await settled(request, location, 'succeeded');
+    assert.equal(recovered.finishCode, undefined);
+    assert.equal(recovered.subscription.userId, 'admin');
+    assert.deepEqual(state.users.get('Admin'), legacy);
+    assert.equal(state.user.password, 'exact-pass');
+    assert.deepEqual(state.installs, [id]);
+});
+
+test('starter creation waits for a competing panel insert in real Mongo', {
+    skip: !process.env.C3_MONGOD && 'requires a disposable Mongo replica set', timeout: 50_000,
+}, async t => {
+    const { fixture } = require('../../modules/relay-l2tp/tests/helpers/installedEditMongoFixture');
+    const mongo = fixture();
+    t.after(() => mongo.stop());
+    await mongo.start();
+    const User = require('../../models/hyUserModel');
+    await User.init();
+    const { request, state, id, csrf } = await mount(t, { rebuild: true, modeledInstaller: true, userModel: User });
+    const { location } = await request(wizard, { ...submission, _csrf: csrf });
+    const { route, options } = await approval(request, location, id, csrf);
+    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    const insert = User.collection.insertOne;
+    t.mock.method(User.collection, 'insertOne', async function (doc, ...args) {
+        if (doc.userId === 'Admin') { entered.resolve(); await release.promise; }
+        return insert.call(this, doc, ...args);
+    });
+    const winner = request('/panel/users', { userId: 'Admin', _csrf: csrf });
+    try {
+        await Promise.race([entered.promise, winner.then(wire => assert.fail(`form missed insert (${wire.status})`))]);
+        const before = mongo.commands.length;
+        assert.equal((await request(route, { identity: { trustOnFirstUse: true } }, options)).status, 202);
+        for (let i = 0; i < 70 && state.deployment.setupTask.phase !== 'finalizing'; i++) {
+            await new Promise(resolve => setTimeout(resolve, 4));
+        }
+        await new Promise(resolve => setTimeout(resolve, 50));
+        assert.deepEqual(mongo.commands.slice(before).filter(c => c.collection === User.collection.name), [],
+            'wizard must not query or insert HyUser before the form insert is acknowledged');
+        assert.equal(state.deployment.setupTask.phase, 'finalizing');
+        assert.equal(state.group, null);
+    } finally { release.resolve(); await winner; }
+    assert.equal((await winner).status, 302);
+    assert.equal((await settled(request, location, 'failed')).finishCode, 'USER_ID_CASE_CONFLICT');
+    assert.deepEqual(await User.collection.distinct('userId'), ['Admin']);
+    assert.deepEqual(state.agent, []);
+    assert.equal(state.activeWrites, 0);
 });
 
 test('dual-protocol Setup is sequential, verifies starter credentials and retries publication without reinstalling', async t => {
