@@ -74,10 +74,24 @@ test('panel upload routes accept normal multipart and reject invalid files befor
         },
     };
     const logger = { info() {}, warn() {}, error() {} };
+    const admin = { _id: 'a'.repeat(24), username: 'fixture', authVersion: 3 };
     const originalLoad = Module._load;
     const routeDir = join(__dirname, '../panel');
     const homepageFile = require.resolve('../../services/homepageService');
+    const adminSessionsFile = require.resolve('../../services/panelAdminSessions');
     t.mock.method(Module, '_load', function (id, parent, isMain) {
+        if (id === '../models/adminModel' && parent?.filename === adminSessionsFile) {
+            return { findById(id) {
+                assert.equal(id, admin._id);
+                return {
+                    read(pref) { assert.equal(pref, 'primary'); return this; },
+                    readConcern(level) { assert.equal(level, 'majority'); return this; },
+                    setOptions(options) { assert.deepEqual(options, { timeoutMS: 4000 }); return this; },
+                    lean() { return this; },
+                    async exec() { return { ...admin }; },
+                };
+            } };
+        }
         const isPanel = parent?.filename?.startsWith(`${routeDir}/`);
         if (isPanel || parent?.filename === homepageFile) {
             if (id.endsWith('/utils/logger')) return logger;
@@ -86,6 +100,9 @@ test('panel upload routes accept normal multipart and reject invalid files befor
         if (isPanel) {
             if (id.endsWith('/config')) return {};
             if (id === '../../classicSettings') return { stateDirectory: dir };
+            if (id === '../../services/panelAdminAdmission' || id === '../../services/panelAdminSessions') {
+                return originalLoad(id, parent, isMain);
+            }
             if (id === '../../services/maintenanceProgress') return { observeMaintenance: () => undefined };
             if (id === '../../services/backupService') return {
                 async restoreUploadedBackup(path, name) { backupCalls.push({ path, name, bytes: await fs.readFile(path) }); },
@@ -108,7 +125,10 @@ test('panel upload routes accept normal multipart and reject invalid files befor
     const { requireAuth, requireOnboarding } = require('../panel/helpers');
     const homepage = require('../../services/homepageService');
     app.use((req, _res, next) => {
-        req.session = { authenticated: req.headers.cookie === 'fixture=admin', adminUsername: 'fixture' };
+        const stale = req.headers.cookie === 'fixture=stale';
+        req.sessionID = stale ? 'fixture-stale' : 'fixture-current';
+        req.session = { authenticated: stale || req.headers.cookie === 'fixture=admin',
+            adminId: admin._id, adminUsername: admin.username, authVersion: stale ? 2 : admin.authVersion };
         next();
     });
     app.use('/panel', requireAuth, requireOnboarding, require('../panel/settings'), require('../panel/system'));
@@ -141,6 +161,11 @@ test('panel upload routes accept normal multipart and reject invalid files befor
     assert.equal((await post(restorePath, [backup('valid.tgz'), backup('extra.tgz')])).status, 400);
     assert.deepEqual(await post(restorePath, [backup('too-large.tgz', oversizedArchive)]), {
         status: 413, location: undefined, body: { error: 'Backup file is too large.' },
+    });
+    const stale = multipart(restorePath, [backup('valid.tgz')]);
+    stale.headers.cookie = 'fixture=stale';
+    assert.deepEqual(await send(socketPath, stale), {
+        status: 401, location: undefined, body: { error: 'PANEL_SESSION_REQUIRED' },
     });
     assert.deepEqual(backupCalls, []);
     assert.deepEqual(await fs.readdir(uploadDir), []);

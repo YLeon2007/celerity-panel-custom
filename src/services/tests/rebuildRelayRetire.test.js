@@ -398,7 +398,9 @@ function http(t, f) {
     app.use(require('../../routes/panel/rebuildL2tp').rebuildL2tpIngress);
     app.use(express.json());
     app.use('/panel', require('../../routes/panel').createPanelRouter({ l2tpRateLimiter: (_req, _res, next) => next() }));
-    const session = { authenticated: true, adminUsername: 'fixture-admin' };
+    const admin = require('./helpers/panelAdminFixture').panelAdminFixture('fixture-admin');
+    admin.mockLookup(t);
+    const session = { ...admin.session };
     const headers = { 'content-type': 'application/json', 'x-csrf-token': require('../../routes/panel/csrf').issuePanelCsrfToken({ session }) };
     return (action, body = {}) => request(app, action, session, headers, body);
 }

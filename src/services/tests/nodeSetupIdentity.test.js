@@ -532,12 +532,19 @@ test('mounted panel enrolls under the original lock, with real Mongo majority an
         const session = require('express-session');
         const { sign } = require('cookie-signature');
         const { issuePanelCsrfToken } = require('../../routes/panel/csrf');
+        const Admin = require('../../models/adminModel');
+        const operator = await new Admin({ username: 'fixture', authVersion: 1, passwordHash: 'unused-fixture-hash' }).save({ w: 'majority' });
         const secret = 'local-synthetic-session';
-        const admin = { authenticated: true, adminUsername: 'fixture', cookie: { path: '/' } };
-        const csrf = issuePanelCsrfToken({ session: admin });
         const sessions = new session.MemoryStore();
-        sessions.set('fixture', admin);
-        const cookie = `connect.sid=${encodeURIComponent(`s:${sign('fixture', secret)}`)}`;
+        function browserSession(sid, authVersion) {
+            const state = { authenticated: true, adminId: String(operator._id), adminUsername: operator.username,
+                authVersion, cookie: { path: '/' } };
+            const csrf = issuePanelCsrfToken({ session: state });
+            sessions.set(sid, state);
+            return { csrf, cookie: `connect.sid=${encodeURIComponent(`s:${sign(sid, secret)}`)}` };
+        }
+        const { cookie, csrf } = browserSession('fixture', operator.authVersion);
+        const stale = browserSession('fixture-stale', 0);
         const app = express();
         app.use(express.json());
         app.use(session({ store: sessions, secret, resave: false, saveUninitialized: false }));
@@ -554,10 +561,10 @@ test('mounted panel enrolls under the original lock, with real Mongo majority an
         await once(server, 'listening');
         closeHttp = () => new Promise(resolve => server.close(resolve));
         const url = `http://127.0.0.1:${server.address().port}/panel/nodes/${id}/setup`;
-        const call = async ({ read = false, body, tag, token = csrf, useSession = true } = {}) => {
+        const call = async ({ read = false, body, tag, token = csrf, useSession = true, sessionCookie = cookie } = {}) => {
             const res = await fetch(read ? `${url}-identity` : url, {
                 method: read ? 'GET' : 'POST', redirect: 'manual',
-                headers: { ...(useSession && { cookie }), ...(token && { 'x-csrf-token': token }),
+                headers: { ...(useSession && { cookie: sessionCookie }), ...(token && { 'x-csrf-token': token }),
                     ...(body !== undefined && { 'content-type': 'application/json' }), ...(tag && { 'if-match': tag }) },
                 body: body === undefined ? undefined : JSON.stringify(body),
             });
@@ -615,6 +622,14 @@ test('mounted panel enrolls under the original lock, with real Mongo majority an
         assert.match(initial.json.cardTag, /^"[a-f0-9]{64}"$/);
         assert.notEqual((await call({ read: true, useSession: false })).status, 200);
         expectCode(await call({ body: approval, tag: initial.json.cardTag, token: null }), 403, 'CSRF_TOKEN_INVALID');
+        const revoked = await call({ body: approval, tag: initial.json.cardTag, token: stale.csrf, sessionCookie: stale.cookie });
+        assert.equal(revoked.status, 401);
+        assert.deepEqual(revoked.json, { success: false, error: 'PANEL_SESSION_REQUIRED' });
+        const admissionReads = mongo.commands.filter(c => c.name === 'find' && c.collection === Admin.collection.name);
+        assert.ok(admissionReads.length > 0);
+        assert.ok(admissionReads.every(c => c.readConcern?.level === 'majority' && (!c.readPreference || c.readPreference.mode === 'primary')));
+        assert.equal(await locks.findOne({ _id: 'apply' }), null);
+        assert.equal(remote.sessions, 0);
         expectCode(await call(), 409, 'SETUP_IDENTITY_APPROVAL_REQUIRED');
         expectCode(await call({ body: approval }), 412, 'SETUP_IDENTITY_STALE');
         expectCode(await call({ body: { identity: { trustOnFirstUse: true, machineId } }, tag: initial.json.cardTag }), 400, 'SETUP_IDENTITY_INVALID');

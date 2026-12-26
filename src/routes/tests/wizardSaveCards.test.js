@@ -161,14 +161,18 @@ async function mount(t, { rebuild, modeledInstaller = false, mongo, userModel })
     const nodesPath = require.resolve('../panel/nodes');
     const taskPath = require.resolve('../panel/onboardingSetupTask');
     const setupRoutesPath = require.resolve('../panel/onboardingSetupRoutes');
+    const eventsPath = require.resolve('../panel/setupOperationEvents');
+    const adminSessionsPath = require.resolve('../../services/panelAdminSessions');
     const accessPath = require.resolve('../panel/onboardingStarterAccess');
     const authPath = require.resolve('../auth');
     const usersPath = require.resolve('../panel/users');
     const identityPath = require.resolve('../../services/nodeSetupIdentity');
-    const previous = new Map([route, helpersPath, nodesPath, taskPath, setupRoutesPath, accessPath, authPath, identityPath, usersPath].map(key => [key, require.cache[key]]));
+    const previous = new Map([route, helpersPath, nodesPath, taskPath, setupRoutesPath, eventsPath, adminSessionsPath,
+        accessPath, authPath, identityPath, usersPath].map(key => [key, require.cache[key]]));
     for (const key of previous.keys()) delete require.cache[key];
     t.after(() => { for (const [key, prior] of previous) { delete require.cache[key]; if (prior) require.cache[key] = prior; } });
     const original = Module._load;
+    const admin = { _id: 'f'.repeat(24), username: 'fixture', authVersion: 3 };
     const fixtures = {
         config: { BASE_URL: 'http://panel.local', SESSION_SECRET: 'fixture-only', ENCRYPTION_KEY: 'local-test-only' },
         mode: { isRebuildEnabled: () => rebuild, isRelayReserveEnabled: () => false },
@@ -187,6 +191,20 @@ async function mount(t, { rebuild, modeledInstaller = false, mongo, userModel })
         if (name === 'ssh2') return { Client: remote };
         if (name.endsWith('/config')) return fixtures.config;
         if (name.endsWith('/logger')) return silent;
+        // Run the actual SSE lease and stored-session checks, without letting
+        // Admin.findOne on an unversioned session buffer against disconnected Mongo.
+        if (name === '../models/adminModel' && parent?.filename === adminSessionsPath) {
+            return { findById(id) {
+                assert.equal(id, admin._id);
+                return {
+                    read(pref) { assert.equal(pref, 'primary'); return this; },
+                    readConcern(level) { assert.equal(level, 'majority'); return this; },
+                    setOptions(options) { assert.deepEqual(options, { timeoutMS: 4000 }); return this; },
+                    lean() { return this; },
+                    async exec() { return { ...admin }; },
+                };
+            } };
+        }
         if (modeledInstaller && name.endsWith('/nodeSetupIdentity') && [nodesPath, accessPath].includes(parent?.filename)) {
             const identity = original.call(this, name, parent, ...args);
             return { ...identity, async withSetupIdentity(node, work, approval) {
@@ -260,8 +278,9 @@ async function mount(t, { rebuild, modeledInstaller = false, mongo, userModel })
     const router = require(route);
     const nodes = require(nodesPath);
     const { requireAuth, requireOnboarding } = require(helpersPath);
-    const session = { authenticated: true, adminUsername: 'fixture' };
+    const session = { authenticated: true, adminId: admin._id, adminUsername: admin.username, authVersion: admin.authVersion };
     const csrf = issuePanelCsrfToken({ session });
+    const storedSessions = new Map(['fixture', 'replacement', 'third'].map(sid => [sid, { ...session }]));
     const app = express();
     app.set('views', path.resolve(__dirname, '../../../views'));
     app.set('view engine', 'ejs');
@@ -271,7 +290,10 @@ async function mount(t, { rebuild, modeledInstaller = false, mongo, userModel })
         if (req.get('X-Fixture-Session')) {
             req.session = { ...session, adminUsername: req.get('X-Fixture-Actor') || session.adminUsername };
             req.sessionID = req.get('X-Fixture-Session');
-            req.sessionStore = { get: (id, callback) => callback(null, id === 'fixture' ? session : null) };
+            req.sessionStore = { get(sid, callback) {
+                const stored = storedSessions.get(sid);
+                callback(null, stored ? { ...stored } : null);
+            } };
             res.locals.csrfToken = csrf;
         }
         res.locals.c3Rebuild = rebuild;

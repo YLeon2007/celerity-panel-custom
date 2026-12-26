@@ -243,6 +243,7 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false, certMtime }
                 '../services/rebuildNodeDeleteGuard', '../services/rebuildExtraInboundExitStore',
                 '../services/rebuildExtraInboundPublication', '../services/rebuildExtraInboundExits']),
                 '../services/panelOperationObserver': { observePanelOperation: () => undefined },
+                '../services/panelAdminAdmission': require('../panelAdminAdmission'),
                 '../services/rebuildNodeIpv6': { hasIpv6Edit: () => false, describeNodeIpv6Error: () => null },
                 '../services/rebuildSubscriberFingerprint': require('../rebuildSubscriberFingerprint'),
                 '../services/rebuildPathStatus': require('../rebuildPathStatus'),

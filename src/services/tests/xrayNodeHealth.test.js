@@ -176,7 +176,15 @@ function admitPinnedSetup(t, f) {
 
 async function mountedApi(t, f, { panel = false } = {}) {
     const app = express();
-    const session = { authenticated: true, adminUsername: 'health-operator' };
+    const Admin = require('../../models/adminModel');
+    const admin = { _id: new Admin.base.Types.ObjectId('5f0000000000000000000001'), username: 'health-operator', authVersion: 1 };
+    const session = { authenticated: true, adminId: String(admin._id), adminUsername: admin.username, authVersion: admin.authVersion };
+    if (panel) t.mock.method(Admin.collection, 'findOne', async (filter, options) => {
+        assert.deepEqual(Object.keys(filter), ['_id']);
+        assert.equal(options.readPreference.mode, 'primary');
+        assert.equal(options.readConcern.level, 'majority');
+        return admin._id.equals(filter._id) ? { ...admin } : null;
+    });
     const csrf = issuePanelCsrfToken({ session });
     app.use((req, res, next) => {
         if (req.headers['x-fixture-session'] === 'authenticated') {

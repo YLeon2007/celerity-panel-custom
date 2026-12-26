@@ -49,6 +49,9 @@ function harness({ classic = true, signalAtConnect = false, stopError = null, di
         express() { calls.push('http-published'); throw new Error('must not construct HTTP'); },
         cors() {}, compression() {}, 'cookie-parser'() {}, 'node-cron': {}, 'express-session'() {},
         'connect-redis': { default: class {} }, path: require('node:path'), fs: {}, ws: {},
+        // Assembly imports these before syncService, but neither session middleware
+        // nor the Redis store may be constructed before the injected failure.
+        './src/services/panelAdminSessions': {}, './src/services/panelSessionRollback': {},
         './src/middleware/auth': { requireScope() {} }, './src/middleware/i18n': {}, './src/middleware/rpsCounter': {},
     };
     const localRequire = name => {

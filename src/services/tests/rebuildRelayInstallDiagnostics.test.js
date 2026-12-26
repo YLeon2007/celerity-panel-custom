@@ -11,6 +11,7 @@ const { runInNewContext } = require('node:vm');
 const express = require('express');
 const session = require('express-session');
 const { request } = require('./helpers/rebuildPanelRequest');
+const { panelAdminFixture } = require('./helpers/panelAdminFixture');
 const { createRelayDirect } = require('../rebuildRelayDirect');
 const attested = require('./helpers/rebuildRelayDirectWire');
 const { runFreshRelayInstall } = require('../rebuildRelayInstall');
@@ -255,7 +256,7 @@ async function localizedFrontend(html, expected, { app, headers, csrf }) {
     return { initialText, finalText: status.textContent, disabled: view.install.disabled, refreshHidden: refresh.hidden };
 }
 
-async function diagnosticPanel(t, installRelay, actor) {
+async function diagnosticPanel(t, installRelay, actor = 'fixture-admin') {
     const previous = process.env.C3_REBUILD_ENABLED;
     process.env.C3_REBUILD_ENABLED = 'true';
     t.after(() => { if (previous === undefined) delete process.env.C3_REBUILD_ENABLED; else process.env.C3_REBUILD_ENABLED = previous; });
@@ -278,10 +279,11 @@ async function diagnosticPanel(t, installRelay, actor) {
     app.set('view engine', 'ejs');
     app.set('views', join(root, 'views'));
     app.use(i18nMiddleware);
+    const admin = panelAdminFixture(actor);
+    admin.mockLookup(t);
     app.use(session({ secret: 'fixture-only-signing-key', saveUninitialized: false, resave: false }));
     app.get('/fixture/session', (req, res) => {
-        req.session.authenticated = true;
-        if (actor) req.session.adminUsername = actor;
+        Object.assign(req.session, admin.session);
         res.json({ csrf: issuePanelCsrfToken(req) });
     });
     t.mock.method(require('../rebuildService'), 'createRebuildService', () => ({ installRelay }));

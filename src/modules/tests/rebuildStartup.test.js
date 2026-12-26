@@ -14,9 +14,11 @@ net.Socket.prototype.connect = noIO('network connect');
 net.Server.prototype.listen = noIO('network listen');
 const http = require('node:http');
 const { EventEmitter } = require('node:events');
+const admin = { _id: 'b'.repeat(24), username: 'startup-fixture', authVersion: 3 };
 const requests = (app, method, url, headers = {}, body) => new Promise(resolve => {
     const req = new http.IncomingMessage(new net.Socket());
-    Object.assign(req, { url, method, headers, session: { authenticated: true }, sessionID: 'startup-fixture' });
+    Object.assign(req, { url, method, headers, sessionID: 'startup-fixture',
+        session: { authenticated: true, adminId: admin._id, adminUsername: admin.username, authVersion: admin.authVersion } });
     if (body) req.push(body);
     req.push(null);
     const res = new http.ServerResponse(req);
@@ -77,6 +79,20 @@ Module._load = function(id, parent) {
     }
     if (id === '../../models/settingsModel' && parent?.filename.endsWith('/routes/panel/rebuildL2tp.js')) {
         return { findById: () => ({ select: () => ({ lean: async () => ({ deployment: { completed: true } }) }) }) };
+    }
+    if (id === '../models/adminModel' && parent?.filename.endsWith('/services/panelAdminSessions.js')) {
+        // Keep real session validation and the ordinary Admin schema/DDL; only
+        // its authority read in the session service is modeled.
+        return { findById(id) {
+            assert.equal(id, admin._id);
+            return {
+                read(pref) { assert.equal(pref, 'primary'); return this; },
+                readConcern(level) { assert.equal(level, 'majority'); return this; },
+                setOptions(options) { assert.deepEqual(options, { timeoutMS: 4000 }); return this; },
+                lean() { return this; },
+                async exec() { return { ...admin }; },
+            };
+        } };
     }
     const value = load.apply(this, arguments);
     if (id.endsWith('/modules/relay-l2tp')) return {
@@ -164,9 +180,10 @@ async function verify(app) {
         assert.equal(result.status, 403); assert.equal(result.body.code, 'CSRF_TOKEN_INVALID');
     }
     assert.deepEqual((await requests(app,'GET','/api/cascade/rebuild/mode')).body,{mode:'rebuild'});
-    const journal = await requests(app, 'GET', '/api/cascade/rebuild/operations/11111111-1111-4111-8111-111111111111/journal');
+    const journal = await requests(app, 'GET', '/api/cascade/rebuild/operations/11111111-1111-4111-8111-111111111111/journal',
+        { 'sec-fetch-site': 'cross-site' });
     assert.equal(journal.cacheControl, 'no-store');
-    assert.equal(journal.status, 403); // fixture session has no actor
+    assert.equal(journal.status, 403); // authenticated, but outside the journal's session read scope
     assert.equal(overviewLoads, 0, 'overview service must not load at startup');
     await assertBlocked('GET', '/panel/l2tp/simple/overview');
     await assertBlocked('GET', '/panel/l2tp/');

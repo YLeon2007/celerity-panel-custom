@@ -779,6 +779,7 @@ test('mounted reconcile reports only a bounded DIRECT inspection refusal while i
     }
     const express = require('express');
     const { request } = require('./helpers/rebuildPanelRequest');
+    const { panelAdminFixture } = require('./helpers/panelAdminFixture');
     const { createPanelRouter, l2tpRateLimiter } = require('../../routes/panel');
     const Settings = require('../../models/settingsModel');
     const { issuePanelCsrfToken } = require('../../routes/panel/csrf');
@@ -811,7 +812,9 @@ test('mounted reconcile reports only a bounded DIRECT inspection refusal while i
             return Boolean(f.pending);
         },
     } }));
-    const session = { authenticated: true }, sessionID = 'inspect-fixture';
+    const admin = panelAdminFixture('inspect-fixture-admin');
+    admin.mockLookup(t);
+    const session = { ...admin.session }, sessionID = 'inspect-fixture';
     const url = '/panel/rebuild/relays/l2tp/accounts/reconcile';
     const post = () => request(app, url, { session, sessionID, ip: peer,
         headers: { 'content-type': 'application/json', 'content-length': '2', 'x-csrf-token': issuePanelCsrfToken({ session }) } });

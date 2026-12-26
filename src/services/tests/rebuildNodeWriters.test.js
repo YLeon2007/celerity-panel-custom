@@ -8,7 +8,8 @@ const express = require('express');
 const mongoose = require('mongoose');
 const id = 'a'.repeat(24), relayId = 'b'.repeat(24);
 const ip = '192.0.2.10';
-const session = { authenticated: true, adminUsername: 'fixture-operator' };
+const admin = { _id: new mongoose.Types.ObjectId('c'.repeat(24)), username: 'fixture-operator', authVersion: 1 };
+const session = { authenticated: true, adminId: String(admin._id), adminUsername: admin.username, authVersion: admin.authVersion };
 
 function request(app, method, url, body = {}, language, authenticated = true) {
     return new Promise((resolve, reject) => {
@@ -115,6 +116,14 @@ test('mounted rebuild node writers cooperate with the real Apply lock and pendin
         model.collection.collection = collection;
         t.after(() => { model.collection.buffer = buffer; model.collection.collection = prior; });
     }
+    fixture(require('../../models/adminModel'), {
+        async findOne(filter, options) {
+            assert.deepEqual(Object.keys(filter), ['_id']);
+            assert.equal(options.readPreference.mode, 'primary');
+            assert.equal(options.readConcern.level, 'majority');
+            return admin._id.equals(filter._id) ? { ...admin } : null;
+        },
+    });
     const copy = row => row && { ...row, ssh: { ...row.ssh }, ...(row.xray && { xray: { ...row.xray } }) };
     fixture(Node, {
         async distinct(key, filter, options) {
