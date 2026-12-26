@@ -37,9 +37,10 @@ if (process.argv[2] === '--fixture') {
     let onlineIPMode = 'ready';
     let served;
     let release;
+    const fixtureAdmin = { _id: new ObjectId('507f1f77bcf86cd799439012'), username: 'fixture-admin', authVersion: 3 };
     const sessions = new Map(Object.entries({
-        good: { authenticated: true, adminUsername: 'fixture-admin' },
-        stale: { authenticated: true, adminUsername: 'removed-admin' },
+        good: { authenticated: true, adminId: String(fixtureAdmin._id), adminUsername: fixtureAdmin.username, authVersion: fixtureAdmin.authVersion },
+        stale: { authenticated: true, adminId: '507f1f77bcf86cd799439013', adminUsername: 'removed-admin', authVersion: 3 },
         weak: { authenticated: true },
         pending: { panelLogin2faPending: { username: 'fixture-admin' } },
     }));
@@ -111,7 +112,12 @@ if (process.argv[2] === '--fixture') {
         HyUser.collection.find = (query, opt = {}) => cursor(query.nodes && query.userId?.$in?.includes('fixture-user') ? [project({
             _id: new ObjectId(), userId: 'fixture-user', username: 'Fixture Display', enabled: true,
         }, opt.projection)] : []);
-        Admin.collection.findOne = async query => query.username === 'fixture-admin' ? { _id: new ObjectId() } : null;
+        Admin.collection.findOne = async (query, opt = {}) => {
+            if (query.username != null && query.username !== fixtureAdmin.username) return null;
+            if (query._id != null && String(query._id) !== String(fixtureAdmin._id)) return null;
+            if (query.authVersion?.$exists === false) return null;
+            return project(fixtureAdmin, opt.projection);
+        };
         ApiKey.findByKey = async key => key === KEY ? { _id: new ObjectId(), keyPrefix: 'fixture-key',
             scopes: ['nodes:read', 'mcp:enabled'], rateLimit: 20 } : null;
         ApiKey.findByIdAndUpdate = async () => {};
@@ -212,7 +218,8 @@ if (process.argv[2] === '--fixture') {
         await expect(url, {}, 401);
         await expect(url, { cookie: cookie('weak') }, 401);
         await expect(url, { cookie: cookie('pending') }, 401);
-        await expect(url, { cookie: cookie('stale') }, 403);
+        const revoked = await expect(url, { cookie: cookie('stale') }, 401);
+        assert.deepEqual(JSON.parse(revoked.body), { error: 'Admin session required' });
         await expect(url, { cookie: 'connect.sid=tampered' }, 401);
         await expect(url, { 'x-api-key': KEY }, 403);
         await expect(url, { ...admin, authorization: `Bearer ${KEY}` }, 403);

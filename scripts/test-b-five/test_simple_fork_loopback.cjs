@@ -29,7 +29,17 @@ const bridge = node => [node, 'bridge'];
 const order = [main(reserve), bridge(fallback), bridge(geo), main(portal)];
 const prefix = '/api/cascade';
 const reservePath = prefix + '/rebuild/relay-reserve/';
-const session = {authenticated: true, adminUsername: 'offline-fixture', panelCsrfToken: 'fixture-csrf'};
+const admin = Object.freeze({_id: 'a00000000000000000000001', username: 'offline-fixture', authVersion: 3});
+const session = {authenticated: true, adminId: admin._id, adminUsername: admin.username, authVersion: admin.authVersion, panelCsrfToken: 'fixture-csrf'};
+const Admin = require('../../src/models/adminModel');
+let adminReads = 0;
+Admin.findById = selected => ({
+    read(mode) { assert.equal(mode, 'primary'); return this; },
+    readConcern(level) { assert.equal(level, 'majority'); return this; },
+    setOptions(opts) { assert.equal(opts.timeoutMS, 4000); return this; },
+    lean() { return this; },
+    async exec() { adminReads++; return String(selected) === admin._id ? admin : null; }
+});
 const tracked = new Map(), calls = [];
 let draft = null, applied = null;
 assert.equal(Object.hasOwn(process.env, 'C3_REBUILD_REMOVE_UNREACHABLE'), false);
@@ -237,6 +247,7 @@ app.use(prefix, auth, routerForRebuild({env: { C3_REBUILD_ENABLED:'true', C3_REB
     operationSessionSecret: 'owned-fixture-session-store'}));
 const server = app.listen(0, '127.0.0.1', () => console.log(server.address().port));
 process.stdin.on('end', () => server.close(() => {
+    assert.ok(adminReads > 0);
     assert.deepEqual(calls, [['baseline-preview'], ['baseline-apply'], ['reserve-observation'], ['card-preview'], ['card-apply'], ['card-put'],
         ['draft', true], ['preview', true], ['apply', true],
         ['draft', false], ['preview', false], ['apply', false]]);

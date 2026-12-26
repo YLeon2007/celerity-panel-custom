@@ -30,6 +30,54 @@ test('classifies exact before and target, and retains every mismatch', () => {
     assert.equal(classify({ ...evidence, target: before }, { image: before, peers: [peer], xray: sha('a') }), 'unknown');
 });
 
+test('Resolve reads the receipt once before consulting legacy evidence', async () => {
+    const id = randomUUID(), binding = sha('a');
+    const membership = 'c3_rebuild_membership_operations';
+    for (const [name, receipt, reason, status, expectedReads] of [
+        ['receipt read fails', new Error('receipt unavailable'), 'unconfirmed', 'unknown', ['owned', 'receipt']],
+        ['receipt absent', null, 'evidence-missing', 'unknown', ['owned', 'receipt', 'legacy']],
+        ['foreign legacy terminal', { _id: id, binding: sha('b'), legacy: true, status: 'succeeded' },
+            undefined, 'succeeded', ['owned', 'receipt']],
+    ]) {
+        const reads = [], effects = [];
+        const effect = label => () => { effects.push(label); assert.fail(label); };
+        const db = { collection(collection) {
+            return {
+                async findOne(filter, options) {
+                    assert.equal(options.readPreference, 'primary');
+                    assert.equal(options.readConcern.level, 'majority');
+                    if (collection === 'rebuild_operations') {
+                        assert.deepEqual(filter, { _id: id });
+                        reads.push('legacy');
+                        return null;
+                    }
+                    assert.equal(collection, membership);
+                    if (Object.hasOwn(filter, 'binding')) {
+                        assert.deepEqual(filter, { _id: id, binding });
+                        reads.push('owned');
+                        return null;
+                    }
+                    assert.deepEqual(filter, { _id: id });
+                    reads.push('receipt');
+                    if (receipt instanceof Error) throw receipt;
+                    return receipt;
+                },
+                insertOne: effect('insert'), updateOne: effect('update'), deleteOne: effect('delete'),
+            };
+        } };
+        const model = { db: { db, startSession: effect('transaction') } };
+        const resolver = createMembershipResolution({ Link: model, Node: model,
+            locks: { withMembershipRecovery: effect('lock') }, invalidate: effect('invalidate'),
+            observe: effect('observe'), observeLegacy: effect('observe legacy'), settle: effect('settle') });
+        assert.deepEqual(await resolver.resolve(id, binding), {
+            operationId: id, status, applyOutcome: status === 'succeeded' ? 'applied' : status,
+            ...(reason && { reason }),
+        }, name);
+        assert.deepEqual(reads, expectedReads, name);
+        assert.deepEqual(effects, [], name);
+    }
+});
+
 test('Linux flock proves the holder and an already accepted writer both retired',
     {skip:process.getuid?.() !== 0,timeout:8000},async t=>{
     const directory=mkdtempSync(join(tmpdir(),'membership-fence-'));

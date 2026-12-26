@@ -81,11 +81,12 @@ function createMembershipResolution({ Link, Node, locks, invalidate, observe, se
     const legacyRows = () => Link.db.db.collection(legacyCollection);
     const unknown = (id, reason, profiles) => ({...disposition(id,'unknown',reason),
         ...(Array.isArray(profiles) && {profiles: ['main','bridge','agent','peer'].filter(name => profiles.includes(name))})});
-    async function resolveLegacy(id, binding) {
+    async function resolveLegacy(id, binding, prior) {
         if (!binding || !observeLegacy) return unknown(id,'evidence-missing');
         // This branch is entered only by the authenticated nodes:write Resolve
         // route. A replacement session can recover a proved legacy owner.
-        const prior = await receipt(id);
+        // A null receipt already proves absence at this pre-lock read.
+        if (prior === undefined) prior = await receipt(id);
         if (prior) return prior.legacy === true && terminal(prior.status) ? disposition(id,prior.status) : unknown(id,'evidence-missing');
         const old = await legacyRows().findOne({_id:id},read);
         if (!legacyJournal(old,new Date())) return unknown(id,'evidence-missing');
@@ -177,7 +178,7 @@ function createMembershipResolution({ Link, Node, locks, invalidate, observe, se
                 // session's journal. Keep the stored binding for settlement.
                 const owned = await get(id, binding);
                 const original = owned ?? await receipt(id);
-                if (!original || (!owned && original.legacy === true)) return await resolveLegacy(id,binding);
+                if (!original || (!owned && original.legacy === true)) return await resolveLegacy(id,binding,original);
                 if (terminal(original?.status)) {
                     if (original.status === 'succeeded' && !original.legacy) try { await invalidate(); } catch { /* durable terminal */ }
                     return disposition(id, original.status);
