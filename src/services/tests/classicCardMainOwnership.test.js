@@ -440,6 +440,50 @@ for (const lostUpload of [false, true]) {
         }));
 }
 
+for (const lost of [true, false]) {
+    test(`FIX2 ACL: delete only retired across ${lost ? 'lost restart ACK' : 'foreign duplicate'}`, async () =>
+        withEnv({ L2TP_EXECUTION_ENABLED: 'false' }, async () => {
+            const r = rig({ nodeSetup: { reloadCcAgent: async () => true } });
+            const { f, target } = r;
+            const keep = 'reject(keep.invalid)', stay = 'direct(stay.invalid)', retired = 'reject(retired.invalid)';
+            target.aclRules = [keep, duplicateAcl, ...(lost ? [duplicateAcl] : []), stay, retired];
+            assert.equal(await r.sync(), true);
+            if (lost) {
+                target.xray.agentToken = 'local-fixture';
+                f.sync._agentRequest = async () => { throw new Error('fixture lost restart ACK'); };
+                target.aclRules.splice(2, 1);
+                await assert.rejects(r.cascade(), /fixture lost restart ACK/);
+                assert.equal(record(r).uncertainRules.length, 1);
+                f.sync._agentRequest = async () => ({ status: 200 });
+            }
+            const installed = r.main();
+            const i = installed.routing.rules.findIndex(rule => rule.domain?.includes('full:duplicate.invalid'));
+            assert.ok(i >= 0);
+            installed.routing.rules.splice(i, 0, legacyRule);
+            if (!lost) installed.routing.rules.splice(i + 2, 0, copy(installed.routing.rules[i + 1]));
+            r.put(installed);
+            const expected = installed.routing.rules.filter(rule => !rule.domain?.includes('full:retired.invalid'));
+
+            const writes = () => r.events.filter(e => e === 'upload').length;
+            const before = writes();
+            target.aclRules = [keep, stay];
+            assert.equal(await r.sync(), true);
+            assert.equal(writes(), before + 1);
+            assert.deepEqual(r.main().routing.rules, expected);
+            assert.equal(countAcl(r, 'duplicate.invalid'), lost ? 1 : 2);
+            assert.equal(record(r).roster.rules.length, lost ? 4 : 3, 'ambiguous ownership budget cannot grow');
+            assert.equal(record(r).uncertainRules.length, 1);
+
+            const beforeConflict = writes();
+            for (const order of [[stay, keep], [duplicateAcl, keep, stay]]) {
+                target.aclRules = order;
+                await assert.rejects(r.sync(), { code: 'CLASSIC_APPLIED_CARD_CONFLICT' });
+                assert.equal(writes(), beforeConflict);
+                assert.deepEqual(r.main().routing.rules, expected);
+            }
+        }));
+}
+
 test('a stale cc-agent flush after SFTP ACK leaves the union until changed MAIN survives stock agent reload', async () => withEnv({}, async () => {
     let stale;
     const r = rig({ nodeSetup: { async reloadCcAgent() {

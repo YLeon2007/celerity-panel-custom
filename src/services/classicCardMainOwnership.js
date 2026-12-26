@@ -96,7 +96,7 @@ const barePrivate = row => !row.inboundTag?.length && row.type === 'field' && eq
 // foreign unscoped private-IP rule. If the non-card stock routing content is
 // otherwise unchanged, keep the live order. Explicit cascade composition
 // still gets its stock ordering when it adds or removes actual rules.
-function spliceAcl(config, liveRules, dropLive, stockRules, desired, roster, legacy) {
+function spliceAcl(config, liveRules, dropLive, stockRules, desired, roster, legacy, blocked) {
     const live = liveRules.filter(rule => !dropLive(rule));
     const ordinary = rules => counts(hashes('rules', rules.filter(rule => !barePrivate(rule))));
     const preserved = equal(ordinary(live), ordinary(stockRules));
@@ -112,6 +112,33 @@ function spliceAcl(config, liveRules, dropLive, stockRules, desired, roster, leg
         if (allForeign.has(key)) continue;
         emitted.push(row);
         roster.push(key);
+    }
+    const desiredKeys = hashes('rules', desired);
+    const desiredBlocked = desiredKeys.filter(key => blocked.has(key));
+    const finish = rules => {
+        if (desiredBlocked.length) {
+            const comparable = new Set([...roster, ...desiredBlocked]);
+            // Ambiguous copies aren't ours to count or move. Their position
+            // relative to desired, proven rows must already meet card order.
+            const order = keys => keys.filter(key => comparable.has(key))
+                .filter((key, i, rows) => !blocked.has(key) || i === 0 || rows[i - 1] !== key);
+            if (!equal(order(hashes('rules', rules)), order(desiredKeys))) {
+                throw new CardConflict('desired ACL order crosses an ambiguous rule');
+            }
+        }
+        config.routing.rules = rules;
+    };
+    if (preserved && !legacy) {
+        const desiredOwned = new Set(roster);
+        const stays = rule => dropLive(rule) && desiredOwned.has(image('rules', rule));
+        const guard = liveRules.findIndex(row => equal(row, privateGuard));
+        const guardUnchanged = guard >= 0 ? !liveRules.slice(0, guard).some(stays)
+            : !stockRules.some(row => equal(row, privateGuard));
+        if (guardUnchanged && equal(hashes('rules', liveRules.filter(stays)), roster)) {
+            // No insertion or permutation is required. Remove only retired
+            // entries and keep every other rule at its existing priority.
+            return finish(liveRules.filter(rule => !dropLive(rule) || stays(rule)));
+        }
     }
     const rules = [...kept];
     const first = liveRules.findIndex(dropLive), last = liveRules.findLastIndex(dropLive);
@@ -151,7 +178,7 @@ function spliceAcl(config, liveRules, dropLive, stockRules, desired, roster, leg
         insertAt = guard + 1;
     }
     rules.splice(insertAt, 0, ...emitted);
-    config.routing.rules = rules;
+    finish(rules);
 }
 
 function plan(current, stock, base, old, legacy, unconfirmed) {
@@ -217,7 +244,7 @@ function plan(current, stock, base, old, legacy, unconfirmed) {
         const key = image('rules', rule);
         return !dropLive(rule) && !(desiredHashes.has(key) && !beforeCounts.has(key));
     });
-    spliceAcl(config, liveRules, dropLive, stockRules, desired.rules, roster.rules, legacy);
+    spliceAcl(config, liveRules, dropLive, stockRules, desired.rules, roster.rules, legacy, blocked);
     // Carry the historical budget, not the observed ambiguous multiplicity.
     // Because these live entries were retained as foreign, spliceAcl cannot
     // claim them again on an unrelated successful publish.
