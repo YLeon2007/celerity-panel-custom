@@ -35,7 +35,8 @@ const downstream = { _id: DOWN, portalNode: relay, bridgeNode: exit, mode: 'reve
 const group = { _id: GROUP, mode: 'reverse', paths: [{ pathKey: 'main', linkIds: [DOWN], enabled: true }] };
 const query = value => {
     let selected = value;
-    return { session() { return this; }, setOptions() { return this; }, select(fields) {
+    return { session() { return this; }, setOptions() { return this; },
+        read() { return this; }, readConcern() { return this; }, maxTimeMS() { return this; }, select(fields) {
         if (!value) return this;
         selected = {};
         for (const name of ['_id', ...fields.split(/\s+/).map(key => key.replace(/^\+/, ''))]) {
@@ -411,10 +412,14 @@ test('actual sync composition adds forward path ingress and retains scoped priva
     const loaded = new Module(filename, module);
     loaded.filename = filename; loaded.paths = Module._nodeModulePaths(path.dirname(filename));
     loaded.require = request => {
-        if (['./configGenerator', './classicL2tpConfigComposition', './classicAppliedConfig', './classicNodeConfigWrite', './topologyConfigOwnership', './cascadeService'].includes(request)
+        if (['./configGenerator', './classicL2tpConfigComposition', './classicAppliedConfig', './classicCardMainOwnership', './classicNodeConfigWrite', './topologyConfigOwnership', './cascadeService'].includes(request)
             || request.endsWith('/l2tpExecutionAuthorization') || request.endsWith('/l2tpXrayConfigMerge')) return Module.prototype.require.call(loaded, request);
         if (request === './nodeSSH') return SSH;
-        if (request.endsWith('/hyNodeModel')) return { updateOne: async () => ({ matchedCount: 1 }) };
+        if (request.endsWith('/hyNodeModel')) return { findById: id => query(id === NODE ? structuredClone(relay) : null),
+            updateOne: async () => ({ matchedCount: 1 }) };
+        if (['./rebuildMode', './rebuildLocks', './mainDrift', './vlessServerConfig', '../utils/vlessEncryption'].includes(request)) {
+            return Module.prototype.require.call(loaded, request);
+        }
         if (request.endsWith('/relayL2tpStateModel')) return { exists: async () => true };
         if (request.endsWith('/cascadeLinkModel')) return { find: filter => query(active.links.filter(row => matches(row, filter))) };
         if (request === '../utils/helpers') return { invalidateNodesCache: async () => {} };

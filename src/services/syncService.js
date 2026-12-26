@@ -659,8 +659,17 @@ class SyncService {
         if (forAssignment) {
             // One read: a switch between group and explicit assignment cannot
             // fall between two independent queries.
-            return primaryMajority(HyUser.find({ enabled: true, ...(userIds && { userId: { $in: userIds } }),
-                $or: [explicit, inherited] }).select('userId xrayUuid'));
+            const assigned = await primaryMajority(HyUser.find({ enabled: true, ...(userIds && { userId: { $in: userIds } }),
+                $or: [explicit, inherited] }).select('userId xrayUuid nodes'));
+            // Keep the stock explicit-before-inherited order, using one read.
+            const direct = [], byGroup = [];
+            for (const user of assigned) (user.nodes?.length ? direct : byGroup).push(user);
+            const seen = new Set();
+            return direct.concat(byGroup).filter(user => {
+                if (seen.has(user.userId)) return false;
+                seen.add(user.userId);
+                return true;
+            });
         }
         const criteria = { enabled: true };
         const read = filter => {
@@ -837,8 +846,8 @@ class SyncService {
      * evidence vetoes classic rewrites independently of execution flags; only
      * the paired TEST installation retains applied-link compatibility.
      */
-    async _topologyManagesNode(node) {
-        return topologyManagesNodeConfig(node);
+    async _topologyManagesNode(node, env) {
+        return topologyManagesNodeConfig(node, env);
     }
 
     #withRosterWriter(nodeId, work, nodeLock) {
@@ -908,17 +917,22 @@ class SyncService {
     }
 
     async detachGroupAssignments(groupId) {
-        const [nodes, orphan] = await Promise.all([
+        const [nodes, users] = await Promise.all([
             HyNode.find({ type: 'xray', active: true, groups: groupId }).select('_id').lean(),
-            HyUser.exists({ enabled: true, ...inheritedNodeUsersFilter({ groups: [groupId] }),
-                $and: [{ groups: { $size: 1 } }], xrayUuid: { $exists: true, $nin: ['', null] } }),
+            HyUser.find({ enabled: true, ...inheritedNodeUsersFilter({ groups: [groupId] }),
+                xrayUuid: { $exists: true, $nin: ['', null] } }).select('_id').lean(),
         ]);
         await Promise.all([
             HyNode.updateMany({ groups: groupId }, { $pull: { groups: groupId } }),
             HyUser.updateMany({ groups: groupId }, { $pull: { groups: groupId } }),
         ]);
-        if (orphan) nodes.push(...await HyNode.find({ type: 'xray', active: true,
-            $or: [{ groups: { $size: 0 } }, { groups: { $exists: false } }] }).select('_id').lean());
+        // Find actual orphan assignments after $pull removes every matching
+        // group reference, including duplicates. Explicit nodes still win.
+        if (users.length && await HyUser.exists({ _id: { $in: users.map(user => user._id) }, enabled: true,
+            ...inheritedNodeUsersFilter({ groups: [] }), xrayUuid: { $exists: true, $nin: ['', null] } })) {
+            nodes.push(...await HyNode.find({ type: 'xray', active: true,
+                $or: [{ groups: { $size: 0 } }, { groups: { $exists: false } }] }).select('_id').lean());
+        }
         for (const id of new Set(nodes.map(refId))) void this.syncNodeAssignments(id);
     }
 
@@ -927,6 +941,10 @@ class SyncService {
      */
     async addUserToAllXrayNodes(user) {
         const xrayNodes = await HyNode.find({ type: 'xray', active: true });
+        if (!require('./rebuildMode').isRebuildEnabled()) {
+            this.#scheduleClassicFanout(xrayNodes, user, true);
+            return;
+        }
         for (const node of xrayNodes) {
             const nodeUsers = await this._getUsersForNode(node);
             const belongs = nodeUsers.some(u => u.userId === user.userId);
@@ -941,8 +959,39 @@ class SyncService {
      */
     async removeUserFromAllXrayNodes(user) {
         const xrayNodes = await HyNode.find({ type: 'xray', active: true });
+        if (!require('./rebuildMode').isRebuildEnabled()) {
+            this.#scheduleClassicFanout(xrayNodes, user, false);
+            return;
+        }
         for (const node of xrayNodes) {
             this.removeXrayUser(node, user).catch(() => {});
+        }
+    }
+
+    #scheduleClassicFanout(nodes, user, adding) {
+        const { withNode } = require('./rebuildLocks');
+        for (const node of nodes) {
+            if (!agentRosterNode(node)) continue;
+            // A detached producer must queue even if it inherits the async
+            // context of a live writer; it does not borrow that writer's lease.
+            void withNode(node._id, async lease => {
+                const fresh = await primaryMajority(HyNode.findById(node._id));
+                if (!agentRosterNode(fresh)) return;
+                const readAssignment = () => this._getUsersForNode(fresh, [user.userId], { forAssignment: true });
+                const [assigned] = await readAssignment();
+                if (adding) {
+                    if (assigned && (!user._id || refId(user) === refId(assigned))) await this.addXrayUser(fresh, assigned, lease);
+                } else if (!assigned?.xrayUuid) {
+                    await this.removeXrayUser(fresh, user, lease);
+                } else if (user.xrayUuid && assigned.xrayUuid !== user.xrayUuid) {
+                    // Stock POST cannot replace a live UUID for the same email.
+                    // Rotate only a changed identity, using the original DELETE
+                    // and rechecking assignment after its ACK before adding.
+                    if (!await this.removeXrayUser(fresh, user, lease)) return;
+                    const [current] = await readAssignment();
+                    if (current?.xrayUuid) await this.addXrayUser(fresh, current, lease);
+                }
+            }, { join: false }).catch(error => this.#logRosterError(node._id, error));
         }
     }
 
@@ -1000,18 +1049,21 @@ class SyncService {
         }
         logger.info(`[Xray Sync] Updating config for node ${node.name} (${node.ip})`);
         const writerEnv = Object.freeze({ ...process.env });
-        const allowedStatuses = usesTestTopologyConfig(node) ? APPLIED_LINK_STATUSES : undefined;
-        // Select the server policy before the first async boundary. A failed
-        // ownership read must not authorize a classic rewrite.
-        const topologyManaged = await this._topologyManagesNode(node);
-        const fenced = !topologyManaged && resolveL2tpExecutionAuthorization(writerEnv).enableInstallAdmission;
-        const update = () => this.#updateXrayNodeConfig(node, { topologyManaged, allowedStatuses, fenced, onUsersSynced,
-            verifyCardWrite: () => assertClassicNodeConfigWriteHeld(node._id) });
         // Managed nodes keep their existing user-only path. Classic writers
         // recheck the durable veto inside the acquired generation before work.
-        return this.#withRosterWriter(node._id, () => topologyManaged ? update() : withClassicNodeConfigWrite({
-            nodeId: node._id, kind: 'sync-xray', env: writerEnv,
-        }, update));
+        return require('./rebuildLocks').withNode(node._id, async () => {
+            const fresh = await primaryMajority(HyNode.findById(node._id));
+            if (canPush && !canPush(fresh)) return backgroundPushSkipped;
+            if (fresh?.type !== 'xray') return false;
+            const allowedStatuses = usesTestTopologyConfig(fresh, writerEnv) ? APPLIED_LINK_STATUSES : undefined;
+            const topologyManaged = await this._topologyManagesNode(fresh, writerEnv);
+            const fenced = !topologyManaged && resolveL2tpExecutionAuthorization(writerEnv).enableInstallAdmission;
+            const update = () => this.#updateXrayNodeConfig(fresh, { topologyManaged, allowedStatuses, fenced, onUsersSynced,
+                verifyCardWrite: () => assertClassicNodeConfigWriteHeld(fresh._id) });
+            return topologyManaged ? update() : withClassicNodeConfigWrite({
+                nodeId: fresh._id, kind: 'sync-xray', env: writerEnv,
+            }, update);
+        });
     }
 
     isMainDriftMarkRefusal(error) {
@@ -1061,7 +1113,7 @@ class SyncService {
         // different certificate and must never be rebuilt by classic Sync.
         if (!topologyManaged) await ensureManualKeyLoaded(node);
 
-        const users = await this._getUsersForNode(node);
+        const users = await this._getUsersForNode(node, undefined, { forAssignment: true });
 
         // Bail out early on config errors only when classic Sync
         // owns the config; topology-managed nodes still sync users via agent.

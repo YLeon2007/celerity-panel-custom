@@ -318,12 +318,12 @@ test('standalone full Sync takes Apply before its writer and holds through reloa
     try {
         await tick();
         assert.equal(contenderRan, false);
-        assert.deepEqual(f.events, ['fresh card', 'apply acquire', 'fresh card', 'sync admission', 'user snapshot', 'user snapshot',
+        assert.deepEqual(f.events, ['fresh card', 'apply acquire', 'fresh card', 'sync admission', 'user snapshot',
             'SSH connect', 'main read', 'main upload', 'access logs read', 'agent upload', 'agent chmod', 'agent restart', 'agent TCP probe']);
     } finally { gate.release.resolve(); await Promise.allSettled([sync, next]); }
     assert.equal(await sync, true);
-    assert.deepEqual(f.events.slice(14, 18), ['SSH close', '/restart', '/sync', 'health publication']);
-    assert.deepEqual(f.events.slice(18).sort(), ['apply release', 'next serial owner']);
+    assert.deepEqual(f.events.slice(13, 17), ['SSH close', '/restart', '/sync', 'health publication']);
+    assert.deepEqual(f.events.slice(17).sort(), ['apply release', 'next serial owner']);
 });
 
 test('guarded Restart/Enable Sync explicitly joins instead of reacquiring Apply; queued managed Sync re-reads its card', bounded, async t => {
@@ -339,7 +339,7 @@ test('guarded Restart/Enable Sync explicitly joins instead of reacquiring Apply;
         f.setCurrent({ ...f.node, cascadeRole: 'relay' });
     });
     assert.equal(await sync, true);
-    assert.deepEqual(f.events, ['fresh card', 'sync admission', 'user snapshot', 'user snapshot', '/sync', 'health publication']);
+    assert.deepEqual(f.events, ['fresh card', 'sync admission', 'user snapshot', '/sync', 'health publication']);
 });
 
 for (const [change, update] of [
@@ -388,7 +388,7 @@ for (const [change, update] of [
     await behindPush;
     const synced = change === 'still eligible';
     assert.deepEqual(f.events, ['apply acquire', 'apply release', 'fresh card',
-        ...(synced ? ['sync admission', 'user snapshot', 'user snapshot', '/sync', 'health publication'] : [])]);
+        ...(synced ? ['sync admission', 'user snapshot', '/sync', 'health publication'] : [])]);
     assert.equal(f.runtime.has(f.user.userId), !synced);
 });
 
@@ -412,7 +412,7 @@ test('CertWatch drops an obsolete TLS push and can push a later rotation when el
     assert.deepEqual(f.events, ['fresh card']);
     f.setCertMtime(3);
     await f.sync.checkPanelCertRotation();
-    assert.deepEqual(f.events.slice(1), ['fresh card', 'sync admission', 'user snapshot', 'user snapshot', '/sync', 'health publication']);
+    assert.deepEqual(f.events.slice(1), ['fresh card', 'sync admission', 'user snapshot', '/sync', 'health publication']);
 });
 
 test('AutoPush rechecks eligibility again when standalone Sync acquires Apply', bounded, async t => {
@@ -436,7 +436,7 @@ test('CertWatch retries a retained-writer refusal on a later tick', bounded, asy
     await tick();
     assert.deepEqual(f.events, []);
     await f.sync.checkPanelCertRotation();
-    assert.deepEqual(f.events, ['fresh card', 'sync admission', 'user snapshot', 'user snapshot', '/sync', 'health publication']);
+    assert.deepEqual(f.events, ['fresh card', 'sync admission', 'user snapshot', '/sync', 'health publication']);
 });
 
 test('retained cutover blocks setup, refresh, and both Sync branches before effects', bounded, async t => {
@@ -476,7 +476,7 @@ test('retained cutover drops stock disable fanout; clearance alone does not reco
     assert.equal(f.runtime.has(f.user.userId), true, 'no deferred delta');
     assert.equal(await f.sync.updateNodeConfig(f.node), true);
     assert.equal(f.runtime.has(f.user.userId), false);
-    assert.deepEqual(f.events, ['fresh card', 'sync admission', 'user snapshot', 'user snapshot', '/sync', 'health publication']);
+    assert.deepEqual(f.events, ['fresh card', 'sync admission', 'user snapshot', '/sync', 'health publication']);
 });
 
 test('queued user removal waits for the original cutover handback acknowledgement', bounded, async t => {

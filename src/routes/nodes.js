@@ -96,7 +96,7 @@ async function startNodeRuntime(node, nodeLock, onUsersSynced) {
 async function setNodeActive(req, res, active) {
     try {
         const reply = (status, body) => ({ status, body });
-        const write = async (options, current, verify, nodeLock) => {
+        const write = async (options, current, verify, nodeLock, fenced = false) => {
             const node = current ?? await HyNode.findById(req.params.id);
             if (!node) {
                 return reply(404, { error: 'Node not found' });
@@ -153,7 +153,7 @@ async function setNodeActive(req, res, active) {
                         $set: {
                             // A failed Rebuild start is not authority to disable
                             // an already active endpoint in the desired graph.
-                            ...(current ? {} : { active: false }),
+                            ...(fenced ? {} : { active: false }),
                             status: 'offline',
                             onlineUsers: 0,
                             lastError: errorMessage,
@@ -201,7 +201,7 @@ async function setNodeActive(req, res, active) {
             return result;
         };
         const result = await withNodeWrite(req.params.id, async (options, current, verify, nodeLock) => {
-            if (nodeLock !== undefined || !active) return write(options, current, verify, nodeLock);
+            if (nodeLock !== undefined || !active) return write(options, current, verify, nodeLock, nodeLock !== undefined);
             // Classic mode has no Apply lease. Join the same local queue as
             // classic Sync and roster writes for an agent-backed Enable.
             const node = await HyNode.findById(req.params.id);

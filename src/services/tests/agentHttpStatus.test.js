@@ -23,12 +23,12 @@ async function withAgent(t, status, fn) {
     });
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     t.after(() => new Promise(resolve => server.close(resolve)));
-    const node = { _id: '507f1f77bcf86cd799439011', name: 'local test node', ip: '127.0.0.1',
+    const node = { _id: '507f1f77bcf86cd799439011', type: 'xray', name: 'local test node', ip: '127.0.0.1',
         xray: { agentTls: false, agentPort: server.address().port, agentToken: 'private-agent-token' } };
     return fn(node);
 }
 
-function stubNodeSync(t, topologyManaged) {
+function stubNodeSync(t, topologyManaged, getCard) {
     const updates = [];
     const info = [];
     let healthChecks = 0;
@@ -36,6 +36,15 @@ function stubNodeSync(t, topologyManaged) {
     t.mock.method(syncService, '_topologyManagesNode', async () => topologyManaged);
     t.mock.method(syncService, '_getUsersForNode', async () => [{ userId: 'u1', xrayUuid: 'uuid-1' }]);
     t.mock.method(syncService, 'checkXrayAgentHealth', async () => { healthChecks++; return { online: true }; });
+    t.mock.method(HyNode, 'findById', id => {
+        const query = { read: () => query, readConcern: () => query, maxTimeMS: () => query,
+            lean: async () => {
+                const card = getCard();
+                assert.equal(String(id), card._id);
+                return structuredClone(card);
+            } };
+        return query;
+    });
     t.mock.method(HyNode, 'updateOne', async (_query, update) => { updates.push(update); return {}; });
     t.mock.method(NodeSSH.prototype, 'connect', async () => { sshConnections++; });
     t.mock.method(configGenerator, 'generateXrayConfigWithApi', () => '{}');
@@ -207,9 +216,11 @@ test('agent HTTP 423 leaves Xray health unknown without setting node online', as
 });
 
 test('managed node refuses 423 /sync without SSH fallback or false online state', async t => {
-    const calls = stubNodeSync(t, true);
+    let card;
+    const calls = stubNodeSync(t, true, () => card);
     await withAgent(t, 423, async node => {
         node.ssh = { password: 'unused' };
+        card = node;
         assert.equal(await syncService.updateXrayNodeConfig(node), false);
     });
     assert.equal(calls.sshConnections, 0);
@@ -221,9 +232,11 @@ test('managed node refuses 423 /sync without SSH fallback or false online state'
 });
 
 test('classic node refuses agent /sync 423 without false online state', async t => {
-    const calls = stubNodeSync(t, false);
+    let card;
+    const calls = stubNodeSync(t, false, () => card);
     const paths = [];
     await withAgent(t, req => { paths.push(req.url); return req.url === '/sync' ? 423 : 200; }, async node => {
+        card = node;
         assert.equal(await syncService.updateXrayNodeConfig(node), false);
     });
     assert.deepEqual(paths, ['/restart', '/sync']);
@@ -233,10 +246,12 @@ test('classic node refuses agent /sync 423 without false online state', async t 
 });
 
 test('classic node refuses agent restart 423 without alternate SSH or false online state', async t => {
-    const calls = stubNodeSync(t, false);
+    let card;
+    const calls = stubNodeSync(t, false, () => card);
     const paths = [];
     await withAgent(t, req => { paths.push(req.url); return req.url === '/restart' ? 423 : 200; }, async node => {
         // No SSH credentials: the agent restart must not be bypassed by a successful sync/health probe.
+        card = node;
         assert.equal(await syncService.updateXrayNodeConfig(node), false);
     });
     assert.deepEqual(paths, ['/restart']);

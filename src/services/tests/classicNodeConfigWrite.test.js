@@ -208,7 +208,7 @@ function syncFixture(options = {}) {
     loaded.require = id => {
         if (id === './classicNodeConfigWrite') return f;
         if (id === './classicL2tpConfigComposition') return Module.prototype.require.call(loaded, id);
-        if (id === './classicAppliedConfig') return Module.prototype.require.call(loaded, id);
+        if (id === './classicAppliedConfig' || id === './classicCardMainOwnership') return Module.prototype.require.call(loaded, id);
         // This fixture has no cascade links/groups; the actual composition is
         // exercised by l2tpDefaultRootIntegration with persisted path records.
         if (id === './cascadeService') return { _applyClassicL2tpPathIngress: async config => config };
@@ -221,7 +221,14 @@ function syncFixture(options = {}) {
         }, ensurePrivateIpBlock() {} };
         if (id.endsWith('/relayL2tpStateModel')) return { exists: async () => options.installed || false };
         if (id.endsWith('/cascadeLinkModel')) return { find: () => Object.assign(Promise.resolve([]), { populate: async () => [] }) };
-        if (id.endsWith('/hyNodeModel')) return { updateOne: async () => ({}) };
+        if (id.endsWith('/hyNodeModel')) return {
+            findById: nodeId => ({ read() { return this; }, readConcern() { return this; }, maxTimeMS() { return this; },
+                lean: async () => nodeId === NODE ? structuredClone(target) : null }),
+            updateOne: async () => ({}),
+        };
+        if (['./rebuildMode', './rebuildLocks', './mainDrift', './vlessServerConfig', '../utils/vlessEncryption'].includes(id)) {
+            return Module.prototype.require.call(loaded, id);
+        }
         if (id === '../utils/helpers') return { invalidateNodesCache: async () => {} };
         if (id === '../utils/logger') return { info() {}, warn() {}, error() {} };
         if (id === './nodeSetup') return { reloadCcAgent: async () => { if (options.reloadError) throw new Error('reload uncertain'); } };

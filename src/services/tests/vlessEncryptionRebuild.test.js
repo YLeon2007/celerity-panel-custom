@@ -248,7 +248,7 @@ test('classic sync gates on observed Xray version without touching topology-mana
     assert.equal(current.xrayVersion, '25.9.4');
     const readCount = projections.length;
     assert.equal(await sync.updateXrayNodeConfig(current), false);
-    assert.equal(projections.length, readCount, 'incompatible version should not cause a private key read');
+    assert.equal(projections.length, readCount + 1, 'incompatible version should need only the fresh public card');
     assert.deepEqual(calls, ['GET /xray-health', 'GET /info']);
     assert.equal(writes.at(-1).status, 'error');
     assert.match(writes.at(-1).lastError, /VLESS Encryption requires Xray >= 25\.9\.5/);
@@ -257,7 +257,7 @@ test('classic sync gates on observed Xray version without touching topology-mana
     managed = true;
     calls.length = 0;
     assert.equal(await sync.updateXrayNodeConfig(current), true);
-    assert.equal(projections.length, readCount, 'topology-managed sync must not read server keys');
+    assert.equal(projections.length, readCount + 2, 'topology-managed Sync should need only the fresh public card');
     assert.deepEqual(calls, ['POST /sync', 'GET /xray-health', 'GET /info']);
 });
 

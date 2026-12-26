@@ -41,6 +41,9 @@ function fixture({ nodes = [node(1), node(2, 'bridge'), node(3), node(4, 'bridge
     const query = (read, populated = '') => ({
         populate(fields) { return query(read, fields); },
         select() { return this; }, setOptions() { return this; },
+        read(pref) { if (pref !== 'primary') throw new Error('fixture expected primary read'); return this; },
+        readConcern(level) { if (level !== 'majority') throw new Error('fixture expected majority read'); return this; },
+        maxTimeMS() { return this; },
         lean() { return this.then(value => structuredClone(value)); },
         then(resolve, reject) { return Promise.resolve().then(async () => {
             let result = await read();

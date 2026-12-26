@@ -114,10 +114,10 @@ async function enqueueNode(key, fn) {
         else finish(cutover);
     }
 }
-async function withNode(nodeId, fn) {
+async function withNode(nodeId, fn, { join = true } = {}) {
     const key = nodeKey(nodeId);
     // Existing joined Rebuild orchestration (coordinator -> serial Apply).
-    if (nodeLockVerifier(key)()) return fn(held.getStore().get(key).token);
+    if (join && nodeLockVerifier(key)()) return fn(held.getStore().get(key).token);
     return enqueueNode(key, token=>fn(token));
 }
 function withNodes(ids, fn) {

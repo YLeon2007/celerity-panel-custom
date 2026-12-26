@@ -470,7 +470,9 @@ test('legacy managed configuration sync keeps its own payload, health, and resul
     state.updateNode = () => ({});
     assert.equal(await service.updateXrayNodeConfig(state.node), true);
     assert.equal(healthChecks, 1);
-    assert.equal(state.userReads.length, 2);
+    assert.equal(state.userReads.length, 1);
+    assert.equal(state.userReads[0].preference, 'primary');
+    assert.equal(state.userReads[0].concern, 'majority');
     assert.equal(state.requests.length, 1);
     assert.equal(state.requests[0].url, 'https://192.0.2.44:62081/sync');
     assert.deepEqual(state.requests[0].data, { users: [{ id: uid(20), email: 'group-user', flow: 'legacy-flow' }] });

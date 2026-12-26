@@ -41,7 +41,7 @@ before(async () => {
             const gate = startGate; startGate = undefined;
             gate.entered.resolve(); await gate.resume.promise;
         }
-        await onSend?.(nodeId, method, path);
+        await onSend?.(nodeId, method, path, body);
         return { status: 200, data: { status: 'ok', errors: 0 } };
     };
     sync.checkXrayAgentHealth = async () => ({ online: true });
@@ -303,6 +303,131 @@ test('queued delta rereads latest credentials only after admission, without dela
     } finally { release.resolve(); await blocker; }
     await observed([agentDelta(NX, false), agentDelta(NB, true)]);
     assert.equal(calls.find(x => x.nodeId === NB).body.id, uuid(3));
+});
+
+test('HOLD: Classic stock disable cannot overtake a held users-only roster', async () => {
+    process.env.C3_REBUILD_ENABLED = 'false';
+    await seed({ others: [{ userId: 'bob', groups: [B] }] });
+    const syncGate = { entered: Promise.withResolvers(), resume: Promise.withResolvers() };
+    const otherDelete = Promise.withResolvers();
+    startGate = syncGate;
+    onSend = async (node, method) => { if (node === NB && method === 'DELETE') otherDelete.resolve(); };
+    let roster;
+    try {
+        await Node.updateOne({ _id: NA }, { $set: { groups: [A, B] } });
+        roster = sync.syncNodeAssignments(NA);
+        await syncGate.entered.promise;
+        await ok('POST', '/api/users/alice/disable');
+        await Promise.race([otherDelete.promise, delay(1000, false, { ref: false }).then(() => assert.fail('stock fanout did not visit NB'))]);
+    } finally {
+        syncGate.resume.resolve(); await roster;
+        await Promise.all([NA, NB, N0, NX].map(node => locks.withNode(node, () => {})));
+        process.env.C3_REBUILD_ENABLED = 'true';
+    }
+    assert.deepEqual(names(calls.find(call => call.path === '/sync')), ['alice', 'bob']);
+    assert.deepEqual(calls.filter(call => call.nodeId === NA).map(call => [call.path, call.held]),
+        [['/sync', true], ['/users/alice', true]]);
+    assert.deepEqual(effects(), [agentSync(NA), ...[NA, NB, N0, NX].map(node => agentDelta(node, false))].sort());
+});
+
+test('HOLD: queued Classic full Sync uses the post-admission card and roster', async t => {
+    process.env.C3_REBUILD_ENABLED = 'false';
+    await seed({ others: [{ userId: 'bob', groups: [B] }] });
+    const occupied = Promise.withResolvers(), release = Promise.withResolvers();
+    const blocker = locks.withNode(NA, async () => { occupied.resolve(); await release.promise; });
+    const entered = Promise.withResolvers(), proceed = Promise.withResolvers();
+    let preAdmission = false;
+    t.mock.method(sync, '_topologyManagesNode', async () => {
+        preAdmission = !locks.nodeLockVerifier(NA)();
+        entered.resolve(); await proceed.promise; return true;
+    });
+    let started, next;
+    try {
+        const old = await Node.findById(NA);
+        await occupied.promise;
+        started = sync.updateXrayNodeConfig(old);
+        await new Promise(resolve => setImmediate(resolve));
+        await Node.updateOne({ _id: NA }, { $set: { groups: [B] } });
+        next = sync.syncNodeAssignments(NA);
+        release.resolve();
+        await entered.promise;
+        if (preAdmission) await next; // Force the old implementation behind the competing roster.
+    } finally {
+        release.resolve(); proceed.resolve(); await Promise.all([blocker, started, next]);
+        process.env.C3_REBUILD_ENABLED = 'true';
+    }
+    assert.equal(await started, true);
+    await observed([agentSync(NA), agentSync(NA)]);
+    assert.deepEqual(calls.map(names), [['bob'], ['bob']]);
+});
+
+for (const [kind, replacementUuid] of [['enable', 9], ['disable', 1], ['disable', 9]]) test(`HOLD: Classic ${kind} fanout rereads the assigned identity (${replacementUuid}) after admission`, async t => {
+    process.env.C3_REBUILD_ENABLED = 'false';
+    await seed({ enabled: kind === 'disable' });
+    const live = new Map(kind === 'disable' ? [['alice', uuid(1)]] : []);
+    onSend = async (node, method, route, body) => {
+        if (node !== NA) return;
+        if (method === 'DELETE') live.delete(decodeURIComponent(route.slice('/users/'.length)));
+        if (method === 'POST' && route === '/users' && !live.has(body.email)) live.set(body.email, body.id);
+    };
+    const occupied = Promise.withResolvers(), release = Promise.withResolvers();
+    const blocker = locks.withNode(NA, async () => { occupied.resolve(); await release.promise; });
+    const method = kind === 'enable' ? 'addUserToAllXrayNodes' : 'removeUserFromAllXrayNodes';
+    const fanout = sync[method], selected = Promise.withResolvers();
+    t.mock.method(sync, method, async user => {
+        try { return await fanout.call(sync, user); }
+        finally { selected.resolve(); }
+    });
+    try {
+        await occupied.promise;
+        await ok('POST', `/api/users/alice/${kind}`);
+        await selected.promise;
+        if (kind === 'enable') {
+            await User.updateOne({ userId: 'alice' }, { $set: { xrayUuid: uuid(9) } });
+        } else {
+            const old = await User.findOneAndDelete({ userId: 'alice' });
+            const replacement = await User.create({ userId: 'alice', password: 'fixture', enabled: true, groups: [A], xrayUuid: uuid(replacementUuid) });
+            assert.notEqual(String(replacement._id), String(old._id));
+        }
+    } finally {
+        release.resolve(); await blocker;
+        await Promise.all([NA, NB, N0, NX].map(node => locks.withNode(node, () => {})));
+        process.env.C3_REBUILD_ENABLED = 'true';
+    }
+    if (kind === 'enable') {
+        await observed([agentDelta(NA, true)]);
+        assert.equal(calls[0].body.id, uuid(9));
+    } else {
+        const otherCalls = [NB, N0, NX].map(node => agentDelta(node, false));
+        await observed(replacementUuid === 1 ? otherCalls : [...otherCalls, agentDelta(NA, false), agentDelta(NA, true)]);
+        assert.deepEqual(calls.filter(call => call.nodeId === NA).map(call => call.method), replacementUuid === 1 ? [] : ['DELETE', 'POST']);
+    }
+    assert.equal(live.get('alice'), uuid(replacementUuid));
+});
+
+test('HOLD: removing a duplicated last group adds only inherited users to group-less nodes', async () => {
+    await seed({ groups: [A, A], others: [{ userId: 'bob', groups: [A, A], nodes: [NX] },
+        { userId: 'carol', groups: [A, A, B] }] });
+    await Node.updateOne({ _id: NA }, { $set: { groups: [A, B] } });
+    await ok('DELETE', `/api/groups/${A}`);
+    assert.deepEqual((await User.findOne({ userId: 'alice' })).groups, []);
+    await observed([agentSync(NA), agentSync(N0)]);
+    assert.deepEqual(names(calls.find(call => call.nodeId === NA)), ['carol']);
+    assert.deepEqual(names(calls.find(call => call.nodeId === N0)), ['alice']);
+});
+
+test('HOLD: failed Classic Enable of an active node records inactive, not only offline', async t => {
+    process.env.C3_REBUILD_ENABLED = 'false';
+    t.mock.method(sync, '_topologyManagesNode', async () => true);
+    try {
+        await seed();
+        onSend = () => { throw Object.assign(new Error('fixture Sync failure'), { code: 'AGENT_HTTP_ERROR' }); };
+        await ok('POST', `/api/nodes/${NA}/enable`, undefined, 500);
+        const card = await Node.findById(NA);
+        assert.equal(card.status, 'offline');
+        assert.equal(card.active, false);
+        await observed([agentSync(NA)]);
+    } finally { process.env.C3_REBUILD_ENABLED = 'true'; }
 });
 
 test('queued node roster sync reads roster under lease and logs one lost reply without retry', async () => {

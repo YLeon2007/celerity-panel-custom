@@ -47,6 +47,13 @@ function node(role = 'portal') {
         ssh: { password: 'test' }, xray: { agentToken: 'test', transport: 'tcp', security: 'reality' } };
 }
 
+let storedCard;
+async function syncStoredCard(card) {
+    storedCard = structuredClone(card);
+    try { return await syncService.updateXrayNodeConfig(card); }
+    finally { storedCard = undefined; }
+}
+
 function stubSync(t, { connected = true, linkStatuses = ['deployed'], links = [], operations = [], owners = [] } = {}) {
     const calls = { queries: [], updates: [], uploads: [], sshConnections: 0, agent: [], generated: 0, ownerReads: [] };
     // Compatibility controls model installed artifacts, not status authority.
@@ -91,6 +98,14 @@ function stubSync(t, { connected = true, linkStatuses = ['deployed'], links = []
         return connected && linkStatuses.some(status => !query.status || query.status.$in?.includes(status))
             ? { _id: 'link-1' } : null;
     });
+    t.mock.method(HyNode, 'findById', id => {
+        const query = { read: () => query, readConcern: () => query, maxTimeMS: () => query,
+            lean: async () => {
+                assert.equal(String(id), storedCard._id);
+                return structuredClone(storedCard);
+            } };
+        return query;
+    });
     t.mock.method(HyNode, 'updateOne', async (_query, update) => { calls.updates.push(update); return {}; });
     t.mock.method(CascadeLink, 'find', query => {
         const found = links.filter(link => Object.entries(query).every(([key, value]) => {
@@ -133,7 +148,7 @@ test('connected portal/relay/bridge topology owns full config, never regenerates
     const calls = stubSync(t);
     await withFlags([true, true, true], async () => {
         for (const role of ['portal', 'relay', 'bridge']) {
-            assert.equal(await syncService.updateXrayNodeConfig(node(role)), true);
+            assert.equal(await syncStoredCard(node(role)), true);
         }
     });
     assert.equal(calls.generated, 0);
@@ -156,7 +171,7 @@ test('managed node without agent fails closed without falling back to SSH restar
     const relay = node('relay');
     delete relay.xray.agentToken;
     await withFlags([true, true, true], async () => {
-        assert.equal(await syncService.updateXrayNodeConfig(relay), false);
+        assert.equal(await syncStoredCard(relay), false);
     });
     assert.equal(calls.generated, 0);
     assert.equal(calls.sshConnections, 0);
@@ -170,7 +185,7 @@ test('managed node with failing user sync fails closed and never reports online'
     const calls = stubSync(t);
     t.mock.method(syncService, '_agentRequest', async () => { throw new Error('agent /sync unavailable'); });
     await withFlags([true, true, true], async () => {
-        assert.equal(await syncService.updateXrayNodeConfig(node()), false);
+        assert.equal(await syncStoredCard(node()), false);
     });
     assert.equal(calls.generated, 0);
     assert.equal(calls.sshConnections, 0);
@@ -182,7 +197,7 @@ test('managed node with failing user sync fails closed and never reports online'
 test('pending-only prepared portal still receives its initial classic config', async t => {
     const calls = stubSync(t, { linkStatuses: ['pending'] });
     await withFlags([true, true, true], async () => {
-        assert.equal(await syncService.updateXrayNodeConfig(node()), true);
+        assert.equal(await syncStoredCard(node()), true);
     });
     assert.equal(calls.generated, 1);
     assert.equal(calls.uploads.length, 1);
@@ -203,7 +218,7 @@ test('pending-only links never add reverse, forward or hop topology to initial c
         t.mock.method(configGenerator, method, () => { applied.push(method); });
     }
     await withFlags([true, true, true], async () => {
-        assert.equal(await syncService.updateXrayNodeConfig(node()), true);
+        assert.equal(await syncStoredCard(node()), true);
     });
     assert.deepEqual(applied, []);
     assert.equal(calls.uploads.length, 1);
@@ -224,7 +239,7 @@ test('legacy sync with a disabled topology flag still applies pending classic li
         t.mock.method(configGenerator, method, (...args) => { applied.push(method); return generate(...args); });
     }
     await withFlags([true, true, false], async () => {
-        assert.equal(await syncService.updateXrayNodeConfig(node()), true);
+        assert.equal(await syncStoredCard(node()), true);
     });
     assert.deepEqual(applied, ['applyReversePortal', 'applyForwardChain', 'applyForwardHopInbound']);
     assert.equal(calls.uploads.length, 1);
@@ -251,7 +266,7 @@ test('a confirmed applied link protects config even with a pending sibling', asy
         t.mock.method(configGenerator, method, () => { applied.push(method); });
     }
     await withFlags([true, true, true], async () => {
-        assert.equal(await syncService.updateXrayNodeConfig(node()), true);
+        assert.equal(await syncStoredCard(node()), true);
     });
     assert.deepEqual(applied, []);
     assert.equal(calls.generated, 0);
@@ -262,7 +277,7 @@ test('a confirmed applied link protects config even with a pending sibling', asy
 test('online applied links retain topology ownership', async t => {
     const calls = stubSync(t, { linkStatuses: ['online'] });
     await withFlags([true, true, true], async () => {
-        assert.equal(await syncService.updateXrayNodeConfig(node('bridge')), true);
+        assert.equal(await syncStoredCard(node('bridge')), true);
     });
     assert.equal(calls.generated, 0);
     assert.deepEqual(calls.uploads, []);
@@ -276,7 +291,7 @@ test('disabled L2TP classic sync preserves its legacy result on failed agent use
         return { data: {} };
     });
     await withFlags([true, true, false], async () => {
-        assert.equal(await syncService.updateXrayNodeConfig(node()), true);
+        assert.equal(await syncStoredCard(node()), true);
     });
     assert.equal(calls.generated, 1);
     assert.equal(calls.uploads.length, 1);
@@ -286,7 +301,7 @@ test('disabled L2TP classic sync preserves its legacy result on failed agent use
 test('prepared unconnected portal keeps ordinary full config upload, restart and user sync', async t => {
     const calls = stubSync(t, { connected: false });
     await withFlags([true, true, true], async () => {
-        assert.equal(await syncService.updateXrayNodeConfig(node()), true);
+        assert.equal(await syncStoredCard(node()), true);
     });
     assert.equal(calls.generated, 1);
     assert.equal(calls.uploads.length, 1);
@@ -299,11 +314,11 @@ test('each disabled topology flag and non-topology role retain classic sync', as
     for (let i = 0; i < FLAGS.length; i++) {
         const flags = [true, true, true]; flags[i] = false;
         await withFlags(flags, async () => {
-            assert.equal(await syncService.updateXrayNodeConfig(node('relay')), true);
+            assert.equal(await syncStoredCard(node('relay')), true);
         });
     }
     await withFlags([true, true, true], async () => {
-        assert.equal(await syncService.updateXrayNodeConfig(node('standalone')), true);
+        assert.equal(await syncStoredCard(node('standalone')), true);
     });
     assert.equal(calls.generated, 4);
     assert.equal(calls.uploads.length, 4);
@@ -316,7 +331,7 @@ test('PROD with all TEST flags preserves legacy config even when production exec
     await withFlags([true, true, true], () => withEnv({
         PANEL_DOMAIN: 'lm1.infograd.online', TOPOLOGY_PRODUCTION_EXECUTION_ENABLED: 'true',
     }, async () => {
-        assert.equal(await syncService.updateXrayNodeConfig(node('relay')), true);
+        assert.equal(await syncStoredCard(node('relay')), true);
     }));
     assert.equal(calls.generated, 1, 'execution flags are not per-node adoption evidence');
     assert.equal(calls.uploads.length, 1);
@@ -342,7 +357,7 @@ for (const writer of ['sync', 'cascade']) {
         for (const optIn of ['false', 'true']) {
             await withFlags([true, true, true], () => withEnv({ PANEL_DOMAIN: 'lm1.infograd.online',
                 TOPOLOGY_PRODUCTION_EXECUTION_ENABLED: optIn }, async () => {
-                if (writer === 'sync') await syncService.updateXrayNodeConfig(node('relay'));
+                if (writer === 'sync') await syncStoredCard(node('relay'));
                 else await cascadeService._deployPortalConfig(node('relay'));
             }));
         }
@@ -360,7 +375,7 @@ for (const writer of ['sync', 'cascade']) {
     test(`${writer}: enabled TEST excludes pending reverse/forward listeners from initial config`, async t => {
         const calls = stubSync(t, { linkStatuses: ['pending'], links: legacyLinks('pending') });
         await withFlags([true, true, true], async () => {
-            if (writer === 'sync') await syncService.updateXrayNodeConfig(node('relay'));
+            if (writer === 'sync') await syncStoredCard(node('relay'));
             else await cascadeService._deployPortalConfig(node('relay'));
         });
         assert.equal(calls.uploads.length, 1);
@@ -372,7 +387,7 @@ for (const writer of ['sync', 'cascade']) {
     test(`${writer}: PROD TEST flags do not strip pending legacy reverse/forward listeners`, async t => {
         const calls = stubSync(t, { linkStatuses: ['pending'], links: legacyLinks('pending') });
         await withFlags([true, true, true], () => withEnv({ PANEL_DOMAIN: 'lm1.infograd.online' }, async () => {
-            if (writer === 'sync') await syncService.updateXrayNodeConfig(node('relay'));
+            if (writer === 'sync') await syncStoredCard(node('relay'));
             else await cascadeService._deployPortalConfig(node('relay'));
         }));
         assert.equal(calls.uploads.length, 1);
@@ -386,7 +401,7 @@ for (const writer of ['sync', 'cascade']) {
         const calls = stubSync(t, { connected: false, operations: [{ status: 'succeeded',
             nodes: [{ node: node()._id, state: 'committed' }] }] });
         await withEnv({ PANEL_DOMAIN: undefined }, async () => {
-            if (writer === 'sync') await syncService.updateXrayNodeConfig(node());
+            if (writer === 'sync') await syncStoredCard(node());
             else await cascadeService._deployPortalConfig(node());
         });
         assert.equal(calls.generated, 0);
@@ -398,7 +413,7 @@ for (const writer of ['sync', 'cascade']) {
             nodes: [{ node: node()._id, state: 'committed' }] }] });
         await withFlags([false, false, false], () => withEnv({ PANEL_DOMAIN: 'lm1.infograd.online',
             TOPOLOGY_PRODUCTION_EXECUTION_ENABLED: 'false' }, async () => {
-            if (writer === 'sync') await syncService.updateXrayNodeConfig(node('standalone'));
+            if (writer === 'sync') await syncStoredCard(node('standalone'));
             else await cascadeService._deployPortalConfig(node('standalone'));
         }));
         assert.equal(calls.generated, 0);
@@ -417,7 +432,7 @@ for (const writer of ['sync', 'cascade']) {
                         const calls = stubSync(t, { linkStatuses: [status], links: legacyLinks(status) });
                         await withFlags([enabled, enabled, enabled], () => withEnv({ PANEL_DOMAIN: host,
                             TOPOLOGY_PRODUCTION_EXECUTION_ENABLED: productionOptIn }, async () => {
-                            if (writer === 'sync') await syncService.updateXrayNodeConfig(node('relay'));
+                            if (writer === 'sync') await syncStoredCard(node('relay'));
                             else await cascadeService._deployPortalConfig(node('relay'));
                         }));
                         const testTopology = enabled && host === 'test.infograd.online';
@@ -473,7 +488,7 @@ for (const writer of ['sync', 'cascade']) {
             return [];
         });
         await withFlags([true, true, true], () => withEnv({ PANEL_DOMAIN: 'lm1.infograd.online' }, async () => {
-            if (writer === 'sync') await syncService.updateXrayNodeConfig(node('relay'));
+            if (writer === 'sync') await syncStoredCard(node('relay'));
             else await cascadeService._deployPortalConfig(node('relay'));
         }));
         assert.equal(calls.uploads.length, 1);
@@ -485,7 +500,7 @@ for (const writer of ['sync', 'cascade']) {
         t.mock.method(TopologyOperation, 'exists', async () => { throw new Error('ownership unavailable'); });
         await withEnv({ PANEL_DOMAIN: 'lm1.infograd.online' }, async () => {
             await assert.rejects(writer === 'sync'
-                ? syncService.updateXrayNodeConfig(node())
+                ? syncStoredCard(node())
                 : cascadeService._deployPortalConfig(node()), /ownership unavailable/);
         });
         assert.equal(calls.generated, 0);
@@ -534,7 +549,7 @@ function fakeTransfer(owners, context = PROD) {
                 serviceActive: 'active', serviceEnabled: 'enabled' } }) });
 }
 async function writeClassic(writer, target = node('standalone')) {
-    return writer === 'sync' ? syncService.updateXrayNodeConfig(target) : cascadeService._deployPortalConfig(target);
+    return writer === 'sync' ? syncStoredCard(target) : cascadeService._deployPortalConfig(target);
 }
 for (const writer of ['sync', 'cascade']) {
     test(writer + ': uncertain persisted owner fields cannot authorize classic rewrites', async t => {
