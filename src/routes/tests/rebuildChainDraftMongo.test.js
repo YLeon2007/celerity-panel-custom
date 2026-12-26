@@ -50,10 +50,15 @@ test('mounted chain drafts: snapshot save, owner lookup, exact cancellation and 
     const execute = (...args) => ordinary ? service.execute(...args) : assert.fail('draft save/read/cancel must not invoke Apply or Preview');
     const app = express();
     app.use(express.json());
-    const operator = { authenticated: true, adminUsername: 'operator' };
+    const { panelAdminFixture } = require('../../services/tests/helpers/panelAdminFixture');
+    const admin = panelAdminFixture('operator');
+    const peer = panelAdminFixture('other', 'a00000000000000000000002');
+    admin.mockLookup(t, peer);
+    const operator = { ...admin.session };
     const csrf = issuePanelCsrfToken({ session: operator });
     app.use((req, _res, next) => {
-        req.session = req.get('X-Fixture-Actor') === 'other' ? { ...operator, adminUsername: 'other' } : operator;
+        req.session = req.get('X-Fixture-Actor') === 'other'
+            ? { ...peer.session, panelCsrfToken: csrf } : operator;
         req.sessionID = req.get('X-Fixture-Session') || 'fixture-session';
         if (req.get('X-Fixture-Key')) req.apiKey = { scopes: ['nodes:read', 'nodes:write'] };
         next();

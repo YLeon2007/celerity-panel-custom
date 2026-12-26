@@ -24,6 +24,7 @@ assert.strictEqual(updateService.parseVersion('1.4'), null);
 assert.strictEqual(updateService.parseVersion('1.4.0-beta'), null);
 assert.strictEqual(updateService.parseVersion('latest'), null);
 assert.strictEqual(updateService.parseVersion(''), null);
+assert.strictEqual(updateService.parseVersion('9007199254740993.0.0'), null);
 
 assert.strictEqual(updateService.compareVersions('1.5.0', '1.4.0'), 1);
 assert.strictEqual(updateService.compareVersions('1.4.0', '1.5.0'), -1);
@@ -37,6 +38,7 @@ assert.strictEqual(updateService.compareVersions('bad', '1.0.0'), 0);
 
 // Without UPDATER_URL/SECRET the sidecar must be reported as not configured.
 assert.strictEqual(updateService.isUpdaterConfigured(), false);
+assert.equal(updateService.applyUpdate, undefined, 'the low-level updater transport must not be a public API');
 
 // Docker socket must be isolated to the updater sidecar, never mounted into backend.
 {

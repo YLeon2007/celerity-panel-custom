@@ -69,6 +69,8 @@
                         </div>
                     </div>
 
+                    <p id="updateFailureReason" role="status" class="text-danger" hidden></p>
+
                     <!-- Shown when the updater is not available (dokploy/local/no secret). -->
                     <div id="updateManual" style="display:none;">
                         <div style="margin-bottom:12px; padding:10px 12px; border-radius:8px; background:rgba(148,163,184,0.12); font-size:13px; color:var(--text-muted);">
@@ -233,6 +235,8 @@
         waiting: <%- JSON.stringify(t('settings.updateWaiting') || 'Ожидание перезапуска панели...') %>,
         success: <%- JSON.stringify(t('settings.updateSuccess') || 'Панель обновлена до v{version}') %>,
         failed: <%- JSON.stringify(t('settings.updateFailed') || 'Обновление не удалось') %>,
+        rollbackCleanupFailed: <%- JSON.stringify(t('settings.updateRollbackSessionCleanupFailed')) %>,
+        rollbackRunning: <%- JSON.stringify(t('panelAdmins.rollbackRunning')) %>,
         error: <%- JSON.stringify(t('common.error') || 'Ошибка') %>,
         inProgress: <%- JSON.stringify(t('settings.updateInProgress') || 'Обновление панели') %>,
         stepBackup: <%- JSON.stringify(t('settings.updateStepBackup') || 'Резервная копия') %>,
@@ -249,14 +253,50 @@
     let observedUpdate = null;
     const exactUpdateUrl = id => '/panel/settings/update-status?operationId=' + encodeURIComponent(id);
 
+    function loginRequired(response) {
+        return response.status === 401 || (response.redirected && response.url === new URL('/panel/login', window.location.origin).href);
+    }
+
+    // The exact observer treats all missing receipts as unavailable. A
+    // separate, cheap HEAD distinguishes revoked auth from an unknown outcome.
+    async function watchUpdateSession(active, stopped) {
+        const until = performance.now() + 45 * 60 * 1000;
+        while (active() && performance.now() < until) {
+            try {
+                const response = await fetch('/panel/settings/update-status', { method: 'HEAD', credentials: 'same-origin',
+                    cache: 'no-store', headers: { 'X-Panel-Update-Session': '1' }, signal: AbortSignal.timeout(4000) });
+                if (active() && loginRequired(response)) {
+                    stopped?.();
+                    window.location.replace('/panel/login');
+                    return;
+                }
+            } catch (_) { /* Backend can be restarting. */ }
+            if (active()) await new Promise(resolve => setTimeout(resolve, 2000));
+        }
+    }
+
+    function showUpdateFailureReason(result) {
+        const note = document.getElementById('updateFailureReason');
+        let message = '';
+        if (result?.status === 'failed') {
+            if (result.reason === 'rollback-session-cleanup-failed') message = t.rollbackCleanupFailed;
+            else if (result.reason === 'rollback-running') message = t.rollbackRunning;
+        }
+        note.textContent = message;
+        note.hidden = !message;
+    }
+
     function followUpdate(handle) {
         observedUpdate = handle;
+        showUpdateFailureReason();
         document.getElementById('updateApplyBtn').disabled = true;
+        void watchUpdateSession(() => observedUpdate === handle, () => handle.stop());
         handle.done?.then(result => {
             if (observedUpdate !== handle) return;
             const status = typeof result === 'string' ? result : result?.status;
             // A missing/unknown receipt is not a reason to repeat the POST.
             if (!['succeeded', 'failed', 'rolled-back'].includes(status)) return;
+            showUpdateFailureReason(result);
             if (status === 'succeeded' && result.currentVersion === result.targetVersion &&
                 typeof result.currentVersion === 'string' && /^\d+\.\d+\.\d+(?:\.\d+)?$/.test(result.currentVersion)) {
                 currentVersion = result.currentVersion;
@@ -372,6 +412,7 @@
     async function loadStatus() {
         try {
             const res = await fetch('/panel/settings/update-status', { credentials: 'include' });
+            if (loginRequired(res)) { window.location.replace('/panel/login'); return; }
             const data = await res.json();
             if (res.ok) applyState(data);
         } catch (_) { /* keep placeholders */ }
@@ -464,6 +505,7 @@
         document.getElementById('updElapsed').style.display = 'none';
         document.getElementById('updActions').style.display = '';
         document.getElementById('updateOverlay').style.display = 'flex';
+        void watchUpdateSession(() => document.getElementById('updateOverlay').style.display === 'flex');
     }
 
     document.getElementById('updateVersionSelect')?.addEventListener('change', onVersionChange);

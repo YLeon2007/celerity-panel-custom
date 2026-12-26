@@ -386,7 +386,9 @@ async function mount(t, models, env, service, operations) {
         .split('// Sanitize error details from 500 responses in production\n')[1]?.split('\n\n')[0];
     assert.ok(sanitizer?.startsWith('app.use('));
     runInNewContext(sanitizer, { app, process: { env } });
-    const session = { authenticated: true, adminUsername: 'fixture' };
+    const admin = require('../../services/tests/helpers/panelAdminFixture').panelAdminFixture('fixture');
+    admin.mockLookup(t);
+    const session = { ...admin.session };
     const csrf = issuePanelCsrfToken({ session });
     app.use(express.json(), express.urlencoded({ extended: true }), (req, _res, next) => {
         req.session = session;

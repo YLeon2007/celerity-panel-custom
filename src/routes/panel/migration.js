@@ -20,6 +20,8 @@ const cryptoService = require('../../services/cryptoService');
 const migrationService = require('../../services/marzbanMigrationService');
 const { conflictMessage } = require('../../services/hyUserCreation');
 const { panelOperationSession } = require('../../services/panelOperationObserver');
+const { acquireResponseLease, closeWithLease } = require('../../services/panelAdminSessions');
+const { startPanelOperation, adminAdmissionStatus } = require('../../services/panelAdminAdmission');
 const syncService = require('../../services/syncService');
 const logger = require('../../utils/logger');
 const { _isValidPath, PATH_BLACKLIST } = require('../marzbanCompat');
@@ -114,24 +116,32 @@ router.post('/migration/start', migrationLimiter, async (req, res) => {
 
         migrationService.pruneTasks();
 
-        const taskId = migrationService.startImport({
+        const options = {
             baseUrl,
             username,
             password,
             groupMap,
             defaultGroupId,
             options: { onlyActive, importVlessUuid },
-        }, progressOwner(req));
+        };
+        const { claimed: taskId } = await startPanelOperation(req, 'migration-import', {},
+            finish => migrationService.startImport(options, progressOwner(req), finish));
 
         res.json({ taskId });
     } catch (err) {
+        const status = adminAdmissionStatus(err);
+        if (status) return res.status(status).json({ error: err.code });
         logger.error(`[Migration] start: ${err.message}`);
         res.status(500).json({ error: err.message });
     }
 });
 
 // GET /panel/migration/status/:taskId — SSE log + progress stream
-router.get('/migration/status/:taskId', (req, res) => {
+router.get('/migration/status/:taskId', async (req, res) => {
+    let lease;
+    try { lease = await acquireResponseLease(req, res); }
+    catch { return res.status(503).end(); }
+    if (!lease || lease.signal.aborted || res.destroyed) { lease?.close(); return res.status(401).end(); }
     const task = migrationService.getTask(req.params.taskId);
 
     res.setHeader('Content-Type',      'text/event-stream; charset=utf-8');
@@ -141,6 +151,7 @@ router.get('/migration/status/:taskId', (req, res) => {
     res.flushHeaders();
 
     if (!task) {
+        lease.close();
         res.write(`data: ${JSON.stringify({ type: 'error', message: 'Task not found' })}\n\n`);
         return res.end();
     }
@@ -149,9 +160,10 @@ router.get('/migration/status/:taskId', (req, res) => {
     let lastProgress = -1;
     let lastMeter;
     const observe = req.query.progress === '1' && task.meter && task.meter.owner === progressOwner(req);
+    delete req.session; // Read-only observer, independent of the running import.
 
     const send = (type, data) => {
-        if (!res.writableEnded) {
+        if (!lease.signal.aborted && !res.writableEnded && !res.destroyed) {
             res.write(`data: ${JSON.stringify({ type, ...data })}\n\n`);
             if (typeof res.flush === 'function') res.flush();
         }
@@ -189,13 +201,13 @@ router.get('/migration/status/:taskId', (req, res) => {
                 conflicts: task.conflicts.map(row => ({ ...row, reason: conflictMessage(res.locals.t) })),
                 ...(progress && { progress }),
             });
-            clearInterval(intervalId);
+            release();
             res.end();
         }
     };
 
     const intervalId = setInterval(flush, 400);
-    req.on('close', () => clearInterval(intervalId));
+    const release = closeWithLease(res, lease, () => clearInterval(intervalId));
 });
 
 // POST /panel/migration/finalize — persist secret + path, enable compat route

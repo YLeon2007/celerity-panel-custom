@@ -14,20 +14,27 @@ class BroadcastSession {
     /**
      * @param {import('ws').WebSocket} ws
      */
-    constructor(ws) {
+    constructor(ws, { signal } = {}) {
         this.ws = ws;
-        /** @type {Map<string, { conn: Client, stream: any, timer: NodeJS.Timeout | null, resolve: Function }>} */
+        this.signal = signal;
+        this.onRevoke = () => this.destroy();
+        signal?.addEventListener('abort', this.onRevoke, { once: true });
         this.active = new Map();
-        this.running = false;
+        this.running = null;
+        this.closed = false;
     }
 
     /**
      * Send JSON message to the client WebSocket.
      */
     _send(payload) {
-        if (this.ws.readyState === 1) {
+        if (this._live()) {
             this.ws.send(JSON.stringify(payload));
         }
+    }
+
+    _live() {
+        return !this.closed && !this.signal?.aborted && this.ws.readyState === 1;
     }
 
     /**
@@ -58,17 +65,35 @@ class BroadcastSession {
             const nodeId = node._id.toString();
             const startedAt = Date.now();
             const conn = new Client();
-            let settled = false;
+            let settled = false, stream, timer;
+            const live = () => !settled && this._live();
+            const onData = data => { if (live()) this._send({ type: 'output', nodeId, data: data.toString('utf8'), stream: 'stdout' }); };
+            const onErrorData = data => { if (live()) this._send({ type: 'output', nodeId, data: data.toString('utf8'), stream: 'stderr' }); };
+            const onClose = code => {
+                if (live()) this._send({ type: 'exit', nodeId, code: code ?? 0, durationMs: Date.now() - startedAt });
+                finish(code === 0);
+            };
 
             const finish = (success) => {
                 if (settled) return;
                 settled = true;
-                const entry = this.active.get(nodeId);
-                if (entry?.timer) clearTimeout(entry.timer);
-                this.active.delete(nodeId);
-                try { conn.end(); } catch (_) {}
+                clearTimeout(timer);
+                if (this.active.get(nodeId) === cancel) this.active.delete(nodeId);
+                if (stream) {
+                    stream.off('data', onData);
+                    stream.stderr.off('data', onErrorData);
+                    stream.off('close', onClose);
+                    try { stream.close(); } catch (_) {}
+                }
+                try {
+                    if (this.signal?.aborted) conn.destroy();
+                    else conn.end();
+                } catch (_) {}
                 resolve({ nodeId, success });
             };
+            const cancel = () => finish(false);
+            this.active.set(nodeId, cancel); // Include connections opening or awaiting exec callbacks.
+            if (!live()) return cancel();
 
             this._send({ type: 'node-status', nodeId, name: node.name, ip: node.ip, status: 'connecting' });
 
@@ -80,45 +105,39 @@ class BroadcastSession {
                 return finish(false);
             }
 
-            conn.on('ready', () => {
+            conn.once('ready', () => {
+                if (!live()) return cancel();
                 this._send({ type: 'node-status', nodeId, name: node.name, ip: node.ip, status: 'connected' });
 
-                conn.exec(command, (err, stream) => {
-                    if (err) {
-                        this._send({ type: 'node-status', nodeId, name: node.name, ip: node.ip, status: 'error', error: err.message });
-                        return finish(false);
-                    }
-
-                    const timer = setTimeout(() => {
-                        this._send({ type: 'exit', nodeId, code: -1, durationMs: Date.now() - startedAt, timedOut: true });
-                        finish(false);
-                    }, timeoutMs);
-
-                    this.active.set(nodeId, { conn, stream, timer, resolve: () => finish(false) });
-
-                    stream.on('data', (data) => {
-                        this._send({ type: 'output', nodeId, data: data.toString('utf8'), stream: 'stdout' });
+                try {
+                    conn.exec(command, (err, opened) => {
+                        if (!live()) {
+                            try { opened?.close(); } catch (_) {}
+                            return cancel();
+                        }
+                        if (err) return onError(err);
+                        stream = opened;
+                        timer = setTimeout(() => {
+                            if (live()) this._send({ type: 'exit', nodeId, code: -1, durationMs: Date.now() - startedAt, timedOut: true });
+                            finish(false);
+                        }, timeoutMs);
+                        stream.on('data', onData);
+                        stream.stderr.on('data', onErrorData);
+                        stream.once('close', onClose);
                     });
-
-                    stream.stderr.on('data', (data) => {
-                        this._send({ type: 'output', nodeId, data: data.toString('utf8'), stream: 'stderr' });
-                    });
-
-                    stream.on('close', (code) => {
-                        const durationMs = Date.now() - startedAt;
-                        this._send({ type: 'exit', nodeId, code: code ?? 0, durationMs });
-                        finish(code === 0);
-                    });
-                });
+                } catch (error) { onError(error); }
             });
 
-            conn.on('error', (err) => {
-                logger.warn(`[Broadcast] SSH error on ${node.name}: ${err.message}`);
-                this._send({ type: 'node-status', nodeId, name: node.name, ip: node.ip, status: 'error', error: err.message });
+            const onError = (err) => {
+                if (live()) {
+                    logger.warn(`[Broadcast] SSH error on ${node.name}: ${err.message}`);
+                    this._send({ type: 'node-status', nodeId, name: node.name, ip: node.ip, status: 'error', error: err.message });
+                }
                 finish(false);
-            });
-
-            conn.connect(config);
+            };
+            conn.on('error', onError);
+            conn.once('close', cancel);
+            try { conn.connect(config); } catch (error) { onError(error); }
         });
     }
 
@@ -129,6 +148,7 @@ class BroadcastSession {
      * @param {number} [timeoutMs]
      */
     async exec(nodes, command, timeoutMs = DEFAULT_TIMEOUT_MS) {
+        if (!this._live()) return;
         if (this.running) {
             this._send({ type: 'error', message: 'Another command is already running' });
             return;
@@ -139,7 +159,8 @@ class BroadcastSession {
             return;
         }
 
-        this.running = true;
+        const run = Symbol();
+        this.running = run;
         logger.info(`[Broadcast] exec on ${nodes.length} nodes: ${command.substring(0, 100)}`);
 
         const results = await Promise.allSettled(
@@ -156,24 +177,18 @@ class BroadcastSession {
             { total: 0, success: 0, failed: 0 }
         );
 
-        if (this.running) {
+        if (this.running === run) {
             this._send({ type: 'done', summary });
+            this.running = null;
         }
-        this.running = false;
     }
 
     /**
      * Cancel all running streams (sends SIGINT / closes streams).
      */
     cancel() {
-        for (const [, entry] of this.active) {
-            if (entry.timer) clearTimeout(entry.timer);
-            if (entry.resolve) entry.resolve();
-            try { entry.stream?.close(); } catch (_) {}
-            try { entry.conn?.end(); } catch (_) {}
-        }
-        this.active.clear();
-        this.running = false;
+        this.running = null;
+        for (const close of this.active.values()) close();
         logger.info('[Broadcast] Cancelled');
     }
 
@@ -181,6 +196,9 @@ class BroadcastSession {
      * Tear down all connections on WebSocket close.
      */
     destroy() {
+        if (this.closed) return;
+        this.closed = true;
+        this.signal?.removeEventListener('abort', this.onRevoke);
         this.cancel();
     }
 }

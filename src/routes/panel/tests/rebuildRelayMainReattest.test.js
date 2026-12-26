@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { panelAdminFixture } = require('../../../services/tests/helpers/panelAdminFixture');
 const { unframeDirectStdin } = require('../../../services/tests/helpers/unframeDirectStdin');
 const { createHash } = require('node:crypto');
 const { EventEmitter } = require('node:events');
@@ -33,7 +34,7 @@ function request(app, { path = url, method = 'POST', raw = '{"confirm":true}', s
         const socket = new Duplex({ read() {}, write(chunk, _, done) { chunks.push(chunk); done(); } });
         socket.remoteAddress = '192.0.2.10';
         const req = new IncomingMessage(socket);
-        Object.assign(req, { method, url: path, session, sessionID: 'fixture-session', apiKey: { scopes: ['nodes:write'] }, complete: true,
+        Object.assign(req, { method, url: path, session, sessionID: 'fixture-session', ...(session ? {} : { apiKey: { scopes: ['nodes:write'] } }), complete: true,
             headers: { host: 'fixture.invalid', ...headers,
                 ...(method === 'POST' && { 'content-length': String(Buffer.byteLength(raw)) }) } });
         if (method === 'POST' && raw) req.push(Buffer.from(raw));
@@ -256,7 +257,9 @@ function fixture(t) {
     app.use('/panel', require('../index').createPanelRouter({
         l2tpRateLimiter: (req, res, next) => f.rateLimited ? res.sendStatus(429) : next(),
     }));
-    const session = { authenticated: true, adminUsername: 'fixture-admin' };
+    const admin = panelAdminFixture('fixture-admin');
+    admin.mockLookup(t);
+    const session = { ...admin.session };
     const headers = { origin: 'http://fixture.invalid', 'content-type': 'application/json', 'x-csrf-token': issuePanelCsrfToken({ session }) };
     f.send = async options => {
         const response = await request(app, { session, headers, ...options });

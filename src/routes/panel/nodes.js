@@ -77,6 +77,8 @@ const {
 } = require('./helpers');
 
 const sniScanner = require('../../services/sniScanner');
+const { acquireResponseLease, closeWithLease } = require('../../services/panelAdminSessions');
+const { runPanelOperation, adminAdmissionStatus } = require('../../services/panelAdminAdmission');
 const { requirePanelCsrf } = require('./csrf');
 const { mountCoreSnapshotRecheck, takeCoreSnapshotRecheckResult } = require('./rebuildCoreSnapshotRecheck');
 require('./nodeBinaryUpdates').mountNodeBinaryUpdates(router);
@@ -563,6 +565,14 @@ router.post('/nodes/scan-sni', sniScanLimiter, async (req, res) => {
         return res.status(400).json({ error: 'Invalid IPv4 address' });
     }
 
+    let lease;
+    try { lease = await acquireResponseLease(req, res); }
+    catch { return res.status(503).end(); }
+    if (!lease || lease.signal.aborted || res.destroyed) { lease?.close(); return res.status(401).end(); }
+    delete req.session;
+    const controller = new AbortController();
+    const release = closeWithLease(res, lease, () => controller.abort());
+
     res.setHeader('Content-Type',      'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control',     'no-cache');
     res.setHeader('Connection',        'keep-alive');
@@ -570,11 +580,8 @@ router.post('/nodes/scan-sni', sniScanLimiter, async (req, res) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.flushHeaders();
 
-    const controller = new AbortController();
-    req.on('close', () => controller.abort());
-
     const send = (type, data = {}) => {
-        if (!res.writableEnded) {
+        if (!lease.signal.aborted && !res.writableEnded && !res.destroyed) {
             res.write(`data: ${JSON.stringify({ type, ...data })}\n\n`);
             // Force flush through compression middleware if present
             if (typeof res.flush === 'function') res.flush();
@@ -597,7 +604,8 @@ router.post('/nodes/scan-sni', sniScanLimiter, async (req, res) => {
         logger.error(`[SNI Scan] ${err.message}`);
         send('error', { message: err.message });
     } finally {
-        res.end();
+        release();
+        if (!res.writableEnded && !res.destroyed) res.end();
     }
 });
 
@@ -1220,14 +1228,26 @@ function journalSetupReceipt({ status, body, outcome, typedRefusal }) {
 
 // POST /panel/nodes/:id/setup - Auto-setup node via SSH
 router.post('/nodes/:id/setup', requireSetupSession, portalIdentityCsrf, async (req, res) => {
-    const progress = observePanelOperation(req, 'node-setup', { firstStep: 'snapshot' });
-    const journalRequested = req.get('X-Rebuild-Operation-Journal') === '1';
-    const result = await runNodeSetup({ nodeId: req.params.id, body: req.body, ifMatch: req.get('If-Match'),
-        isJson: req.is('application/json'), translate: res.locals.t, progress, confirmServiceStart: journalRequested });
-    const { status, body, outcome } = journalRequested ? journalSetupReceipt(result) : result;
-    const response = res.status(status).json(body);
-    progress?.finish(outcome);
-    return response;
+    const nodeId = req.params.id;
+    try {
+        return await runPanelOperation(req, 'node-setup', { nodeId }, async () => {
+            const progress = observePanelOperation(req, 'node-setup', { firstStep: 'snapshot' });
+            const journalRequested = req.get('X-Rebuild-Operation-Journal') === '1';
+            let receipt;
+            try {
+                const result = await runNodeSetup({ nodeId, body: req.body, ifMatch: req.get('If-Match'),
+                    isJson: req.is('application/json'), translate: res.locals.t, progress, confirmServiceStart: journalRequested });
+                receipt = journalRequested ? journalSetupReceipt(result) : result;
+            } finally {
+                progress?.finish(receipt?.outcome ?? 'unknown');
+            }
+            return res.status(receipt.status).json(receipt.body);
+        });
+    } catch (error) {
+        const status = adminAdmissionStatus(error);
+        if (!status) throw error;
+        return res.status(status).json({ success: false, error: error.code });
+    }
 });
 Object.defineProperty(router, 'runNodeSetup', { value: runNodeSetup });
 

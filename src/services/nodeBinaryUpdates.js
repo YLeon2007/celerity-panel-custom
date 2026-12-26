@@ -138,24 +138,32 @@ function createNodeBinaryUpdates({ store, loadRoster, resolveRelease = resolveBi
     return {
         current: owner => latest(owner),
         get: (owner, id) => latest(owner, id),
-        async start(owner, body) {
+        async start(owner, body, admit) {
             const request = parseRequest(body);
             if (!enabled()) throw fail('UPDATE_UNAVAILABLE');
             if (busy) throw fail('UPDATE_BUSY');
-            busy = true;
-            try {
-                const nodes = await loadRoster(request.ids);
-                const roster = new Map(nodes.map(node => [String(node._id), node]));
-                if (request.ids.some(id => !roster.has(id))) throw fail('INVALID_NODES');
-                const op = { _id:randomUUID(), owner, kind:request.kind, status:'queued', createdAt:new Date(now()), progress:0,
-                    rows: request.ids.map(nodeId => ({ nodeId, nodeName: projectName(roster.get(nodeId).name), currentVersion:null,
-                        targetVersion:request.targetVersion ?? null, status:'queued', reason:null })) };
-                await store.insert(op);
-                workerId = op._id;
-                const accepted = project(op, true);
-                setImmediate(() => { void run(op,request).catch(() => {}).finally(() => { workerId = undefined; busy = false; }); });
-                return accepted;
-            } catch (error) { busy = false; throw error; }
+            const nodes = await loadRoster(request.ids);
+            const roster = new Map(nodes.map(node => [String(node._id), node]));
+            if (request.ids.some(id => !roster.has(id))) throw fail('INVALID_NODES');
+            const op = { _id:randomUUID(), owner, kind:request.kind, status:'queued', createdAt:new Date(now()), progress:0,
+                rows: request.ids.map(nodeId => ({ nodeId, nodeName: projectName(roster.get(nodeId).name), currentVersion:null,
+                    targetVersion:request.targetVersion ?? null, status:'queued', reason:null })) };
+            const claim = async finish => {
+                if (busy) throw fail('UPDATE_BUSY');
+                busy = true;
+                try {
+                    await store.insert(op);
+                    workerId = op._id;
+                    const accepted = project(op, true);
+                    setImmediate(() => { void run(op,request).catch(() => {}).finally(() => {
+                        workerId = undefined;
+                        busy = false;
+                        finish?.();
+                    }); });
+                    return accepted;
+                } catch (error) { busy = false; throw error; }
+            };
+            return admit ? (await admit(claim)).claimed : claim();
         },
     };
 }

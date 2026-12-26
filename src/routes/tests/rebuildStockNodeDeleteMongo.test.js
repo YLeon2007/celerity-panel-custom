@@ -23,7 +23,7 @@ const marker = 'synthetic-node-delete-private-detail';
 const write = { writeConcern: { w: 'majority' } };
 const read = { readConcern: { level: 'majority' }, readPreference: 'primary' };
 
-function mount() {
+function mount(t) {
     const express = require('express');
     const session = require('express-session');
     const { sign } = require('cookie-signature');
@@ -33,7 +33,9 @@ function mount() {
     const secret = 'node-delete-native-fictional-session-secret';
     const sid = 'node-delete-native-session';
     const store = new session.MemoryStore();
-    const auth = { authenticated: true, adminUsername: 'fixture', cookie: { path: '/' } };
+    const admin = require('../../services/tests/helpers/panelAdminFixture').panelAdminFixture('fixture');
+    admin.mockLookup(t);
+    const auth = { ...admin.session, cookie: { path: '/' } };
     const token = issuePanelCsrfToken({ session: auth });
     store.set(sid, auth);
     app.use(session({ store, secret, resave: false, saveUninitialized: false }));
@@ -174,7 +176,7 @@ test('native Mongo stock bare node DELETE', { skip: !parent, timeout: 48_000 }, 
     const uri = `mongodb://${endpoint}/${dbName}?directConnection=true&replicaSet=${replica}`;
     const options = { serverSelectionTimeoutMS: 1500, timeoutMS: 5000 };
     const independent = new MongoClient(uri, options);
-    const { app, headers } = mount();
+    const { app, headers } = mount(t);
     const dir = mkdtempSync(join(tmpdir(), 'nd-'));
     const socketPath = join(dir, 'http');
     let server;

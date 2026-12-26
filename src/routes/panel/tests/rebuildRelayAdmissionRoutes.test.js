@@ -2,6 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { panelAdminFixture } = require('../../../services/tests/helpers/panelAdminFixture');
 const { Duplex } = require('node:stream');
 const { IncomingMessage, ServerResponse } = require('node:http');
 const express = require('express');
@@ -66,7 +67,9 @@ function mount(t, rebuildL2tpOverview, rebuildRelayAdmission) {
     const panel = require('../index');
     panel.l2tpRateLimiter.resetKey('192.0.2.10');
     app.use('/panel', panel.createPanelRouter({ rebuildRelayAdmission: rebuildRelayAdmission ?? admission, rebuildL2tpOverview }));
-    const session = { authenticated: true, adminUsername: 'admin.fixture' };
+    const admin = panelAdminFixture('admin.fixture');
+    admin.mockLookup(t);
+    const session = { ...admin.session };
     const headers = { 'content-type': 'application/json', 'x-csrf-token': issuePanelCsrfToken({ session }) };
     const send = (path, options = {}) => request(app, path, { session, sessionID: 'admin-session-id', headers, ...options });
     return { send, calls, settings, admission, session, headers };
@@ -249,7 +252,7 @@ test('install, remove and accounts return stable grant errors without internal d
     const installPath = `/panel/rebuild/relays/${id}/l2tp/install`;
     const removalPath = installPath.replace('install', 'remove');
     app.post('/panel/rebuild/relays/:id/l2tp/install', handler(factory));
-    app.post('/panel/rebuild/relays/:id/l2tp/remove', submitRemoval);
+    app.post('/panel/rebuild/relays/:id/l2tp/remove', (req, res, next) => submitRemoval(req, res, next));
     app.post('/panel/rebuild/relays/l2tp/accounts/disable', accountHandler('disable', factory));
     const session = { authenticated: true };
     const sessionID = 'fixture-removal-session';

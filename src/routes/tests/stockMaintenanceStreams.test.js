@@ -12,20 +12,28 @@ const express = require('express');
 
 const silent = Object.freeze({ debug() {}, info() {}, warn() {}, error() {} });
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { resolve, promise }; };
-const session = { authenticated: true, adminUsername: 'fixture-admin' };
+const session = { authenticated: true, adminUsername: 'fixture-admin', adminId: '5f0000000000000000000001', authVersion: 0 };
 
 // Execute the real route and import worker without loading live DB, loggers or SSH.
 function load(t, routeName, deps, serviceDeps = {}) {
     const routePath = require.resolve('../panel/' + routeName);
     const servicePath = require.resolve('../../services/marzbanMigrationService');
+    const sessionPath = require.resolve('../../services/panelAdminSessions');
     const helpersPath = require.resolve('../panel/helpers');
-    const originals = new Map([routePath, servicePath, helpersPath].map(p => [p, require.cache[p]]));
+    const originals = new Map([routePath, servicePath, sessionPath, helpersPath].map(p => [p, require.cache[p]]));
     for (const p of originals.keys()) delete require.cache[p];
     t.after(() => { for (const [p, prior] of originals) { delete require.cache[p]; if (prior) require.cache[p] = prior; } });
     const resolve = Module._load;
     const hook = t.mock.method(Module, '_load', function (name, parent, ...rest) {
         const map = parent?.filename === routePath ? deps : parent?.filename === servicePath ? serviceDeps :
-            parent?.filename === helpersPath ? {
+            parent?.filename === sessionPath ? {
+                '../utils/logger': silent,
+                '../models/adminModel': { findById(id) {
+                    assert.equal(id, session.adminId);
+                    return { read() { return this; }, readConcern() { return this; }, setOptions() { return this; },
+                        lean() { return this; }, async exec() { return { _id: id, username: session.adminUsername, authVersion: 0 }; } };
+                } },
+            } : parent?.filename === helpersPath ? {
                 multer: () => ({}), ssh2: {}, '../../services/cryptoService': {}, '../../services/totpService': {},
                 '../../../config': {}, '../../utils/logger': silent, '../../classicSettings': { stateDirectory: __dirname },
                 '../../utils/helpers': {}, '../../utils/vlessEncryption': {},

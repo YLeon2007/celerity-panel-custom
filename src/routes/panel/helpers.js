@@ -14,6 +14,7 @@ const { Client: SSHClient } = require('ssh2');
 
 const cryptoService = require('../../services/cryptoService');
 const totpService = require('../../services/totpService');
+const { proofBinding, ownProofMatches } = require('../../services/panelAdminSessions');
 const config = require('../../../config');
 const logger = require('../../utils/logger');
 const classicSettings = require('../../classicSettings');
@@ -1053,6 +1054,7 @@ const checkIpWhitelist = (req, res, next) => {
 // ─── Auth Middleware ──────────────────────────────────────────────────────────
 
 const requireAuth = (req, res, next) => {
+    // The root session middleware has already checked the Redis binding in Mongo.
     if (!req.session || !req.session.authenticated) {
         return res.redirect('/panel/login');
     }
@@ -1181,7 +1183,8 @@ function getPanelTotpPending(req, { clearInvalid = true } = {}) {
         return null;
     };
 
-    if (!pending.type || !pending.createdAt || (Date.now() - pending.createdAt) >= PANEL_TOTP_PENDING_TTL_MS) return invalidate();
+    const age = Date.now() - pending.createdAt;
+    if (!pending.type || !Number.isFinite(age) || age < 0 || age >= PANEL_TOTP_PENDING_TTL_MS) return invalidate();
     if (!pending.username || typeof pending.username !== 'string') return invalidate();
 
     if (pending.type === 'setup') {
@@ -1189,13 +1192,14 @@ function getPanelTotpPending(req, { clearInvalid = true } = {}) {
         return pending;
     }
     if (pending.type === 'login') {
-        if (!pending.secretEncrypted) return invalidate();
+        if (!proofBinding(pending) || pending.factorEnabled !== true || !pending.secretEncrypted) return invalidate();
         return pending;
     }
     if (pending.type !== 'settings') return invalidate();
 
     if (!pending.action || !SETTINGS_TOTP_ACTIONS.has(pending.action)) return invalidate();
     if (!req.session?.authenticated || req.session.adminUsername !== pending.username) return invalidate();
+    if (!ownProofMatches(req.session, pending.proof) || typeof pending.proof.passwordHash !== 'string') return invalidate();
     if (!pending.returnTo || typeof pending.returnTo !== 'string') return invalidate();
 
     if (pending.action === 'password_change' && !pending.payload?.newPasswordHash) return invalidate();

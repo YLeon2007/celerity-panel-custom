@@ -3,6 +3,8 @@ const bcrypt = require('bcryptjs');
 
 const Admin = require('../../models/adminModel');
 const totpService = require('../../services/totpService');
+const panelAdminSessions = require('../../services/panelAdminSessions');
+const { originMatchesHost } = require('./csrf');
 const logger = require('../../utils/logger');
 const {
     loginLimiter,
@@ -83,14 +85,14 @@ router.post('/setup', async (req, res) => {
             username: typeof username === 'string' ? username.trim() : '',
         };
 
-        if (!username || username.length < 3) {
+        if (typeof username !== 'string' || username.trim().length < 3) {
             return renderSetupPage(res, {
                 error: res.locals.t?.('setup.usernameTooShort') || 'Username must be at least 3 characters',
                 enableTotp: enableTotp === 'on',
                 formData: setupFormData,
             });
         }
-        if (!password || password.length < 6) {
+        if (typeof password !== 'string' || password.length < 6) {
             return renderSetupPage(res, {
                 error: res.locals.t?.('setup.passwordTooShort') || 'Password must be at least 6 characters',
                 enableTotp: enableTotp === 'on',
@@ -107,19 +109,18 @@ router.post('/setup', async (req, res) => {
 
         const normalizedUsername = username.toLowerCase().trim();
         const setupWithTotp = enableTotp === 'on';
+        const passwordHash = await bcrypt.hash(password, 12);
 
         if (!setupWithTotp) {
-            await Admin.createAdmin(normalizedUsername, password);
-            await Admin.recordSuccessfulLogin(normalizedUsername);
-            clearPanelTotpPending(req);
-            req.session.authenticated = true;
-            req.session.adminUsername = normalizedUsername;
+            if (!await panelAdminSessions.bootstrap(req, normalizedUsername, passwordHash)) {
+                clearPanelTotpPending(req);
+                return res.redirect('/panel/login');
+            }
 
             logger.info(`[Panel] Administrator created: ${normalizedUsername}`);
             return res.redirect('/panel');
         }
 
-        const passwordHash = await bcrypt.hash(password, 12);
         const secret = totpService.generateSecret();
         const secretEncrypted = totpService.encryptSecret(secret);
 
@@ -166,41 +167,43 @@ router.post('/login', loginLimiter, async (req, res) => {
         }
 
         const admin = await Admin.verifyPassword(username, password);
+        const proof = panelAdminSessions.proofFor(admin);
 
-        if (!admin) {
+        if (!proof) {
             logger.warn(`[Panel] Failed login attempt: ${username} from IP: ${req.ip}`);
             return renderPanelLoginPage(req, res, {
                 error: res.locals.t?.('auth.invalidCredentials') || 'Invalid username or password',
             });
         }
 
-        if (admin.twoFactor?.enabled) {
-            if (!admin.twoFactor.secretEncrypted) {
+        if (proof.factorEnabled) {
+            if (!proof.secretEncrypted) {
                 logger.warn(`[Panel] Missing TOTP secret for enabled 2FA login: ${admin.username} (IP: ${req.ip})`);
                 return renderPanelLoginPage(req, res, {
                     error: res.locals.t?.('auth.totpConfigError') || 'TOTP configuration error',
                 });
             }
 
-            req.session.panelTotpPending = {
+            const pending = {
+                ...proof,
                 type: 'login',
-                username: admin.username,
-                secretEncrypted: admin.twoFactor.secretEncrypted,
                 createdAt: Date.now(),
             };
-            clearPanelLoginTotpLockout(req);
-            delete req.session.authenticated;
-            delete req.session.adminUsername;
+            if (!await panelAdminSessions.beginTotpLogin(req, 'panelTotpPending', pending, admin.passwordHash)) {
+                return renderPanelLoginPage(req, res, {
+                    error: res.locals.t?.('auth.invalidCredentials') || 'Invalid username or password',
+                });
+            }
 
             logger.info(`[Panel] 2FA required for ${admin.username} (IP: ${req.ip})`);
             return res.redirect('/panel/totp');
         }
 
-        clearPanelTotpPending(req);
-        clearPanelLoginTotpLockout(req);
-        req.session.authenticated = true;
-        req.session.adminUsername = admin.username;
-        await Admin.recordSuccessfulLogin(admin.username);
+        if (!await panelAdminSessions.completeLogin(req, proof, { passwordHash: admin.passwordHash })) {
+            return renderPanelLoginPage(req, res, {
+                error: res.locals.t?.('auth.invalidCredentials') || 'Invalid username or password',
+            });
+        }
 
         logger.info(`[Panel] Successful login: ${admin.username} from IP: ${req.ip}`);
         return res.redirect('/panel');
@@ -268,17 +271,17 @@ router.post('/totp', totpVerifyLimiter, async (req, res) => {
                 return renderPanelTotpPage(res, pending, res.locals.t?.('auth.invalidTotp') || 'Invalid verification code');
             }
 
-            await Admin.createAdminWithHash(pending.username, pending.passwordHash, {
+            const created = await panelAdminSessions.bootstrap(req, pending.username, pending.passwordHash, {
                 twoFactor: {
                     enabled: true,
                     secretEncrypted: pending.secretEncrypted,
                     enabledAt: new Date(),
                 },
             });
-            await Admin.recordSuccessfulLogin(pending.username);
-            req.session.authenticated = true;
-            req.session.adminUsername = pending.username;
-            clearPanelTotpPending(req);
+            if (!created) {
+                clearPanelTotpPending(req);
+                return res.redirect('/panel/login');
+            }
 
             logger.info(`[Panel] Administrator created with 2FA: ${req.session.adminUsername}`);
             return res.redirect('/panel');
@@ -292,17 +295,23 @@ router.post('/totp', totpVerifyLimiter, async (req, res) => {
                 return renderPanelTotpPage(res, pending, res.locals.t?.('auth.invalidTotp') || 'Invalid verification code');
             }
 
-            req.session.authenticated = true;
-            req.session.adminUsername = pending.username;
-            await Admin.recordSuccessfulLogin(pending.username);
-            clearPanelTotpPending(req);
+            if (!await panelAdminSessions.completeLogin(req, pending)) {
+                clearPanelTotpPending(req);
+                return res.redirect('/panel/login');
+            }
 
             logger.info(`[Panel] Successful login with 2FA: ${pending.username} (IP: ${req.ip})`);
             return res.redirect('/panel');
         }
 
+        const expired = () => {
+            clearPanelTotpPending(req);
+            return redirectSettingsSecurity(res, { error: res.locals.t?.('auth.totpPendingExpired') || 'TOTP session expired' });
+        };
+        if (!originMatchesHost(req)) return res.status(403).end();
+        const proof = pending.proof;
         if (pending.action === 'password_change') {
-            const admin = await Admin.findOne({ username: pending.username.toLowerCase().trim() });
+            const admin = await panelAdminSessions.readOwnProof(req, proof);
             if (!admin?.twoFactor?.enabled || !admin.twoFactor.secretEncrypted) {
                 clearPanelTotpPending(req);
                 return redirectSettingsSecurity(res, { error: res.locals.t?.('auth.totpConfigError') || 'TOTP configuration error' });
@@ -314,8 +323,7 @@ router.post('/totp', totpVerifyLimiter, async (req, res) => {
                 return renderPanelTotpPage(res, pending, res.locals.t?.('auth.invalidCurrentTotp') || 'Invalid current TOTP code');
             }
 
-            await Admin.changePasswordWithHash(pending.username, pending.payload.newPasswordHash);
-            clearPanelTotpPending(req);
+            if (!await panelAdminSessions.changeOwnPassword(req, proof, pending.payload.newPasswordHash, { confirmedTotp: true })) return expired();
 
             logger.info(`[Panel] Password changed for: ${pending.username}`);
             return redirectSettingsSecurity(res, { message: res.locals.t?.('auth.passwordChanged') || 'Password successfully changed' });
@@ -328,7 +336,7 @@ router.post('/totp', totpVerifyLimiter, async (req, res) => {
                 return renderPanelTotpPage(res, pending, res.locals.t?.('auth.invalidCurrentTotp') || 'Invalid current TOTP code');
             }
 
-            await Admin.clearTwoFactor(pending.username);
+            if (!await panelAdminSessions.changeOwnFactor(req, proof, { enabled: false, secretEncrypted: null, enabledAt: null })) return expired();
             clearPanelTotpPending(req);
 
             logger.info(`[Panel] Settings TOTP disabled for ${pending.username}`);
@@ -336,6 +344,7 @@ router.post('/totp', totpVerifyLimiter, async (req, res) => {
         }
 
         if (pending.action === 'totp_rotate_verify_current') {
+            if (!await panelAdminSessions.readOwnProof(req, proof)) return expired();
             const currentSecret = totpService.decryptSecret(pending.payload.currentSecretEncrypted);
             const isCurrentCodeValid = await totpService.verifyToken({ secret: currentSecret, token });
             if (!isCurrentCodeValid) {
@@ -361,7 +370,8 @@ router.post('/totp', totpVerifyLimiter, async (req, res) => {
                 return renderPanelTotpPage(res, pending, res.locals.t?.('auth.invalidTotp') || 'Invalid verification code');
             }
 
-            await Admin.setTwoFactorEnabled(pending.username, pending.secretEncrypted, new Date());
+            if (!await panelAdminSessions.changeOwnFactor(req, proof,
+                { enabled: true, secretEncrypted: pending.secretEncrypted, enabledAt: new Date() })) return expired();
             clearPanelTotpPending(req);
 
             const successMessage = pending.action === 'totp_rotate_enroll'
@@ -375,6 +385,11 @@ router.post('/totp', totpVerifyLimiter, async (req, res) => {
         clearPanelTotpPending(req);
         return redirectSettingsSecurity(res, { error: res.locals.t?.('auth.totpFlowError') || 'Error starting TOTP flow' });
     } catch (error) {
+        if (pending.type === 'settings' && pending.action === 'password_change'
+            && error?.code === 'PANEL_ROLLBACK_RUNNING' && error.statusCode === 409) {
+            return renderPanelTotpPage(res.status(409), pending,
+                res.locals.t?.('panelAdmins.rollbackRunning') || 'An update rollback is in progress. Try again when it finishes.');
+        }
         logger.error('[Panel] Universal TOTP confirmation error:', error.message);
 
         if (pending.type === 'settings') {
@@ -388,7 +403,8 @@ router.post('/totp', totpVerifyLimiter, async (req, res) => {
 // GET /panel/logout
 router.get('/logout', (req, res) => {
     const username = req.session?.adminUsername;
-    req.session.destroy((err) => {
+    if (!req.session) return res.redirect('/panel/login');
+    panelAdminSessions.destroyPanelSession(req, (err) => {
         if (err) logger.error('[Panel] Session destroy error on logout:', err.message);
         if (username) {
             logger.info(`[Panel] Logout: ${username}`);

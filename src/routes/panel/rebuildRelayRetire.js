@@ -120,9 +120,8 @@ async function confirm(req, res, nodeId, complete) {
     try {
         const result = await getService().confirmRetireRelay(nodeId, entry.estimate, entry.decision);
         if (result?.nodeId === nodeId && result.status === 'deleted') {
-            const reply = res.json({ nodeId, status: 'deleted' });
             complete('succeeded');
-            return reply;
+            return res.json({ nodeId, status: 'deleted' });
         }
     } catch (error) {
         if (error?.code === ACCOUNT_EXIT_ASSIGNED && error.outcome === undefined) return accountExitAssignedResponse(req, res, error);

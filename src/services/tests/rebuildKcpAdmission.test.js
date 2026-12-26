@@ -8,6 +8,7 @@ const { IncomingMessage, ServerResponse } = require('node:http');
 const { Socket } = require('node:net');
 const { i18nMiddleware } = require('../../middleware/i18n');
 const { routerForRebuild } = require('../../routes/cascadeRebuild');
+const { panelAdminFixture } = require('./helpers/panelAdminFixture');
 const { createRebuildService } = require('../rebuildService');
 const { createTransport } = require('../rebuildTransport');
 const { makeLocks } = require('../rebuildLocks');
@@ -118,10 +119,12 @@ function fixture(t, mode = 'forward', unlink = false, useDraftModel = false) {
         },
     });
     const app = express();
-    const session = { authenticated: true }, csrf = issuePanelCsrfToken({ session });
+    const admin = panelAdminFixture('fixture-admin');
+    admin.mockLookup(t);
+    const session = { ...admin.session }, csrf = issuePanelCsrfToken({ session });
     app.use(express.json(), i18nMiddleware, (req, res, next) => {
         if (!unlink) req.apiKey = { scopes: ['nodes:write'] };
-        else if (req.get('x-csrf-token') !== 'anonymous') req.session = session;
+        else if (req.get('x-csrf-token') !== 'anonymous') Object.assign(req, { session, sessionID: 'fixture-session' });
         next();
     });
     const router = routerForRebuild({ service, Node, Link: unlink && !useDraftModel ? linkStore : Link, env });

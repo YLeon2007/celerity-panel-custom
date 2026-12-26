@@ -4,10 +4,18 @@ const assert = require('node:assert/strict');
 const { EventEmitter, once } = require('node:events');
 const { setTimeout: delay } = require('node:timers/promises');
 const test = require('node:test');
+const Admin = require('../../models/adminModel');
 const { setupOperationEvents } = require('../panel/setupOperationEvents');
 
-function stream(read, timings) {
-    const session = { authenticated: true, adminUsername: 'fixture' };
+function stream(t, read, timings) {
+    const adminId = '5f0000000000000000000001';
+    const row = { _id: adminId, username: 'fixture', authVersion: 0 };
+    t.mock.method(Admin, 'findById', id => {
+        assert.equal(id, adminId);
+        return { read() { return this; }, readConcern() { return this; }, setOptions() { return this; },
+            lean() { return this; }, async exec() { return row; } };
+    });
+    const session = { authenticated: true, adminUsername: 'fixture', adminId, authVersion: 0 };
     const req = { session, sessionID: 'fixture-id', get: () => undefined,
         sessionStore: { get(id, callback) { assert.equal(id, req.sessionID); callback(null, session); } } };
     // Model only transport backpressure and response lifecycle, not timing or
@@ -22,8 +30,8 @@ function stream(read, timings) {
     return { res, start: () => setupOperationEvents(read, timings)(req, res) };
 }
 
-test('an unchanged running snapshot emits a heartbeat instead of duplicate data', async () => {
-    const { res, start } = stream(() => ({ status: 'running' }), { pollMs: 10, heartbeatMs: 15, lifetimeMs: 1500 });
+test('an unchanged running snapshot emits a heartbeat instead of duplicate data', async t => {
+    const { res, start } = stream(t, () => ({ status: 'running' }), { pollMs: 10, heartbeatMs: 15, lifetimeMs: 1500 });
     const keepAlive = new AbortController();
     const received = new Promise(resolve => res.on('frame', frame => { if (res.frames.length === 2) resolve(frame); }));
     const timeout = delay(1500, null, { signal: keepAlive.signal }).catch(() => null);
@@ -34,9 +42,9 @@ test('an unchanged running snapshot emits a heartbeat instead of duplicate data'
     } finally { keepAlive.abort(); res.emit('close'); }
 });
 
-test('backpressure prevents poll overlap; a drained terminal snapshot closes the stream', async () => {
+test('backpressure prevents poll overlap; a drained terminal snapshot closes the stream', async t => {
     let reads = 0, snapshot = { status: 'running' };
-    const { res, start } = stream(() => { reads++; return snapshot; }, { pollMs: 10, lifetimeMs: 400 });
+    const { res, start } = stream(t, () => { reads++; return snapshot; }, { pollMs: 10, lifetimeMs: 400 });
     res.writableNeedDrain = true;
     const opened = once(res, 'frame');
     const closed = once(res, 'close');
@@ -54,9 +62,9 @@ test('backpressure prevents poll overlap; a drained terminal snapshot closes the
     assert.equal(res.listenerCount('drain'), 0);
 });
 
-test('lifetime destroys a stalled writer and revokes its queued drain callback', async () => {
+test('lifetime destroys a stalled writer and revokes its queued drain callback', async t => {
     let reads = 0;
-    const { res, start } = stream(() => { reads++; return { status: 'running' }; }, { pollMs: 10, lifetimeMs: 85 });
+    const { res, start } = stream(t, () => { reads++; return { status: 'running' }; }, { pollMs: 10, lifetimeMs: 85 });
     res.writableNeedDrain = true;
     const closed = once(res, 'close');
     const keepAlive = delay(110);
@@ -69,10 +77,10 @@ test('lifetime destroys a stalled writer and revokes its queued drain callback',
     assert.equal(reads, 1);
 });
 
-test('a source update between polls is sent before the authoritative terminal snapshot', async () => {
+test('a source update between polls is sent before the authoritative terminal snapshot', async t => {
     let receive, subscriptions = 0;
     let snapshot = { status: 'running', setupLog: [] };
-    const { res, start } = stream(() => snapshot, {
+    const { res, start } = stream(t, () => snapshot, {
         pollMs: 20_000, lifetimeMs: 800,
         subscribe(_req, listener) {
             receive = listener;
@@ -98,10 +106,10 @@ test('a source update between polls is sent before the authoritative terminal sn
     } finally { res.emit('close'); await keepAlive; }
 });
 
-test('a queued running snapshot does not suppress a newer scoped read', async () => {
+test('a queued running snapshot does not suppress a newer scoped read', async t => {
     let receive;
     let snapshot = { status: 'running', current: 'verify' };
-    const { res, start } = stream(() => snapshot, { pollMs: 20_000, lifetimeMs: 600,
+    const { res, start } = stream(t, () => snapshot, { pollMs: 20_000, lifetimeMs: 600,
         subscribe(_req, listener) { receive = listener; },
     });
     const seen = [];

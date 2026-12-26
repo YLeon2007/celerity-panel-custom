@@ -188,6 +188,11 @@ function launchPanel(t, f, upstream, version, extra = {}) {
         const { maintenanceBinding: binding } = require('./src/services/maintenanceProgress');
         const { originMatchesHost } = require('./src/routes/panel/csrf');
         const { isOperationId } = require('./updater/operationFiles');
+        const { panelAdminFixture } = require('./src/services/tests/helpers/panelAdminFixture');
+        const operator = panelAdminFixture('operator', '111111111111111111111111', 1);
+        const other = panelAdminFixture('other', '222222222222222222222222');
+        require('./src/models/adminModel').findById = id =>
+            (String(id) === other.admin._id ? other : operator).findById(id);
         const state = process.env.TEST_STATE;
         fs.mkdirSync(state, { recursive: true });
         if (process.env.TEST_VERIFY_SAVE_FAIL === '1') {
@@ -221,6 +226,7 @@ function launchPanel(t, f, upstream, version, extra = {}) {
                 verifyPassword: async (user, pw) => { effect('password'); return pw === 'synthetic-pw' && user ? {} : null; },
             };
             if (settings && id.endsWith('/maintenanceProgress')) return contract;
+            if (settings && id.endsWith('/panelAdminAdmission')) return original.call(this, id, owner, ...args);
             if ((settings || service) && id.endsWith('/cacheService')) return { isConnected: () => false };
             if (settings && id.startsWith('../../') && !id.endsWith('/updateService')) return {};
             if (service && id === '../../package.json') return { version: process.env.TEST_VERSION };
@@ -254,9 +260,12 @@ function launchPanel(t, f, upstream, version, extra = {}) {
                 expire: async () => 1, del: async key => fs.rmSync(file(key), { force: true }),
             } }), cookie: { maxAge: 60_000 } }));
         app.post('/fixture-session/:user', (req, res) => {
-            req.session.authenticated = true; req.session.adminUsername = req.params.user;
+            const admin = req.params.user === 'other' ? other : operator;
+            Object.assign(req.session, admin.session);
+            if (req.params.user === 'stale') req.session.authVersion = 0;
             res.sendStatus(200);
         });
+        app.use(require('./src/services/panelAdminSessions').validatePanelSession);
         app.use('/panel', require('./src/routes/panel/maintenanceRead'));
         app.use('/panel', (req, res, next) => req.session?.authenticated ? next() : res.sendStatus(401),
             require(${JSON.stringify(settingsPath)}));
@@ -293,6 +302,7 @@ test('panel joins prior session and sidecar receipt to actual version after back
     const owner = await cookie(before, 'operator');
     const otherSession = await cookie(before, 'operator');
     const otherActor = await cookie(before, 'other');
+    const stale = await cookie(before, 'stale');
     const id = randomUUID();
     assert.equal((await panelRequest(before, 'apply-update', { cookie: owner, id, apply: applyPayload })).status, 202);
     const stage = await until(async () => {
@@ -320,11 +330,9 @@ test('panel joins prior session and sidecar receipt to actual version after back
     await unwritable.stop();
 
     const after = await launchPanel(t, f, upstream.endpoint, '1.7.0');
-    for (const foreign of [otherSession, otherActor]) {
-        const denied = await panelRequest(after, exactRoute(id), { cookie: foreign });
-        assert.equal(denied.status, 404);
-        assert.deepEqual(await denied.json(), { error: 'Operation not found' });
-    }
+    const denied = await panelRequest(after, exactRoute(id), { cookie: stale });
+    assert.equal(denied.status, 404);
+    assert.deepEqual(await denied.json(), { error: 'Operation not found' });
     assert.equal((await panelRequest(after, exactRoute(id))).status, 404);
     assert.equal((await panelRequest(after, exactRoute(id), { cookie: owner, extraHeaders: { 'X-API-Key': 'ignored' } })).status, 404);
     assert.equal((await panelRequest(after, exactRoute(id), { cookie: owner, extraHeaders: { Origin: 'https://other.invalid' } })).status, 404);
@@ -333,6 +341,11 @@ test('panel joins prior session and sidecar receipt to actual version after back
     const terminal = await panelRequest(after, exactRoute(id), { cookie: owner });
     assert.equal(terminal.headers.get('cache-control'), 'no-store');
     const row = await terminal.json();
+    for (const fresh of [otherSession, otherActor]) {
+        const resumed = await panelRequest(after, exactRoute(id), { cookie: fresh });
+        assert.equal(resumed.status, 200);
+        assert.deepEqual(await resumed.json(), row);
+    }
     assert.equal(row.status, 'succeeded');
     assert.equal(row.operationId, id);
     assert.equal(row.currentVersion, '1.7.0');

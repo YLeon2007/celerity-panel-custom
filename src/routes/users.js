@@ -17,6 +17,7 @@ const expireScheduler = require('../services/expireScheduler');
 const { requireScope } = require('../middleware/auth');
 const webhook = require('../services/webhookService');
 const { observeMaintenance } = require('../services/maintenanceProgress');
+const { startPanelOperation, adminAdmissionStatus } = require('../services/panelAdminAdmission');
 const { CONFLICT_CODE, UserIdConflict, conflictMessage, validUserId, createUser,
     withUserCreation, assertNewUserId, insertUser } = require('../services/hyUserCreation');
 
@@ -424,7 +425,7 @@ router.put('/:userId', requireScope('users:write'), async (req, res) => {
  * Body: { userIds: string[] }
  */
 router.post('/bulk-delete', requireScope('users:write'), async (req, res) => {
-    let progress;
+    let progress, finish;
     try {
         const { userIds } = req.body || {};
 
@@ -433,6 +434,7 @@ router.post('/bulk-delete', requireScope('users:write'), async (req, res) => {
         }
 
         const uniqueUserIds = [...new Set(userIds.map(userId => userId.trim()))];
+        if (!req.apiKey) ({ finish } = await startPanelOperation(req, 'bulk-delete-users'));
         progress = observeMaintenance(req, 'bulk-delete-users', { firstStep: 'delete-users' });
         const result = {
             success: true,
@@ -464,9 +466,13 @@ router.post('/bulk-delete', requireScope('users:write'), async (req, res) => {
         progress?.finish(result.deleted === uniqueUserIds.length ? 'succeeded' : 'unknown');
         res.json(result);
     } catch (error) {
+        const status = adminAdmissionStatus(error);
+        if (status) return res.status(status).json({ error: error.code });
         progress?.finish('failed');
         logger.error(`[Users API] Bulk delete error: ${error.message}`);
         res.status(500).json({ error: error.message });
+    } finally {
+        finish?.();
     }
 });
 

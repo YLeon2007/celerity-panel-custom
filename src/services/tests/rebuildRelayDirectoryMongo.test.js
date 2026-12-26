@@ -319,9 +319,12 @@ for (const cut of ['unknown', 'crash', 'apply', 'refused']) {
             createRelayDirect() { assert.fail('blocked Install reached the relay'); } });
         const app = require('express')();
         app.use('/api/cascade', require('../../routes/cascadeRebuild').routerForRebuild({ service }));
-        const session = { authenticated: true };
+        const admin = require('./helpers/panelAdminFixture').panelAdminFixture('fixture');
+        admin.mockLookup(t);
+        const session = { ...admin.session };
         const send = (method, path, body) => require('./helpers/rebuildPanelRequest').request(app, `/api/cascade/rebuild/${path}`, {
-            method, body, session, headers: { 'x-csrf-token': require('../../routes/panel/csrf').issuePanelCsrfToken({ session }) },
+            method, body, session, sessionID: 'relay-directory-fixture',
+            headers: { 'x-csrf-token': require('../../routes/panel/csrf').issuePanelCsrfToken({ session }) },
         });
         const observed = await send('GET', 'lock');
         assert.equal(observed.status, 200);

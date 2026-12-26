@@ -52,8 +52,14 @@ test('REALITY link settings persisted by the public rebuild HTTP routes', async 
     const service = createRebuildService({ env, sync: { _getUsersForNode: async () => [] },
         connect(node) { open.push(idOf(node)); assert.notEqual(idOf(node), idOf(relay), 'bound relay must not use the ordinary connector'); return fixtureTransport(node); } });
     const app = express(), csrf = randomUUID();
+    const admin = require('./helpers/panelAdminFixture').panelAdminFixture('fixture');
+    admin.mockLookup(t);
     app.use(express.json());
-    app.use((req, _res, next) => { req.session = { authenticated: true, panelCsrfToken: csrf }; next(); });
+    app.use((req, _res, next) => {
+        req.session = { ...admin.session, panelCsrfToken: csrf };
+        req.sessionID = 'reality-inheritance-fixture';
+        next();
+    });
     app.use('/api/cascade', routerForRebuild({ service, Node, Link }));
     const server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
     t.after(() => new Promise(resolve => server.close(resolve)));

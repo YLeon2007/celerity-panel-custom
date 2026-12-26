@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { panelAdminFixture } = require('../../services/tests/helpers/panelAdminFixture');
 const express = require('express');
 const sessionMiddleware = require('express-session');
 const { sign } = require('cookie-signature');
@@ -30,7 +31,8 @@ const marker = 'fixture-private-do-not-project';
 const origin = 'http://fixture.invalid';
 const sessionSecret = 'node-delete-fixture-signature';
 const cookie = `connect.sid=${encodeURIComponent(`s:${sign('node-delete-fixture', sessionSecret)}`)}`;
-const signedSession = { authenticated: true, adminUsername: 'fixture', cookie: { path: '/' } };
+const admin = panelAdminFixture('fixture');
+const signedSession = { ...admin.session, cookie: { path: '/' } };
 const csrfToken = issuePanelCsrfToken({ session: signedSession });
 const browserHeaders = { cookie, host: 'fixture.invalid', origin, 'x-csrf-token': csrfToken };
 const dto = (kind, id) => ({ kind, id: String(id) });
@@ -51,6 +53,11 @@ async function fixture(t, fn) {
     const rows = new Map(), effects = [], invalidations = [];
     const f = { rows, effects, invalidations, get reads() { return reads; }, get lock() { return lock; }, get locked() { return !!lock; },
         get card() { return card; }, get releaseAttempts() { return releaseAttempts; } };
+    t.mock.method(require('../../models/adminModel'), 'findById', selected => {
+        const result = admin.findById(f.revoked ? null : selected);
+        if (f.adminUnavailable) result.exec = async () => { throw new Error(marker); };
+        return result;
+    });
     const store = {
         async insertOne(row) { if (lock) throw Object.assign(new Error(marker), { code: 11000 }); lock = row; return { acknowledged: true }; },
         async findOne(filter) { return lock && (!filter.token || lock.token === filter.token) ? lock : null; },
@@ -248,6 +255,25 @@ test('session DELETE requires panel CSRF before lock admission', { timeout: 5000
     assert.equal(f.releaseAttempts, 0);
     assert.deepEqual(f.effects, []);
 }));
+
+test('stock DELETE refuses stale or unavailable panel authority without entering the writer; API-key scope is independent',
+    { timeout: 5000 }, t => fixture(t, async f => {
+        f.revoked = true;
+        const revoked = await f.call();
+        assert.equal(revoked.status, 401);
+        assert.deepEqual(revoked.body, { error: 'PANEL_SESSION_REQUIRED' });
+        f.revoked = false;
+        f.adminUnavailable = true;
+        const unavailable = await f.call();
+        assert.equal(unavailable.status, 503);
+        assert.ok(!JSON.stringify(unavailable.body).includes(marker));
+        assert.equal(f.reads, 0);
+        assert.equal(f.releaseAttempts, 0);
+        assert.deepEqual(f.effects, []);
+        f.scopes = ['nodes:write'];
+        assert.equal((await f.call({ 'x-api-key': 'fixture-key' })).status, 200);
+        assert.deepEqual(f.effects, ['delete', 'pull', 'commit', 'invalidate']);
+    }));
 
 const handbackWarning = 'REBUILD_LOCK_RELEASE_UNCONFIRMED';
 for (const when of ['before', 'after']) {

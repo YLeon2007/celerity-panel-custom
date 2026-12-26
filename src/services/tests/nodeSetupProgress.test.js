@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { panelAdminFixture } = require('./helpers/panelAdminFixture');
 const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const { createRequire, wrap } = require('node:module');
@@ -46,7 +47,8 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
         },
         finish(outcome) {
             assert.equal(terminal, undefined);
-            assert.ok(published.length, 'do not settle before the business response');
+            assert.equal(published.length, surface === 'panel' ? 0 : 1,
+                'panel publishes the disposition before sending; REST keeps its existing response ordering');
             if (outcome === 'succeeded') assert.equal(opened, 'finish');
             terminal = [outcome, opened];
             return new Promise(() => {}); // advisory storage is never awaited
@@ -201,6 +203,9 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
         }
     }
 
+    const admin = panelAdminFixture('fixture');
+    const admission = require('../panelAdminAdmission');
+    const operationAdmission = admission.createAdminAdmission({ readAdmin: admin.readAdmin });
     const router = {};
     const url = surface === 'panel' ? '/nodes/:id/setup' : '/:id/setup';
     let handlers;
@@ -272,6 +277,7 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
             if (spec.endsWith('/utils/helpers')) return { invalidateNodesCache: async () => mark('cache') };
             if (leaf === 'cascadeLinkModel') return links;
             if (leaf === 'executeNodeSetup') return load('src/routes/panel/executeNodeSetup.js');
+            if (leaf === 'panelAdminAdmission') return { ...admission, ...operationAdmission };
             if (leaf === 'nodeBinaryUpdates') return { mountNodeBinaryUpdates(target) { assert.equal(target, router); } };
             if (leaf === 'rebuildCoreSnapshotRecheck') return { mountCoreSnapshotRecheck(target) { assert.equal(target, router); } };
             // Load the real Classic writer; unused Rebuild dependencies must
@@ -297,7 +303,7 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
             ...(journal && { 'x-rebuild-operation-journal': '1' }),
             ...(enabled && { 'x-rebuild-operation-id': operationId }) },
             get(name) { return this.headers[name.toLowerCase()]; }, is: () => 'application/json', sessionID: 'fixture',
-            session: apiKey ? undefined : { authenticated: true, adminUsername: 'fixture', panelCsrfToken: csrf }, apiKey };
+            session: apiKey ? undefined : { ...admin.session, panelCsrfToken: csrf }, apiKey };
         const res = { locals: {}, set() { return this; }, status(status) { this.statusCode = status; return this; },
             json(data) { published.push([this.statusCode, JSON.stringify(data)]); return this; } };
         async function runHandler(index = 0) {

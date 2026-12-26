@@ -130,11 +130,13 @@ test('rebuild confirmations ignore telemetry but refuse configuration drift', { 
             };
         },
     });
-    const app = express(), login = { authenticated: true };
+    const admin = require('./helpers/panelAdminFixture').panelAdminFixture('fixture-admin');
+    admin.mockLookup(t);
+    const app = express(), login = { ...admin.session };
     const headers = { 'x-csrf-token': issuePanelCsrfToken({ session: login }) };
     app.use('/api/cascade', requireAuth, routerForRebuild({ service, Link }));
     async function call(method, url, body, status = 200, code) {
-        const res = await request(app, `/api/cascade${url}`, { method, body, session: login, headers });
+        const res = await request(app, `/api/cascade${url}`, { method, body, session: login, sessionID: 'fixture-session', headers });
         const result = JSON.parse(res.body);
         assert.equal(res.status, status, `${method} ${url}: ${result.error?.code || 'no error code'}`);
         assert.equal(result.error?.code, code);

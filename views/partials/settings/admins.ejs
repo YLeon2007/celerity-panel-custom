@@ -1,0 +1,119 @@
+<section class="tab-content" id="tab-admins" aria-label="<%= t('adminAccounts.tab') %>"
+         data-csrf="<%= typeof csrfToken === 'string' ? csrfToken : '' %>">
+    <style>
+        #tab-admins [hidden] { display: none !important; }
+        .panel-admin-list { margin: 0; padding: 0; list-style: none; }
+        .panel-admin-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: center;
+            padding: 14px 0; border-bottom: 1px solid var(--border); }
+        .panel-admin-row:last-child { border-bottom: 0; }
+        .panel-admin-username { color: var(--text-primary); overflow-wrap: anywhere; }
+        .panel-admin-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 4px;
+            color: var(--text-secondary); font-size: 13px; }
+        .panel-admin-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+        .panel-admin-add { display: grid; gap: 12px; justify-items: start; margin-top: 12px; }
+        .panel-admin-add p { margin: 0; color: var(--text-secondary); }
+        .panel-admin-dialog { width: min(30rem, calc(100% - 2rem)); max-height: calc(100dvh - 2rem);
+            box-sizing: border-box; overflow: auto; margin: auto; padding: 20px;
+            background: var(--bg-secondary); color: var(--text-primary); border: 1px solid var(--border);
+            border-radius: var(--radius); box-shadow: var(--glass-shadow-lg); }
+        .panel-admin-dialog::backdrop { background: rgba(0, 0, 0, .58); }
+        .panel-admin-dialog h2 { font-size: 18px; margin: 0 0 10px; }
+        .panel-admin-dialog p, .panel-admin-dialog a { overflow-wrap: anywhere; }
+        .panel-admin-dialog fieldset { min-width: 0; border: 0; padding: 0; margin: 14px 0 0; }
+        .panel-admin-dialog .panel-admin-actions { justify-content: flex-end; margin-top: 16px; }
+        @media (prefers-color-scheme: light) {
+            #tab-admins {
+                color-scheme: light;
+                --bg-secondary: #fff;
+                --bg-tertiary: #f3f4f6;
+                --bg-elevated: #f3f4f6;
+                --bg-hover: #e8eaf0;
+                --border: #d2d7e0;
+                --border-light: #b4bece;
+                --glass-border: var(--border);
+                --text-primary: #171a27;
+                --text-secondary: #445067;
+                --text-muted: #48556c;
+                --accent: #4537b5;
+                --danger: #96243c;
+                --success: #146447;
+            }
+            #tab-admins > .card { background: var(--bg-secondary); color: var(--text-primary); }
+            #tab-admins > .card > .card-header { background: transparent; }
+        }
+        @media (max-width: 600px) {
+            .panel-admin-row { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+            .panel-admin-dialog { padding: 16px; }
+        }
+    </style>
+    <div class="card">
+        <div class="card-header"><h2><i class="ti ti-user-shield" aria-hidden="true"></i> <%= t('adminAccounts.listTitle') %></h2></div>
+        <div class="card-body">
+            <div class="alert alert-success" role="status" data-admin-notice hidden></div>
+            <p class="hint" role="status" data-admin-status><%= t('common.loading') %></p>
+            <ul class="panel-admin-list" data-admin-list></ul>
+            <template data-admin-row>
+                <li class="panel-admin-row">
+                    <div>
+                        <strong class="panel-admin-username" dir="auto" data-admin-name></strong>
+                        <div class="panel-admin-meta">
+                            <span data-admin-self hidden><%= t('adminAccounts.self') %></span>
+                            <span data-admin-2fa></span>
+                        </div>
+                    </div>
+                    <div class="panel-admin-actions">
+                        <a class="btn btn-sm" href="/panel/settings?tab=security" data-admin-own-password hidden><%= t('settings.changePassword') %></a>
+                        <button type="button" class="btn btn-sm" data-admin-action="reset"><%= t('adminAccounts.reset') %></button>
+                        <button type="button" class="btn btn-sm btn-danger" data-admin-action="delete"><%= t('adminAccounts.delete') %></button>
+                    </div>
+                </li>
+            </template>
+            <div class="panel-admin-add">
+                <button type="button" class="btn btn-primary" data-admin-action="create" disabled>
+                    <i class="ti ti-user-plus" aria-hidden="true"></i> <%= t('adminAccounts.create') %>
+                </button>
+                <button type="button" class="btn btn-sm" data-admin-refresh disabled><%= t('adminAccounts.refresh') %></button>
+                <p><%= t('adminAccounts.fullAccess') %></p>
+            </div>
+        </div>
+    </div>
+    <dialog class="panel-admin-dialog" aria-labelledby="panel-admin-dialog-title" aria-describedby="panel-admin-confirm">
+        <form method="dialog" autocomplete="off">
+            <h2 id="panel-admin-dialog-title"></h2>
+            <p id="panel-admin-confirm"></p>
+            <div class="alert alert-error" role="alert" data-admin-error hidden>
+                <span data-admin-error-text></span>
+                <a data-admin-operation hidden><%= t('adminAccounts.openOperation') %></a>
+            </div>
+            <fieldset>
+                <p class="hint" data-admin-full-access><%= t('adminAccounts.fullAccess') %></p>
+                <div class="form-group" data-admin-create-field>
+                    <label for="panel-admin-username"><%= t('adminAccounts.username') %></label>
+                    <input id="panel-admin-username" type="text" name="username" minlength="3" maxlength="128"
+                           autocapitalize="none" spellcheck="false" autocomplete="off" required>
+                </div>
+                <div class="form-group" data-admin-password-field>
+                    <label for="panel-admin-new"><%= t('settings.newPassword') %></label>
+                    <input id="panel-admin-new" type="password" name="newPassword" minlength="6" autocomplete="new-password" required>
+                </div>
+                <div class="form-group" data-admin-password-field>
+                    <label for="panel-admin-confirm-password"><%= t('settings.confirmPassword') %></label>
+                    <input id="panel-admin-confirm-password" type="password" name="confirmPassword" minlength="6" autocomplete="new-password" required>
+                </div>
+                <div class="form-group">
+                    <label for="panel-admin-current"><%= t('adminAccounts.yourPassword') %></label>
+                    <input id="panel-admin-current" type="password" name="currentPassword" autocomplete="current-password" required>
+                </div>
+                <div class="form-group" data-admin-totp-field>
+                    <label for="panel-admin-totp"><%= t('adminAccounts.yourTotp') %></label>
+                    <input id="panel-admin-totp" type="text" name="totpToken" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required>
+                </div>
+            </fieldset>
+            <div class="panel-admin-actions">
+                <button type="button" class="btn" data-admin-cancel><%= t('common.cancel') %></button>
+                <button type="submit" class="btn btn-primary" data-admin-confirm disabled></button>
+            </div>
+        </form>
+    </dialog>
+    <script type="application/json" data-admin-copy><%- JSON.stringify(typeof locales !== 'undefined' ? locales.adminAccounts || {} : {}).replace(/</g, '\\u003c') %></script>
+</section>

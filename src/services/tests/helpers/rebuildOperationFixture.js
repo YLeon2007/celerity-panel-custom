@@ -11,6 +11,7 @@ const express = require('express');
 const requireAuth = require('../../../middleware/auth');
 const { issuePanelCsrfToken } = require('../../../routes/panel/csrf');
 const { routerForRebuild } = require('../../../routes/cascadeRebuild');
+const { panelAdminFixture } = require('./panelAdminFixture');
 const { createRebuildOperationStore } = require('../../rebuildOperationStore');
 
 const base = '/api/cascade';
@@ -102,9 +103,12 @@ function persistence(monotonicNow) {
 
 async function mount(t, service, operations, Link = {}, env = {}, mountPanel) {
     const app = express();
-    const sessions = { same: { authenticated: true, adminUsername: 'fixture-private-actor' },
-        other: { authenticated: true, adminUsername: 'fixture-private-actor' },
-        actor: { authenticated: true, adminUsername: 'other-actor' } };
+    const owner = panelAdminFixture('fixture-private-actor');
+    const foreign = panelAdminFixture('other-actor', 'a00000000000000000000002');
+    const { startPanelOperation: admitPanel } = require('../../panelAdminAdmission').createAdminAdmission({
+        readAdmin: async candidate => await owner.readAdmin(candidate) ?? await foreign.readAdmin(candidate),
+    });
+    const sessions = { same: { ...owner.session }, other: { ...owner.session }, actor: { ...foreign.session } };
     const token = issuePanelCsrfToken({ session: sessions.same });
     app.use(express.json(), express.urlencoded({ extended: true }), (req, res, next) => {
         res.set('Access-Control-Allow-Origin', 'https://other.invalid');
@@ -116,7 +120,7 @@ async function mount(t, service, operations, Link = {}, env = {}, mountPanel) {
         next();
     });
     app.use(base, (req, res, next) => req.apiKey ? next() : requireAuth(req, res, next),
-        routerForRebuild({ service, operations, Link, env, Node: {}, operationSessionSecret: 'fixture-private-signing-secret' }));
+        routerForRebuild({ service, operations, Link, env, Node: {}, admitPanel, operationSessionSecret: 'fixture-private-signing-secret' }));
     mountPanel?.(app);
     const directory = mkdtempSync(join(tmpdir(), 'rj-'));
     const socketPath = join(directory, 'http');

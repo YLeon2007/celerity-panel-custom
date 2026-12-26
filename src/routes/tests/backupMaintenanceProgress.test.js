@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { panelAdminFixture } = require('../../services/tests/helpers/panelAdminFixture');
 const cp = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const { EventEmitter, once } = require('node:events');
@@ -94,11 +95,16 @@ test('mounted backup/restore keep the stock wire and effects with observation of
     const conf = { MONGO_URI: mongoUri, SESSION_SECRET: 'fixture-session-secret', ENCRYPTION_KEY: 'fixture-key-32-bytes-minimum-0000' };
     const originalLoad = Module._load;
     let common;
+    const admin = panelAdminFixture('fixture-admin');
+    let revoked = false;
     t.mock.method(Module, '_load', function (id, parent, isMain) {
         if (id.endsWith('/utils/logger')) return logSink;
         if (/(?:^|\/)classicSettings$/.test(id)) return { stateDirectory: root, dataDirectory: root, logsDirectory: root };
         if (/(?:^|\/)config$/.test(id) && id.startsWith('.') && parent?.filename.includes('/src/')) return conf;
         if (id.endsWith('/models/settingsModel')) return settingsModel;
+        if (id === '../models/adminModel' && parent?.filename.endsWith('/panelAdminSessions.js')) return {
+            findById: selected => admin.findById(revoked ? null : selected),
+        };
         if (id.endsWith('/maintenanceProgress') && id.startsWith('.') && common) return common;
         if (parent?.filename === serviceFile && id === 'path') return { ...path, join: (...parts) =>
             parts[1] === '../../backups' ? backupDir : path.join(...parts) };
@@ -201,7 +207,7 @@ test('mounted backup/restore keep the stock wire and effects with observation of
     app.use((req, _res, next) => {
         if (req.headers.cookie !== 'fixture=anonymous') {
             req.sessionID = req.headers.cookie;
-            req.session = { authenticated: true, adminUsername: 'fixture-admin' };
+            req.session = { ...admin.session };
         }
         next();
     });
@@ -309,6 +315,21 @@ test('mounted backup/restore keep the stock wire and effects with observation of
                 assert.equal(done.body.status, 'succeeded');
             }
         }
+    }
+    for (const observe of [false, true]) {
+        const id = randomUUID();
+        effects.length = 0;
+        revoked = true;
+        let refused;
+        try { refused = await post('/restore', { upload: archive, id: observe ? id : undefined }); }
+        finally { revoked = false; }
+        assert.equal(refused.status, 401);
+        assert.deepEqual(refused.body, { error: 'PANEL_SESSION_REQUIRED' });
+        assert.deepEqual(effects, []);
+        assert.deepEqual(fs.readdirSync(path.join(root, 'backup-uploads')), []);
+        const receipt = await poll(id, 'restore');
+        assert.equal(receipt.status, observe ? 200 : 404);
+        if (observe) assert.equal(receipt.body.status, 'failed');
     }
     handback = undefined;
     failHandback = true;

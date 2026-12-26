@@ -286,8 +286,11 @@ test('draft HTTP probes a pinned relay in either role under lock, reports the re
         async requireSupportedCore() { assert.ok(held); probes.push(target); return '27.0.1'; },
         async close() {},
     }));
+    const admin = require('./helpers/panelAdminFixture').panelAdminFixture('fixture-admin');
+    admin.mockLookup(t);
     const app = express(), csrf = 'fixture-csrf';
-    app.use(express.json(), (req, _res, next) => { req.session = { authenticated: true, panelCsrfToken: csrf }; next(); });
+    const session = { ...admin.session, panelCsrfToken: csrf };
+    app.use(express.json(), (req, _res, next) => { Object.assign(req, { session, sessionID: 'fixture-session' }); next(); });
     app.use(routerForRebuild({ service, Link, Node }));
     const server = await new Promise(resolve => { const handle = app.listen(0, '127.0.0.1', () => resolve(handle)); });
     t.after(() => new Promise(resolve => server.close(resolve)));

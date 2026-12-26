@@ -110,7 +110,7 @@ async function testConnection({ baseUrl, username, password }) {
  * @param {string} [progressOwner] Session binding for the optional task meter
  * @returns {string} taskId
  */
-function startImport(opts, progressOwner) {
+function startImport(opts, progressOwner, finishAdmission) {
     const taskId = crypto.randomUUID();
     const task = {
         id: taskId,
@@ -137,7 +137,7 @@ function startImport(opts, progressOwner) {
             task.error = err.message;
             task.done = true;
             task.success = false;
-        });
+        }).finally(() => finishAdmission?.());
     });
 
     return taskId;

@@ -15,6 +15,7 @@ const auth = require('../../middleware/auth');
 const { t } = require('../../middleware/i18n');
 const { issuePanelCsrfToken } = require('../panel/csrf');
 const { routerForRebuild } = require('../cascadeRebuild');
+const { panelAdminFixture } = require('../../services/tests/helpers/panelAdminFixture');
 const { removalError } = require('../../services/rebuildRemovalPlan');
 const { persistence } = require('../../services/tests/helpers/rebuildOperationFixture');
 const { fixture: retainedCutover } = require('../../services/tests/helpers/rebuildRetainedMainFixture');
@@ -41,8 +42,13 @@ const csrf = code => ({ error: 'CSRF validation failed', code });
 function makeApp(previewFailure, deployFailure, locks, deployResult = async () => ({}), removalPreview = () => ({
     allowed: true, previewId: signedRemovalPreview, nodes: [{ nodeId: '1'.repeat(24), profiles: [profile('main', [])] }],
 })) {
-    const browser = { authenticated: true, adminUsername: 'fixture' }, other = { ...browser };
-    const otherActor = { ...browser, adminUsername: 'different-actor' };
+    const admin = panelAdminFixture('fixture');
+    const peer = panelAdminFixture('different-actor', 'a00000000000000000000002');
+    const { startPanelOperation: admitPanel } = require('../../services/panelAdminAdmission').createAdminAdmission({
+        readAdmin: async session => await admin.readAdmin(session) ?? await peer.readAdmin(session),
+    });
+    const browser = { ...admin.session }, other = { ...browser };
+    const otherActor = { ...peer.session };
     const stale = issuePanelCsrfToken({ session: browser });
     const fresh = issuePanelCsrfToken({ session: other });
     const calls = [];
@@ -76,7 +82,7 @@ function makeApp(previewFailure, deployFailure, locks, deployResult = async () =
         next();
     });
     app.use('/api/cascade', (req, res, next) => req.apiKey ? next() : auth(req, res, next),
-        routerForRebuild({ service, Link: {}, Node: {}, operations: persistence().operations }));
+        routerForRebuild({ service, Link: {}, Node: {}, operations: persistence().operations, admitPanel }));
     const request = (url, { method = 'GET', headers = {}, body } = {}) => new Promise(resolve => {
         const req = new IncomingMessage(new Socket());
         Object.assign(req, { url, method, headers: { host: hostname, 'x-forwarded-proto': 'https',
@@ -663,9 +669,11 @@ test('Rebuild cutover response appends only allowlisted authority check IDs', as
 test('Rebuild cutover HTTP projects only public fields; the guard is a distinct preflight refusal', async t => {
     let failure, settled;
     const service = { async execute() { if (settled) return settled; throw failure; } };
-    const app = express(), session = { authenticated: true };
+    const admin = panelAdminFixture('fixture');
+    admin.mockLookup(t);
+    const app = express(), session = { ...admin.session };
     const token = issuePanelCsrfToken({ session });
-    app.use(express.json(), (req, res, next) => { req.session = session; next(); });
+    app.use(express.json(), (req, res, next) => { Object.assign(req, { session, sessionID: 'fixture-session' }); next(); });
     app.use('/api/cascade', auth, routerForRebuild({ service, Link: {}, Node: {} }));
     // Exercise actual HTTP parsing/writing without binding an IP listener.
     const dir = mkdtempSync(path.join(tmpdir(), 'rebuild-http-'));

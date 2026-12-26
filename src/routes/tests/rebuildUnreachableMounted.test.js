@@ -39,7 +39,7 @@ const post = (socketPath, action, body, options = {}) => new Promise((resolve, r
     req.end(bytes);
 });
 
-test('mounted Preview/Confirm uses the real Mongo intent, audit, CAS and owner handback', { skip: !port, timeout: 25_000 }, async () => {
+test('mounted Preview/Confirm uses the real Mongo intent, audit, CAS and owner handback', { skip: !port, timeout: 25_000 }, async t => {
     assert.equal(port, '27349');
     assert.match(parent, /^net:\[\d+\]$/);
     assert.notEqual(readlinkSync('/proc/self/ns/net'), parent);
@@ -86,11 +86,13 @@ test('mounted Preview/Confirm uses the real Mongo intent, audit, CAS and owner h
     assert.ok(Buffer.byteLength(socket) < 104);
     const app = express();
     app.use(express.json());
-    // Only the signed session's data source is modeled. Run the actual auth,
+    const admin = require('../../services/tests/helpers/panelAdminFixture').panelAdminFixture('fixture-admin');
+    admin.mockLookup(t);
+    // Only the session and its admin authority are modeled. Run the actual auth,
     // CSRF, router, service, transport classification, scanner and Mongo.
     app.use((req, _res, next) => {
         req.sessionID = req.headers['x-fixture-session'] || 'fixture-1';
-        req.session = { authenticated: true, adminUsername: 'fixture-admin', panelCsrfToken: token };
+        req.session = { ...admin.session, panelCsrfToken: token };
         if (req.headers['x-fixture-api-key']) req.apiKey = { scopes: ['nodes:write'] };
         next();
     });

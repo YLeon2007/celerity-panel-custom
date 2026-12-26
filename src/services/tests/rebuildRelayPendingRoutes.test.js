@@ -133,7 +133,9 @@ test('pending relay-account intent fences public Install, confirmed Remove, Appl
     app.use('/panel', panel);
     app.use('/api/cascade', requireAuth, routerForRebuild());
     app.use('/api/nodes', requireAuth, require('../../routes/nodes'));
-    const session = { authenticated: true }, sessionID = 'fixture-session';
+    const admin = require('./helpers/panelAdminFixture').panelAdminFixture('fixture-admin');
+    admin.mockLookup(t);
+    const session = { ...admin.session }, sessionID = 'fixture-session';
     const send = (url, body, method) => request(app, url, { method, session, sessionID, body,
         headers: { 'x-csrf-token': issuePanelCsrfToken({ session }) } });
     const previews = { expectedPreview };

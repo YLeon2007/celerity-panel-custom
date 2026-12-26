@@ -18,6 +18,7 @@ const { t } = require('../middleware/i18n');
 const { invalidateNodesCache } = require('../utils/helpers');
 const nodeSetup = require('../services/nodeSetup');
 const { observePanelOperation } = require('../services/panelOperationObserver');
+const { runPanelOperation, adminAdmissionStatus } = require('../services/panelAdminAdmission');
 const syncService = require('../services/syncService');
 const vless = require('../utils/vlessEncryption');
 const { assertRebuildVlessEditAllowed } = require('../services/rebuildClientConfigOwnership');
@@ -670,11 +671,15 @@ router.delete('/:id', requireScope('nodes:write'), (req, res, next) => {
     next();
 }, async (req, res) => {
     try {
-        const { node, handback } = await deleteStockNode(req.params.id);
+        const nodeId = req.params.id;
+        const write = () => deleteStockNode(nodeId);
+        const { node, handback } = await (req.apiKey ? write() : runPanelOperation(req, 'node-delete', { nodeId }, write));
         if (!node) return res.status(404).json({ error: 'Node not found' });
         logger.info(`[Nodes API] Deleted node ${node.name}`);
         res.json({ success: true, message: 'Нода удалена', ...handback });
     } catch (error) {
+        const status = adminAdmissionStatus(error);
+        if (status) return res.status(status).json({ error: error.code });
         if (sendNodeWriteConflict(res, error)) return;
         logger.error('[Nodes API] Delete failed');
         res.status(500).json({ error: 'Failed to delete node' });

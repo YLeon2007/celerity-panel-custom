@@ -18,6 +18,8 @@ const Admin = require('../../models/adminModel');
 const ApiKey = require('../../models/apiKeyModel');
 const cryptoService = require('../../services/cryptoService');
 const totpService = require('../../services/totpService');
+const panelAdminSessions = require('../../services/panelAdminSessions');
+const { startPanelOperation, adminAdmissionStatus } = require('../../services/panelAdminAdmission');
 const webhookService = require('../../services/webhookService');
 const cache = require('../../services/cacheService');
 const hwidDeviceService = require('../../services/hwidDeviceService');
@@ -94,8 +96,7 @@ function readRoutingDnsFormValues(body, prefix) {
     };
 }
 
-// GET /settings
-router.get('/settings', async (req, res) => {
+async function renderSettings(req, res, { message = req.query.message || null, error = req.query.error || null } = {}) {
     try {
         const ssl = {
             enabled: !!config.PANEL_DOMAIN,
@@ -189,14 +190,17 @@ router.get('/settings', async (req, res) => {
             migrationGroups,
             marzbanCfg,
             accessLogNodes,
-            message: req.query.message || null,
-            error: req.query.error || null,
+            message,
+            error,
         });
     } catch (error) {
         logger.error('[Panel] GET /settings error:', error.message);
         res.status(500).send(`${res.locals.t?.('common.error') || 'Error'}: ${error.message}`);
     }
-});
+}
+
+// GET /settings
+router.get('/settings', (req, res) => renderSettings(req, res));
 
 // POST /settings - Save settings
 router.post('/settings', async (req, res) => {
@@ -584,7 +588,9 @@ router.post('/settings/reality-guard', requirePanelCsrf, async (req, res) => {
 });
 
 // POST /settings/password - Change password
-router.post('/settings/password', async (req, res) => {
+const passwordChangeLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 10, standardHeaders: true, legacyHeaders: false });
+
+router.post('/settings/password', requirePanelCsrf, passwordChangeLimiter, async (req, res) => {
     try {
         const currentPassword = String(req.body.currentPassword || '');
         const newPassword = String(req.body.newPassword || '');
@@ -602,13 +608,17 @@ router.post('/settings/password', async (req, res) => {
             return redirectSettingsSecurity(res, { error: res.locals.t?.('setup.passwordsMismatch') || 'Passwords do not match' });
         }
 
-        const admin = await Admin.verifyPassword(req.session.adminUsername, currentPassword);
-        if (!admin) {
+        const admin = await panelAdminSessions.readAdmin(req.session);
+        if (!admin || !await bcrypt.compare(currentPassword, admin.passwordHash)) {
             return redirectSettingsSecurity(res, { error: res.locals.t?.('auth.invalidCurrentPassword') || 'Invalid current password' });
         }
 
-        if (!admin.twoFactor?.enabled) {
-            await Admin.changePassword(req.session.adminUsername, newPassword);
+        const proof = { ...panelAdminSessions.proofFor(admin), passwordHash: admin.passwordHash };
+        const newPasswordHash = await bcrypt.hash(newPassword, 12);
+        if (!proof.factorEnabled) {
+            if (!await panelAdminSessions.changeOwnPassword(req, proof, newPasswordHash)) {
+                return redirectSettingsSecurity(res, { error: res.locals.t?.('auth.totpPendingExpired') || 'Credentials changed. Try again.' });
+            }
 
             logger.info(`[Panel] Password changed for: ${req.session.adminUsername}`);
             return redirectSettingsSecurity(res, { message: res.locals.t?.('auth.passwordChanged') || 'Password successfully changed' });
@@ -619,11 +629,11 @@ router.post('/settings/password', async (req, res) => {
             return redirectSettingsSecurity(res, { error: res.locals.t?.('auth.totpConfigError') || 'TOTP configuration error' });
         }
 
-        const newPasswordHash = await bcrypt.hash(newPassword, 12);
         req.session.panelTotpPending = {
             type: 'settings',
             action: 'password_change',
             username: req.session.adminUsername,
+            proof,
             returnTo: '/panel/settings?tab=security',
             payload: {
                 newPasswordHash,
@@ -633,6 +643,10 @@ router.post('/settings/password', async (req, res) => {
 
         return res.redirect('/panel/totp');
     } catch (error) {
+        if (error?.code === 'PANEL_ROLLBACK_RUNNING' && error.statusCode === 409) {
+            return renderSettings(req, res.status(409), { message: null,
+                error: res.locals.t?.('panelAdmins.rollbackRunning') || 'A panel rollback is in progress.' });
+        }
         logger.error('[Panel] Password change error:', error.message);
         return redirectSettingsSecurity(res, { error: error.message });
     }
@@ -654,8 +668,8 @@ router.post('/settings/totp/start', async (req, res) => {
             return redirectSettingsSecurity(res, { error: res.locals.t?.('auth.enterCurrentPassword') || 'Enter current password' });
         }
 
-        const admin = await Admin.verifyPassword(req.session.adminUsername, currentPassword);
-        if (!admin) {
+        const admin = await panelAdminSessions.readAdmin(req.session);
+        if (!admin || !await bcrypt.compare(currentPassword, admin.passwordHash)) {
             clearPanelTotpPending(req);
             return redirectSettingsSecurity(res, { error: res.locals.t?.('auth.invalidCurrentPassword') || 'Invalid current password' });
         }
@@ -671,6 +685,7 @@ router.post('/settings/totp/start', async (req, res) => {
                 type: 'settings',
                 action: 'totp_enable_enroll',
                 username: admin.username,
+                proof: { ...panelAdminSessions.proofFor(admin), passwordHash: admin.passwordHash },
                 returnTo: '/panel/settings?tab=security',
                 secretEncrypted: enrollment.secretEncrypted,
                 createdAt: Date.now(),
@@ -688,6 +703,7 @@ router.post('/settings/totp/start', async (req, res) => {
             type: 'settings',
             action: 'totp_rotate_verify_current',
             username: admin.username,
+            proof: { ...panelAdminSessions.proofFor(admin), passwordHash: admin.passwordHash },
             returnTo: '/panel/settings?tab=security',
             payload: {
                 currentSecretEncrypted: admin.twoFactor.secretEncrypted,
@@ -712,8 +728,8 @@ router.post('/settings/totp/disable', async (req, res) => {
             return redirectSettingsSecurity(res, { error: res.locals.t?.('auth.enterCurrentPassword') || 'Enter current password' });
         }
 
-        const admin = await Admin.verifyPassword(req.session.adminUsername, currentPassword);
-        if (!admin) {
+        const admin = await panelAdminSessions.readAdmin(req.session);
+        if (!admin || !await bcrypt.compare(currentPassword, admin.passwordHash)) {
             return redirectSettingsSecurity(res, { error: res.locals.t?.('auth.invalidCurrentPassword') || 'Invalid current password' });
         }
 
@@ -725,6 +741,7 @@ router.post('/settings/totp/disable', async (req, res) => {
             type: 'settings',
             action: 'totp_disable_verify_current',
             username: admin.username,
+            proof: { ...panelAdminSessions.proofFor(admin), passwordHash: admin.passwordHash },
             returnTo: '/panel/settings?tab=security',
             payload: {
                 currentSecretEncrypted: admin.twoFactor.secretEncrypted,
@@ -743,9 +760,10 @@ const { observeMaintenance: observeBulkMaintenance } = require('../../services/m
 
 // POST /settings/reset-traffic - Reset traffic counters for all users
 router.post('/settings/reset-traffic', async (req, res) => {
-    let progress;
+    let progress, finish;
     try {
         const now = new Date();
+        ({ finish } = await startPanelOperation(req, 'reset-traffic'));
         progress = observeBulkMaintenance(req, 'reset-traffic', { firstStep: 'reset-user-traffic' });
         const result = await HyUser.updateMany(
             {},
@@ -834,16 +852,22 @@ router.post('/settings/reset-traffic', async (req, res) => {
             message: `Трафик сброшен у ${result.modifiedCount} пользователей`
         });
     } catch (error) {
+        const status = adminAdmissionStatus(error);
+        if (status) return res.status(status).json({ success: false, error: error.code });
         progress?.finish('failed');
         logger.error('[Panel] Traffic reset error:', error.message);
         res.status(500).json({ success: false, error: error.message });
+    } finally {
+        finish?.();
     }
 });
 
 // POST /settings/reset-stats - Reset statistics
 router.post('/settings/reset-stats', async (req, res) => {
-    const progress = observeBulkMaintenance(req, 'reset-stats', { firstStep: 'delete-stat-snapshots' });
+    let progress, finish;
     try {
+        ({ finish } = await startPanelOperation(req, 'reset-stats'));
+        progress = observeBulkMaintenance(req, 'reset-stats', { firstStep: 'delete-stat-snapshots' });
         const StatsSnapshot = require('../../models/statsSnapshotModel');
         const result = await StatsSnapshot.deleteMany({});
         
@@ -864,9 +888,13 @@ router.post('/settings/reset-stats', async (req, res) => {
             message: `Удалено ${result.deletedCount} записей статистики`
         });
     } catch (error) {
+        const status = adminAdmissionStatus(error);
+        if (status) return res.status(status).json({ success: false, error: error.code });
         progress?.finish('failed');
         logger.error('[Panel] Stats reset error:', error.message);
         res.status(500).json({ success: false, error: error.message });
+    } finally {
+        finish?.();
     }
 });
 
@@ -918,8 +946,10 @@ router.post('/settings/homepage/reset', async (req, res) => {
 
 // POST /settings/flush-cache - Flush all Redis cache
 router.post('/settings/flush-cache', async (req, res) => {
-    const progress = observeBulkMaintenance(req, 'flush-cache', { firstStep: 'flush-redis-cache' });
+    let progress, finish;
     try {
+        ({ finish } = await startPanelOperation(req, 'flush-cache'));
+        progress = observeBulkMaintenance(req, 'flush-cache', { firstStep: 'flush-redis-cache' });
         const result = await cache.flushAll();
         
         if (result.success) {
@@ -931,9 +961,13 @@ router.post('/settings/flush-cache', async (req, res) => {
             res.status(500).json({ success: false, error: result.error || 'Failed to flush cache' });
         }
     } catch (error) {
+        const status = adminAdmissionStatus(error);
+        if (status) return res.status(status).json({ success: false, error: error.code });
         progress?.finish('failed');
         logger.error('[Panel] Cache flush error:', error.message);
         res.status(500).json({ success: false, error: error.message });
+    } finally {
+        finish?.();
     }
 });
 
@@ -941,12 +975,13 @@ router.post('/settings/flush-cache', async (req, res) => {
 
 // POST /settings/create-backup - Create backup now
 router.post('/settings/create-backup', async (req, res) => {
-    let progress;
+    let progress, finish;
     try {
         const { observeMaintenance } = require('../../services/maintenanceProgress');
         const backupService = require('../../services/backupService');
         const settings = await Settings.get();
-        
+
+        ({ finish } = await startPanelOperation(req, 'backup'));
         progress = observeMaintenance(req, 'backup', { firstStep: 'dump' });
         const result = await backupService.createBackup(settings, progress);
         progress?.finish(result.s3?.enabled && !result.s3.success ? 'failed' : 'succeeded');
@@ -958,9 +993,13 @@ router.post('/settings/create-backup', async (req, res) => {
             s3: result.s3,
         });
     } catch (error) {
+        const status = adminAdmissionStatus(error);
+        if (status) return res.status(status).json({ error: error.code });
         progress?.finish('failed');
         logger.error(`[Backup] Manual backup error: ${error.message}`);
         res.status(500).json({ error: error.message });
+    } finally {
+        finish?.();
     }
 });
 
@@ -1139,7 +1178,7 @@ router.get('/settings/backups-s3/download', async (req, res) => {
 
 // POST /settings/restore-backup - Restore from backup (local or S3)
 router.post('/settings/restore-backup', async (req, res) => {
-    let observation;
+    let observation, finish;
     try {
         const backupService = require('../../services/backupService');
         const settings = await Settings.get();
@@ -1158,6 +1197,7 @@ router.post('/settings/restore-backup', async (req, res) => {
         }
         
         const { observeMaintenance } = require('../../services/maintenanceProgress');
+        ({ finish } = await startPanelOperation(req, 'restore'));
         const progress = observeMaintenance(req, 'restore', {
             firstStep: source === 's3' ? 'fetch' : 'extract-validate',
         });
@@ -1169,8 +1209,12 @@ router.post('/settings/restore-backup', async (req, res) => {
         
         res.json({ success: true, message: 'Database restored successfully' });
     } catch (error) {
+        const status = adminAdmissionStatus(error);
+        if (status) return res.status(status).json({ error: error.code });
         observation?.finish(error?.code === 'BACKUP_RESTORE_UNCONFIRMED' ? 'unknown' : 'failed');
         sendRestoreError(res, error);
+    } finally {
+        finish?.();
     }
 });
 
@@ -1314,12 +1358,14 @@ router.get('/settings/update-status', async (req, res) => {
 // Only the release feed is re-fetched; the updater sidecar status comes from
 // the micro-cache (a version check must not cost an extra sidecar round-trip).
 router.post('/settings/check-updates', checkUpdatesLimiter, async (req, res) => {
-    const tracker = req.get('X-Rebuild-Operation-Journal') === '1'
-        ? require('../../services/maintenanceProgress').observeMaintenance(req, 'update-check', {
-            firstStep: 'fetch-releases', plan: [['fetch-releases', 1], ['read-updater-status', 1]],
-        })
-        : undefined;
+    let tracker, finish;
     try {
+        ({ finish } = await startPanelOperation(req, 'update-check'));
+        if (req.get('X-Rebuild-Operation-Journal') === '1') {
+            tracker = require('../../services/maintenanceProgress').observeMaintenance(req, 'update-check', {
+                firstStep: 'fetch-releases', plan: [['fetch-releases', 1], ['read-updater-status', 1]],
+            });
+        }
         const versionInfo = await updateService.getVersionInfo({ force: true });
         if (!versionInfo.error) tracker?.complete();
         tracker?.stage('read-updater-status');
@@ -1328,9 +1374,13 @@ router.post('/settings/check-updates', checkUpdatesLimiter, async (req, res) => 
         tracker?.finish(versionInfo.error ? 'failed' : 'succeeded');
         res.json({ ...versionInfo, updater });
     } catch (error) {
+        const status = adminAdmissionStatus(error);
+        if (status) return res.status(status).json({ error: error.code });
         tracker?.finish('failed');
         logger.error('[Panel] check-updates error:', error.message);
         res.status(500).json({ error: error.message });
+    } finally {
+        finish?.();
     }
 });
 
@@ -1387,15 +1437,17 @@ router.post('/settings/apply-update', applyUpdateLimiter, async (req, res) => {
             operationId = operationIdFromRequest(req);
             const binding = operationId && maintenanceBinding(req);
             if (!binding) return res.status(400).json({ error: 'Invalid operation parameters' });
-            flow = updateService.startUpdateFlow(version, { backup: wantBackup, operationId, binding });
+            flow = await updateService.startPanelUpdate(req, version, { backup: wantBackup, operationId, binding });
         } else {
-            flow = updateService.startUpdateFlow(version, { backup: wantBackup });
+            flow = await updateService.startPanelUpdate(req, version, { backup: wantBackup });
         }
 
         logger.warn(`[Panel] Update to ${version} triggered by admin: ${req.session.adminUsername} (IP: ${req.ip})`);
 
         res.status(202).json({ accepted: true, version, flow, ...(operationId ? { operationId } : {}) });
     } catch (error) {
+        const status = adminAdmissionStatus(error);
+        if (status) return res.status(status).json({ error: error.code });
         logger.error('[Panel] apply-update error:', error.message);
         res.status(error.statusCode || 500).json({ error: error.message });
     }

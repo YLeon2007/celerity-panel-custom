@@ -149,4 +149,9 @@ const store = createMaintenanceProgressStore(directory);
 const observeMaintenance = (req, kind, options) => store.track(operationIdFromRequest(req), maintenanceBinding(req), kind, options);
 const readMaintenance = (req, id, kind) => store.read(id, maintenanceBinding(req), kind);
 
-module.exports = { createMaintenanceProgressStore, maintenanceBinding, operationIdFromRequest, observeMaintenance, readMaintenance };
+// The admission is not optional when the journal/header is absent. Existing
+// progress methods still report their own disposition, independent of the live
+// marker; callers must finish the latter in their business/cleanup finally.
+const admitMaintenance = (req, kind) => require('./panelAdminAdmission').startPanelOperation(req, kind);
+
+module.exports = { createMaintenanceProgressStore, maintenanceBinding, operationIdFromRequest, observeMaintenance, readMaintenance, admitMaintenance };

@@ -3,6 +3,7 @@ const { requirePanelCsrf } = require('./csrf');
 const { setupReadSession } = require('../../services/panelOperationObserver');
 const { sessionBinding } = require('../../services/rebuildOperationProgress');
 const { createDefaultUpdates, validOperationId } = require('../../services/nodeBinaryUpdates');
+const { startPanelOperation, adminAdmissionStatus } = require('../../services/panelAdminAdmission');
 
 function mountNodeBinaryUpdates(router, options = {}) {
     let service = options.service;
@@ -29,10 +30,13 @@ function mountNodeBinaryUpdates(router, options = {}) {
     router.post(path, auth, requirePanelCsrf, async (req, res) => {
         if (!req.is('application/json')) return res.status(400).json({ code:'INVALID_REQUEST' });
         try {
-            const operation = await getService().start(res.locals.binaryUpdateOwner, req.body);
+            const operation = await getService().start(res.locals.binaryUpdateOwner, req.body,
+                claim => (options.admitPanel ?? startPanelOperation)(req, 'node-binary-update', {}, claim));
             return res.status(202).json({ operation });
         } catch (error) {
             const code = error?.code;
+            const status = adminAdmissionStatus(error);
+            if (status) return res.status(status).json({ code });
             if (code === 'INVALID_REQUEST' || code === 'INVALID_NODES') return res.status(400).json({ code });
             if (code === 'UPDATE_BUSY') return res.status(409).json({ code });
             return res.status(503).json({ code:'UPDATE_UNAVAILABLE' });

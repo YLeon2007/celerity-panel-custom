@@ -47,10 +47,13 @@ test('mounted rebuild drafts preserve the acknowledged write and primary refusal
         connect() { assert.fail('fixture must not open any node transport'); } });
     const app = express();
     app.use('/api/cascade', routerForRebuild({ service, Link, Node }));
-    const session = { authenticated: true };
+    const admin = require('./helpers/panelAdminFixture').panelAdminFixture('fixture');
+    admin.mockLookup(t);
+    const session = { ...admin.session };
     const send = async (body, linkId) => {
         const response = await request(app, `/api/cascade/links${linkId ? `/${linkId}` : ''}`, { body, session,
-            method: linkId ? 'PUT' : 'POST', headers: { 'x-csrf-token': issuePanelCsrfToken({ session }) } });
+            method: linkId ? 'PUT' : 'POST', sessionID: 'draft-cleanup-fixture',
+            headers: { 'x-csrf-token': issuePanelCsrfToken({ session }) } });
         return { status: response.status, body: JSON.parse(response.body) };
     };
     const draft = { name: 'created', portalNodeId: String(cards[0]._id), bridgeNodeId: String(cards[1]._id),

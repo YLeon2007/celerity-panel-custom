@@ -2,6 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { panelAdminFixture } = require('../../../services/tests/helpers/panelAdminFixture');
 const { createHash } = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const { IncomingMessage, ServerResponse } = require('node:http');
@@ -542,7 +543,7 @@ function configure(t) {
     return require('../index');
 }
 
-function mount(panel, mongo) {
+function mount(t, panel, mongo) {
     panel.l2tpRateLimiter.resetKey('192.0.2.10');
     const app = express();
     app.set('views', require('node:path').resolve(__dirname, '../../../../views'));
@@ -552,7 +553,12 @@ function mount(panel, mongo) {
     app.use(express.json());
     // Default production composition; no injected admission or Install service.
     app.use('/panel', panel.createPanelRouter());
-    const session = { authenticated: true, adminUsername: actor };
+    const admin = panelAdminFixture(actor);
+    const peers = new Map([['peer-actor', 'a00000000000000000000002'], ['other-fixture-admin', 'a00000000000000000000003']]
+        .map(([name, id]) => [name, panelAdminFixture(name, id)]));
+    admin.mockLookup(t, ...peers.values());
+    const session = { ...admin.session };
+    const switchActor = name => Object.assign(session, (name === actor ? admin : peers.get(name)).session);
     const csrf = issuePanelCsrfToken({ session });
     const send = (action, body = {}, { csrfToken = csrf, expected = 200, id = nodeId, html = false,
         continuation = false, sessionId = sessionID } = {}) => new Promise((resolve, reject) => {
@@ -594,7 +600,7 @@ function mount(panel, mongo) {
     const get = (url, lang = 'ru') => require('../../../services/tests/helpers/rebuildPanelRequest').request(app, url, {
         method: 'GET', session: { ...session, lang }, sessionID, headers: { 'accept-language': lang },
     });
-    return { send, get, session, preview, admission: (action, ...args) => send(`admission/${action}`, ...args) };
+    return { send, get, session, switchActor, preview, admission: (action, ...args) => send(`admission/${action}`, ...args) };
 }
 
 function audit(mongo, expected) {
@@ -619,7 +625,7 @@ function joined(t, { classicNeighbor, topologyCut, cleanupConsent } = {}) {
     const panel = configure(t);
     const mongo = mongoFixture(t, classicNeighbor, topologyCut, cleanupConsent);
     const wire = hostFixture(t, mongo, classicNeighbor);
-    const app = mount(panel, mongo);
+    const app = mount(t, panel, mongo);
     const probe = () => app.admission('probe');
     const verify = challenge => app.admission('verify', { challenge });
     const confirm = (challenge, expected) => app.admission('confirm', { challenge }, { expected });
@@ -652,12 +658,14 @@ test('continuation requires valid JSON, action, actor, node and session without 
     const { continuationTicket } = await optIn(f);
     const body = { continuationTicket }, checks = [...f.remote.checks];
     f.mongo.writes();
-    for (const options of [{ sessionId: 'peer-session' }, { sessionId: '' }, { id: unusedId }]) {
+    assert.deepEqual(await f.send('install', body, { sessionId: '', expected: 401 }),
+        { error: { code: 'PANEL_SESSION_REQUIRED' } });
+    for (const options of [{ sessionId: 'peer-session' }, { id: unusedId }]) {
         assert.deepEqual(await f.send('install', body, { ...options, expected: 409 }), installRefused(CONTINUATION_INVALID));
     }
-    f.session.adminUsername = 'peer-actor';
+    f.switchActor('peer-actor');
     assert.deepEqual(await f.send('install', body, { expected: 409 }), installRefused(CONTINUATION_INVALID));
-    f.session.adminUsername = actor;
+    f.switchActor(actor);
     assert.deepEqual(await f.send('install', { ...body, foreignCleanup: { token: 'b'.repeat(64), fixXrayUnitMode: false } },
         { expected: 400 }), installRefused('REBUILD_INVALID_REQUEST'));
     assert.deepEqual(await f.admission('verify', { challenge: continuationTicket }, { expected: 409 }), refused(CHALLENGE));
@@ -1085,12 +1093,12 @@ for (const cut of ['lost reservation acknowledgement', 'identity after reservati
             assert.deepEqual(f.mongo.writes(), []);
             assert.deepEqual(f.frames, frames);
             const commits = f.mongo.commits.length;
-            f.session.adminUsername = 'other-fixture-admin';
+            f.switchActor('other-fixture-admin');
             try {
                 assert.deepEqual(await f.send('install/recover', {}, { expected: 503 }), {
                     error: { code: 'REBUILD_L2TP_INSTALL_RECOVERY_UNCONFIRMED', retryAllowed: false },
                 });
-            } finally { f.session.adminUsername = actor; }
+            } finally { f.switchActor(actor); }
             assert.deepEqual(f.mongo.writes(), []);
             assert.deepEqual(f.frames, frames);
             assert.deepEqual(names.map(f.mongo.rows), before);

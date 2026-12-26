@@ -35,12 +35,13 @@ assert(settingsRoutes.includes("router.get('/settings/update-status'")
 assert(settingsRoutes.includes('Admin.verifyPassword(req.session.adminUsername, currentPassword)')
     && settingsRoutes.includes('admin.twoFactor?.enabled')
     && settingsRoutes.includes('updateService.isKnownRelease(version)')
-    && settingsRoutes.includes('updateService.startUpdateFlow(version, { backup: wantBackup })'),
+    && settingsRoutes.includes('await updateService.startPanelUpdate(req, version, { backup: wantBackup, operationId, binding })')
+    && settingsRoutes.includes('await updateService.startPanelUpdate(req, version, { backup: wantBackup })'),
     'update apply must re-authenticate, enforce TOTP/release whitelist, and start the guarded flow');
-assert(
-    appJs.includes('transientFailures') && appJs.includes('i18n.reconnecting'),
-    'update modal polling must survive transient backend/rate-limit failures'
-);
+assert(!appJs.includes('/panel/update/'), 'dead topbar code must not call obsolete self-update routes');
+assert(!fs.existsSync(path.join(__dirname, '..', 'src/routes/panel/update.js')), 'the unmounted direct-dispatch router must not exist');
+assert(maintenance.includes('C3Maintenance?.resume(\'update\'') && maintenance.includes('X-Panel-Update-Session'),
+    'the live update card must preserve the exact ID while recovering from a restart');
 
 
 const selfUpdate = fs.readFileSync(path.join(__dirname, '..', 'scripts/self-update.sh'), 'utf8');

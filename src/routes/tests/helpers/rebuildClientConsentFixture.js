@@ -7,6 +7,7 @@ const express = require('express');
 const auth = require('../../../middleware/auth');
 const { issuePanelCsrfToken } = require('../../panel/csrf');
 const { routerForRebuild } = require('../../cascadeRebuild');
+const { panelAdminFixture } = require('../../../services/tests/helpers/panelAdminFixture');
 const { createRebuildService } = require('../../../services/rebuildService');
 const { makeLocks } = require('../../../services/rebuildLocks');
 const { createTransport, profileSha256 } = require('../../../services/rebuildTransport');
@@ -247,7 +248,9 @@ h['transit_inbounds'](h['unique_profile'](record), h['apply_transit'](record))
             return transport;
         },
     });
-    const session={authenticated:true,adminUsername:'fixture'}, csrf=issuePanelCsrfToken({session}), app=express();
+    const admin=panelAdminFixture('fixture');
+    admin.mockLookup(t);
+    const session={...admin.session}, csrf=issuePanelCsrfToken({session}), app=express();
     app.use(express.json(),(req,res,next)=>{
         if(req.headers['x-csrf-token']!=='anonymous')Object.assign(req,{session,sessionID:'fixture-session'});
         next();

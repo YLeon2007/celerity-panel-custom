@@ -17,6 +17,12 @@ const adminSchema = new mongoose.Schema({
         type: String,
         required: true,
     },
+    authVersion: {
+        type: Number,
+        default: 0,
+        required: true,
+        validate: value => Number.isSafeInteger(value) && value >= 0,
+    },
     twoFactor: {
         enabled: {
             type: Boolean,
@@ -58,7 +64,9 @@ adminSchema.statics.createAdmin = async function(username, password, options = {
 };
 
 adminSchema.statics.verifyPassword = async function(username, password) {
-    const admin = await this.findOne({ username: username.toLowerCase().trim() });
+    if (typeof username !== 'string' || typeof password !== 'string') return null;
+    const admin = await this.findOne({ username: username.toLowerCase().trim() })
+        .read('primary').readConcern('majority').setOptions({ timeoutMS: 4000 }).lean().exec();
     if (!admin) return null;
     
     const isValid = await bcrypt.compare(password, admin.passwordHash);
@@ -68,7 +76,7 @@ adminSchema.statics.verifyPassword = async function(username, password) {
 };
 
 adminSchema.statics.hasAdmin = async function() {
-    const count = await this.countDocuments();
+    const count = await this.countDocuments().read('primary').readConcern('majority').setOptions({ timeoutMS: 4000 }).exec();
     return count > 0;
 };
 
@@ -93,10 +101,15 @@ adminSchema.statics.recordSuccessfulLogin = async function(username) {
     );
 };
 
+adminSchema.statics.recordSuccessfulLoginById = async function(id) {
+    await this.updateOne({ _id: id }, { $set: { lastLogin: new Date() } }).setOptions({ timeoutMS: 4000 }).exec();
+};
+
 adminSchema.statics.createAdminWithHash = async function(username, passwordHash, options = {}) {
     const twoFactor = options.twoFactor || {};
 
-    return this.create({
+    const admin = new this({
+        ...(options._id && { _id: options._id }),
         username: username.toLowerCase().trim(),
         passwordHash,
         twoFactor: {
@@ -105,6 +118,7 @@ adminSchema.statics.createAdminWithHash = async function(username, passwordHash,
             enabledAt: twoFactor.enabledAt || null,
         },
     });
+    return admin.save({ w: 'majority' });
 };
 
 adminSchema.statics.setTwoFactorEnabled = async function(username, secretEncrypted, enabledAt = new Date()) {

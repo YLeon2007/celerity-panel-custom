@@ -359,6 +359,7 @@ function mountInstallRecovery(router, limiter) {
 }
 
 const mainUnknown = 'REBUILD_L2TP_MAIN_REATTEST_OUTCOME_UNKNOWN';
+const { runPanelOperation, adminAdmissionStatus } = require('../../services/panelAdminAdmission');
 const mainUnavailable = 'REBUILD_L2TP_MAIN_REATTEST_UNAVAILABLE';
 const mainRefusal = 'REBUILD_L2TP_MAIN_REATTEST_REFUSED';
 const mainDirectChecks = new Map([
@@ -396,10 +397,14 @@ function mountMainReattest(router, limiter) {
         return requirePanelCsrf(req, res, next);
     }, limiter, requireCompletedOnboarding(unavailable), async (req, res) => {
         try {
-            const service = require('../../services/rebuildService').createRebuildService();
-            if ((await service.reattestRelayMain(req.path.split('/')[3]))?.status !== 'reattested') return unconfirmed(res);
+            const nodeId = req.path.split('/')[3];
+            const result = await runPanelOperation(req, 'l2tp-main-reattest', { nodeId }, () =>
+                require('../../services/rebuildService').createRebuildService().reattestRelayMain(nodeId));
+            if (result?.status !== 'reattested') return unconfirmed(res);
         } catch (error) {
             const code = error?.code;
+            const admissionStatus = adminAdmissionStatus(error);
+            if (admissionStatus) return revealError(res, admissionStatus, code);
             if (code === mainUnknown || code === 'REBUILD_LOCK_RELEASE_UNCONFIRMED') return unconfirmed(res);
             const checkId = mainReattestCheckId(error), diagnostic = mainDirectChecks.get(checkId);
             if (diagnostic) return mainError(res, 409, ...diagnostic, checkId);

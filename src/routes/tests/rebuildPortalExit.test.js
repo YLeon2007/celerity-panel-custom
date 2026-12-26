@@ -13,6 +13,7 @@ const { request } = require('../../services/tests/helpers/rebuildPanelRequest');
 const { persistence } = require('../../services/tests/helpers/rebuildOperationFixture');
 const { issuePanelCsrfToken } = require('../panel/csrf');
 const { routerForRebuild } = require('../cascadeRebuild');
+const { panelAdminFixture } = require('../../services/tests/helpers/panelAdminFixture');
 const Link = require('../../models/cascadeLinkModel');
 const Node = require('../../models/hyNodeModel');
 const { createRebuildService } = require('../../services/rebuildService');
@@ -216,7 +217,9 @@ function fixture(t, { transport = false, createRelayDirect, serialMainAuthority,
     t.mock.method(require('../../services/rebuildService'), 'createRebuildService', () => service);
     const mcp = require('../../services/mcpService');
     const tool = (name, args, scopes = ['nodes:read', 'nodes:write']) => mcp.callTool(name, args, { scopes });
-    const session = { authenticated: true, adminUsername: 'fixture' };
+    const admin = panelAdminFixture('fixture');
+    admin.mockLookup(t);
+    const session = { ...admin.session };
     const headers = { 'x-csrf-token': issuePanelCsrfToken({ session }), 'content-type': 'application/json', 'content-length': '1' };
     async function send(method, path, body, extraHeaders = {}) {
         const result = await request(app, `/api/cascade${path}`, { method, session, sessionID: 'fixture-session',

@@ -2,6 +2,7 @@
 
 const router = require('express').Router();
 const { checkIpWhitelist } = require('./helpers');
+const { panelOperationSession } = require('../../services/panelOperationObserver');
 
 function noStore(_req, res, next) {
     res.set('Cache-Control', 'no-store');
@@ -21,10 +22,12 @@ router.get('/settings/update-status', (req, res, next) => {
     const unavailable = () => res.status(404).json({ error: 'Operation not found' });
     if (Object.keys(req.query).length !== 1 || typeof req.query.operationId !== 'string') return unavailable();
     try {
-        const { maintenanceBinding } = require('../../services/maintenanceProgress');
-        const binding = maintenanceBinding(req);
-        if (!binding) return unavailable();
-        const operation = await require('../../services/updateService').readExactUpdate(req.query.operationId, binding);
+        // Mounted after the early fresh-session gate and before API-key auth.
+        // An exact read can resume after a new login, but remains session-only.
+        if (!panelOperationSession(req) || req.get('X-API-Key') !== undefined || req.get('Authorization') !== undefined) {
+            return unavailable();
+        }
+        const operation = await require('../../services/updateService').readExactUpdate(req.query.operationId);
         return operation ? res.json(operation) : unavailable();
     } catch (_) {
         return unavailable();

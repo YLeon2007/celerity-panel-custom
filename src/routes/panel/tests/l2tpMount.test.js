@@ -33,6 +33,7 @@ test('panel mounts one late-bound L2TP router and delegates configure and prefli
         const nodesRoutes = require(${JSON.stringify(require.resolve('../nodes'))});
         const usersRoutes = require(${JSON.stringify(require.resolve('../users'))});
         const settingsRoutes = require(${JSON.stringify(require.resolve('../settings'))});
+        const adminAccountsRoutes = require(${JSON.stringify(require.resolve('../admins'))});
         const systemRoutes = require(${JSON.stringify(require.resolve('../system'))});
         const migrationRoutes = require(${JSON.stringify(require.resolve('../migration'))});
         const accessLogsRoutes = require(${JSON.stringify(require.resolve('../accessLogs'))});
@@ -82,8 +83,18 @@ test('panel mounts one late-bound L2TP router and delegates configure and prefli
             assert.strictEqual(calls[0].context.rateLimiter, rateLimiter);
             assert.equal(typeof calls[0].context.userManagementService.createUser, 'function');
 
-            assert.deepEqual(router.stack.map(layer => layer.handle), [
-                checkIpWhitelist,
+            const [setupNoStore, wizardNoStore, ipWhitelist, setupEvents, setupJournal, wizardEvents, ...mounted] = router.stack;
+            assert.deepEqual(setupNoStore.route.path, ['/nodes/:id/setup-identity', '/nodes/:id/setup',
+                '/nodes/:id/setup/:operationId/events', '/nodes/:id/setup/:operationId/journal']);
+            assert.equal(wizardNoStore.route, undefined);
+            assert.equal(typeof wizardNoStore.handle, 'function');
+            assert.strictEqual(ipWhitelist.handle, checkIpWhitelist);
+            for (const [layer, path] of [[setupEvents, '/nodes/:id/setup/:operationId/events'],
+                [setupJournal, '/nodes/:id/setup/:operationId/journal'], [wizardEvents, '/wizard/progress/:taskId/events']]) {
+                assert.equal(layer.route.path, path);
+                assert.equal(layer.route.methods.get, true);
+            }
+            assert.deepEqual(mounted.map(layer => layer.handle), [
                 authRoutes,
                 panelRouter.exposePanelCsrfToken,
                 requireAuth,
@@ -97,6 +108,9 @@ test('panel mounts one late-bound L2TP router and delegates configure and prefli
                 requireAuth,
                 requireOnboarding,
                 settingsRoutes,
+                requireAuth,
+                requireOnboarding,
+                adminAccountsRoutes,
                 requireAuth,
                 requireOnboarding,
                 systemRoutes,

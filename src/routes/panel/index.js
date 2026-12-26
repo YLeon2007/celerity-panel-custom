@@ -25,6 +25,7 @@ const wizardRoutes = require('./wizard');
 const nodesRoutes = require('./nodes');
 const usersRoutes = require('./users');
 const settingsRoutes = require('./settings');
+const adminAccountsRoutes = require('./admins');
 const systemRoutes = require('./system');
 const migrationRoutes = require('./migration');
 const accessLogsRoutes = require('./accessLogs');
@@ -119,6 +120,7 @@ function createPanelRouter({
     router.use('/', requireAuth, requireOnboarding, nodesRoutes);
     router.use('/', requireAuth, requireOnboarding, usersRoutes);
     router.use('/', requireAuth, requireOnboarding, settingsRoutes);
+    router.use('/settings/admins', requireAuth, requireOnboarding, adminAccountsRoutes);
     router.use('/', requireAuth, requireOnboarding, systemRoutes);
     router.use('/', requireAuth, requireOnboarding, migrationRoutes);
     router.use('/', requireAuth, requireOnboarding, accessLogsRoutes);

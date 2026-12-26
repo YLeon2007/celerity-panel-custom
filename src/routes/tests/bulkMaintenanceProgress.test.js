@@ -10,6 +10,7 @@ const vm = require('node:vm');
 const express = require('express');
 const session = require('express-session');
 const { originMatchesHost } = require('../panel/csrf');
+const { panelAdminFixture } = require('../../services/tests/helpers/panelAdminFixture');
 
 const ID = '9b5de1fb-3333-4ff0-a12b-1191dc3bff0b';
 const SECRET = 'synthetic-input-not-for-progress';
@@ -19,6 +20,7 @@ const logger = { debug() {}, info() {}, warn() {}, error() {} };
 // here; route code, API auth, Redis-side helpers and HTTP framing run normally.
 function fixture() {
     const effects = [], progress = [];
+    const admin = panelAdminFixture('synthetic-admin');
     const candidates = [{ _id: 'synthetic-id', userId: 'reenable', subscriptionToken: SECRET }];
     const pending = new Promise(() => {}); // Stock node updates are dispatched, not awaited.
     let fault, users = [];
@@ -36,6 +38,10 @@ function fixture() {
         },
     };
     const mock = {
+        panelAdminSessions: { readAdmin(candidate) {
+            if (fault === 'admin-unavailable') throw new Error(SECRET);
+            return fault === 'admin-revoked' ? null : admin.readAdmin(candidate);
+        } },
         hyUserModel: {
             async updateMany(filter, update) {
                 if (update.$set['traffic.lastUpdate']) {
@@ -118,7 +124,7 @@ function fixture() {
     app.use(express.json());
     app.use(session({ secret: mock.config.SESSION_SECRET, resave: false, saveUninitialized: false }));
     app.get('/fixture-login', (req, res) => {
-        Object.assign(req.session, { authenticated: true, adminUsername: 'synthetic-admin' });
+        Object.assign(req.session, admin.session);
         res.sendStatus(204);
     });
     app.use('/panel', (req, res, next) => req.session.authenticated ? next() : res.redirect('/panel/login'));
@@ -251,6 +257,20 @@ test('mounted mutations keep stock wire results and effect order with and withou
     }
     try {
         const { cookie } = await request('/fixture-login', { method: 'GET' });
+        for (const [fault, status, error] of [
+            ['admin-revoked', 401, 'PANEL_SESSION_REQUIRED'], ['admin-unavailable', 503, 'PANEL_SESSION_UNAVAILABLE'],
+        ]) {
+            f.setFault(fault);
+            for (const name of Object.keys(requests)) {
+                for (const optIn of [false, true]) {
+                    const reply = await run(name, { cookie, optIn, body: { userIds: ['a'] } });
+                    assert.equal(reply.http.status, status, `${name}: ${fault}`);
+                    assert.equal(JSON.parse(reply.http.data).error, error);
+                    assert.deepEqual(reply.effects, []);
+                    assert.deepEqual(reply.progress, []);
+                }
+            }
+        }
         f.setUsers(Array.from({ length: 100 }, (_, i) => ({ userId: `u${i}`, ...(i === 0 && { subscriptionToken: SECRET }) })));
         const trafficPrefix = ['updateMany', 'find', 'updateMany', 'dispatchXrayAdd', 'emit', 'find', 'select', 'del', 'scan'];
         const cases = [

@@ -24,6 +24,7 @@ const { generateXrayConfigWithApi } = require('../../services/configGenerator');
 const { request } = require('../../services/tests/helpers/rebuildPanelRequest');
 const { issuePanelCsrfToken } = require('../panel/csrf');
 const { routerForRebuild } = require('../cascadeRebuild');
+const { panelAdminFixture } = require('../../services/tests/helpers/panelAdminFixture');
 const { createCascadeTopologyDeployRouter } = require('../cascadeTopologyDeploy');
 const cascadeRoutes = require('../cascade');
 
@@ -73,10 +74,12 @@ test('mounted Rebuild edit round-trips explicit tunnel encryption without backfi
     const app = express();
     app.use('/api/cascade', requireAuth, routerForRebuild({ service }));
     app.use('/api/cascade', requireAuth, cascadeRoutes);
-    const session = { authenticated: true };
+    const admin = panelAdminFixture('fixture');
+    admin.mockLookup(t);
+    const session = { ...admin.session };
     const headers = { 'x-csrf-token': issuePanelCsrfToken({ session }) };
     const linkId = String(row._id);
-    const send = (method, body) => request(app, `/api/cascade/links/${linkId}`, { method, session, headers, body });
+    const send = (method, body) => request(app, `/api/cascade/links/${linkId}`, { method, session, sessionID: 'fixture-session', headers, body });
     const detail = async () => {
         const result = await send('GET');
         assert.equal(result.status, 200);
@@ -223,12 +226,14 @@ for (const [mode, transport, initial] of [
         app.use('/api/cascade', requireAuth, routerForRebuild({ service }));
         app.use('/api/cascade/topology', createCascadeTopologyDeployRouter());
         app.use('/api/cascade', requireAuth, cascadeRoutes);
-        const session = { authenticated: true };
+        const admin = panelAdminFixture('fixture');
+        admin.mockLookup(t);
+        const session = { ...admin.session };
         const headers = { 'x-csrf-token': issuePanelCsrfToken({ session }) };
         const send = async (method, path, body) => {
             const framed = body === undefined ? headers : { ...headers, 'content-type': 'application/json',
                 'content-length': String(Buffer.byteLength(JSON.stringify(body))) };
-            const result = await request(app, `/api/cascade${path}`, { method, session, headers: framed, body });
+            const result = await request(app, `/api/cascade${path}`, { method, session, sessionID: 'fixture-session', headers: framed, body });
             const json = JSON.parse(result.body);
             assert.equal(result.status, 200, `${method} ${path}: ${json.error?.code ?? ''}`);
             if (method === 'GET') assert.equal(result.headers['cache-control'], 'no-store');
@@ -245,7 +250,9 @@ for (const [mode, transport, initial] of [
         const beforeFailure = clone(row);
         const failSave = t.mock.method(Link.collection, 'updateOne', async () => { throw new Error('fixture write rejected'); });
         try {
-            const refused = await request(app, '/api/cascade/links/' + linkId, { method: 'PUT', session, headers, body: { name: 'Rejected' } });
+            const refused = await request(app, '/api/cascade/links/' + linkId, {
+                method: 'PUT', session, sessionID: 'fixture-session', headers, body: { name: 'Rejected' },
+            });
             assert.equal(refused.status, 409);
             assert.deepEqual(JSON.parse(refused.body), { error: { code: 'REBUILD_FAILED', message: copy('REBUILD_FAILED') } });
             assert.equal(failSave.mock.callCount(), 1);

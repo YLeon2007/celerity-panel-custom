@@ -22,6 +22,7 @@ const router = express.Router();
 const { render } = require('./helpers');
 const logger = require('../../utils/logger');
 const { observeMaintenance } = require('../../services/maintenanceProgress');
+const { startPanelOperation, adminAdmissionStatus } = require('../../services/panelAdminAdmission');
 
 // Parse a bounded date from a query string; returns null when absent/invalid.
 function parseDate(v) {
@@ -198,8 +199,10 @@ router.get('/access-logs/api/status', async (req, res) => {
 });
 
 router.post('/access-logs/api/purge', async (req, res) => {
-    const progress = observeMaintenance(req, 'purge-access-logs', { firstStep: 'truncate-access-events' });
+    let progress, finish;
     try {
+        ({ finish } = await startPanelOperation(req, 'purge-access-logs'));
+        progress = observeMaintenance(req, 'purge-access-logs', { firstStep: 'truncate-access-events' });
         const fsp = require('fs/promises');
         const paths = require('../../services/accessLogs/paths');
         const clickhouse = require('../../services/accessLogs/clickhouseService');
@@ -233,9 +236,13 @@ router.post('/access-logs/api/purge', async (req, res) => {
         progress?.finish(truncateSkipped ? 'unknown' : 'succeeded');
         res.json({ ok: true });
     } catch (error) {
+        const status = adminAdmissionStatus(error);
+        if (status) return res.status(status).json({ error: error.code });
         progress?.finish('failed');
         logger.error('[Panel] access-logs purge error:', error.message);
         res.status(500).json({ error: 'purge failed' });
+    } finally {
+        finish?.();
     }
 });
 

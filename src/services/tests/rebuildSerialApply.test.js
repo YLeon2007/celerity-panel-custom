@@ -1051,7 +1051,9 @@ for (const [fault, fencePredicate] of [
         const initial = structuredClone(f.current);
         const { previewId } = await f.service.execute({ linkId: anchor, preview: true });
         const express = require('express');
-        const app = express(), session = { authenticated: true };
+        const admin = require('./helpers/panelAdminFixture').panelAdminFixture('fixture-admin');
+        admin.mockLookup(t);
+        const app = express(), session = { ...admin.session };
         const token = require('../../routes/panel/csrf').issuePanelCsrfToken({ session });
         const { routerForRebuild } = require('../../routes/cascadeRebuild');
         // Actual HTTP and service on a private Unix socket. The outer wrapper
@@ -1062,7 +1064,7 @@ for (const [fault, fencePredicate] of [
             fs.appendFileSync(path.join(f.root, 'journal', `cutover-${sha(f.state().plan.scope)}.jsonl`), '{');
             return outcome;
         }) };
-        app.use(express.json(), (req, res, next) => { req.session = session; next(); });
+        app.use(express.json(), (req, res, next) => { Object.assign(req, { session, sessionID: 'fixture-session' }); next(); });
         app.use('/api/cascade', require('../../middleware/auth'), routerForRebuild({ service, Link: {}, Node: {} }));
         const socketPath = path.join(f.root, 'apply.sock');
         const server = app.listen(socketPath);

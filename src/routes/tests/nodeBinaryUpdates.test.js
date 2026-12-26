@@ -7,10 +7,13 @@ const path = require('node:path');
 const fs = require('node:fs/promises');
 const { mountNodeBinaryUpdates } = require('../panel/nodeBinaryUpdates');
 const { createNodeBinaryUpdates } = require('../../services/nodeBinaryUpdates');
+const { panelAdminFixture } = require('../../services/tests/helpers/panelAdminFixture');
 
 const a = 'a'.repeat(24), b = 'b'.repeat(24), c = 'c'.repeat(24);
 const version = '26.11.9';
-const ownerSession = { authenticated: true, adminUsername: 'operator', panelCsrfToken: 'synthetic-token' };
+const { createAdminAdmission } = require('../../services/panelAdminAdmission');
+const admin = panelAdminFixture('operator');
+const ownerSession = { ...admin.session, panelCsrfToken: 'synthetic-token' };
 const payload = { kind: 'xray', nodeIds: [b,a,c], canaryId: a };
 
 function storeFixture() {
@@ -34,7 +37,8 @@ async function fixture(t, service, socketName) {
         next();
     });
     const router = express.Router();
-    mountNodeBinaryUpdates(router, { service, sessionSecret: 'synthetic-session-secret' });
+    const { startPanelOperation: admitPanel } = createAdminAdmission({ readAdmin: admin.readAdmin });
+    mountNodeBinaryUpdates(router, { service, admitPanel, sessionSecret: 'synthetic-session-secret' });
     app.use('/panel', router);
     const server = http.createServer(app);
     await new Promise((resolve,reject) => { server.once('error', reject); server.listen(socketPath,resolve); });

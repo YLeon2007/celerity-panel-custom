@@ -118,10 +118,9 @@ function mountAdmission(router, getService, { requireSessionId, checkCsrf, requi
                 ? res.status(503).json({ error: { code: unavailable, outcome: 'unknown', retryAllowed: false } })
                 : errorResponse(res, 503, unavailable);
             acknowledge?.(action === 'confirm' ? 'granted' : 'revoked');
-            // Do not derive an ETag from the one-use challenge.
-            const reply = res.type('application/json').end(JSON.stringify(result));
             complete('succeeded');
-            return reply;
+            // Do not derive an ETag from the one-use challenge.
+            return res.type('application/json').end(JSON.stringify(result));
         } catch (error) {
             const code = error?.code;
             const status = grantEffectStatus(code) ?? errorStatuses.get(code);

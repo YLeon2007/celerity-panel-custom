@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { panelAdminFixture } = require('../../services/tests/helpers/panelAdminFixture');
 const path = require('node:path');
 const { readFileSync } = require('node:fs');
 const { createHash, randomUUID } = require('node:crypto');
@@ -37,7 +38,9 @@ function mount(t, rebuild, customize = (_req, _res) => {}, nodeRows = []) {
     t.mock.method(Link, 'countDocuments', async () => 0);
     t.mock.method(Settings, 'get', async () => ({}));
     t.mock.method(cache, 'getGroups', async () => []);
-    const session = { authenticated: true };
+    const admin = panelAdminFixture('fixture-operator');
+    admin.mockLookup(t);
+    const session = { ...admin.session };
     const app = express();
     app.set('views', path.resolve(__dirname, '../../../views'));
     app.set('view engine', 'ejs');
@@ -302,7 +305,7 @@ for (const rebuild of [false, true]) {
 
         const service = { locks: { run: callback => callback() } };
         app.use('/api/cascade', auth, routerForRebuild({ service }));
-        const post = headers => request(app, '/api/cascade/links', { session, headers, body: {} });
+        const post = headers => request(app, '/api/cascade/links', { session, sessionID: 'fixture-session', headers, body: {} });
         const without = await post({});
         assert.equal(without.status, 403);
         assert.equal(JSON.parse(without.body).code, 'CSRF_TOKEN_INVALID');

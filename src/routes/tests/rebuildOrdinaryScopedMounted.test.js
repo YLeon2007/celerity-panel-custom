@@ -10,6 +10,7 @@ const { runInNewContext } = require('node:vm');
 const express = require('express');
 const auth = require('../../middleware/auth');
 const { routerForRebuild } = require('../cascadeRebuild');
+const { panelAdminFixture } = require('../../services/tests/helpers/panelAdminFixture');
 const { issuePanelCsrfToken } = require('../panel/csrf');
 const { request } = require('../../services/tests/helpers/rebuildPanelRequest');
 const { base, mount, persistence } = require('../../services/tests/helpers/rebuildOperationFixture');
@@ -85,11 +86,13 @@ for (const [prior, next, nodeSelected] of [[undefined, EAST, false], [EAST, THIR
             activateSerial: async () => assert.fail('serial fallback'),
         }, req) };
         const app = express();
-        app.use('/api/cascade', auth, routerForRebuild({ service, env }));
-        const session = { authenticated: true, adminUsername: 'fixture' };
+        const admin = panelAdminFixture('fixture');
+        const { startPanelOperation: admitPanel } = require('../../services/panelAdminAdmission').createAdminAdmission({ readAdmin: admin.readAdmin });
+        app.use('/api/cascade', auth, routerForRebuild({ service, env, admitPanel }));
+        const session = { ...admin.session };
         const headers = { 'x-csrf-token': issuePanelCsrfToken({ session }), 'content-type': 'application/json', 'content-length': '1' };
         async function send(path, body, extraHeaders = {}) {
-            const response = await request(app, `/api/cascade${path}`, { method: 'POST', session, headers: { ...headers, ...extraHeaders }, body });
+            const response = await request(app, `/api/cascade${path}`, { method: 'POST', session, sessionID: 'fixture-sid', headers: { ...headers, ...extraHeaders }, body });
             return { status: response.status, body: JSON.parse(response.body) };
         }
         const selector = nodeSelected ? { nodeId: P } : { linkId: FIRST };

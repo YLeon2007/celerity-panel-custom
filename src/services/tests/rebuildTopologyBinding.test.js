@@ -293,10 +293,12 @@ function previewRequest(f, lang = 'ru', path = '/rebuild/preview', data = f.requ
     const express = require('express');
     const { routerForRebuild } = require('../../routes/cascadeRebuild');
     const { issuePanelCsrfToken } = require('../../routes/panel/csrf');
-    const session = { authenticated: true };
+    const admin = require('./helpers/panelAdminFixture').panelAdminFixture('fixture-admin');
+    const { startPanelOperation: admitPanel } = require('../panelAdminAdmission').createAdminAdmission({ readAdmin: admin.readAdmin });
+    const session = { ...admin.session };
     const app = express();
-    app.use(express.json(), (req, res, next) => { req.session = session; next(); });
-    app.use(require('../../middleware/auth'), routerForRebuild({ service: f.service, Link: {}, Node: {} }));
+    app.use(express.json(), (req, _res, next) => { Object.assign(req, { session, sessionID: 'fixture-session' }); next(); });
+    app.use(require('../../middleware/auth'), routerForRebuild({ service: f.service, Link: {}, Node: {}, admitPanel }));
     return new Promise(resolve => {
         const bytes = JSON.stringify(data);
         const req = new IncomingMessage(new Socket());

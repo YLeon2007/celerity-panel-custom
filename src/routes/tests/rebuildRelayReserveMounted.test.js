@@ -15,6 +15,7 @@ const express = require('express');
 const auth = require('../../middleware/auth');
 const { t: translate } = require('../../middleware/i18n');
 const { routerForRebuild } = require('../cascadeRebuild');
+const { panelAdminFixture } = require('../../services/tests/helpers/panelAdminFixture');
 const { issuePanelCsrfToken } = require('../panel/csrf');
 const { request } = require('../../services/tests/helpers/rebuildPanelRequest');
 const { dbModel, copy } = require('../../services/tests/helpers/scopedBusinessModel');
@@ -413,8 +414,10 @@ async function fixture(t, fault = {}) {
         .split('// Sanitize error details from 500 responses in production\n')[1]?.split('\n\n')[0];
     assert.ok(sanitizer?.startsWith('app.use('));
     runInNewContext(sanitizer, { app, process:{ env:{ NODE_ENV:'production' } } });
-    app.use('/api/cascade',auth,routerForRebuild({env:fixtureEnv,service,Link,Node,State,operations:journal.operations,operationSessionSecret:'fixture-only'}));
-    const session={authenticated:true,adminUsername:'fixture'};
+    const admin = panelAdminFixture('fixture');
+    const { startPanelOperation: admitPanel } = require('../../services/panelAdminAdmission').createAdminAdmission({ readAdmin: admin.readAdmin });
+    app.use('/api/cascade',auth,routerForRebuild({env:fixtureEnv,service,Link,Node,State,operations:journal.operations,operationSessionSecret:'fixture-only',admitPanel}));
+    const session = { ...admin.session };
     const headers={'x-csrf-token':issuePanelCsrfToken({session}),origin:'http://panel.fixture.invalid',
         'content-type':'application/json','content-length':'1'};
     const send=async(path,body,operationId,{session:requestSession=session,sessionID='reserve-fixture-session',headers:extraHeaders,

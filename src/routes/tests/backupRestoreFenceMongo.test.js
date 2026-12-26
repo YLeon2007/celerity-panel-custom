@@ -240,10 +240,12 @@ test('stock restore routes and 1.6.49 Confirm share the native Mongo/Tools fence
     const end = index.indexOf("app.set('view engine'", first);
     assert.ok(first > 0 && end > first);
     new Function('app', index.slice(first, end))(app);
+    const admin = require('../../services/tests/helpers/panelAdminFixture').panelAdminFixture('fixture-admin');
+    admin.mockLookup(t);
     app.use((req, _res, next) => {
         if (req.headers.cookie === 'offline=authenticated') {
             req.sessionID = 'offline-fixture-session';
-            req.session = { authenticated: true, adminUsername: 'fixture-admin', panelCsrfToken: csrf };
+            req.session = { ...admin.session, panelCsrfToken: csrf };
         }
         next();
     });

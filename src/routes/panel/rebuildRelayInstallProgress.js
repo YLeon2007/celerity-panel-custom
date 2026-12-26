@@ -1,6 +1,7 @@
 'use strict';
 
 const { publicProgress, withL2tpProgress, l2tpProgress } = require('../../services/rebuildInstallProgress');
+const { runPanelOperation, adminAdmissionStatus } = require('../../services/panelAdminAdmission');
 const path = '/rebuild/relays/:id/l2tp/install/progress';
 
 async function readProgress(id) {
@@ -24,8 +25,8 @@ function handler(read = readProgress) {
 // Route-local journal, after the stock authentication/CSRF/onboarding gates.
 // Observe the handler's existing DTO, never its request body, raw error or SSH
 // output. No new status, validation, or retry authority is introduced here.
-function observedRoute(kind, action, classify) {
-    return async (req, res, next) => {
+function observedRoute(kind, action, classify, admit = runPanelOperation) {
+    const observeAction = async (req, res, next) => {
         if (req.headers?.['x-rebuild-operation-journal'] !== '1') return action(req, res, next, () => {});
         let observer;
         try {
@@ -38,25 +39,36 @@ function observedRoute(kind, action, classify) {
             const acknowledge = result => { disposition = result; };
             const json = res.json;
             if (classify) res.json = function (value) {
-                const reply = json.call(this, value);
                 body = value;
-                return reply;
+                try { disposition ??= classify(req, res, value); } catch { /* Advisory. */ }
+                return json.call(this, value);
             };
             try {
                 if (kind === 'l2tp-cancel') journal.plan(['snapshot', 'finish']);
-                const result = await action(req, res, next, acknowledge, observer);
+                return await action(req, res, next, acknowledge, observer);
+            } finally {
                 try { disposition ??= classify?.(req, res, body); } catch { /* Unknown. */ }
                 if (disposition === 'succeeded') journal.advance('finish');
-                return result;
-            } catch (error) {
-                disposition = undefined;
-                throw error;
-            } finally {
                 if (classify) res.json = json;
                 try { void Promise.resolve(observer.finish(disposition ?? 'unknown')).catch(() => {}); }
                 catch { /* Preserve the original handler result/throw. */ }
             }
         });
+    };
+    return async (req, res, next) => {
+        // Grant probe/verify and Retire preview only mint disposable tickets.
+        // Remove Cancel can consume its ticket but never enters the writer.
+        const tracked = ['l2tp-install', 'l2tp-remove', 'l2tp-accounts', 'l2tp-recover'].includes(kind)
+            || kind === 'l2tp-retire' && req.path.endsWith('/confirm')
+            || kind === 'l2tp-admission' && /\/(confirm|revoke)$/.test(req.path);
+        if (!tracked) return observeAction(req, res, next);
+        const nodeId = req.params?.id ?? req.path.split('/')[3];
+        try { return await admit(req, kind, { nodeId }, () => observeAction(req, res, next)); }
+        catch (error) {
+            const status = adminAdmissionStatus(error);
+            if (!status) throw error;
+            return res.status(status).json({ error: { code: error.code } });
+        }
     };
 }
 

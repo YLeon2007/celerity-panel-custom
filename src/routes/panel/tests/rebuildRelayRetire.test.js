@@ -2,6 +2,7 @@
 
 const { test, after } = require('node:test');
 const assert = require('node:assert/strict');
+const { panelAdminFixture } = require('../../../services/tests/helpers/panelAdminFixture');
 const express = require('express');
 const { Duplex } = require('node:stream');
 const { IncomingMessage, ServerResponse } = require('node:http');
@@ -84,10 +85,13 @@ function mount(t, enabled = true) {
     app.use(require('../../../middleware/i18n').i18nMiddleware);
     app.use((_req, res, next) => { res.locals.c3Rebuild = enabled; next(); });
     app.use('/panel', panel.createPanelRouter({ l2tpRateLimiter: (_req, _res, next) => next() }));
-    const session = { authenticated: true, adminUsername: 'fixture-admin' };
+    const admin = panelAdminFixture('fixture-admin');
+    const peer = panelAdminFixture('other-admin', 'a00000000000000000000002');
+    admin.mockLookup(t, peer);
+    const session = { ...admin.session };
     const headers = { 'content-type': 'application/json', 'x-csrf-token': issuePanelCsrfToken({ session }) };
     const send = (path, opts = {}) => request(app, path, { session, sessionID: 'fixture-session', headers, ...opts });
-    return { state, calls, send, session, headers };
+    return { state, calls, send, session, headers, peer: peer.session };
 }
 
 function checked(response, status) {
@@ -192,7 +196,7 @@ test('wrong node or session never consumes a matching ticket; wrong or missing f
     const preview = await getPreview(f);
     checked(await f.send(url('confirm', other), { body: { ticket: preview.ticket, decision: 'force' } }), 409);
     checked(await submit(f, preview.ticket, 'force', { sessionID: 'other-fixture-session' }), 409);
-    checked(await submit(f, preview.ticket, 'force', { session: { ...f.session, adminUsername: 'other-admin' } }), 409);
+    checked(await submit(f, preview.ticket, 'force', { session: { ...f.session, ...f.peer } }), 409);
     checked(await submit(f, preview.ticket, 'force', { headers: { 'content-type': 'application/json' } }), 403);
     assert.equal(f.calls.length, 1);
     for (const [ticket, decision] of [[preview.ticket, undefined], [(await getPreview(f)).ticket, 'delete'], [(await getPreview(f)).ticket, 7]]) {

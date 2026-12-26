@@ -21,6 +21,7 @@ const { sendRestoreError } = require('./restoreResponse');
 const classicSettings = require('../../classicSettings');
 const { backupUpload } = require('./helpers');
 const { observeMaintenance } = require('../../services/maintenanceProgress');
+const { startPanelOperation, adminAdmissionStatus } = require('../../services/panelAdminAdmission');
 
 // ─── Log Helpers ─────────────────────────────────────────────────────────────
 
@@ -199,9 +200,10 @@ router.get('/logs/search', async (req, res) => {
 
 // POST /panel/backup
 router.post('/backup', async (req, res) => {
-    let progress;
+    let progress, finish;
     try {
         const settings = await Settings.get();
+        ({ finish } = await startPanelOperation(req, 'backup'));
         progress = observeMaintenance(req, 'backup', { firstStep: 'dump' });
         const result = await backupService.createBackup(settings, progress);
         progress?.finish(result.s3?.enabled && !result.s3.success ? 'failed' : 'succeeded');
@@ -217,9 +219,13 @@ router.post('/backup', async (req, res) => {
             }
         });
     } catch (error) {
+        const status = adminAdmissionStatus(error);
+        if (status) return res.status(status).json({ error: error.code });
         progress?.finish('failed');
         logger.error(`[Backup] Error: ${error.message}`);
         res.status(500).json({ error: error.message });
+    } finally {
+        finish?.();
     }
 });
 
@@ -252,20 +258,30 @@ router.post('/restore', acceptBackupUpload, async (req, res) => {
         return res.status(400).json({ error: 'Файл backup не загружен' });
     }
 
-    let status = 'failed';
+    let status = 'failed', finish, failure;
     try {
+        ({ finish } = await startPanelOperation(req, 'restore'));
         await backupService.restoreUploadedBackup(req.file.path, req.file.originalname, observation);
         status = 'succeeded';
     } catch (error) {
+        failure = error;
         if (error?.code === 'BACKUP_RESTORE_UNCONFIRMED') status = 'unknown';
-        return sendRestoreError(res, error);
     } finally {
-        if (observation) {
-            await observation.cleanup(() => fsp.unlink(req.file.path));
-            observation.finish(status);
-        } else {
-            await fsp.unlink(req.file.path).catch(() => {});
+        try {
+            if (observation) {
+                await observation.cleanup(() => fsp.unlink(req.file.path));
+                observation.finish(status);
+            } else {
+                await fsp.unlink(req.file.path).catch(() => {});
+            }
+        } finally {
+            finish?.();
         }
+    }
+    if (status !== 'succeeded') {
+        const admissionStatus = adminAdmissionStatus(failure);
+        if (admissionStatus) return res.status(admissionStatus).json({ error: failure.code });
+        return sendRestoreError(res, failure);
     }
     res.json({ success: true, message: 'База данных успешно восстановлена' });
 });

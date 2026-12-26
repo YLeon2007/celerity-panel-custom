@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const express = require('express');
 const { request } = require('./helpers/rebuildPanelRequest');
+const { panelAdminFixture } = require('./helpers/panelAdminFixture');
 const { issuePanelCsrfToken } = require('../../routes/panel/csrf');
 
 const prefix = '/rebuild/relays/l2tp/accounts';
@@ -51,12 +52,15 @@ test('stock rebuild account POSTs require panel auth, onboarding, CSRF and the s
     const app = express();
     app.use('/panel', panel);
     app.use('/api/cascade', apiAuth, routerForRebuild({ service: {} }));
-    const session = { authenticated: true };
+    const admin = panelAdminFixture('fixture-admin');
+    admin.mockLookup(t);
+    const session = { ...admin.session };
+    const sessionID = 'fixture-session';
     const token = issuePanelCsrfToken({ session });
-    const authorized = { session, headers: { 'x-csrf-token': token } };
+    const authorized = { session, sessionID, headers: { 'x-csrf-token': token } };
     const data = action => action === 'create' ? { login, password } : { login };
     const send = async (action, opts = {}, appUnderTest = app, mount = '/panel') => {
-        const response = await request(appUnderTest, `${mount}${prefix}/${action}`, { body: data(action), ...opts });
+        const response = await request(appUnderTest, `${mount}${prefix}/${action}`, { body: data(action), sessionID, ...opts });
         const wire = JSON.stringify(response);
         for (const secret of [password, privateDetail, token]) assert.ok(!wire.includes(secret), 'response echoed a secret');
         return response;

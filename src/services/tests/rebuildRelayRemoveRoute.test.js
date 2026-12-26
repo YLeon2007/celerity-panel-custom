@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { Duplex } = require('node:stream');
 const { IncomingMessage, ServerResponse } = require('node:http');
 const express = require('express');
+const { panelAdminFixture } = require('./helpers/panelAdminFixture');
 const { issuePanelCsrfToken } = require('../../routes/panel/csrf');
 const { routerForRebuild } = require('../../routes/cascadeRebuild');
 const serviceModule = require('../rebuildService');
@@ -22,7 +23,8 @@ function request(app, url, { method = 'POST', session, headers, body = {} } = {}
         req.headers = { host: 'panel.fixture.invalid', ...headers };
         req.session = session;
         req.body = body;
-        req.apiKey = { scopes: ['nodes:write'] };
+        if (url.startsWith('/api/') || !session) req.apiKey = { scopes: ['nodes:write'] };
+        if (session) req.sessionID = 'fixture-session';
         req.push(null);
         const res = new ServerResponse(req);
         res.assignSocket(socket);
@@ -60,7 +62,9 @@ test('mounted rebuild panel remove shares auth, onboarding, CSRF and install lim
         l2tpRateLimiter(req, res, next) { limit++; if (deny) return res.status(429).end(); return next(); },
     }));
     app.use('/api/cascade', routerForRebuild({ service: {}, Node: {}, Link: {} }));
-    const session = { authenticated: true };
+    const admin = panelAdminFixture('fixture-admin');
+    admin.mockLookup(t);
+    const session = { ...admin.session };
     const csrf = issuePanelCsrfToken({ session });
     const authorized = { session, headers: { 'x-csrf-token': csrf } };
     const url = `/panel${route}/remove`;

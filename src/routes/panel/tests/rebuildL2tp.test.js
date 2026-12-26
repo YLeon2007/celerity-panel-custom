@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { panelAdminFixture } = require('../../../services/tests/helpers/panelAdminFixture');
 const { once } = require('node:events');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -47,6 +48,8 @@ async function mount(t, { rebuild = true, ingress = false, realView = false, l2t
     config.PANEL_IP_WHITELIST = '127.0.0.1';
     t.after(() => { config.PANEL_IP_WHITELIST = allowlist; });
     const state = { onboarded: true, calls: [] };
+    const admin = panelAdminFixture('fixture-admin');
+    admin.mockLookup(t);
     const loadSettings = async () => {
         if (state.onboardingFailure) throw new Error(marker);
         return { deployment: { completed: state.onboarded } };
@@ -105,7 +108,7 @@ async function mount(t, { rebuild = true, ingress = false, realView = false, l2t
     app.use(session({ secret: 'fixture-session-signing', saveUninitialized: false, resave: false }));
     // Persist a fixture authenticated session via the real cookie/store machinery.
     app.get('/fixture/session', (req, res) => {
-        req.session.authenticated = true;
+        Object.assign(req.session, admin.session);
         res.json({ csrf: require('../csrf').issuePanelCsrfToken(req) });
     });
     app.use((req, res, next) => {

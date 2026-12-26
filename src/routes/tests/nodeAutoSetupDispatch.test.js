@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { panelAdminFixture } = require('../../services/tests/helpers/panelAdminFixture');
 const { randomUUID } = require('node:crypto');
 const { once } = require('node:events');
 const fs = require('node:fs');
@@ -95,10 +96,12 @@ async function fixture(t, { attest = false } = {}) {
         return { status: 200, data: path === '/xray-health' ? { xray_status: f.health } : {} };
     });
 
+    const admin = panelAdminFixture('fixture');
+    admin.mockLookup(t);
     const app = express();
     app.use(express.json(), session({ secret: 'fixture-session-secret', resave: false, saveUninitialized: false }));
     app.post('/fixture/session', (req, res) => {
-        Object.assign(req.session, { authenticated: true, adminUsername: 'fixture', panelCsrfToken: csrf });
+        Object.assign(req.session, { ...admin.session, panelCsrfToken: csrf });
         res.sendStatus(204);
     });
     app.post('/fixture/logout', (req, res) => req.session.destroy(() => res.sendStatus(204)));

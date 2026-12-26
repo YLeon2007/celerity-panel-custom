@@ -2,6 +2,7 @@
 
 const { createHash } = require('node:crypto');
 const { setupReadSession } = require('../../services/panelOperationObserver');
+const { acquireResponseLease, binding, getStoredSession } = require('../../services/panelAdminSessions');
 
 const eventId = /^[a-f0-9]{64}(?![\s\S])/;
 const maxSnapshotBytes = 2 * 1024 * 1024;
@@ -25,7 +26,7 @@ function setupOperationJournal(read) {
 // The scoped read remains authoritative. A source can also wake the stream
 // and retain one running snapshot per connection between durable reads.
 function setupOperationEvents(read, { pollMs = 750, heartbeatMs = 15_000, lifetimeMs = 60_000, subscribe } = {}) {
-    return (req, res) => {
+    return async (req, res) => {
         res.set('Cache-Control', 'private, no-store, no-transform');
         res.set('Referrer-Policy', 'no-referrer');
         res.removeHeader('Access-Control-Allow-Origin');
@@ -38,14 +39,21 @@ function setupOperationEvents(read, { pollMs = 750, heartbeatMs = 15_000, lifeti
             res.end();
         };
         if (!setupReadSession(req) || typeof store?.get !== 'function') return end(404);
-        const sessionId = req.sessionID, actor = req.session.adminUsername;
-        const liveSession = () => new Promise(resolve => store.get(sessionId, (error, session) => {
-            resolve(!error && session?.authenticated === true && session.adminUsername === actor);
-        }));
+        let lease;
+        try { lease = await acquireResponseLease(req, res); }
+        catch { return end(503); }
+        if (!lease || lease.signal.aborted || res.destroyed) { lease?.close(); return end(404); }
+        const liveSession = async () => {
+            const stored = binding(await getStoredSession(store, lease.sid));
+            // An admitted kept SID is advanced by revocation itself. Redis
+            // may still hold its old version while the same-SID save runs.
+            return !!stored && stored.id === lease.pin.id && stored.username === lease.pin.username && stored.version <= lease.pin.version;
+        };
         const last = req.get('Last-Event-ID');
         let previous = typeof last === 'string' && last.length === 64 && eventId.test(last) ? last : undefined;
         let stopped = false, poll, pending, unsubscribe, lastWrite = performance.now();
         const lifetime = setTimeout(() => stop(503), lifetimeMs).unref();
+        const revoked = () => stop(404);
         function cleanup() {
             stopped = true;
             clearTimeout(lifetime);
@@ -55,6 +63,9 @@ function setupOperationEvents(read, { pollMs = 750, heartbeatMs = 15_000, lifeti
             unsubscribe = undefined;
             res.off('drain', schedule);
             res.off('drain', endTerminal);
+            res.off('close', cleanup);
+            lease.signal.removeEventListener('abort', revoked);
+            lease.close();
         }
         function stop(status) {
             if (stopped) return;
@@ -66,6 +77,7 @@ function setupOperationEvents(read, { pollMs = 750, heartbeatMs = 15_000, lifeti
             if (!stopped) poll = setTimeout(pollOnce, pending || now ? 0 : pollMs).unref();
         }
         res.once('close', cleanup);
+        lease.signal.addEventListener('abort', revoked, { once: true });
         if (req.method !== 'HEAD') unsubscribe = subscribe?.(req, snapshot => {
             if (stopped || snapshot?.status !== 'running') return;
             pending = snapshot;

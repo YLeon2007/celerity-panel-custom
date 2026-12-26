@@ -72,7 +72,7 @@ const publicCodes = new Set([...Object.keys(localizedErrors), identityChanged, r
         'RESERVATION_OUTCOME_UNKNOWN', 'BACKEND_UNAVAILABLE', 'PLAN_INVALID', 'RESERVATION_CLEANUP_FAILED'].map(code => `REBUILD_L2TP_REMOVE_${code}`),
     'REBUILD_L2TP_REMOVED_CLEANUP_FAILED', 'REBUILD_L2TP_ACCOUNTS_BLOCKED']);
 
-async function handleRemoval(req, res, decision) {
+async function handleRemoval(req, res, decision, complete) {
     const { id } = req.params;
     const body = req.body;
     const invalid = () => res.status(400).json({ error: { code: 'REBUILD_INVALID_REQUEST' } });
@@ -116,11 +116,9 @@ async function handleRemoval(req, res, decision) {
     tickets.delete(body.ticket);
     if (decision === 'cancel') return res.redirect(303, '/panel/nodes');
     const acknowledge = observe(req);
+    let result;
     try {
-        const result = await require('../../services/rebuildService').createRebuildService().confirmRemoveRelay(id, entry.estimate);
-        if (result?.status !== 'not_installed' || result.nodeId !== id) return conflict('REBUILD_L2TP_REMOVE_OUTCOME_UNKNOWN');
-        acknowledge('removed');
-        return html ? res.redirect(303, '/panel/l2tp') : res.json({ executionMode: 'rebuild', status: 'not_installed', nodeId: id });
+        result = await require('../../services/rebuildService').createRebuildService().confirmRemoveRelay(id, entry.estimate);
     } catch (error) {
         if (error?.code === ACCOUNT_EXIT_ASSIGNED && error.outcome === undefined) return accountExitAssignedResponse(req, res, error);
         const markRefusal = projectMainDriftRefusal(error?.code, res.locals.t ?? (key => t(key, res.locals.lang)));
@@ -132,10 +130,14 @@ async function handleRemoval(req, res, decision) {
             ? error.code : 'REBUILD_L2TP_REMOVE_FAILED';
         return conflict(code, error);
     }
+    if (result?.status !== 'not_installed' || result.nodeId !== id) return conflict('REBUILD_L2TP_REMOVE_OUTCOME_UNKNOWN');
+    acknowledge('removed');
+    complete?.('succeeded');
+    return html ? res.redirect(303, '/panel/l2tp') : res.json({ executionMode: 'rebuild', status: 'not_installed', nodeId: id });
 }
 
 module.exports = {
     canPreviewRemoval, issueRemovalTicket, identityReviewUrl, admitPreview,
-    submitRemoval: (req, res) => handleRemoval(req, res, 'confirm'),
+    submitRemoval: (req, res, _next, complete) => handleRemoval(req, res, 'confirm', complete),
     cancelRemoval: (req, res) => handleRemoval(req, res, 'cancel'),
 };

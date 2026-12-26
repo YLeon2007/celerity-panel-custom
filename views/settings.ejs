@@ -22,6 +22,7 @@
             { id: 'system',       icon: 'ti-settings',        label: t('settings.tabSystem')       || 'Система',       desc: t('settings.tabSystemDesc')       || 'Производительность, кэш, лимиты и SSH-пул.' },
             { id: 'subscription', icon: 'ti-link',            label: t('settings.tabSubscription') || 'Подписка',      desc: t('settings.tabSubscriptionDesc') || 'Внешний вид, кнопки и поведение клиентских приложений.' },
             { id: 'security',     icon: 'ti-shield-lock',     label: t('settings.tabSecurity')     || 'Безопасность',  desc: t('settings.tabSecurityDesc')     || 'Администратор, 2FA, API-ключи, MCP и вебхуки.' },
+            { id: 'admins',       icon: 'ti-users',           label: t('adminAccounts.tab'),          desc: t('adminAccounts.description') },
             { id: 'backup',       icon: 'ti-database-export', label: t('settings.tabBackup')       || 'Бэкапы',        desc: t('settings.tabBackupDesc')       || 'Локальные и S3 бэкапы, расписание, восстановление.' },
             { id: 'accessLogs',   icon: 'ti-list-search',     label: t('settings.tabAccessLogs')   || 'Access-логи',   desc: t('settings.tabAccessLogsDesc')   || 'Сбор и аналитика access-логов Xray. Выключено по умолчанию.' },
             { id: 'maintenance',  icon: 'ti-tool',            label: t('settings.tabMaintenance')  || 'Обслуживание',  desc: t('settings.tabMaintenanceDesc')  || 'Обслуживание, кэш, сброс счётчиков и опасные операции.' },
@@ -63,6 +64,7 @@
     <%- include('partials/settings/subscription') %>
 
     <%- include('partials/settings/security') %>
+    <%- include('partials/settings/admins') %>
 
     <%- include('partials/settings/backup') %>
 
@@ -76,6 +78,7 @@
 <div id="toast" class="toast"></div>
 
 <script defer src="/js/backup-actions.js?v=5f5c673d2b6732a6"></script>
+<script defer src="/js/panel-admins.js?v=96ce4ea749896f2f"></script>
 <script>
 const i18n = {
     resetConfirm: <%- JSON.stringify(t("settings.resetConfirm")) %>,
@@ -173,7 +176,7 @@ const i18n = {
     const queryTab = new URLSearchParams(window.location.search).get('tab');
     const savedTab = queryTab || localStorage.getItem('settings-tab');
     if (savedTab) {
-        const tab = document.querySelector(`.settings-tab[data-tab="${savedTab}"]`);
+        const tab = Array.from(document.querySelectorAll('.settings-tab')).find(item => item.dataset.tab === savedTab);
         if (tab && !tab.classList.contains('active')) activateTab(tab, { persist: false });
     }
 

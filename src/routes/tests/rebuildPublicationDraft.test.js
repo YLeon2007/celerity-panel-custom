@@ -5,6 +5,7 @@ const test = require('node:test');
 const express = require('express');
 const auth = require('../../middleware/auth');
 const { routerForRebuild } = require('../cascadeRebuild');
+const { panelAdminFixture } = require('../../services/tests/helpers/panelAdminFixture');
 const { issuePanelCsrfToken } = require('../panel/csrf');
 const { request } = require('../../services/tests/helpers/rebuildPanelRequest');
 const Node = require('../../models/hyNodeModel');
@@ -94,11 +95,13 @@ function fixture({ enabled = true } = {}) {
     }
     const env = { C3_REBUILD_ENABLED: String(enabled) };
     const app = express();
-    app.use('/api/cascade', auth, routerForRebuild({ env, service, Link: model('links'), Node: model('nodes') }));
-    const admin = { authenticated: true, adminUsername: 'fixture' };
+    const fixtureAdmin = panelAdminFixture('fixture');
+    const { startPanelOperation: admitPanel } = require('../../services/panelAdminAdmission').createAdminAdmission({ readAdmin: fixtureAdmin.readAdmin });
+    app.use('/api/cascade', auth, routerForRebuild({ env, service, Link: model('links'), Node: model('nodes'), admitPanel }));
+    const admin = { ...fixtureAdmin.session };
     const csrf = issuePanelCsrfToken({ session: admin });
     f.send = async (method, body, { anonymous = false, token = csrf, path = endpoint, headers = {} } = {}) => {
-        const res = await request(app, path, { method, session: anonymous ? { cookie: {} } : admin, body,
+        const res = await request(app, path, { method, session: anonymous ? { cookie: {} } : admin, sessionID: anonymous ? undefined : 'publication-fixture-session', body,
             headers: { ...(token && { 'x-csrf-token': token }), 'content-type': 'application/json', 'content-length': '1', ...headers } });
         return { status: res.status, body: res.body.startsWith('{') ? JSON.parse(res.body) : res.body };
     };

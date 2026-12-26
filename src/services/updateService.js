@@ -28,6 +28,10 @@ const backendStartedAt = performance.timeOrigin;
 const BACKEND_BOOT_GRACE_MS = 30 * 1000;
 const VERIFY_WINDOW_MS = 5 * 60 * 1000;
 const UNCONFIRMED_WINDOW_MS = 30 * 60 * 1000;
+const SESSION_REVOCATION_VERSION = '1.6.101';
+const ROLLBACK_CLEANUP_FAILED = 'rollback-session-cleanup-failed';
+const ROLLBACK_RUNNING = 'rollback-running';
+const LOCAL_REFUSAL_REASONS = new Set([ROLLBACK_CLEANUP_FAILED, ROLLBACK_RUNNING]);
 
 const GITHUB_REPO = process.env.UPDATE_GITHUB_REPO || 'YLeon2007/celerity-panel-custom';
 const RELEASES_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=20`;
@@ -59,13 +63,14 @@ let updateFlow = {
 
 /**
  * Parse a semver-ish string into comparable parts. Returns null when it is not
- * a plain X.Y.Z (optionally prefixed with v). Pre-release/build metadata is
- * intentionally rejected so only stable releases are offered.
+ * a plain X.Y.Z[.W] (optionally prefixed with v) or its parts cannot be
+ * compared without losing precision. Pre-release/build metadata is rejected.
  */
 function parseVersion(v) {
     const m = /^v?(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$/.exec(String(v || '').trim());
     if (!m) return null;
-    return [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4] || 0)];
+    const parts = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4] || 0)];
+    return parts.every(Number.isSafeInteger) ? parts : null;
 }
 
 /**
@@ -80,6 +85,12 @@ function compareVersions(a, b) {
         if (pa[i] < pb[i]) return -1;
     }
     return 0;
+}
+
+function requiresRollbackSessionCleanup(version) {
+    // compareVersions returns 0 for both equality and unknown; only a
+    // positively comparable target at/above the safety floor may skip this.
+    return !isVersion(version) || !parseVersion(version) || compareVersions(version, SESSION_REVOCATION_VERSION) < 0;
 }
 
 function normalizeReleases(raw) {
@@ -274,9 +285,9 @@ async function getUpdaterStatus({ force = false } = {}) {
 }
 
 /**
- * Ask the updater to move the panel to `version`. Caller MUST have already
- * validated the version against the release whitelist and re-authenticated the
- * admin. Returns { accepted } or throws with a descriptive message.
+ * Private transport step. Only startUpdateFlow may dispatch, after backup and
+ * the rollback session gate. The HTTP admission enforces re-authentication
+ * and the release whitelist before starting that flow.
  */
 async function applyUpdate(version, operationId) {
     if (!isUpdaterConfigured()) {
@@ -309,10 +320,12 @@ function getUpdateFlow({ legacy = false } = {}) {
     return { ...updateFlow };
 }
 
-function publishPanelPhase(admission, phase) {
+function publishPanelPhase(admission, phase, reason) {
     if (!admission) return;
     try {
-        panelOperations.publish(admission.operationId, { operationId: admission.operationId, phase });
+        panelOperations.publish(admission.operationId, { operationId: admission.operationId, phase,
+            ...(phase === 'trigger-refused' && LOCAL_REFUSAL_REASONS.has(reason) ? { reason } : {}),
+        });
     } catch (_) {
         logger.warn('[Update] Could not persist exact panel progress');
     }
@@ -343,11 +356,48 @@ function exactDto(admission, status, step, mode, stamp) {
 }
 
 let activePanelOperationId = null;
+let retirePriorUpdateActivity;
 
-async function readExactUpdate(operationId, binding) {
-    if (!isOperationId(operationId) || typeof binding !== 'string' || !binding) return null;
+async function readSidecarOperation(admission) {
+    const { operationId, targetVersion, startedAt } = admission;
+    const { ok, status, json } = await requestUpdater('GET', `/status?operationId=${operationId}`, null, { exact: true });
+    if (!ok || status !== 200 || json?.operationId !== operationId || !targetVersion || canonicalVersion(json.version) !== targetVersion
+        || !Number.isSafeInteger(json.startedAt) || json.startedAt < startedAt || json.startedAt > Date.now()
+        || typeof json.mode !== 'string' || !Object.hasOwn(SIDECAR_STEPS, json.mode) || !SIDECAR_STEPS[json.mode].includes(json.step)) {
+        return { status };
+    }
+    return { status, receipt: json };
+}
+
+async function sidecarOperationRunning(admission) {
+    const { status, receipt } = await readSidecarOperation(admission);
+    if (status === 404) return false;
+    if (!['running', 'failed', 'recreated', 'unknown'].includes(receipt?.state)) {
+        throw new Error('Exact updater activity unavailable');
+    }
+    return receipt.state === 'running';
+}
+
+async function rollbackOperationRunning(admission) {
+    const { receipt } = await readSidecarOperation(admission);
+    if (receipt?.state === 'running') return true;
+    // 404, legacy sidecars and 'unknown' do not prove quiescence. Only a
+    // terminal receipt for the exact dispatch can remove the global veto.
+    if (!receipt || !Number.isSafeInteger(receipt.finishedAt) || receipt.finishedAt < receipt.startedAt
+        || receipt.finishedAt > Date.now()) return undefined;
+    if (receipt.state === 'failed') return false;
+    if (receipt.state === 'recreated' && receipt.step === 'recreate'
+        && Number.isSafeInteger(receipt.recreateStartedAt) && receipt.recreateStartedAt >= receipt.startedAt
+        && receipt.recreateStartedAt <= receipt.finishedAt) return false;
+    return undefined;
+}
+
+async function readExactUpdate(operationId) {
+    if (!isOperationId(operationId)) return null;
     const admission = panelOperations.admission(operationId);
-    if (!admission || admission.operationId !== operationId || admission.binding !== binding
+    // Retain the original on-disk binding so the predecessor can read its
+    // own operation. The candidate authorizes a fresh panel session upstream.
+    if (!admission || admission.operationId !== operationId || typeof admission.binding !== 'string' || !admission.binding
         || !isVersion(admission.targetVersion) || !Number.isSafeInteger(admission.startedAt)) return null;
 
     const result = panelOperations.result(operationId);
@@ -358,19 +408,18 @@ async function readExactUpdate(operationId, binding) {
     const phase = progress?.operationId === operationId ? progress.phase : null;
     const active = updateFlow.state === 'running' && activePanelOperationId === operationId;
     if (phase === 'backup-failed') return exactDto(admission, 'failed', 'backup');
-    if (phase === 'trigger-refused') return exactDto(admission, 'failed', 'trigger');
+    if (phase === 'trigger-refused') return {
+        ...exactDto(admission, 'failed', 'trigger'),
+        ...(LOCAL_REFUSAL_REASONS.has(progress.reason) ? { reason: progress.reason } : {}),
+    };
     const initialStep = admission.backup ? 'backup' : 'trigger';
-    if (!phase && active && updateFlow.step === 'backup') return exactDto(admission, 'running', initialStep);
+    if (!phase && active) return exactDto(admission, 'running', updateFlow.step);
     if (phase === 'legacy-sidecar') return exactDto(admission, 'unknown', 'trigger');
 
     let receipt;
     if (isUpdaterConfigured()) {
         try {
-            const { ok, json } = await requestUpdater('GET', `/status?operationId=${operationId}`, null, { exact: true });
-            if (ok && json?.operationId === operationId && canonicalVersion(json.version) === admission.targetVersion
-                && Number.isSafeInteger(json.startedAt) && json.startedAt >= admission.startedAt
-                && typeof json.mode === 'string' && Object.hasOwn(SIDECAR_STEPS, json.mode)
-                && SIDECAR_STEPS[json.mode].includes(json.step)) receipt = json;
+            ({ receipt } = await readSidecarOperation(admission));
         } catch (_) { /* no other operation or latest status may substitute */ }
     }
     if (!receipt) {
@@ -408,6 +457,27 @@ async function readExactUpdate(operationId, binding) {
     return exactDto(admission, now - finishedAt > VERIFY_WINDOW_MS ? 'unknown' : 'running', 'verify-version', receipt.mode, finishedAt);
 }
 
+async function armRollback(sessionStore) {
+    const { withAdminBoundary } = require('./panelAdminAdmission');
+    const { assertNoPanelRollback, purgePanelSessions, claimPanelRollback } = require('./panelSessionRollback');
+    return withAdminBoundary(async () => {
+        try {
+            await assertNoPanelRollback();
+        } catch (error) {
+            return { reason: error?.code === 'PANEL_ROLLBACK_RUNNING' && error.statusCode === 409
+                ? ROLLBACK_RUNNING : ROLLBACK_CLEANUP_FAILED };
+        }
+        try {
+            // With no request store (e.g. the standalone entry), the sweep
+            // opens and closes its own connection using REDIS_URL.
+            await purgePanelSessions(sessionStore, { rollback: true });
+            return { mark: claimPanelRollback() };
+        } catch {
+            return { reason: ROLLBACK_CLEANUP_FAILED };
+        }
+    });
+}
+
 /**
  * Start the full update flow in the background: optional pre-update backup,
  * then the HMAC-signed trigger call to the updater sidecar. Returns
@@ -419,7 +489,7 @@ async function readExactUpdate(operationId, binding) {
  * HTTP request (and any reverse proxy in front) should be kept open for -
  * hence fire-and-forget with observable state instead of awaiting inline.
  */
-function startUpdateFlow(version, { backup = true, operationId, binding } = {}) {
+function startUpdateFlow(version, { backup = true, operationId, binding, sessionStore } = {}, activity) {
     if (updateFlow.state === 'running') {
         const err = new Error('An update is already in progress');
         err.statusCode = 409;
@@ -455,6 +525,17 @@ function startUpdateFlow(version, { backup = true, operationId, binding } = {}) 
     };
 
     setImmediate(async () => {
+        let handedOff = false, dispatchStarted = false;
+        let rollbackMark, refused = false;
+        let dispatchAdmission = admission;
+        const handoff = confirmed => {
+            if (confirmed) {
+                retirePriorUpdateActivity?.();
+                retirePriorUpdateActivity = activity.finish;
+            }
+            activity.observeRunning(() => sidecarOperationRunning(admission));
+            handedOff = true;
+        };
         try {
             if (backup) {
                 const backupService = require('./backupService');
@@ -465,32 +546,72 @@ function startUpdateFlow(version, { backup = true, operationId, binding } = {}) 
             }
 
             updateFlow.step = 'trigger';
+            if (requiresRollbackSessionCleanup(version)) {
+                // Old clients/direct callers keep the stock response, but a
+                // rollback dispatch always has its own exact sidecar ID.
+                dispatchAdmission ||= { operationId: crypto.randomUUID(), targetVersion: canonicalVersion(version), startedAt: Date.now() };
+                let armed;
+                try { armed = await armRollback(sessionStore); }
+                catch { armed = { reason: ROLLBACK_CLEANUP_FAILED }; }
+                if (!armed.mark) {
+                    const reason = armed.reason || ROLLBACK_CLEANUP_FAILED;
+                    publishPanelPhase(admission, 'trigger-refused', reason);
+                    updateFlow.reason = reason;
+                    throw new Error(reason); // Fixed code; no Redis/Mongo details.
+                }
+                rollbackMark = armed.mark;
+            }
             publishPanelPhase(admission, 'dispatching');
-            const dispatched = await applyUpdate(version, operationId);
-            if (admission && !dispatched.exactAccepted) publishPanelPhase(admission, 'legacy-sidecar');
+            dispatchStarted = true;
+            const dispatched = await applyUpdate(version, dispatchAdmission?.operationId);
+            if (admission && !dispatched.exactAccepted) {
+                publishPanelPhase(admission, 'legacy-sidecar');
+                if (activity) {
+                    try { if (await sidecarOperationRunning(admission)) handoff(true); }
+                    catch { /* Legacy acceptance does not pin an exact sidecar ID. */ }
+                }
+            }
+            if (activity && admission && dispatched.exactAccepted) handoff(true);
 
             updateFlow.state = 'done';
             updateFlow.finishedAt = new Date().toISOString();
         } catch (err) {
             logger.error(`[Update] Update flow failed at step "${updateFlow.step}": ${err.message}`);
+            refused = err.exactRefused === true;
             if (updateFlow.step === 'backup') publishPanelPhase(admission, 'backup-failed');
-            else if (err.exactRefused) publishPanelPhase(admission, 'trigger-refused');
+            else if (refused) publishPanelPhase(admission, 'trigger-refused');
+            // The original ID was sent, but did not return a known refusal.
+            // Ask only for that ID at revocation. Unavailable is not 409, and
+            // a terminal unknown result independently retires the live marker.
+            else if (dispatchStarted && activity && admission) handoff(false);
             updateFlow.state = 'error';
             updateFlow.error = `${updateFlow.step}: ${err.message}`;
             updateFlow.finishedAt = new Date().toISOString();
         } finally {
+            if (rollbackMark) {
+                if (!dispatchStarted || refused) rollbackMark.release();
+                else rollbackMark.follow(() => rollbackOperationRunning(dispatchAdmission));
+            }
             activePanelOperationId = null;
+            if (!handedOff) activity?.finish();
         }
     });
 
     return getUpdateFlow();
 }
 
+async function startPanelUpdate(req, version, options) {
+    const { startPanelOperation } = require('./panelAdminAdmission');
+    const { claimed } = await startPanelOperation(req, 'update', {}, (finish, observeRunning) =>
+        startUpdateFlow(version, { ...options, sessionStore: req.sessionStore }, { finish, observeRunning }));
+    return claimed;
+}
+
 module.exports = {
     getVersionInfo,
     getUpdaterStatus,
-    applyUpdate,
     startUpdateFlow,
+    startPanelUpdate,
     getUpdateFlow,
     readExactUpdate,
     isKnownRelease,

@@ -139,6 +139,8 @@ const RedisStore = require('connect-redis').default;
 const path = require('path');
 const fs = require('fs');
 const { WebSocketServer } = require('ws');
+const panelAdminSessions = require('./src/services/panelAdminSessions');
+const { panelSessionSerializer } = require('./src/services/panelSessionRollback');
 
 const requireAuth = require('./src/middleware/auth');
 const { requireScope } = requireAuth;
@@ -237,27 +239,34 @@ app.use(require('./src/middleware/mcpJsonLimitError'));
 app.use(express.urlencoded({ extended: true }));
 
 let sessionMiddleware = null;
+let updateSessionProbe = null;
 
 function initSessionMiddleware() {
+    const redis = cacheService.redis;
+    const store = new RedisStore({ client: redis, prefix: 'sess:', serializer: panelSessionSerializer });
+    panelAdminSessions.guardPanelSessionWrites(store);
     sessionMiddleware = session({
-        store: new RedisStore({ 
-            client: cacheService.redis,
-            prefix: 'sess:',
-        }),
+        store,
         secret: config.SESSION_SECRET,
         resave: false,
         saveUninitialized: false,
         cookie: buildSessionCookieOptions()
     });
+    updateSessionProbe = panelAdminSessions.createUpdateSessionProbe(store, config.SESSION_SECRET, () => redis.status === 'ready');
 }
 
 app.use((req, res, next) => {
+    if (panelAdminSessions.isUpdateSessionProbe(req)) {
+        if (!updateSessionProbe) return res.set('Cache-Control', 'private, no-store').status(503).end();
+        return updateSessionProbe(req, res);
+    }
     if (sessionMiddleware) {
         return sessionMiddleware(req, res, next);
     }
     next();
 });
 
+app.use(panelAdminSessions.validatePanelSession);
 app.use(cookieParser());
 // Card inventory must not enter panel settings initialization or CSRF/onboarding middleware.
 require('./src/routes/panel/deletePrecheck').mount(app);
@@ -402,9 +411,9 @@ function clearApiLogin2faPending(req) {
 
 function isApiLogin2faPendingValid(req) {
     const pending = req.session?.apiLogin2faPending;
-    if (!pending) return false;
-    if (!pending.createdAt) return false;
-    return (Date.now() - pending.createdAt) < API_LOGIN_2FA_PENDING_TTL_MS;
+    const age = Date.now() - pending?.createdAt;
+    return !!(panelAdminSessions.proofBinding(pending) && pending.factorEnabled === true && pending.secretEncrypted
+        && age >= 0 && age < API_LOGIN_2FA_PENDING_TTL_MS);
 }
 
 const apiLoginLimiter = rateLimit({
@@ -428,19 +437,16 @@ app.post('/api/login', apiLoginLimiter, async (req, res) => {
         }
 
         const admin = await Admin.verifyPassword(username, password);
-        if (!admin) {
+        const proof = panelAdminSessions.proofFor(admin);
+        if (!proof) {
             logger.warn(`[API] Failed login: ${username} (IP: ${req.ip})`);
             return res.status(401).json({ error: 'Invalid username or password' });
         }
 
-        if (admin.twoFactor?.enabled) {
-            req.session.apiLogin2faPending = {
-                username: admin.username,
-                secretEncrypted: admin.twoFactor.secretEncrypted,
-                createdAt: Date.now(),
-            };
-            delete req.session.authenticated;
-            delete req.session.adminUsername;
+        if (proof.factorEnabled) {
+            if (!await panelAdminSessions.beginTotpLogin(req, 'apiLogin2faPending', { ...proof, createdAt: Date.now() }, admin.passwordHash)) {
+                return res.status(401).json({ error: 'Invalid username or password' });
+            }
 
             logger.info(`[API] 2FA required for ${admin.username} (IP: ${req.ip})`);
             return res.status(202).json({
@@ -450,10 +456,9 @@ app.post('/api/login', apiLoginLimiter, async (req, res) => {
             });
         }
 
-        clearApiLogin2faPending(req);
-        req.session.authenticated = true;
-        req.session.adminUsername = admin.username;
-        await Admin.recordSuccessfulLogin(admin.username);
+        if (!await panelAdminSessions.completeLogin(req, proof, { passwordHash: admin.passwordHash })) {
+            return res.status(401).json({ error: 'Invalid username or password' });
+        }
 
         logger.info(`[API] Login: ${admin.username} (IP: ${req.ip})`);
         return res.json({
@@ -486,10 +491,10 @@ app.post('/api/login/totp', apiTotpVerifyLimiter, async (req, res) => {
             return res.status(401).json({ error: 'Invalid username or password' });
         }
 
-        clearApiLogin2faPending(req);
-        req.session.authenticated = true;
-        req.session.adminUsername = pending.username;
-        await Admin.recordSuccessfulLogin(pending.username);
+        if (!await panelAdminSessions.completeLogin(req, pending)) {
+            clearApiLogin2faPending(req);
+            return res.status(401).json({ error: 'Invalid username or password' });
+        }
 
         logger.info(`[API] Login with 2FA: ${pending.username} (IP: ${req.ip})`);
         return res.json({
@@ -504,7 +509,8 @@ app.post('/api/login/totp', apiTotpVerifyLimiter, async (req, res) => {
 
 app.post('/api/logout', (req, res) => {
     const username = req.session?.adminUsername;
-    req.session.destroy((err) => {
+    if (!req.session) return res.json({ success: true });
+    panelAdminSessions.destroyPanelSession(req, (err) => {
         if (err) logger.error('[API] Session destroy error on logout:', err.message);
         if (username) {
             logger.info(`[API] Logout: ${username}`);
@@ -986,6 +992,25 @@ function setupWebSocketServer(server) {
     
     server.on('upgrade', (request, socket, head) => {
         const pathname = request.url;
+        const wss = pathname?.startsWith('/ws/terminal/') ? wssTerminal
+            : pathname === '/ws/logs' ? wssLogs : pathname === '/ws/broadcast' ? wssBroadcast : null;
+        if (!wss) return socket.destroy();
+
+        const transport = new AbortController();
+        const disconnect = () => transport.abort();
+        socket.once('close', disconnect);
+        socket.once('end', disconnect);
+        socket.on('error', disconnect);
+        const unbind = () => {
+            socket.off('close', disconnect);
+            socket.off('end', disconnect);
+            socket.off('error', disconnect);
+        };
+        const refuse = (status) => {
+            if (!transport.signal.aborted && !socket.destroyed) {
+                socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+            } else socket.destroy();
+        };
 
         const fakeRes = {
             writeHead: () => {},
@@ -995,28 +1020,33 @@ function setupWebSocketServer(server) {
             setHeader: () => {},
         };
 
-        sessionMiddleware(request, fakeRes, () => {
-            if (!request.session?.authenticated) {
-                logger.warn(`[WS] Unauthorized upgrade attempt: ${request.socket.remoteAddress}`);
-                socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        if (!sessionMiddleware) return refuse('503 Service Unavailable');
+        sessionMiddleware(request, fakeRes, async (err) => {
+            if (err) return refuse('503 Service Unavailable');
+            let lease, upgraded = false;
+            try {
+                lease = await panelAdminSessions.acquireRequestLease(request, transport.signal);
+                if (!lease || lease.signal.aborted || socket.destroyed || transport.signal.aborted) return refuse('401 Unauthorized');
+                request.adminLease = lease;
+                wss.handleUpgrade(request, socket, head, (ws) => {
+                    upgraded = true;
+                    const revoked = () => ws.terminate();
+                    lease.signal.addEventListener('abort', revoked, { once: true });
+                    const closed = () => {
+                        lease.signal.removeEventListener('abort', revoked);
+                        lease.close();
+                    };
+                    ws.once('close', closed);
+                    ws.once('error', () => lease.close());
+                    wss.emit('connection', ws, request);
+                });
+            } catch {
+                if (!lease) return refuse('503 Service Unavailable');
+                lease.close();
                 socket.destroy();
-                return;
-            }
-
-            if (pathname && pathname.startsWith('/ws/terminal/')) {
-                wssTerminal.handleUpgrade(request, socket, head, (ws) => {
-                    wssTerminal.emit('connection', ws, request);
-                });
-            } else if (pathname === '/ws/logs') {
-                wssLogs.handleUpgrade(request, socket, head, (ws) => {
-                    wssLogs.emit('connection', ws, request);
-                });
-            } else if (pathname === '/ws/broadcast') {
-                wssBroadcast.handleUpgrade(request, socket, head, (ws) => {
-                    wssBroadcast.emit('connection', ws, request);
-                });
-            } else {
-                socket.destroy();
+            } finally {
+                if (upgraded) unbind();
+                else lease?.close();
             }
         });
     });
@@ -1026,11 +1056,14 @@ function setupWebSocketServer(server) {
         const urlParts = req.url.split('/');
         const nodeId = urlParts[urlParts.length - 1];
         const sessionId = crypto.randomUUID();
+        const { signal } = req.adminLease;
+        const live = () => !signal.aborted && ws.readyState === 1;
         
         logger.info(`[WS] SSH terminal for node ${nodeId}`);
         
         try {
             const node = await HyNode.findById(nodeId);
+            if (!live()) return;
             
             if (!node) {
                 ws.send(JSON.stringify({ type: 'error', message: 'Node not found' }));
@@ -1044,10 +1077,12 @@ function setupWebSocketServer(server) {
                 return;
             }
             
-            await sshTerminal.createSession(sessionId, node, ws);
+            await sshTerminal.createSession(sessionId, node, ws, { signal });
+            if (!live()) return;
             ws.send(JSON.stringify({ type: 'connected', sessionId }));
             
             ws.on('message', (message) => {
+                if (!live()) return;
                 try {
                     const msg = JSON.parse(message.toString());
                     
@@ -1064,12 +1099,8 @@ function setupWebSocketServer(server) {
                 }
             });
             
-            ws.on('close', () => {
-                logger.info(`[WS] Connection closed for node ${nodeId}`);
-                sshTerminal.closeSession(sessionId);
-            });
-            
         } catch (error) {
+            if (!live()) return;
             logger.error(`[WS] Terminal error: ${error.message}`);
             ws.send(JSON.stringify({ type: 'error', message: error.message }));
             ws.close();
@@ -1079,15 +1110,18 @@ function setupWebSocketServer(server) {
     // Broadcast Terminal WebSocket
     wssBroadcast.on('connection', async (ws, req) => {
         logger.info(`[WS] Broadcast terminal connected`);
+        const { signal } = req.adminLease;
+        const live = () => !signal.aborted && ws.readyState === 1;
 
         const safeSend = (data) => {
-            if (ws.readyState === 1) ws.send(JSON.stringify(data));
+            if (live()) ws.send(JSON.stringify(data));
         };
 
-        const session = new BroadcastSession(ws);
+        const session = new BroadcastSession(ws, { signal });
         safeSend({ type: 'ready' });
 
         ws.on('message', async (message) => {
+            if (!live()) return;
             try {
                 const msg = JSON.parse(message.toString());
 
@@ -1107,6 +1141,7 @@ function setupWebSocketServer(server) {
                         return;
                     }
 
+                    if (!live()) return;
                     // Filter to nodes with SSH credentials, deduplicate by IP
                     const seenIps = new Set();
                     nodes = nodes.filter((n) => {
@@ -1128,24 +1163,18 @@ function setupWebSocketServer(server) {
                     session.cancel();
                 }
             } catch (err) {
+                if (!live()) return;
                 logger.error(`[WS] Broadcast error: ${err.message}`);
                 safeSend({ type: 'error', message: err.message });
             }
         });
 
-        ws.on('close', () => {
-            logger.info('[WS] Broadcast terminal disconnected');
-            session.destroy();
-        });
-
-        ws.on('error', () => {
-            session.destroy();
-        });
     });
 
     // Real-time Logs WebSocket
-    wssLogs.on('connection', (ws) => {
+    wssLogs.on('connection', (ws, req) => {
         logger.info(`[WS] Logs stream connected`);
+        const { signal } = req.adminLease;
         
         // Send recent logs buffer on connect
         const recentLogs = logger.getRecentLogs();
@@ -1153,21 +1182,17 @@ function setupWebSocketServer(server) {
         
         // Subscribe to new logs
         const onLog = (logEntry) => {
-            if (ws.readyState === 1) { // WebSocket.OPEN
+            if (!signal.aborted && ws.readyState === 1) { // WebSocket.OPEN
                 ws.send(JSON.stringify({ type: 'log', ...logEntry }));
             }
         };
         
         logger.logEmitter.on('log', onLog);
         
-        ws.on('close', () => {
+        signal.addEventListener('abort', () => {
             logger.logEmitter.off('log', onLog);
             logger.info(`[WS] Logs stream disconnected`);
-        });
-        
-        ws.on('error', () => {
-            logger.logEmitter.off('log', onLog);
-        });
+        }, { once: true });
     });
     
     logger.info('[WS] WebSocket server initialized (terminal + logs)');

@@ -16,6 +16,7 @@ const { runRebuild } = require('../rebuildCoordinator');
 const generator = require('../configGenerator');
 const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
 const { request } = require('./helpers/rebuildPanelRequest');
+const { panelAdminFixture } = require('./helpers/panelAdminFixture');
 
 const nodes = ['portal', 'relay', 'bridge', 'bridge', 'portal'].map((cascadeRole, i) => ({
     _id: String(i + 1).repeat(24), type: 'xray', cascadeRole, active: true, ip: `192.0.2.${i + 1}`, port: 23000 + i,
@@ -73,9 +74,11 @@ function fixture(t, links, observed = compose(links), inventory = nodes, serialE
     });
     const app = express();
     app.use('/api/cascade', routerForRebuild({ service }));
-    const session = { authenticated: true };
+    const admin = panelAdminFixture('fixture-admin');
+    admin.mockLookup(t);
+    const session = { ...admin.session }, sessionID = 'fixture-session';
     const headers = { 'x-csrf-token': issuePanelCsrfToken({ session }) };
-    const json = body => ({ session, body, headers: { ...headers, 'content-type': 'application/json',
+    const json = body => ({ session, sessionID, body, headers: { ...headers, 'content-type': 'application/json',
         'content-length': String(Buffer.byteLength(JSON.stringify(body))) } });
     const preview = async (row, remove = true) => {
         const response = await request(app, '/api/cascade/rebuild/preview', json({ linkId: row._id, remove }));
@@ -84,7 +87,7 @@ function fixture(t, links, observed = compose(links), inventory = nodes, serialE
     };
     preview.confirmRemove = (row, expectedPreview) => request(app, `/api/cascade/links/${row._id}`,
         { method: 'DELETE', ...json({ expectedPreview }) });
-    preview.confirm = (row, expectedPreview) => request(app, `/api/cascade/links/${row._id}/deploy`, { session, headers,
+    preview.confirm = (row, expectedPreview) => request(app, `/api/cascade/links/${row._id}/deploy`, { session, sessionID, headers,
         body: { expectedPreview } });
     preview.effects = effects;
     preview.checks = checks;

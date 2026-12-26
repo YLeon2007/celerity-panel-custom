@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { panelAdminFixture } = require('../../../services/tests/helpers/panelAdminFixture');
 const { unframeDirectStdin } = require('../../../services/tests/helpers/unframeDirectStdin');
 const Module = require('node:module');
 const { Duplex } = require('node:stream');
@@ -22,7 +23,7 @@ function request(app, url, { method = 'POST', session, sessionID, headers, raw =
         const socket = new Duplex({ read() {}, write(chunk, _, done) { chunks.push(chunk.toString()); done(); } });
         socket.remoteAddress = ip;
         const req = new IncomingMessage(socket);
-        Object.assign(req, { method, url, session, sessionID, apiKey: { scopes: ['nodes:write'] }, complete: true,
+        Object.assign(req, { method, url, session, sessionID, ...(session ? {} : { apiKey: { scopes: ['nodes:write'] } }), complete: true,
             headers: { host: 'fixture.invalid', ...headers,
                 ...(method === 'POST' && { 'content-length': String(Buffer.byteLength(raw)) }) } });
         if (method === 'POST' && raw) req.push(Buffer.from(raw));
@@ -106,7 +107,9 @@ function mount(t, { enabled = true, productionErrors = false } = {}) {
                 canManageAccounts: false };
         } },
     }));
-    const session = { authenticated: true, adminUsername: 'fixture-admin' };
+    const admin = panelAdminFixture('fixture-admin');
+    admin.mockLookup(t);
+    const session = { ...admin.session };
     const headers = { 'accept-language': 'ru', 'content-type': 'application/json', 'x-csrf-token': issuePanelCsrfToken({ session }) };
     f.send = (path = url, options = {}) => request(app, path, { session, sessionID: 'fixture-session', headers, ...options });
     return Object.assign(f, { env, deps, session, headers });
@@ -450,7 +453,10 @@ test('mounted default Install and Recovery preserve the reservation on zero disp
         app.use(express.json());
         app.use(i18nMiddleware);
         app.use('/panel', require('../index').createPanelRouter({ l2tpRateLimiter: (_req, _res, next) => next() }));
-        const session = { authenticated: true, adminUsername: actor };
+        const actorFixture = panelAdminFixture(actor);
+        const peer = panelAdminFixture('other-admin', 'a00000000000000000000002');
+        actorFixture.mockLookup(t, peer);
+        const session = { ...actorFixture.session };
         const headers = { 'content-type': 'application/json', 'x-csrf-token': issuePanelCsrfToken({ session }) };
         const send = (path = url, options = {}) => request(app, path, { session, sessionID: 'fixture-session', headers, ...options });
         const install = url.slice(0, -'/recover'.length);
@@ -467,7 +473,7 @@ test('mounted default Install and Recovery preserve the reservation on zero disp
         };
         const before = await begin();
         assert.deepEqual(seen, ['prove-applied-main', 'preflight', 'prove-applied-main', 'prepare-packages']);
-        const wrongActor = { ...session, adminUsername: 'other-admin' };
+        const wrongActor = { ...session, ...peer.session };
         assert.deepEqual(JSON.parse(checked(await send(url, { session: wrongActor }), 503).body), unconfirmed);
         assert.equal(opens, 1);
         assertSame(await snapshot(), before, 'foreign actor changed the reservation');

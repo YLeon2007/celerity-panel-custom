@@ -19,6 +19,7 @@ const transportCode = 'REBUILD_IPV6_TRANSPORT_UNSUPPORTED';
 const classicCode = 'CLASSIC_IPV6_REBUILD_ONLY';
 
 const { routerForRebuild } = require('../cascadeRebuild');
+const { panelAdminFixture } = require('../../services/tests/helpers/panelAdminFixture');
 const { PIN_FIELD } = require('../../services/rebuildExtraInboundExitStore');
 const { createCascadeLinksRouter } = require('../cascadeLinks');
 const { manageCascade, queryCascade } = require('../../mcp/tools/cascade');
@@ -91,13 +92,15 @@ function fixture(t, listener, { pinned = false, resolveFingerprint = link => lin
         return resolveFingerprint(link);
     } };
     t.mock.method(rebuildService, 'createRebuildService', () => service);
+    const admin = panelAdminFixture('fixture');
+    admin.mockLookup(t);
     const app = express();
     app.use('/api/cascade', routerForRebuild({ env, service, Link, Node }));
-    const session = { authenticated: true, adminUsername: 'fixture' };
+    const session = { ...admin.session };
     const headers = { 'x-csrf-token': issuePanelCsrfToken({ session }), 'content-type': 'application/json', 'content-length': '1' };
     return { effects, row: () => row, send: async (method, body) => {
         const res = await request(app, `/api/cascade/links${method === 'PUT' ? '/' + row._id : ''}`,
-            { method, session, headers, body });
+            { method, session, sessionID: 'fixture-session', headers, body });
         return { status: res.status, body: JSON.parse(res.body) };
     } };
 }
@@ -273,10 +276,12 @@ test('REST refuses a v4-only listener and v6/mKCP using the effective edit value
 
 test('mounted Rebuild HTTP publishes the four localized IPv6 codes', async t => {
     const codes = [addressCode, transportCode, 'REBUILD_IPV6_TCP_UNAVAILABLE', 'REBUILD_IPV6_PROBE_UNAVAILABLE'];
-    const session = { authenticated: true, adminUsername: 'fixture' };
+    const admin = panelAdminFixture('fixture');
+    admin.mockLookup(t);
+    const session = { ...admin.session };
     const csrf = issuePanelCsrfToken({ session });
     const app = express();
-    app.use(express.json(), (req, _res, next) => { req.session = session; next(); }, i18nMiddleware);
+    app.use(express.json(), (req, _res, next) => { Object.assign(req, { session, sessionID: 'fixture-session' }); next(); }, i18nMiddleware);
     const previewPath = '/api/cascade/rebuild/preview';
     const deletePath = `/api/cascade/links/${id}`;
     let code, expectedPreview;

@@ -93,8 +93,10 @@ async function mounted(t) {
     app.use(express.json(), express.urlencoded({ extended: false }), session({
         secret: 'local-synthetic', resave: false, saveUninitialized: false,
     }));
+    const admin = require('../../services/tests/helpers/panelAdminFixture').panelAdminFixture('fixture-admin');
+    admin.mockLookup(t);
     app.get('/fixture-login', (req, res) => {
-        Object.assign(req.session, { authenticated: true, adminUsername: 'fixture-admin' });
+        Object.assign(req.session, admin.session);
         res.json({ csrf: issuePanelCsrfToken(req) });
     });
     app.use(i18nMiddleware, (req, res, next) => {

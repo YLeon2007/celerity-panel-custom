@@ -7,6 +7,7 @@ const { Duplex } = require('node:stream');
 const { IncomingMessage, ServerResponse } = require('node:http');
 const { Types, mongo: { BSON } } = require('mongoose');
 const { routerForRebuild } = require('../cascadeRebuild');
+const { panelAdminFixture } = require('../../services/tests/helpers/panelAdminFixture');
 const { createCascadeLinksRouter } = require('../cascadeLinks');
 const requireAuth = require('../../middleware/auth');
 const { issuePanelCsrfToken } = require('../panel/csrf');
@@ -44,7 +45,7 @@ function request(app, url, { method, body, session, csrf, origin }) {
         socket.remoteAddress = '192.0.2.100';
         const req = new IncomingMessage(socket);
         const raw = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
-        Object.assign(req, { method, url, session, complete: true, headers: {
+        Object.assign(req, { method, url, session, sessionID: session?.authenticated ? 'reserve-draft-fixture-session' : undefined, complete: true, headers: {
             host: 'panel.fixture.invalid', ...(csrf && { 'x-csrf-token': csrf }),
             ...(origin && { origin }), ...(raw && { 'content-type': 'application/json', 'content-length': String(raw.length) }),
         } });
@@ -212,9 +213,11 @@ function fixture(t, { enabled = true, dual = false, missingFamily = false, stale
         } } };
     const app = express();
     app.use(express.json());
-    app.use('/api/cascade', requireAuth, routerForRebuild({ env: enabled ? env : { C3_REBUILD_ENABLED: 'true' }, service, Link, Node, State }));
+    const admin = panelAdminFixture('fixture');
+    const { startPanelOperation: admitPanel } = require('../../services/panelAdminAdmission').createAdminAdmission({ readAdmin: admin.readAdmin });
+    app.use('/api/cascade', requireAuth, routerForRebuild({ env: enabled ? env : { C3_REBUILD_ENABLED: 'true' }, service, Link, Node, State, admitPanel }));
     app.use('/api/cascade/links', requireAuth, createCascadeLinksRouter({ Link, Node, deploymentEnv: env }));
-    const session = { authenticated: true, adminUsername: 'fixture' };
+    const session = { ...admin.session };
     const csrf = issuePanelCsrfToken({ session });
     f.send = (method, url, body, opts) => request(app, url, { method, body, session, csrf, origin: 'http://panel.fixture.invalid', ...opts });
     f.rows = () => rows;
