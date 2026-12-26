@@ -41,7 +41,7 @@ const modules = {
     'services/cacheService': { getGroups: async () => [], invalidateNodes: invalidate, invalidateActiveNodes: invalidate,
         invalidateAllSubscriptions: invalidate, invalidateDashboard: invalidate, invalidateDashboardCounts: invalidate },
     'services/sshPoolService': { close: noIO },
-    'services/syncService': { schedulePush: (...args) => pushes.push(args) },
+    'services/syncService': { schedulePush: (...args) => pushes.push(args), scheduleNodeAssignmentChange: () => {} },
     'services/nodeSetup': { generateAgentToken: () => 'fixture-agent',
         connectSSH: async () => ({ end() {} }), execSSH: async () => ({ success: true, output: preview }) },
     'services/totpService': {}, 'services/statsService': {}, 'services/uaStatsService': {},

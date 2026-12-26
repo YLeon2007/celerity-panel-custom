@@ -22,7 +22,7 @@ const stubs = new Map(Object.entries({
     'src/services/cacheService.js': {
         invalidateNodes: noop, invalidateAllSubscriptions: noop, invalidateDashboardCounts: noop,
     },
-    'src/services/syncService.js': { schedulePush: noop },
+    'src/services/syncService.js': { schedulePush: noop, scheduleNodeAssignmentChange: noop },
     'src/services/sshPoolService.js': { close: noop },
     ...Object.fromEntries(['nodeSetup', 'configGenerator', 'nodeSSH', 'cascadeService',
         'statsService', 'uaStatsService', 'totpService', 'sniScanner'].map(name => [`src/services/${name}.js`, {}])),

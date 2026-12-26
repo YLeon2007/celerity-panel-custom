@@ -64,7 +64,7 @@ function classicCaller(f) {
             }, then(a, b) { return q.lean().then(a, b); } };
         return q;
     };
-    const model = rows => ({ find: filter => query(() => rows.filter(sift(filter))), exists: filter => query(() => rows.find(sift(filter)) || null),
+    const model = rows => ({ find: filter => query(() => rows.filter(sift(filter))), findById: id => query(() => rows.find(row => String(row._id) === String(id)) || null), exists: filter => query(() => rows.find(sift(filter)) || null),
         async findOneAndUpdate(filter, update) { const row = rows.find(sift(filter)), before = copy(row || null); await this.updateOne(filter, update); return before; },
         async updateOne(filter, update) {
             const row = rows.find(sift(filter));
@@ -421,6 +421,7 @@ test('public native handback reaches checked MAIN/sidecar Sync under ONE continu
     const f = await joinedHandback(), gates = ['MAIN read', 'sidecar read', 'upload', 'restart'].map(kind => ({ kind,
         entered: deferred(), release: deferred() }));
     let syncing;
+    const contenders = [];
     try {
         const node = f.data.HyNode[1], preserved = copy({ history: { operations: f.data.TopologyOperation,
             bindings: f.data.TopologyExecutionBinding, enrollments: f.data.TopologyExecutionEnrollment, jobs: f.data.TopologyCreateIntent },
@@ -446,11 +447,17 @@ test('public native handback reaches checked MAIN/sidecar Sync under ONE continu
             assert.equal(resolveL2tpExecutionAuthorization(process.env).enableInstallAdmission, true);
             assert.deepEqual(f.data.NodeOperationLock, f.bg.generations, `${gate.kind} cannot release before checked completion`);
             assert.deepEqual(f.classicReleases, [], `${gate.kind} cannot attempt early release`);
-            await assert.rejects(f.bg.service.updateXrayNodeConfig(node), { code: 'NODE_OPERATION_LOCK_CONFLICT' });
+            const contender = f.bg.service.updateXrayNodeConfig(node).then(value => ({ value }), error => ({ error }));
+            contenders.push(contender);
             assert.deepEqual(f.data.NodeOperationLock, f.bg.generations);
             gate.release.resolve();
         }
-        assert.equal(await syncing, true, JSON.stringify(f.bg.events));
+        const synced = await syncing;
+        for (const contender of contenders) {
+            const result = await contender;
+            assert.equal(result.error?.code, 'NODE_OPERATION_LOCK_CONFLICT');
+        }
+        assert.equal(synced, true, JSON.stringify(f.bg.events));
         assert.equal(f.bg.generations.length, 1, 'actual lock, never a seeded owner or replacement generation');
         assert.deepEqual(f.data.NodeOperationLock, [], 'exact generation releases only after all real Sync steps report success');
         assert.equal(f.classicReleases.length, 1, 'one exact-generation release after checked success');

@@ -57,7 +57,7 @@ const stubs = Object.fromEntries(Object.entries({
         encryptSshCredentials: v => v,
     },
     'src/services/nodeSetup.js': { generateAgentToken: () => '' },
-    'src/services/syncService.js': { schedulePush: (_id, fields) => pushes.push(fields) },
+    'src/services/syncService.js': { schedulePush: (_id, fields) => pushes.push(fields), scheduleNodeAssignmentChange: noop },
     'src/services/totpService.js': {}, 'src/services/sshPoolService.js': { close: allowNoIO },
     'src/services/cascadeService.js': {}, 'src/services/statsService.js': {},
     'src/services/uaStatsService.js': {}, 'src/services/sniScanner.js': {},

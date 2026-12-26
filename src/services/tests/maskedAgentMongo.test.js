@@ -49,6 +49,15 @@ function observeCalls(t, object, method) {
     return pending;
 }
 
+async function settled(effects, count) {
+        const deadline = Date.now() + 3000;
+        while (effects.length < count && Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        assert.equal(effects.length, count);
+        assert.equal(await effects[count - 1], false);
+}
+
 test('masked cc-agent leaves real Mongo state distinct from runtime/telemetry', { timeout: 45000 }, async t => {
     // Ignore ambient dotenv entirely; harness supplies only synthetic config.
     t.mock.method(require('dotenv'), 'config', () => ({}));
@@ -148,14 +157,6 @@ test('masked cc-agent leaves real Mongo state distinct from runtime/telemetry', 
             assert.equal(reply.status, status);
             await reply.arrayBuffer();
         };
-        const settled = async (effects, count) => {
-            const deadline = Date.now() + 3000;
-            while (effects.length < count && Date.now() < deadline) {
-                await new Promise(resolve => setTimeout(resolve, 10));
-            }
-            assert.equal(effects.length, count);
-            assert.equal(await effects[count - 1], false);
-        };
         await send('POST', '', 201, { userId: 'ordinary-user', enabled: true });
         await settled(adds, 1);
         assert.equal((await HyUser.findOne({ userId: 'ordinary-user' })).enabled, true);
@@ -187,7 +188,7 @@ test('masked cc-agent leaves real Mongo state distinct from runtime/telemetry', 
         });
         const processed = await scheduler.processExpired();
         assert.equal((await HyUser.findOne({ userId: 'expired-user' })).enabled, false);
-        assert.equal(await effects[0], false, 'masked runtime removal is unconfirmed even after expiry');
+        await settled(effects, 1);
         assert.equal((await HyUser.findOne({ userId: 'renewed-user' })).enabled, true);
         assert.equal(processed, 1);
         assert.equal(effects.length, 1);
@@ -208,7 +209,7 @@ test('masked cc-agent leaves real Mongo state distinct from runtime/telemetry', 
         });
         await sync.enforceTrafficLimit(['over-user', 'reset-user', 'unlimited-user']);
         assert.equal((await HyUser.findOne({ userId: 'over-user' })).enabled, false);
-        assert.equal(await effects[0], false);
+        await settled(effects, 1);
         assert.equal((await HyUser.findOne({ userId: 'reset-user' })).enabled, true);
         assert.equal((await HyUser.findOne({ userId: 'unlimited-user' })).enabled, true);
         assert.equal(effects.length, 1);
