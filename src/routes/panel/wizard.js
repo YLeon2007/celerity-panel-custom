@@ -16,6 +16,7 @@ const logger = require('../../utils/logger');
 const { invalidateOnboardingCache } = require('./helpers');
 const { requirePanelCsrf } = require('./csrf');
 const { invalidateNodesCache } = require('../../utils/helpers');
+const { operationId } = require('../../services/panelOperationObserver');
 const tasks = require('./onboardingSetupTask');
 
 // Rate limiter for wizard POST actions (SSH credentials + node creation)
@@ -147,10 +148,20 @@ async function completeOnboarding(req, profile) {
     return abandoned;
 }
 
-async function resumeTask(req, res) {
+const transferable = ({ completed, setupTask: task }) => completed !== true
+    && typeof task?.owner === 'string' && /^[a-f0-9]{64}(?![\s\S])/.test(task.owner)
+    && operationId(task.id) && operationId(task.rev) && !['succeeded', 'abandoned'].includes(task.phase);
+
+async function resumeTask(req, res, { offerHandoff = false } = {}) {
     const owner = tasks.ownerFor(req);
     if (!owner) return false;
-    const task = (await tasks.readDeployment()).setupTask;
+    const deployment = await tasks.readDeployment(), task = deployment.setupTask;
+    if (offerHandoff && transferable(deployment) && task.owner !== owner) {
+        res.set('Referrer-Policy', 'no-referrer');
+        res.render('wizard', { step: 'handoff', handoff: { id: task.id, rev: task.rev },
+            panelDomain: config.PANEL_DOMAIN || '', defaults: null, error: null, canPrepareCards: true });
+        return true;
+    }
     if (task?.owner !== owner || ['staging', 'abandoned'].includes(task.phase)) return false;
     res.redirect(303, tasks.path(task.id));
     return true;
@@ -187,7 +198,7 @@ async function redirectIfCompleted(req, res) {
 // GET /panel/wizard
 router.get('/wizard', async (req, res) => {
     res.set('Cache-Control', 'no-store');
-    if (isRebuildEnabled() && await resumeTask(req, res)) return;
+    if (isRebuildEnabled() && await resumeTask(req, res, { offerHandoff: true })) return;
     if (await redirectIfCompleted(req, res)) return;
 
     res.render('wizard', {
@@ -197,6 +208,26 @@ router.get('/wizard', async (req, res) => {
         panelDomain: config.PANEL_DOMAIN || '',
         defaults: null,
     });
+});
+
+router.post('/wizard/handoff', wizardLimiter, requirePanelCsrf, async (req, res) => {
+    res.set({ 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' });
+    if (!isRebuildEnabled()) return res.sendStatus(404);
+    const owner = tasks.ownerFor(req);
+    if (!owner) return res.sendStatus(403);
+    const { taskId, rev } = req.body ?? {};
+    if (!operationId(taskId) || !operationId(rev)) return res.status(400).json({ code: 'WIZARD_SETUP_INVALID_TASK' });
+    try {
+        const deployment = await tasks.readDeployment(), task = deployment.setupTask;
+        if (!transferable(deployment) || task.id !== taskId) return res.sendStatus(404);
+        if (task.rev !== rev || tasks.active.has(task.id) || task.owner === owner) throw tasks.busy();
+        const taken = await tasks.replace(task, { ...task, owner });
+        return res.redirect(303, taken.phase === 'staging' ? '/panel/wizard/self-host' : tasks.path(taken.id));
+    } catch (error) {
+        if (error?.code === 'WIZARD_SETUP_BUSY') return res.status(409).json({ code: error.code });
+        logger.error('[Wizard Setup] Task handoff not confirmed');
+        return res.status(503).json({ code: 'WIZARD_SETUP_UNAVAILABLE' });
+    }
 });
 
 // POST /panel/wizard/scenario

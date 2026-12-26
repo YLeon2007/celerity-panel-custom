@@ -231,8 +231,14 @@ async function finish(task, onAdmitted) {
                     current = await tasks.replace(current, { ...current, phase: 'publishing',
                         starter: { groupId: access.groupId, userProof: userPin(access.user), rosters } });
                     progress.close();
+                    progress = tasks.monitor(current, 'complete-onboarding');
+                } else {
+                    // A resumed publication must win the same CAS as handoff
+                    // before making any publication or agent calls.
+                    const rev = randomUUID();
+                    progress = tasks.monitor({ ...current, rev }, 'complete-onboarding');
+                    current = await tasks.replace(task, task, {}, rev);
                 }
-                progress = tasks.monitor(current, 'complete-onboarding');
                 if (task.phase === 'publishing') onAdmitted?.();
                 const activating = new Set();
                 try {

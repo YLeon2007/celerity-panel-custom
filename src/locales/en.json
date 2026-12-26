@@ -3385,6 +3385,8 @@
     "promptExpiredUsers": "Find and manage expired user accounts"
   },
   "wizard": {
+    "handoffHint": "Setup was started in another session. Continue here to take over the task without starting Setup again.",
+    "handoffContinue": "Continue in this session",
     "title": "Setup Wizard",
     "subtitle": "Choose how to add your first nodes.",
     "stepScenario": "Scenario",

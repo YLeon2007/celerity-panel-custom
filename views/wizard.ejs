@@ -248,7 +248,17 @@
     <div class="alert alert-error" style="margin-bottom: 20px;"><i class="ti ti-alert-circle"></i> <%= error %></div>
     <% } %>
 
-    <% if (step === 'scenario') { %>
+    <% if (step === 'handoff') { %>
+    <div class="onboarding-section">
+        <p class="onboarding-section-copy"><%= t('wizard.handoffHint') %></p>
+        <form method="POST" action="/panel/wizard/handoff">
+            <input type="hidden" name="_csrf" value="<%= typeof csrfToken === 'undefined' ? '' : csrfToken %>">
+            <input type="hidden" name="taskId" value="<%= handoff.id %>">
+            <input type="hidden" name="rev" value="<%= handoff.rev %>">
+            <button type="submit" class="btn btn-primary"><%= t('wizard.handoffContinue') %></button>
+        </form>
+    </div>
+    <% } else if (step === 'scenario') { %>
 
     <div class="onboarding-section" style="margin-bottom: 22px;">
         <div class="onboarding-section-title">

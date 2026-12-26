@@ -3480,6 +3480,8 @@
     "promptExpiredUsers": "查找并管理已过期用户账户"
   },
   "wizard": {
+    "handoffHint": "安装已在另一个会话中开始。您可以在此接管任务，无需重新启动安装。",
+    "handoffContinue": "在当前会话中继续",
     "title": "设置向导",
     "subtitle": "选择如何添加首批节点。",
     "stepScenario": "场景",

@@ -144,6 +144,7 @@ async function mount(t, { rebuild, modeledInstaller = false, mongo, userModel })
             assert.equal(filter._id, 'settings');
             assert.deepEqual(filter['deployment.completed'], { $ne: true });
             assert.deepEqual(options.writeConcern, { w: 'majority' });
+            await state.beforeSettingsWrite?.($set);
             const root = { deployment: state.deployment };
             for (const [key, expected] of Object.entries(filter)) {
                 if (key === '_id') continue;
@@ -290,11 +291,12 @@ async function mount(t, { rebuild, modeledInstaller = false, mongo, userModel })
     await once(server, 'listening');
     t.after(async () => { await new Promise(resolve => server.close(resolve)); fs.rmSync(dir, { recursive: true }); });
     const request = (uri, body, { authenticated = true, origin = 'http://panel.local', lang = 'en', sid = 'fixture', actor, json = false,
-        token, tag, method, lastEventId, firstEvent } = {}) => new Promise((resolve, reject) => {
+        token, tag, method, lastEventId, firstEvent, onFrame, apiKey } = {}) => new Promise((resolve, reject) => {
         const headers = { host: 'panel.local', origin, 'accept-language': lang };
         if (authenticated) headers['X-Fixture-Session'] = sid;
         if (actor) headers['X-Fixture-Actor'] = actor;
         if (token) headers['X-CSRF-Token'] = token;
+        if (apiKey) headers['X-API-Key'] = apiKey;
         if (tag) headers['If-Match'] = tag;
         if (lastEventId) headers['Last-Event-ID'] = lastEventId;
         const data = body && (json ? JSON.stringify(body) : new URLSearchParams(body).toString());
@@ -303,11 +305,15 @@ async function mount(t, { rebuild, modeledInstaller = false, mongo, userModel })
             headers['content-length'] = Buffer.byteLength(data);
         }
         const req = http.request({ socketPath, path: uri, method: method ?? (body ? 'POST' : 'GET'), headers, agent: false }, res => {
-            let text = '';
+            let text = '', framed = false;
             res.setEncoding('utf8');
             const done = () => resolve({ text, location: res.headers.location, status: res.statusCode, headers: res.headers });
             res.on('data', chunk => {
                 text += chunk;
+                if (!framed && text.includes('\n\n') && res.headers['content-type']?.startsWith('text/event-stream')) {
+                    framed = true;
+                    onFrame?.();
+                }
                 if (firstEvent && text.includes('\n\n') && res.headers['content-type']?.startsWith('text/event-stream')) {
                     done();
                     res.destroy();
@@ -391,6 +397,159 @@ test('only exact session, actor and task member reach the canonical read or guar
     assert.equal(state.deployment.setupTask.phase, 'abandoned');
     assert.equal((await request(`${location}/status`)).status, 404);
     assert.equal(state.ssh, 0);
+});
+
+const handoffPath = '/panel/wizard/handoff';
+const fresh = { sid: 'replacement' };
+const handoff = (request, csrf, task, options = {}) => request(handoffPath,
+    { taskId: task.id, rev: task.rev, _csrf: csrf }, { ...fresh, ...options });
+
+for (const phase of ['staging', 'awaiting', 'failed', 'unknown']) {
+    test(`wizard handoff preserves ${phase} and only the new session can continue`, async t => {
+        const { request, state, id, csrf } = await mount(t, { rebuild: true });
+        const { location } = await request(wizard, { ...submission, _csrf: csrf });
+        const task = state.deployment.setupTask;
+        if (phase === 'staging') Object.assign(task, { phase: 'staging', nodes: [] });
+        if (phase === 'unknown') task.phase = 'unknown';
+        if (phase === 'failed') Object.assign(task.nodes[0], { state: 'failed', code: 'WIZARD_SETUP_REFUSED' });
+        const before = structuredClone(task);
+        for (const lang of ['ru', 'en', 'zh-CN']) {
+            const view = await request('/panel/wizard', null, { ...fresh, lang });
+            assert.equal(view.status, 200);
+            assert.match(view.text, /action="\/panel\/wizard\/handoff"/);
+            const labels = require(`../../locales/${lang}.json`).wizard;
+            assert.ok(labels.handoffHint && view.text.includes(labels.handoffHint));
+            assert.ok(labels.handoffContinue && view.text.includes(labels.handoffContinue));
+            assert.match(view.text, new RegExp(`name="taskId" value="${before.id}"`));
+            assert.match(view.text, new RegExp(`name="rev" value="${before.rev}"`));
+            assert.equal(view.text.includes(before.owner), false);
+        }
+        for (const options of [{ authenticated: false }, { ...fresh, apiKey: 'fixture-only' }]) {
+            const page = await request('/panel/wizard', null, options);
+            assert.equal(page.text.includes(before.id) || page.text.includes(before.rev), false);
+        }
+        assert.equal((await handoff(request, 'incorrect-token', before)).status, 403);
+        assert.equal((await handoff(request, csrf, before, { apiKey: 'fixture-only' })).status, 403);
+        const response = await handoff(request, csrf, before);
+        assert.equal(response.status, 303);
+        assert.equal(response.location, phase === 'staging' ? '/panel/wizard/self-host' : location);
+        const { owner, rev } = state.deployment.setupTask;
+        assert.notEqual(owner, before.owner);
+        assert.notEqual(rev, before.rev);
+        assert.deepEqual(state.deployment.setupTask, { ...before, owner, rev });
+        assert.equal((await request(`${location}/status`)).status, 404);
+        assert.equal((await request(`${location}/events`)).status, 404);
+        assert.equal((await handoff(request, csrf, before, { sid: 'third' })).status, 409);
+        if (phase !== 'staging') {
+            assert.equal((await request(`${location}/status`, null, fresh)).status, 200);
+            assert.equal((await request(`${location}/nodes/${id}/identity`, null, fresh)).status, phase === 'unknown' ? 409 : 200);
+        }
+        const skip = await request('/panel/wizard/skip', { _csrf: csrf }, fresh);
+        assert.equal(skip.location, phase === 'unknown' ? location : '/panel/nodes');
+        assert.equal(state.deployment.setupTask.phase, phase === 'unknown' ? 'unknown' : 'abandoned');
+        if (phase !== 'unknown') assert.equal((await handoff(request, csrf, state.deployment.setupTask)).status, 404);
+        assert.equal(state.ssh, 0);
+        assert.deepEqual(state.agent, []);
+    });
+}
+
+test('wizard handoff allows one CAS winner and closes an existing SSE stream of the former owner', async t => {
+    const { request, state, csrf } = await mount(t, { rebuild: true });
+    const { location } = await request(wizard, { ...submission, _csrf: csrf });
+    const before = structuredClone(state.deployment.setupTask);
+    const gotFrame = Promise.withResolvers();
+    const stream = request(`${location}/events`, null, { onFrame: gotFrame.resolve });
+    void stream.catch(gotFrame.reject);
+    await gotFrame.promise;
+    const responses = await Promise.all([handoff(request, csrf, before), handoff(request, csrf, before, { sid: 'third' })]);
+    assert.deepEqual(responses.map(r => r.status).sort(), [303, 409]);
+    assert.equal(JSON.parse(responses.find(r => r.status === 409).text).code, 'WIZARD_SETUP_BUSY');
+    assert.match((await stream).text, /^id: [a-f0-9]+\nevent: setup-progress\ndata: .+\n\n$/);
+    assert.equal((await request(`${location}/status`)).status, 404);
+    assert.equal(state.ssh, 0);
+    assert.deepEqual(state.agent, []);
+});
+
+test('wizard handoff refuses while Setup is active', async t => {
+    const { request, state, id, csrf } = await mount(t, { rebuild: true, modeledInstaller: true });
+    const { location } = await request(wizard, { ...submission, _csrf: csrf });
+    const { route, options } = await approval(request, location, id, csrf);
+    const gate = Promise.withResolvers();
+    state.installGate = gate.promise;
+    t.after(gate.resolve);
+    assert.equal((await request(route, { identity: { trustOnFirstUse: true } }, options)).status, 202);
+    try {
+        const before = structuredClone(state.deployment.setupTask);
+        const response = await handoff(request, csrf, before);
+        assert.equal(response.status, 409);
+        assert.equal(JSON.parse(response.text).code, 'WIZARD_SETUP_BUSY');
+        assert.deepEqual(state.deployment.setupTask, before);
+    } finally { gate.resolve(); }
+    await settled(request, location, 'succeeded');
+});
+
+for (const phase of ['ready', 'publishing']) {
+    test(`wizard handoff permits explicit finish in ${phase} without reinstalling`, async t => {
+        const { request, state, id, csrf } = await mount(t, { rebuild: true, modeledInstaller: true });
+        if (phase === 'ready') state.users.set('Admin', { _id: 'c'.repeat(24), userId: 'Admin' });
+        else state.failPublish = 3;
+        const { location } = await request(wizard, { ...submission, _csrf: csrf });
+        const { route, options } = await approval(request, location, id, csrf);
+        assert.equal((await request(route, { identity: { trustOnFirstUse: true } }, options)).status, 202);
+        const failed = await settled(request, location, 'failed');
+        assert.equal(failed.nodes[0].state, 'succeeded');
+        const before = structuredClone(state.deployment.setupTask);
+        assert.equal(before.phase, phase);
+        const effects = [state.ssh, state.agent.length, state.activeWrites];
+        assert.equal((await handoff(request, csrf, before)).status, 303);
+        assert.deepEqual([state.ssh, state.agent.length, state.activeWrites], effects);
+        const { owner, rev } = state.deployment.setupTask;
+        assert.deepEqual(state.deployment.setupTask, { ...before, owner, rev });
+        if (phase === 'ready') state.users.delete('Admin');
+        const finish = opts => request(`${location}/finish`, {}, { json: true, token: csrf, ...opts });
+        assert.equal((await finish()).status, 404);
+        assert.equal((await finish(fresh)).status, 202);
+        await settled(path => request(path, null, fresh), location, 'succeeded');
+        assert.deepEqual(state.installs, [id]);
+        assert.equal((await handoff(request, csrf, state.deployment.setupTask, { sid: 'third' })).status, 404);
+    });
+}
+
+test('wizard handoff loses its original CAS when explicit finish resumes publishing', async t => {
+    const { request, state, id, csrf } = await mount(t, { rebuild: true, modeledInstaller: true });
+    state.failPublish = 3;
+    const { location } = await request(wizard, { ...submission, _csrf: csrf });
+    const { route, options } = await approval(request, location, id, csrf);
+    assert.equal((await request(route, { identity: { trustOnFirstUse: true } }, options)).status, 202);
+    await settled(request, location, 'failed');
+    const before = structuredClone(state.deployment.setupTask);
+    assert.equal(before.phase, 'publishing');
+    const entered = Promise.withResolvers(), releaseHandoff = Promise.withResolvers();
+    const publishing = Promise.withResolvers(), releasePublication = Promise.withResolvers();
+    state.beforeSettingsWrite = async ({ 'deployment.setupTask': next }) => {
+        if (next.owner !== before.owner) {
+            entered.resolve();
+            await releaseHandoff.promise;
+        } else if (next.phase === 'succeeded') {
+            publishing.resolve();
+            await releasePublication.promise;
+        }
+    };
+    const take = handoff(request, csrf, before);
+    void take.then(() => entered.reject(Error('handoff did not reach CAS')), entered.reject);
+    try {
+        await entered.promise;
+        assert.equal((await request(`${location}/finish`, {}, { json: true, token: csrf })).status, 202);
+        await publishing.promise;
+        assert.notEqual(state.deployment.setupTask.rev, before.rev);
+        releaseHandoff.resolve();
+        const denied = await take;
+        assert.equal(denied.status, 409);
+        assert.equal(JSON.parse(denied.text).code, 'WIZARD_SETUP_BUSY');
+        assert.equal(state.deployment.setupTask.owner, before.owner);
+    } finally { releaseHandoff.resolve(); releasePublication.resolve(); }
+    await settled(request, location, 'succeeded');
+    assert.deepEqual(state.installs, [id]);
 });
 
 test('a typed dependency refusal after explicit consent does not open SSH or call Setup', async t => {
