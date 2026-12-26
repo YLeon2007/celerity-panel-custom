@@ -112,8 +112,7 @@ async function manageGroup(args) {
             if (!id) throw new Error('id is required for delete');
             const group = await ServerGroup.findByIdAndDelete(id);
             if (!group) return { error: `Group '${id}' not found`, code: 404 };
-            await HyNode.updateMany({ groups: group._id }, { $pull: { groups: group._id } });
-            await HyUser.updateMany({ groups: group._id }, { $pull: { groups: group._id } });
+            await require('../../services/syncService').detachGroupAssignments(group._id);
             await invalidateGroupCaches();
             logger.info(`[MCP] Deleted group ${group.name}`);
             return { success: true, message: `Group '${group.name}' deleted` };

@@ -361,7 +361,8 @@ router.post('/users/:userId', async (req, res) => {
         const wasEnabled = user.enabled;
         const nowEnabled = updates.enabled;
 
-        await HyUser.findOneAndUpdate({ userId: req.params.userId }, { $set: updates });
+        const before = await HyUser.findOneAndUpdate({ userId: req.params.userId }, { $set: updates }).lean();
+        if (before) syncService.scheduleUserAssignmentChange(req.params.userId, before);
 
         await invalidateUserCache(req.params.userId, user.subscriptionToken);
 
@@ -373,16 +374,9 @@ router.post('/users/:userId', async (req, res) => {
         }
 
         if (wasEnabled !== nowEnabled) {
-            const updatedUser = { ...prevObj, ...updates };
             if (nowEnabled) {
-                syncService.addUserToAllXrayNodes(updatedUser).catch(err => {
-                    logger.error(`[Panel] Xray addUser error for ${req.params.userId}: ${err.message}`);
-                });
                 webhookService.emit(webhookService.EVENTS.USER_ENABLED, { userId: req.params.userId });
             } else {
-                syncService.removeUserFromAllXrayNodes(updatedUser).catch(err => {
-                    logger.error(`[Panel] Xray removeUser error for ${req.params.userId}: ${err.message}`);
-                });
                 webhookService.emit(webhookService.EVENTS.USER_DISABLED, { userId: req.params.userId });
             }
         }
@@ -560,8 +554,7 @@ router.post('/groups/:id', async (req, res) => {
 router.post('/groups/:id/delete', async (req, res) => {
     try {
         await Promise.all([
-            HyNode.updateMany({ groups: req.params.id }, { $pull: { groups: req.params.id } }),
-            HyUser.updateMany({ groups: req.params.id }, { $pull: { groups: req.params.id } }),
+            syncService.detachGroupAssignments(req.params.id),
             ServerGroup.findByIdAndDelete(req.params.id),
         ]);
         

@@ -536,7 +536,7 @@ async function manageNodeAction(args, emit, translate) {
                 const profileEdit = xrayEdit || ['type', 'cascadeRole', 'active'].some(key => Object.hasOwn(updates, key));
                 const projection = profileEdit
                     ? `${vless.EDIT_XRAY_SELECT} +${subscriberFingerprintDraft} +${publicationField}`
-                    : 'type ip virtual' + (bindGuard ? ` ${PROFILE_FIELDS} ${MODE_PATH}` : '');
+                    : 'type ip virtual active groups' + (bindGuard ? ` ${PROFILE_FIELDS} ${MODE_PATH}` : '');
                 const existing = (bindGuard || profileEdit ? null : current) ?? await HyNode.findById(id).select(projection).lean();
                 if (!existing) return { error: `Node '${id}' not found`, code: 404 };
 
@@ -611,7 +611,7 @@ async function manageNodeAction(args, emit, translate) {
                 }
                 if (bindEncryption && !node) return { error: vlessEditConflict(translate), code: 409 };
                 if (bindGuard && !node) return { error: new RealityGuardConflictError().message, code: 409 };
-                return { node };
+                return { node, before: existing };
             });
             if (result?.error) return result;
             const node = result?.node;
@@ -623,6 +623,9 @@ async function manageNodeAction(args, emit, translate) {
             // Virtual nodes have no remote service to push to — schedulePush will
             // simply emit a no-op via the existing type guards in syncService.
             const configUpdates = Object.fromEntries(Object.entries(updates).filter(([key]) => key !== MODE_PATH && key !== subscriberFingerprintDraft));
+            if (result.before && ('groups' in updates || 'active' in updates)) {
+                getSyncService().scheduleNodeAssignmentChange(result.before, node, configUpdates);
+            }
             if (Object.keys(configUpdates).length) {
                 getSyncService().schedulePush(node._id, configUpdates);
             }

@@ -375,13 +375,14 @@ router.put('/:userId', requireScope('users:write'), async (req, res) => {
         updates.enabled = recomputeEnabled(prevObj, updates);
         const nowEnabled = updates.enabled;
 
-        const updatedUser = await HyUser.findOneAndUpdate(
+        const before = await HyUser.findOneAndUpdate(
             { userId: req.params.userId },
             { $set: updates },
-            { new: true }
-        )
-        .populate('nodes', 'name ip')
-        .populate('groups', 'name color maxDevices');
+            { new: false }
+        ).lean();
+        if (before) getSyncService().scheduleUserAssignmentChange(req.params.userId, before);
+        const updatedUser = before && await HyUser.findOne({ userId: req.params.userId })
+            .populate('nodes', 'name ip').populate('groups', 'name color maxDevices');
         
         // Инвалидируем кэш
         await invalidateUserCache(req.params.userId, user.subscriptionToken);
@@ -396,14 +397,10 @@ router.put('/:userId', requireScope('users:write'), async (req, res) => {
             webhook.clearDeviceLimitNotified(req.params.userId);
         }
 
-        // Sync Xray runtime when enabled flips (was previously missing here).
         if (wasEnabled !== nowEnabled) {
-            const merged = { ...prevObj, ...updates };
             if (nowEnabled) {
-                xrayAddUser(merged);
                 webhook.emit(webhook.EVENTS.USER_ENABLED, { userId: req.params.userId });
             } else {
-                xrayRemoveUser(merged);
                 webhook.emit(webhook.EVENTS.USER_DISABLED, { userId: req.params.userId });
             }
         }
@@ -582,18 +579,20 @@ router.post('/:userId/groups', requireScope('users:write'), async (req, res) => 
             return res.status(400).json({ error: 'groups должен быть массивом' });
         }
         
-        const user = await HyUser.findOneAndUpdate(
+        const before = await HyUser.findOneAndUpdate(
             { userId: req.params.userId },
             { $addToSet: { groups: { $each: groups } } },
-            { new: true }
-        ).populate('groups', 'name color');
-        
-        if (!user) {
+            { new: false }
+        ).lean();
+
+        if (!before) {
             return res.status(404).json({ error: 'Пользователь не найден' });
         }
-        
+        getSyncService().scheduleUserAssignmentChange(req.params.userId, before);
+        const user = await HyUser.findOne({ userId: req.params.userId }).populate('groups', 'name color');
+
         // Инвалидируем кэш
-        await invalidateUserCache(req.params.userId, user.subscriptionToken);
+        await invalidateUserCache(req.params.userId, before.subscriptionToken);
         
         logger.info(`[Users API] Added groups to user ${req.params.userId}`);
         res.json(user);
@@ -607,18 +606,20 @@ router.post('/:userId/groups', requireScope('users:write'), async (req, res) => 
  */
 router.delete('/:userId/groups/:groupId', requireScope('users:write'), async (req, res) => {
     try {
-        const user = await HyUser.findOneAndUpdate(
+        const before = await HyUser.findOneAndUpdate(
             { userId: req.params.userId },
             { $pull: { groups: req.params.groupId } },
-            { new: true }
-        ).populate('groups', 'name color');
-        
-        if (!user) {
+            { new: false }
+        ).lean();
+
+        if (!before) {
             return res.status(404).json({ error: 'Пользователь не найден' });
         }
-        
+        getSyncService().scheduleUserAssignmentChange(req.params.userId, before);
+        const user = await HyUser.findOne({ userId: req.params.userId }).populate('groups', 'name color');
+
         // Инвалидируем кэш
-        await invalidateUserCache(req.params.userId, user.subscriptionToken);
+        await invalidateUserCache(req.params.userId, before.subscriptionToken);
         
         logger.info(`[Users API] Removed group ${req.params.groupId} from user ${req.params.userId}`);
         res.json(user);
@@ -662,20 +663,15 @@ router.post('/sync-from-main', requireScope('users:write'), async (req, res) => 
                     }
                     
                     if (Object.keys(updates).length > 0) {
-                        await HyUser.updateOne({ userId }, { $set: updates });
+                        const before = await HyUser.findOneAndUpdate({ userId }, { $set: updates }, { new: false }).lean();
+                        if (before) getSyncService().scheduleUserAssignmentChange(userId, before);
                         changed.push({ userId, subscriptionToken: existing.subscriptionToken });
                         updated++;
 
-                        // When main pushes an enable/disable flip, propagate it
-                        // to Xray runtime too — otherwise sub-panel DB and node
-                        // state desync (Xray has no realtime auth callback).
                         if (updates.enabled !== undefined) {
-                            const merged = { ...existing.toObject(), ...updates };
                             if (updates.enabled) {
-                                xrayAddUser(merged);
                                 webhook.emit(webhook.EVENTS.USER_ENABLED, { userId });
                             } else {
-                                xrayRemoveUser(merged);
                                 webhook.emit(webhook.EVENTS.USER_DISABLED, { userId });
                             }
                         }

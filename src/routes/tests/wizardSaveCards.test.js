@@ -196,7 +196,21 @@ async function mount(t, { rebuild, modeledInstaller = false, mongo }) {
             '../../models/settingsModel': Settings, '../../services/rebuildMode': fixtures.mode,
             '../../services/cryptoService': parent?.filename === accessPath
                 ? original.call(this, name, parent, ...args) : fixtures.crypto,
-            '../../services/syncService': { finishXraySetup: modeledInstaller ? finished : remote, _agentRequest: agent },
+            '../../services/syncService': {
+                finishXraySetup: modeledInstaller ? finished : remote, _agentRequest: agent,
+                _getUsersForNode: () => User.find(),
+                async syncNodeAssignments(id, { nodeLock, isCurrent, verify }) {
+                    assert.ok(underFence);
+                    assert.equal(nodeLock, id);
+                    const node = state.rows.get(id);
+                    if (!node.active) return;
+                    const flow = require('../../services/buildAgentConfig').buildAgentConfig(node).inbounds[0].flow;
+                    const users = (await User.find()).map(row => ({ id: row.xrayUuid, email: row.userId, flow }));
+                    if (isCurrent?.(users)) return;
+                    await verify();
+                    await agent(node, 'POST', '/sync', { users }, nodeLock);
+                },
+            },
             '../../services/sshKeyService': {}, '../../services/nodeSetup': fixtures.setup,
             '../../services/xrayNodeAutoSetup': { setupXrayForRole: modeledInstaller ? install : remote, isXrayBridge: () => false },
             '../../services/nodeSSH': remote,
@@ -375,7 +389,7 @@ test('a typed dependency refusal after explicit consent does not open SSH or cal
     assert.deepEqual(state.installs, []);
 });
 
-test('an ordinary Xray agent accepts only the scoped starter delta and then supplies matching runtime proof', async t => {
+test('an ordinary Xray agent accepts the scoped starter delta, proves runtime and syncs after publication', async t => {
     const { request, state, id, csrf } = await mount(t, { rebuild: true, modeledInstaller: true });
     state.agentAcceptsDelta = true;
     const { location } = await request(wizard, { ...submission, _csrf: csrf });
@@ -383,7 +397,7 @@ test('an ordinary Xray agent accepts only the scoped starter delta and then supp
     assert.equal((await request(route, { identity: { trustOnFirstUse: true } }, options)).status, 202);
     const outcome = await settled(request, location, 'succeeded');
     assert.equal(outcome.subscription.userId, 'admin');
-    assert.deepEqual(state.agent.map(row => [row.id, row.endpoint]), [[id, '/users']]);
+    assert.deepEqual(state.agent.map(row => [row.id, row.endpoint]), [[id, '/users'], [id, '/sync']]);
 });
 
 test('existing active cards are not staged by Setup (explicit save-only remains non-destructive)', async t => {

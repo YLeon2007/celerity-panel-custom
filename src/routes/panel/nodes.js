@@ -1144,9 +1144,11 @@ router.post('/nodes/:id', requireSensitiveNodeFormCsrf, async (req, res) => {
         // unlike cosmetic edits they can change which runtime is managed.
         const lifecycleChanged = before.type !== after.type || before.cascadeRole !== after.cascadeRole
             || before.active !== after.active;
+        const { [PIN_FIELD]: _private, [subscriberFingerprintDraft]: _draft, ...runtimeUpdates } = updates;
+        const push = lifecycleChanged ? runtimeUpdates : changedUpdates;
+        syncService.scheduleNodeAssignmentChange(before, after, push);
         if (lifecycleChanged || Object.keys(changedUpdates).length) {
-            const { [PIN_FIELD]: _private, [subscriberFingerprintDraft]: _draft, ...runtimeUpdates } = updates;
-            syncService.schedulePush(nodeId, lifecycleChanged ? runtimeUpdates : changedUpdates);
+            syncService.schedulePush(nodeId, push);
         }
 
         // Invalidate active-nodes, subscription, and dashboard caches so ranking/config changes apply immediately

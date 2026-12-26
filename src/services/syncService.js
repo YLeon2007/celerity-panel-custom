@@ -68,14 +68,47 @@ function logRebuildUserSyncCheck(stage, checkId) {
     catch { /* Diagnostics must not change the outcome. */ }
 }
 
-function inheritedNodeUsersFilter(node) {
-    const nodeGroupIds = (node.groups || []).map(g => g._id?.toString() || g.toString());
-    return {
-        // Implicit assignment applies only when the user has no explicit nodes.
-        groups: nodeGroupIds.length ? { $in: node.groups } : { $size: 0 },
-        $or: [{ nodes: { $size: 0 } }, { nodes: { $exists: false } }],
-    };
+const refId = value => String(value?._id ?? value);
+const sameRefs = (left, right) => {
+    if (!Array.isArray(left) || !Array.isArray(right)) return left === right;
+    const ids = new Set(left.map(refId));
+    const other = new Set(right.map(refId));
+    return ids.size === other.size && [...ids].every(id => other.has(id));
+};
+const assignmentQuery = {
+    contains: (field, id) => ({ [field]: id }),
+    overlaps: (field, ids) => ({ [field]: { $in: ids } }),
+    empty: (field, allowMissing = false) => allowMissing
+        ? { $or: [{ [field]: { $size: 0 } }, { [field]: { $exists: false } }] } : { [field]: { $size: 0 } },
+    and: (left, right) => ({ ...left, ...right }),
+};
+function nodeUserAssignment(node, { contains, overlaps, empty, and } = assignmentQuery) {
+    return [contains('nodes', node._id), and(
+        node.groups?.length ? overlaps('groups', node.groups) : empty('groups'),
+        empty('nodes', true), // Explicit assignment overrides inherited groups.
+    )];
 }
+const inheritedNodeUsersFilter = node => nodeUserAssignment(node)[1];
+
+// Use the same assignment rule for the exact preimage of a user write.
+function wasAssigned(node, user) {
+    if (user?.enabled !== true || !user.xrayUuid) return false;
+    const contains = (field, id) => Array.isArray(user[field]) && user[field].some(ref => refId(ref) === refId(id));
+    return nodeUserAssignment(node, {
+        contains,
+        overlaps: (field, ids) => ids.some(id => contains(field, id)),
+        empty: (field, allowMissing) => (Array.isArray(user[field]) && user[field].length === 0) ||
+            (allowMissing && user[field] === undefined),
+        and: (left, right) => left && right,
+    }).some(Boolean);
+}
+
+const agentRosterNode = node => node?.active === true && node.type === 'xray' && !!node.xray?.agentToken;
+const rosterEqual = (before, after) => {
+    const entries = rows => rows.map(row => JSON.stringify([row.email, row.id, row.flow])).sort();
+    const a = entries(before), b = entries(after);
+    return a.length === b.length && a.every((entry, i) => entry === b[i]);
+};
 
 function xrayUserSyncPayload(users, security, transport, configuredFlow) {
     const flow = ((security === 'reality' || security === 'tls') && transport === 'tcp')
@@ -578,7 +611,7 @@ class SyncService {
      * Add a single user to a running Xray node via Agent HTTP API.
      * No SSH, no restart needed.
      */
-    async addXrayUser(node, user) {
+    async addXrayUser(node, user, nodeLock) {
         if (!user.xrayUuid) {
             logger.warn(`[Agent] User ${user.userId} has no xrayUuid, skipping`);
             return false;
@@ -594,7 +627,7 @@ class SyncService {
                 id: user.xrayUuid,
                 email: user.userId,
                 flow,
-            });
+            }, nodeLock);
             logger.info(`[Agent] Added user ${user.userId} to ${node.name}`);
             return true;
         } catch (error) {
@@ -607,9 +640,9 @@ class SyncService {
      * Remove a single user from a running Xray node via Agent HTTP API.
      * No SSH, no restart needed.
      */
-    async removeXrayUser(node, user) {
+    async removeXrayUser(node, user, nodeLock) {
         try {
-            await this._agentRequest(node, 'DELETE', `/users/${encodeURIComponent(user.userId)}`);
+            await this._agentRequest(node, 'DELETE', `/users/${encodeURIComponent(user.userId)}`, null, nodeLock);
             logger.info(`[Agent] Removed user ${user.userId} from ${node.name}`);
             return true;
         } catch (error) {
@@ -621,7 +654,14 @@ class SyncService {
     /**
      * Get all enabled users for a given node (by groups or explicit node list)
      */
-    async _getUsersForNode(node, userIds) {
+    async _getUsersForNode(node, userIds, { forAssignment = false } = {}) {
+        const [explicit, inherited] = nodeUserAssignment(node);
+        if (forAssignment) {
+            // One read: a switch between group and explicit assignment cannot
+            // fall between two independent queries.
+            return primaryMajority(HyUser.find({ enabled: true, ...(userIds && { userId: { $in: userIds } }),
+                $or: [explicit, inherited] }).select('userId xrayUuid'));
+        }
         const criteria = { enabled: true };
         const read = filter => {
             const query = HyUser.find({ ...criteria, ...filter });
@@ -632,9 +672,9 @@ class SyncService {
             criteria.userId = { $in: userIds };
         }
         // Users with explicit node assignment
-        const byNodes = await read({ nodes: node._id });
+        const byNodes = await read(explicit);
         // Users linked via groups
-        const byGroups = await read(inheritedNodeUsersFilter(node));
+        const byGroups = await read(inherited);
         // Merge and deduplicate by userId
         const seen = new Set();
         return [...byNodes, ...byGroups].filter(u => {
@@ -801,6 +841,87 @@ class SyncService {
         return topologyManagesNodeConfig(node);
     }
 
+    #withRosterWriter(nodeId, work, nodeLock) {
+        const { withClassicAgentWriter, withNode } = require('./rebuildLocks');
+        return require('./rebuildMode').isRebuildEnabled()
+            ? withClassicAgentWriter(nodeId, work, nodeLock) : withNode(nodeId, work);
+    }
+
+    // The write's preimage is only for deciding which nodes changed. A queued
+    // task never sends an earlier document or the request's groups/credentials.
+    scheduleUserAssignmentChange(userId, before) {
+        const run = async () => {
+            const current = await primaryMajority(HyUser.findOne({ userId }).select('enabled groups nodes xrayUuid'));
+            if (before && current && before.enabled === current.enabled && before.xrayUuid === current.xrayUuid &&
+                sameRefs(before.groups, current.groups) && sameRefs(before.nodes, current.nodes)) return;
+            const nodes = await primaryMajority(HyNode.find({ type: 'xray', active: true }).select('type active groups xray.agentToken'));
+            await Promise.all(nodes.filter(node => agentRosterNode(node) && (wasAssigned(node, before) || wasAssigned(node, current)))
+                .map(node => this.#withRosterWriter(node._id, async lease => {
+                    const fresh = await primaryMajority(HyNode.findById(node._id));
+                    if (!agentRosterNode(fresh)) return;
+                    const [user] = await this._getUsersForNode(fresh, [userId], { forAssignment: true });
+                    const assigned = !!user?.xrayUuid;
+                    if (assigned !== wasAssigned(fresh, before)) {
+                        if (assigned) await this.addXrayUser(fresh, user, lease);
+                        else await this.removeXrayUser(fresh, { userId }, lease);
+                    }
+                }).catch(error => this.#logRosterError(node._id, error))));
+        };
+        run().catch(error => logger.warn(`[Agent] user assignment update failed: ${redactVlessDiagnostics(error.message)}`));
+    }
+
+    #logRosterError(nodeId, error) {
+        logger.warn(`[Agent] Node ${nodeId}: user sync failed: ${redactVlessDiagnostics(error.message)}`);
+    }
+
+    async #sendXrayUserRoster(node, userPayload, nodeLock) {
+        await this._agentRequest(node, 'POST', '/sync', { users: userPayload }, nodeLock);
+        logger.info(`[Xray Sync] Node ${node.name}: synced ${userPayload.length} users via agent`);
+    }
+
+    // A users-only publication shares Sync's wire path, but never updates MAIN,
+    // restarts Xray or overwrites health. An activation can borrow its live lease
+    // and compare the exact roster sent before publishing active=true.
+    async syncNodeAssignments(nodeId, { nodeLock, sent, isCurrent, verify } = {}) {
+        try {
+            await this.#withRosterWriter(nodeId, async lease => {
+                const node = await primaryMajority(HyNode.findById(nodeId));
+                if (!agentRosterNode(node)) return;
+                const users = await this._getUsersForNode(node, undefined, { forAssignment: true });
+                const { security, transport, flow } = node.xray;
+                const roster = xrayUserSyncPayload(users, security, transport, flow);
+                if ((sent && rosterEqual(sent, roster)) || isCurrent?.(roster)) return;
+                await verify?.();
+                await this.#sendXrayUserRoster(node, roster, lease);
+            }, nodeLock);
+        } catch (error) {
+            this.#logRosterError(nodeId, error);
+        }
+    }
+
+    scheduleNodeAssignmentChange(before, after, configUpdates) {
+        if (!agentRosterNode(after) || (before?.active && sameRefs(before.groups ?? [], after.populated?.('groups') ?? after.groups ?? []))) return;
+        // A stock config edit that already schedules a full Sync reads the
+        // committed roster itself. Do not add a second agent call for it.
+        if (configUpdates && canAutoPush(after) && hasConfigRelevantUpdates(configUpdates)) return;
+        void this.syncNodeAssignments(after._id);
+    }
+
+    async detachGroupAssignments(groupId) {
+        const [nodes, orphan] = await Promise.all([
+            HyNode.find({ type: 'xray', active: true, groups: groupId }).select('_id').lean(),
+            HyUser.exists({ enabled: true, ...inheritedNodeUsersFilter({ groups: [groupId] }),
+                $and: [{ groups: { $size: 1 } }], xrayUuid: { $exists: true, $nin: ['', null] } }),
+        ]);
+        await Promise.all([
+            HyNode.updateMany({ groups: groupId }, { $pull: { groups: groupId } }),
+            HyUser.updateMany({ groups: groupId }, { $pull: { groups: groupId } }),
+        ]);
+        if (orphan) nodes.push(...await HyNode.find({ type: 'xray', active: true,
+            $or: [{ groups: { $size: 0 } }, { groups: { $exists: false } }] }).select('_id').lean());
+        for (const id of new Set(nodes.map(refId))) void this.syncNodeAssignments(id);
+    }
+
     /**
      * Add user to all active Xray nodes they belong to (fire-and-forget safe)
      */
@@ -835,13 +956,13 @@ class SyncService {
      * SSH is only used for the config upload. If agent is not yet installed,
      * falls back to SSH restart.
      */
-    async updateXrayNodeConfig(node, { nodeLock, onStarted, canPush } = {}) {
+    async updateXrayNodeConfig(node, { nodeLock, onStarted, canPush, onUsersSynced } = {}) {
         if (require('./rebuildMode').isRebuildEnabled()) {
             const { withClassicAgentWriter } = require('./rebuildLocks');
             const { withNodeWrite, nodeWriteVerifier, assertRelaySetupAllowed } = require('./rebuildRelayRoleGuard');
             const { rebuildManagesClientConfig: manages } = require('./rebuildClientConfigOwnership');
             const sync = (current, topologyManaged, token) => this.#updateXrayNodeConfig(current, {
-                topologyManaged, allowedStatuses: undefined, fenced: true, nodeLock: token, onStarted,
+                topologyManaged, allowedStatuses: undefined, fenced: true, nodeLock: token, onStarted, onUsersSynced,
                 // Borrowed writers keep their existing result; this Sync's
                 // refusal cannot establish the enclosing operation's outcome.
                 reportMainMarkRefusal: nodeLock === undefined,
@@ -884,19 +1005,19 @@ class SyncService {
         // ownership read must not authorize a classic rewrite.
         const topologyManaged = await this._topologyManagesNode(node);
         const fenced = !topologyManaged && resolveL2tpExecutionAuthorization(writerEnv).enableInstallAdmission;
-        const update = () => this.#updateXrayNodeConfig(node, { topologyManaged, allowedStatuses, fenced });
+        const update = () => this.#updateXrayNodeConfig(node, { topologyManaged, allowedStatuses, fenced, onUsersSynced });
         // Managed nodes keep their existing user-only path. Classic writers
         // recheck the durable veto inside the acquired generation before work.
-        return topologyManaged ? update() : withClassicNodeConfigWrite({
+        return this.#withRosterWriter(node._id, () => topologyManaged ? update() : withClassicNodeConfigWrite({
             nodeId: node._id, kind: 'sync-xray', env: writerEnv,
-        }, update);
+        }, update));
     }
 
     isMainDriftMarkRefusal(error) {
         return this.#mainDriftMarkRefusals.has(error);
     }
 
-    async #updateXrayNodeConfig(node, { topologyManaged, allowedStatuses, fenced, reportMainMarkRefusal, nodeLock, onStarted }) {
+    async #updateXrayNodeConfig(node, { topologyManaged, allowedStatuses, fenced, reportMainMarkRefusal, nodeLock, onStarted, onUsersSynced }) {
         // Keep the old best-effort behavior dormant, but never turn a swallowed
         // error/nonzero/unknown remote completion into verified fence release.
         let completionFailed = false;
@@ -1204,8 +1325,8 @@ class SyncService {
                 const { security, transport, flow } = node.xray || {};
                 const userPayload = xrayUserSyncPayload(users, security, transport, flow);
 
-                await this._agentRequest(node, 'POST', '/sync', { users: userPayload }, nodeLock);
-                logger.info(`[Xray Sync] Node ${node.name}: synced ${userPayload.length} users via agent`);
+                await this.#sendXrayUserRoster(node, userPayload, nodeLock);
+                onUsersSynced?.(userPayload);
             } catch (error) {
                 if (fenced) return false;
                 const detail = redactVlessDiagnostics(error.message);

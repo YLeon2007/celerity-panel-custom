@@ -187,7 +187,9 @@ async function manageUser(args, emit) {
             updates.enabled = recomputeEnabled(prevObj, updates);
             const nowEnabled = updates.enabled;
 
-            const updated = await HyUser.findOneAndUpdate({ userId }, { $set: updates }, { new: true })
+            const before = await HyUser.findOneAndUpdate({ userId }, { $set: updates }, { new: false }).lean();
+            if (before) getSyncService().scheduleUserAssignmentChange(userId, before);
+            const updated = before && await HyUser.findOne({ userId })
                 .populate('nodes', 'name ip')
                 .populate('groups', 'name color');
 
@@ -202,15 +204,10 @@ async function manageUser(args, emit) {
                 webhook.clearDeviceLimitNotified(userId);
             }
 
-            // Sync Xray runtime when enabled flips (was previously missing here).
             if (wasEnabled !== nowEnabled) {
-                const sync = getSyncService();
-                const merged = { ...prevObj, ...updates };
                 if (nowEnabled) {
-                    sync.addUserToAllXrayNodes(merged).catch(() => {});
                     webhook.emit(webhook.EVENTS.USER_ENABLED, { userId });
                 } else {
-                    sync.removeUserFromAllXrayNodes(merged).catch(() => {});
                     webhook.emit(webhook.EVENTS.USER_DISABLED, { userId });
                 }
             }

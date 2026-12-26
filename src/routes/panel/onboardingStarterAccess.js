@@ -26,6 +26,7 @@ const tokenPattern = /^[A-Za-z0-9_-]{1,128}(?![\s\S])/;
 const idOf = row => String(row?._id ?? row);
 const hasId = (ids, id) => ids?.some(value => idOf(value) === idOf(id));
 const requireAck = ack => { if (ack?.acknowledged !== true) throw tasks.unavailable(); };
+const rosterPin = users => pin(users.map(row => JSON.stringify([row.email, row.id, row.flow])).sort());
 const attemptDb = async fn => {
     for (let n = 0; n < 3; n++) {
         try { return await fn(); }
@@ -78,7 +79,9 @@ async function prepareAccess(task, verify) {
         if (existing.nodes?.length) update.$addToSet.nodes = { $each: ids };
         if (!existing.xrayUuid) update.$set.xrayUuid = randomUUID();
         if (!existing.subscriptionToken) update.$set.subscriptionToken = randomBytes(8).toString('hex');
-        requireAck(await HyUser.updateOne({ _id: existing._id, updatedAt: existing.updatedAt }, update, tasks.writing));
+        const result = await HyUser.updateOne({ _id: existing._id, updatedAt: existing.updatedAt }, update, tasks.writing);
+        requireAck(result);
+        if (result.matchedCount) sync.scheduleUserAssignmentChange(userId, existing);
     }
     return checkedAccess(task, { groupId: idOf(group) });
 }
@@ -120,21 +123,20 @@ async function scopedAgentUsers(node, user, nodeLock, beforeAgent) {
         // A stock first-boot agent has no users.json and refuses a delta. Its
         // recovery /sync takes the exact full assigned roster, only on this node.
         if (error?.code !== 'AGENT_HTTP_ERROR' || error.httpStatus !== 503) throw error;
-        const groups = node.groups?.length ? { $in: node.groups } : { $size: 0 };
-        const rows = await tasks.primary(HyUser.find({ enabled: true, $or: [{ nodes: node._id },
-            { groups, $or: [{ nodes: { $size: 0 } }, { nodes: { $exists: false } }] }] }).select('userId xrayUuid')).lean();
+        const rows = await sync._getUsersForNode(node, undefined, { forAssignment: true });
         const users = rows.map(row => ({ id: row.xrayUuid, email: row.userId, flow }));
         if (!users.every(row => validUuid(row.id) && typeof row.email === 'string' && row.email.length)
             || !users.some(row => row.id === expected.id && row.email === expected.email)) throw tasks.unavailable();
         await beforeAgent();
         const response = await sync._agentRequest(node, 'POST', '/sync', { users }, nodeLock);
         if (response?.status !== 200 || response.data?.errors !== 0) throw tasks.unavailable();
+        return rosterPin(users);
     }
 }
 
 async function verifyXray(node, user, nodeLock, onDispatch) {
     await assertRelaySetupAllowed(node);
-    await identity.withSetupIdentity(node, async () => {
+    return identity.withSetupIdentity(node, async () => {
         // Setup already enrolled this card. Recheck the same pinned host; this
         // session has only a bounded read-only HandlerService observation.
         const conn = await identity.connectSetupSSH(node);
@@ -143,7 +145,7 @@ async function verifyXray(node, user, nodeLock, onDispatch) {
         if (!Number.isInteger(apiPort) || apiPort < 1 || apiPort > 65535) throw tasks.unavailable();
         const { inbounds } = buildAgentConfig(node);
         if (inbounds.length > 16 || !inbounds.every(({ tag }) => typeof tag === 'string' && /^[a-zA-Z0-9_.-]{1,80}(?![\s\S])/.test(tag))) throw tasks.unavailable();
-        await scopedAgentUsers(node, user, nodeLock, async () => {
+        const sent = await scopedAgentUsers(node, user, nodeLock, async () => {
             await identity.verifySetupIdentity(node);
             onDispatch();
         });
@@ -157,12 +159,14 @@ async function verifyXray(node, user, nodeLock, onDispatch) {
                 || (got.account?.flow ?? '') !== flow || got.account?._TypedMessage_ !== 'xray.proxy.vless.Account') throw tasks.unavailable();
         }
         await identity.verifySetupIdentity(node);
+        return sent;
     });
 }
 
-async function publish(task, verify) {
+async function publish(task, verify, activating) {
     const access = await checkedAccess(task, task.starter, true);
     await verify();
+    for (const card of access.cards) if (!card.active && card.type === 'xray') activating.add(idOf(card));
     requireAck(await HyNode.updateMany({ _id: { $in: task.nodes.map(row => row.id) }, active: false }, { $set: { active: true } }, tasks.writing));
     const { cards, user } = await checkedAccess(task, task.starter, true);
     if (cards.some(card => card.active !== true)) throw tasks.unavailable();
@@ -194,19 +198,35 @@ async function finish(task, onAdmitted) {
                     await invalidateGroupsCache();
                     await invalidateUserCache(access.user.userId, access.user.subscriptionToken);
                     progress.advance('verify-access');
+                    const rosters = {};
                     for (const node of access.cards) {
                         await verify();
-                        if (node.type === 'xray') await verifyXray(node, access.user, leaseFor(node._id), () => { issued = true; });
-                        else await verifyHysteria(access.user);
+                        if (node.type === 'xray') {
+                            const sent = await verifyXray(node, access.user, leaseFor(node._id), () => { issued = true; });
+                            if (sent) rosters[idOf(node)] = sent;
+                        } else await verifyHysteria(access.user);
                     }
                     await verify();
                     current = await tasks.replace(current, { ...current, phase: 'publishing',
-                        starter: { groupId: access.groupId, userProof: userPin(access.user) } });
+                        starter: { groupId: access.groupId, userProof: userPin(access.user), rosters } });
                     progress.close();
                 }
                 progress = tasks.monitor(current, 'complete-onboarding');
                 if (task.phase === 'publishing') onAdmitted?.();
-                await attemptDb(() => publish(current, verify));
+                const activating = new Set();
+                try {
+                    await attemptDb(() => publish(current, verify, activating));
+                } finally {
+                    // Stay under the original node leases and outside DB
+                    // retries: a lost agent reply is not retried.
+                    for (const id of activating) {
+                        const sent = current.starter.rosters?.[id];
+                        await sync.syncNodeAssignments(id, { nodeLock: leaseFor(id), verify,
+                            // A starter delta only proves admin, not the roster.
+                            isCurrent: sent && (users => rosterPin(users) === sent),
+                        });
+                    }
+                }
             });
         }, { allowStaleUnlock: false });
     } catch (error) {

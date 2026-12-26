@@ -74,13 +74,13 @@ async function disableNodeRuntime(node) {
     }
 }
 
-async function startNodeRuntime(node, nodeLock) {
+async function startNodeRuntime(node, nodeLock, onUsersSynced) {
     if (node.type === 'virtual') {
         return { success: true, attempted: false, reason: 'virtual node' };
     }
 
     if (node.type === 'xray' && node.xray?.agentToken) {
-        const synced = await syncService.updateNodeConfig(node, { nodeLock });
+        const synced = await syncService.updateNodeConfig(node, { nodeLock, onUsersSynced });
         return synced
             ? { success: true, attempted: true, service: 'xray', via: 'agent-sync' }
             : { success: false, attempted: true, service: 'xray', via: 'agent-sync', error: 'Node startup could not be confirmed' };
@@ -96,7 +96,7 @@ async function startNodeRuntime(node, nodeLock) {
 async function setNodeActive(req, res, active) {
     try {
         const reply = (status, body) => ({ status, body });
-        const result = await withNodeWrite(req.params.id, async (options, current, verify, nodeLock) => {
+        const write = async (options, current, verify, nodeLock) => {
             const node = current ?? await HyNode.findById(req.params.id);
             if (!node) {
                 return reply(404, { error: 'Node not found' });
@@ -136,8 +136,9 @@ async function setNodeActive(req, res, active) {
             const encryptionError = checkVlessEncryption(node, node.xrayVersion);
             if (encryptionError) return reply(400, { error: encryptionError });
             let runtime;
+            let sent;
             try {
-                runtime = await startNodeRuntime(node, nodeLock);
+                runtime = await startNodeRuntime(node, nodeLock, users => { sent = users; });
             } catch (error) {
                 if (describeRoleError(error, res.locals.t)) throw error;
                 runtime = { success: false, attempted: true, error: error.message };
@@ -190,10 +191,32 @@ async function setNodeActive(req, res, active) {
 
             logger.info(`[Nodes API] Enabled node ${node.name}`);
 
-            return reply(200, { success: true, node: redactNode(enabledNode), runtime });
+            const result = reply(200, { success: true, node: redactNode(enabledNode), runtime });
+            if (!node.active && enabledNode && sent) {
+                // Reply without waiting for the corrective read or agent,
+                // but keep the original lease through both.
+                res.status(result.status).json(result.body);
+                await syncService.syncNodeAssignments(node._id, { nodeLock, sent, verify });
+            }
+            return result;
+        };
+        const result = await withNodeWrite(req.params.id, async (options, current, verify, nodeLock) => {
+            if (nodeLock !== undefined || !active) return write(options, current, verify, nodeLock);
+            // Classic mode has no Apply lease. Join the same local queue as
+            // classic Sync and roster writes for an agent-backed Enable.
+            const node = await HyNode.findById(req.params.id);
+            if (!node) return reply(404, { error: 'Node not found' });
+            if (node?.type !== 'xray' || !node.xray?.agentToken) return write(options, node, verify);
+            return require('../services/rebuildLocks').withNode(node._id, async lease =>
+                write(options, await HyNode.findById(req.params.id), verify, lease));
         }, { requireRemoval: true });
+        if (res.headersSent) return;
         return result ? res.status(result.status).json(result.body) : res.status(404).json({ error: 'Node not found' });
     } catch (error) {
+        if (res.headersSent) {
+            logger.error(`[Nodes API] Enable completion error: ${error.message}`);
+            return;
+        }
         if (sendNodeWriteConflict(res, error)) return;
         logger.error(`[Nodes API] ${active ? 'Enable' : 'Disable'} node error: ${error.message}`);
         res.status(500).json({ error: error.message });
@@ -499,7 +522,7 @@ router.put('/:id', requireScope('nodes:write'), (req, res, next) => {
             const profileEdit = updates.xray || ['type', 'cascadeRole', 'active'].some(key => Object.hasOwn(updates, key));
             const projection = profileEdit
                 ? `${vless.EDIT_XRAY_SELECT} +${subscriberFingerprintDraft} +${publicationField}`
-                : `type ip virtual${guardMode !== undefined ? ` ${PROFILE_FIELDS} ${MODE_PATH}` : ''}`;
+                : `type ip virtual active groups${guardMode !== undefined ? ` ${PROFILE_FIELDS} ${MODE_PATH}` : ''}`;
             const existing = (bindGuard || profileEdit ? null : current) ?? await HyNode.findById(req.params.id).select(projection).lean();
             if (!existing) {
                 return null;
@@ -593,7 +616,7 @@ router.put('/:id', requireScope('nodes:write'), (req, res, next) => {
                 await verify();
                 await HyNode.updateMany({ ip: existing.ip, _id: { $ne: node._id } }, { $set: sshUpdates }, options);
             }
-            return { node };
+            return { node, before: existing };
         });
         if (result?.stale) throw new RealityGuardConflictError();
         if (result?.staleEncryption) return res.status(409).json({ error: vlessEditConflict(res.locals.t) });
@@ -603,6 +626,9 @@ router.put('/:id', requireScope('nodes:write'), (req, res, next) => {
 
         // Auto-push config to the node if any config-affecting field changed.
         const configUpdates = Object.fromEntries(Object.entries(updates).filter(([key]) => key !== MODE_PATH && key !== subscriberFingerprintDraft));
+        if (result.before && ('groups' in updates || 'active' in updates)) {
+            syncService.scheduleNodeAssignmentChange(result.before, node, configUpdates);
+        }
         if (Object.keys(configUpdates).length) {
             syncService.schedulePush(node._id, configUpdates);
         }
@@ -841,15 +867,17 @@ router.post('/:id/groups', requireScope('nodes:write'), async (req, res) => {
             return res.status(400).json({ error: 'groups должен быть массивом' });
         }
         
-        const node = await HyNode.findByIdAndUpdate(
+        const before = await HyNode.findByIdAndUpdate(
             req.params.id,
             { $addToSet: { groups: { $each: groups } } },
-            { new: true }
-        ).populate('groups', 'name color');
-        
+            { new: false }
+        ).lean();
+        const node = before && await HyNode.findById(req.params.id).populate('groups', 'name color');
+
         if (!node) {
             return res.status(404).json({ error: 'Node not found' });
         }
+        syncService.scheduleNodeAssignmentChange(before, node);
         
         // Инвалидируем кэш
         await invalidateNodesCache();
@@ -866,15 +894,17 @@ router.post('/:id/groups', requireScope('nodes:write'), async (req, res) => {
  */
 router.delete('/:id/groups/:groupId', requireScope('nodes:write'), async (req, res) => {
     try {
-        const node = await HyNode.findByIdAndUpdate(
+        const before = await HyNode.findByIdAndUpdate(
             req.params.id,
             { $pull: { groups: req.params.groupId } },
-            { new: true }
-        ).populate('groups', 'name color');
-        
+            { new: false }
+        ).lean();
+        const node = before && await HyNode.findById(req.params.id).populate('groups', 'name color');
+
         if (!node) {
             return res.status(404).json({ error: 'Node not found' });
         }
+        syncService.scheduleNodeAssignmentChange(before, node);
         
         // Инвалидируем кэш
         await invalidateNodesCache();
