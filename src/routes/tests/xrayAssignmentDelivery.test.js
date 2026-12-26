@@ -416,6 +416,57 @@ test('HOLD: removing a duplicated last group adds only inherited users to group-
     assert.deepEqual(names(calls.find(call => call.nodeId === N0)), ['alice']);
 });
 
+for (const mode of ['enable before pull', 'UUID before pull', 'explicit becomes inherited before pull', 'enable after detach']) {
+    test(`FIX2 group detach: ${mode}`, { timeout: 10000 }, async t => {
+        const after = mode === 'enable after detach';
+        const enabling = after || mode === 'enable before pull';
+        await seed({ enabled: !enabling, groups: [A, A], nodes: mode.startsWith('explicit') ? [NX] : [], others: [
+            { userId: 'disabled', enabled: false, groups: [A, A] },
+            { userId: 'explicit', groups: [A, A], nodes: [NX] },
+            { userId: 'missing', groups: [A, A] },
+            { userId: 'multigroup', groups: [A, B] },
+        ] });
+        const unset = mode === 'UUID before pull' ? ['alice', 'missing'] : ['missing'];
+        await User.collection.updateMany({ userId: { $in: unset } }, { $unset: { xrayUuid: '' } });
+        await Node.updateOne({ _id: NA }, { $set: { groups: [A, A, B] } });
+        const reached = Promise.withResolvers(), release = Promise.withResolvers();
+        const userPull = User.updateMany, nodePull = Node.updateMany;
+        t.mock.method(User, 'updateMany', async function (...args) {
+            if (args[1]?.$pull?.groups) { reached.resolve(); await release.promise; }
+            return userPull.apply(this, args);
+        });
+        t.mock.method(Node, 'updateMany', async function (...args) {
+            if (args[1]?.$pull?.groups) await release.promise;
+            return nodePull.apply(this, args);
+        });
+
+        const deletion = manageGroup({ action: 'delete', id: A });
+        const before = mode === 'enable before pull' ? [agentDelta(NA, true)] : [];
+        try {
+            await Promise.race([reached.promise, deletion.then(() => assert.fail('did not reach group pull'))]);
+            if (mode === 'enable before pull') {
+                await ok('POST', '/api/users/alice/enable');
+                await observed([...before]);
+            } else if (mode === 'UUID before pull') {
+                await User.updateOne({ userId: 'alice' }, { $set: { xrayUuid: uuid(1) } });
+            } else if (mode.startsWith('explicit')) {
+                await User.updateOne({ userId: 'alice' }, { $set: { nodes: [] } });
+            }
+        } finally { release.resolve(); }
+        assert.equal((await deletion).success, true);
+        assert.deepEqual((await User.findOne({ userId: 'alice' }).lean()).groups, []);
+        assert.deepEqual((await User.findOne({ userId: 'explicit' }).lean()).nodes.map(String), [NX]);
+        await observed([...before, agentSync(NA), ...(!after ? [agentSync(N0)] : [])]);
+        assert.deepEqual(names(calls.find(call => call.path === '/sync' && call.nodeId === NA)), ['multigroup']);
+        if (!after) {
+            assert.deepEqual(calls.find(call => call.nodeId === N0).body.users, [{ email: 'alice', id: uuid(1), flow: '' }]);
+        } else {
+            await ok('POST', '/api/users/alice/enable');
+            await observed([agentSync(NA), agentDelta(N0, true)]);
+        }
+    });
+}
+
 test('HOLD: failed Classic Enable of an active node records inactive, not only offline', async t => {
     process.env.C3_REBUILD_ENABLED = 'false';
     t.mock.method(sync, '_topologyManagesNode', async () => true);

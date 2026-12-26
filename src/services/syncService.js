@@ -919,8 +919,9 @@ class SyncService {
     async detachGroupAssignments(groupId) {
         const [nodes, users] = await Promise.all([
             HyNode.find({ type: 'xray', active: true, groups: groupId }).select('_id').lean(),
-            HyUser.find({ enabled: true, ...inheritedNodeUsersFilter({ groups: [groupId] }),
-                xrayUuid: { $exists: true, $nin: ['', null] } }).select('_id').lean(),
+            // Collect potential members, not the current roster: Enable, UUID
+            // assignment or an explicit-node edit can commit before the pull.
+            HyUser.find({ groups: groupId }).select('_id').lean(),
         ]);
         await Promise.all([
             HyNode.updateMany({ groups: groupId }, { $pull: { groups: groupId } }),
