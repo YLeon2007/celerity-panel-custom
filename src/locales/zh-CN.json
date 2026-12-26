@@ -2793,6 +2793,14 @@
           "released": "锁已解除。此次应用未向节点发送任何变更，可以重试。",
           "releaseBlocked": "拒绝解除锁定。请重新检查锁定状态。",
           "releaseUnconfirmed": "无法确认已解除锁定。请勿重复应用；请先检查锁定状态。",
+          "membership": {
+            "retained": "尚未确认添加或移除操作的结果。",
+            "resolve": "检查操作结果",
+            "resolving": "正在检查操作结果…",
+            "succeeded": "已确认变更，锁定已解除。",
+            "not-dispatched": "变更未应用，锁定已解除。",
+            "unknown": "操作结果仍未确认。请勿再次应用。"
+          },
           "phase": {
             "unavailable": "无法确认 MAIN 日志阶段。",
             "interrupted": "MAIN 日志：已中断。",

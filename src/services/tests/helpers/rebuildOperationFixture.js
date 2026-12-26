@@ -146,14 +146,14 @@ async function mount(t, service, operations, Link = {}, env = {}, mountPanel) {
         });
         return { req, result };
     };
-    return { send, status: id => send(pathFor(id)).result,
+    return { send, status: (id, session) => send(pathFor(id), { session }).result,
         poll: (id, session, origin) => send(pathFor(id) + '/journal', { session, origin }).result };
 }
 
-async function waitForResolution(app, id) {
+async function waitForResolution(app, id, session) {
     const deadline = performance.now() + 5_000;
     do {
-        const { status, body } = await app.status(id);
+        const { status, body } = await app.status(id, session);
         if (status === 200 && body.operationId === id && body.recovery === 'resolve' && body.status !== 'running') {
             return body;
         }

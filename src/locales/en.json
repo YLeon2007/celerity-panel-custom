@@ -2636,6 +2636,14 @@
           "released": "Lock released. Apply sent no changes to the nodes; you can try again.",
           "releaseBlocked": "Lock release was refused. Inspect the lock again.",
           "releaseUnconfirmed": "Lock release was not confirmed. Do not repeat Apply; check the lock status.",
+          "membership": {
+            "retained": "The Add/Drop outcome is unconfirmed.",
+            "resolve": "Check Add/Drop outcome",
+            "resolving": "Checking the Add/Drop outcome…",
+            "succeeded": "The Add/Drop change was confirmed and the lock was released.",
+            "not-dispatched": "The Add/Drop change was not applied. The lock was released.",
+            "unknown": "The Add/Drop outcome is still unconfirmed. Do not repeat Apply."
+          },
           "phase": {
             "unavailable": "MAIN journal phase could not be confirmed.",
             "interrupted": "MAIN journal: interrupted.",

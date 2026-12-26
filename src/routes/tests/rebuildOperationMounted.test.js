@@ -630,7 +630,9 @@ for (const selector of [{ linkId }, { nodeId: portal, nodeSelection: true }]) {
             await Promise.race([entered.promise, write.result.then(reply => assert.fail(`Apply returned before publish: ${reply.status}`))]);
             assert.equal((await resolve(app)).status, 409);
             const { body: { csrfToken } } = await app.send(base + '/rebuild/csrf-token', { session: 'other' }).result;
-            assert.equal((await resolve(app, { session: 'other', csrf: csrfToken })).status, 404);
+            const foreign = await resolve(app, { session: 'other', csrf: csrfToken });
+            assert.equal(foreign.status, 409);
+            assert.deepEqual(foreign.body, { error: { code: 'REBUILD_BUSY' } });
         } finally {
             failPublish.resolve();
         }

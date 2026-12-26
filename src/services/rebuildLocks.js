@@ -752,8 +752,8 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                 &&callbackResult?.status==='not-dispatched')noDispatchHandbacks.add(callbackResult);
         }
     };
-    const status=async({inspectCutover=false}={})=>{
-        const row=await store.findOne({_id:rowId},inspectCutover ? cutoverRead : undefined);
+    const status=async({inspectCutover=false,inspectMembership=false}={})=>{
+        const row=await store.findOne({_id:rowId},inspectCutover||inspectMembership ? cutoverRead : undefined);
         if(!row)return {locked:false};
         const eligible=row.allowStaleUnlock===true&&!Object.hasOwn(row,'cutover')&&!Object.hasOwn(row,'membershipOperation')&&!Object.hasOwn(row,'binaryUpdate');
         if(inspectCutover&&Object.hasOwn(row,'cutover')){
@@ -773,6 +773,12 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                 }
             } catch { /* Missing/unreadable/unmatched is not a disposition. */ }
             return {locked:true,stale:false,cutover};
+        }
+        if(inspectMembership && validGeneration(row.membershipOperation) && !active.has(row.token)) {
+            try {
+                if(exactMembership(row,row.membershipOperation))
+                    return {locked:true,stale:false,membershipOperation:{operationId:row.membershipOperation}};
+            } catch { /* A malformed roster still holds the lock, without a recovery action. */ }
         }
         return {locked:true,...(eligible&&{token:row.token}),
             stale:eligible&&!active.has(row.token)&&new Date(row.heartbeat).getTime()<=clock()-staleMs};

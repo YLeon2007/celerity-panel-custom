@@ -1446,6 +1446,34 @@ test('a refused preview without native dialog can be read but never approved', a
 
 const lockPath = '/api/cascade/rebuild/lock';
 const releasePath = '/api/cascade/rebuild/release-cutover';
+for (const [lang, outcome] of [['ru', 'succeeded'], ['en', 'not-dispatched'], ['zh-CN', 'unknown']]) {
+    test(`lock inspector ${lang} resolves a retained membership operation as ${outcome}`, async () => {
+        const operationId = '89ab0123-4567-489a-89ab-456789ab0123';
+        const readPath = `/api/cascade/rebuild/operations/${operationId}`;
+        const labels = require(`../../locales/${lang}.json`).network.rebuildPreview.mainCutover.lock;
+        const calls = [];
+        const ui = mount('nodes', lang, 'fixture-csrf', true, async ({ pathname, method, headers, body }) => {
+            if (![lockPath, readPath, `${readPath}/resolve`].includes(pathname)) {
+                assert.notEqual(method, 'POST');
+                return response(origin + pathname, { nodes: [], links: [] });
+            }
+            calls.push([method ?? 'GET', pathname]);
+            if (pathname === lockPath) return response(origin + pathname, { locked: true, stale: false, membershipOperation: { operationId } });
+            if (pathname === readPath) return response(origin + pathname, { operationId, kind: 'apply', recovery: 'resolve', status: outcome });
+            assert.equal(new Headers(headers).get('x-csrf-token'), 'fixture-csrf');
+            assert.deepEqual(JSON.parse(body), {});
+            return response(origin + pathname, { operationId, status: 'running' }, 202);
+        }, { useModernMap: true, confirm: () => { throw Error('Resolve is not stale unlock'); } });
+        const get = suffix => ui.document.getElementById('rebuildApplyLock' + suffix);
+        await get('Inspect').onclick();
+        assert.equal(get('Status').textContent, labels.membership?.retained);
+        assert.equal(get('Release').hidden, false);
+        await Promise.all([get('Release').onclick(), get('Release').onclick()]);
+        assert.deepEqual(calls, [['GET', lockPath], ['POST', `${readPath}/resolve`], ['GET', readPath]]);
+        assert.equal(get('Status').textContent, labels.membership[outcome]);
+        assert.equal(get('Release').hidden, true);
+    });
+}
 for (const [view, lang, modern] of [['nodes', 'ru', true], ['network', 'en', false], ['nodes', 'zh-CN', false]]) {
     test(`rendered ${view}/${lang} inspects and explicitly releases a retained MAIN lock`, async t => {
         const f = await retainedCutover(t);

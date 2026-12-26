@@ -676,7 +676,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
  }
  router.get('/rebuild/lock',lockNoStore,requireScope('nodes:write'),wrap(req=>
     service.locks.status({inspectCutover:!req.apiKey&&req.session?.authenticated===true&&originMatchesHost(req)
-        && [undefined,'same-origin'].includes(req.get('Sec-Fetch-Site'))})));
+        && [undefined,'same-origin'].includes(req.get('Sec-Fetch-Site')),inspectMembership:applySession(req)})));
  router.post('/rebuild/unlock',...write,wrap(req=>service.locks.unlock(req.body?.token)));
  const unreachableSession=(req,res,next)=>{
      if(req.apiKey||req.session?.authenticated!==true||typeof req.sessionID!=='string'||
@@ -801,14 +801,18 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     pruneStatuses(resolveStatuses);
     const live=row=>row?.expires>Date.now();
     const apply=applyStatuses.get(id), deletion=deleteStatuses.get(id);
-    if(live(deletion)||live(apply)&&(apply.sessionId!==req.sessionID||apply.actor!==req.session.adminUsername))return res.sendStatus(404);
-    if(apply?.expires===Infinity)return res.status(409).json({error:{code:'REBUILD_BUSY'}});
+    const ownApply=live(apply)&&apply.sessionId===req.sessionID&&apply.actor===req.session.adminUsername;
+    const busy=()=>res.status(409).json({error:{code:'REBUILD_BUSY'}});
+    if(live(deletion))return res.sendStatus(404);
+    if(apply?.expires===Infinity)return busy();
+    if(live(apply)&&!ownApply&&apply.ordinaryObservation)return res.sendStatus(404);
     const prior=resolveStatuses.get(id);
     const accepted={operationId:id,status:'running'};
-    if(prior&&prior.binding!==binding)return res.sendStatus(404);
     if(prior?.reply.status==='running'){
+        if(prior.binding!==binding)return busy();
         return res.status(202).json(accepted);
     }
+    if(prior?.ordinary&&prior.binding!==binding)return res.sendStatus(404);
     if(prior?.binding===binding&&prior.reply.status!=='unknown')return res.status(202).json(accepted);
     if(!prior&&resolveStatuses.size>=applyStatusLimit)return res.status(429).json({error:{code:'REBUILD_APPLY_STATUS_FULL'}});
 
@@ -825,11 +829,11 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     setImmediate(async()=>{
         let result;
         try{
-            const observation=live(apply)?apply.ordinaryObservation:
+            const observation=ownApply?apply.ordinaryObservation:
                 await operations.getOrdinaryObservation?.(id,binding).catch(()=>undefined);
             if(observation){
                 row.ordinary=true;
-                if(live(apply)&&apply.status!=='unknown'){
+                if(ownApply&&apply.status!=='unknown'){
                     const status=apply.status;
                     result={operationId:id,status,applyOutcome:status==='succeeded'?'applied':status};
                 }else{

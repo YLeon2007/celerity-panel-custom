@@ -1045,18 +1045,25 @@ for(const [fault,expected,drift] of [
     if(drift==='peer')f.file(Q).generation++;
     const restarted=f.restart();
     assert.equal((await restarted.getMembershipOperation(id,binding)).status,'unknown');
-    assert.equal((await restarted.resolveMembershipOperation(id,'different-session')).reason,'evidence-missing');
+    const storedBinding=journal.binding;
+    assert.equal(await restarted.getMembershipOperation(id,'different-session'),null);
     const oldEpoch=f.links[0].rebuildApplyEpoch;
     if(expected==='succeeded'){
         const pending=Promise.withResolvers(), resume=Promise.withResolvers();
         f.setProbe(async()=>{pending.resolve();await resume.promise;});
-        const resolving=restarted.resolveMembershipOperation(id,binding);
+        const resolving=restarted.resolveMembershipOperation(id,'different-session');
         await Promise.race([pending.promise,resolving.then(result=>assert.fail(JSON.stringify(result)))]);
         assert.equal((await restarted.resolveMembershipOperation(id,binding)).reason,'busy');
         await assert.rejects(restarted.locks.run(()=>assert.fail('competing writer entered')),{code:'REBUILD_BUSY'});
         resume.resolve();
         assert.equal((await resolving).status,expected);
-    }else assert.equal((await restarted.resolveMembershipOperation(id,binding)).status,expected);
+    }else {
+        const result=await restarted.resolveMembershipOperation(id,'different-session');
+        assert.equal(result.status,expected);
+        if(drift==='main')assert.equal(result.reason,'mismatch');
+        if(drift==='peer')assert.notEqual(result.reason,'evidence-missing');
+    }
+    assert.equal(f.journalRows.get(id).binding,storedBinding);
     assert.equal((await restarted.getMembershipOperation(id,binding)).status,expected);
     assert.equal(f.lockRows.has('apply'),expected==='unknown');
     assert.equal(Object.hasOwn(f.card,publicationField),expected==='succeeded');
@@ -1066,7 +1073,8 @@ for(const [fault,expected,drift] of [
     assert.equal(f.events.filter(event=>event==='save-receipt').length,expected==='succeeded'?1:0);
 });
 
-test('durable Drop after a successful Add removes the published listener on restart',async t=>{
+for(const [fault,expected] of [['sync-lost','succeeded'], ['stop-unconfirmed-before-effect','not-dispatched']])
+test(`durable Drop after a successful Add preserves publication according to ${expected} on restart`,async t=>{
     const f=fixture(t,{durable:true});
     const add=await f.run(true);
     assert.equal((await f.run(false,f.consent(add))).allowed,true);
@@ -1076,14 +1084,14 @@ test('durable Drop after a successful Add removes the published listener on rest
     const other=structuredClone(f.links[1]);
     f.context.id=randomUUID();
     f.card.xray.extraInbounds=[];
-    f.setFault('sync-lost');
+    f.setFault(fault);
     const drop=await f.run(true);
     assert.deepEqual(drop.clientChanges[0].inbounds[0].changes,[{field:'removed'}]);
     await assert.rejects(f.run(false,f.consent(drop)),unconfirmed);
     assert.equal(f.journalRows.get(f.context.id).evidence.publication.kind,'drop');
     assert.ok(f.card[publicationField]);
-    assert.equal((await f.restart().resolveMembershipOperation(f.context.id,f.context.binding)).status,'succeeded');
-    assert.equal(Object.hasOwn(f.card,publicationField),false);
+    assert.equal((await f.restart().resolveMembershipOperation(f.context.id,'different-session')).status,expected);
+    assert.equal(Object.hasOwn(f.card,publicationField),expected==='not-dispatched');
     assert.equal(f.lockRows.size,0);
     assert.deepEqual(f.links[1],other);
 });
@@ -1099,6 +1107,12 @@ test('mounted membership resolution survives a fresh service and keeps its sessi
     assert.equal(write.body.applyOutcome,'unknown');
     assert.equal(f.journalRows.get(id).status,'unknown');
     const restarted=await mount(t,f.restart(),advisory.newStore());
+    const lockPath=base+'/rebuild/lock';
+    assert.deepEqual((await restarted.send(lockPath,{session:'other'}).result).body,
+        {locked:true,stale:false,membershipOperation:{operationId:id}});
+    assert.deepEqual((await restarted.send(lockPath,{session:'api'}).result).body,{locked:true,stale:false});
+    assert.deepEqual((await restarted.send(lockPath,{session:'other',origin:'https://external.invalid'}).result).body,
+        {locked:true,stale:false});
     const resolve=(options={})=>restarted.send(pathFor(id)+'/resolve',{method:'POST',body:{},...options}).result;
     assert.equal((await resolve({csrf:'bad'})).status,403);
     assert.equal((await resolve({session:'api'})).status,403);
@@ -1107,12 +1121,13 @@ test('mounted membership resolution survives a fresh service and keeps its sessi
     assert.equal((await resolve({body:new URLSearchParams({value:'junk'})})).status,400);
     assert.equal((await restarted.poll(id,'other')).status,404);
     assert.equal((await restarted.status(id)).body.status,'unknown');
-    const result=await resolve();
+    const csrfFor=async session=>(await restarted.send(base+'/rebuild/csrf-token',{session}).result).body.csrfToken;
+    const result=await resolve({session:'other',csrf:await csrfFor('other')});
     assert.equal(result.status,202);
     assert.equal(result.headers['cache-control'],'no-store');
     assert.equal(result.headers['access-control-allow-origin'],undefined);
     assert.deepEqual(result.body,{operationId:id,status:'running'});
-    assert.deepEqual(await waitForResolution(restarted,id),{
+    assert.deepEqual(await waitForResolution(restarted,id,'other'),{
         operationId:id,kind:'apply',recovery:'resolve',status:'succeeded',applyOutcome:'applied',
     });
     const polled=(await restarted.poll(id)).body;
@@ -1120,12 +1135,40 @@ test('mounted membership resolution survives a fresh service and keeps its sessi
     assert.equal(polled.recovery,'ordinary-membership');
     assert.equal(f.lockRows.size,0);
     assert.ok(f.card[publicationField]);
+    assert.equal((await restarted.poll(id,'other')).status,404);
+    const events=[...f.events];
+    assert.equal((await resolve({session:'actor',csrf:await csrfFor('actor')})).status,202);
+    assert.equal((await waitForResolution(restarted,id,'actor')).status,'succeeded');
+    assert.deepEqual(f.events.slice(events.length).filter(event=>!['nodes','subscriptions','topology'].includes(event)),[]);
     const absentId=randomUUID();
     const legacy=await restarted.send(pathFor(absentId)+'/resolve',{method:'POST',body:{}}).result;
     assert.deepEqual([legacy.status,legacy.body],[202,{operationId:absentId,status:'running'}]);
     assert.deepEqual(await waitForResolution(restarted,absentId),{
         operationId:absentId,kind:'apply',recovery:'resolve',status:'unknown',applyOutcome:'unknown',reason:'evidence-missing',
     });
+});
+
+for (const change of ['id','ownerDigest','evidence']) test(`new session cannot settle membership with changed ${change}`,async t=>{
+    const f=fixture(t,{fault:'sync-lost',durable:true});
+    const preview=await f.run(true);
+    await assert.rejects(f.run(false,f.consent(preview)),unconfirmed);
+    const row=f.journalRows.get(f.context.id);
+    const owner=structuredClone(f.lockRows.get('apply'));
+    const events=[...f.events];
+    let id=f.context.id;
+    if(change==='id'){
+        id=randomUUID();
+        f.journalRows.set(id,{...structuredClone(row),_id:id});
+    }else if(change==='ownerDigest'){
+        f.journalRows.set(id,{...row,ownerDigest:'f'.repeat(64)});
+    }else{
+        f.journalRows.set(id,{...row,evidence:{...row.evidence,business:'f'.repeat(64)}});
+    }
+    const outcome=await f.restart().resolveMembershipOperation(id,'different-session');
+    assert.equal(outcome.status,'unknown');
+    assert.deepEqual(f.lockRows.get('apply'),owner);
+    assert.equal(f.journalRows.get(id).status,'unknown');
+    assert.equal(f.events.slice(events.length).includes('save-receipt'),false);
 });
 
 test('mounted legacy membership Resolve observes a slow authenticated 200 before handing back',async t=>{

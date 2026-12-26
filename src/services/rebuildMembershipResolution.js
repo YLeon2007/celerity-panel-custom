@@ -172,15 +172,19 @@ function createMembershipResolution({ Link, Node, locks, invalidate, observe, se
         async resolve(id, binding) {
             const undecided = reason => unknown(id,reason);
             try {
-                const original = await get(id, binding);
+                if (!binding) return undecided('evidence-missing');
+                // Resolve is a panel-admin action, not access to the original
+                // session's journal. Keep the stored binding for settlement.
+                const owned = await get(id, binding);
+                const original = owned ?? await receipt(id);
+                if (!original || (!owned && original.legacy === true)) return await resolveLegacy(id,binding);
                 if (terminal(original?.status)) {
                     if (original.status === 'succeeded' && !original.legacy) try { await invalidate(); } catch { /* durable terminal */ }
                     return disposition(id, original.status);
                 }
-                if (!original) return await resolveLegacy(id,binding);
                 if (!evidenceValid(original.evidence)) return undecided('evidence-missing');
                 const result = await locks.withMembershipRecovery(Link.db, id, async fence => {
-                    const row = await get(id, binding);
+                    const row = await get(id, original.binding);
                     if (terminal(row?.status)) return row.status;
                     if (!valid(row, fence)) return 'evidence-missing';
                     const e = row.evidence;
