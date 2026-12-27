@@ -221,6 +221,40 @@ test('known exit refusal paints the exact link and names its owner, without repe
     assert.equal(ui.part('Body').textContent.split(ui.copy.dispositions['not-verified']).length, 2);
 });
 
+test('single-step chain handoff with an exit refusal binds the roster and current session', async () => {
+    for (const outcome of ['graph-changed', 'not-dispatched']) {
+        const ui = fixture();
+        const lifecycle = Promise.withResolvers();
+        const previewEdges = links.map(link => ({ ...link, state: link.id === second ? 'removed' : 'retained' }));
+        let guard;
+        ui.open({ kind: 'node', id: node, chainStep(id, receive) {
+            assert.equal(id, second);
+            guard = receive;
+            return lifecycle.promise;
+        } });
+        await ui.read(0, { ...ordered, blockers: ['exit-in-use'],
+            exitRefusals: [{ linkId: first, portalNames: ['Ingress owner'] }], chain: { state: 'ordered', steps: [second] } });
+        ui.action('chain').click();
+        assert.equal(ui.part().open, false, 'stock Preview owns the intentional handoff');
+        assert.equal(guard?.current?.(), true, 'handoff must carry a live dispatch guard');
+        assert.equal(guard.matchesGraph({ edges: [...previewEdges].reverse() }), true);
+        assert.equal(guard.matchesGraph({ edges: [previewEdges[1]] }), false);
+        assert.equal(guard.matchesGraph({ edges: [{ ...previewEdges[0], state: 'removed' }, previewEdges[1]] }), false);
+        assert.equal(guard.matchesGraph({ edges: [{ ...previewEdges[0], target: peer }, previewEdges[1]] }), false);
+        if (outcome === 'not-dispatched') {
+            ui.changeSession();
+            assert.equal(guard.current(), false);
+        }
+        lifecycle.resolve({ kind: 'delete', linkId: second, status: outcome });
+        await tick();
+        assert.equal(guard.current(), false);
+        assert.equal(ui.part().open, true);
+        assert.equal(ui.part('Status').textContent, outcome === 'graph-changed' ? ui.copy.chainChanged : ui.copy.chainSessionChanged);
+        assert.equal(ui.action('chain'), undefined);
+        assert.equal(ui.requests.length, 1, 'no automatic readback or continuation');
+    }
+});
+
 test('the localized deletion lead names both records and separates blocking dependencies from the full link list', async () => {
     for (const [lang, label, firstLabel, lead, dependencies, allLinks] of [
         ['ru', 'Северный выход', 'Релей → выход', 'Чтобы удалить «Северный выход», сначала удалите связь «Релей → выход».',

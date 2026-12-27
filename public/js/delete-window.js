@@ -316,6 +316,17 @@
         render(state);
     }
 
+    function bindStep(receive, current, links, linkId) {
+        // Order belongs to precheck; Preview binds the directed edges and one removal.
+        const remaining = new Map(links.map(link => [link.id, { source: link.source, target: link.target }]));
+        receive.current = current;
+        receive.matchesGraph = graph => !!graph && remaining.has(linkId) && graph.edges.length === remaining.size && graph.edges.every(edge => {
+            const link = remaining.get(edge.id);
+            return link && edge.source === link.source && edge.target === link.target &&
+                edge.state === (edge.id === linkId ? 'removed' : 'retained');
+        });
+    }
+
     async function runChainStep(state) {
         const passage = state.passage;
         if (passage.flight || passage.stopped || passage.done || passage.checking) return;
@@ -336,15 +347,7 @@
             original = receipt;
             return true;
         };
-        receive.current = current;
-        // Precheck and Preview both describe the remaining connected component.
-        // Order belongs to precheck; Preview binds only the directed edges and one removal.
-        const remaining = new Map(passage.links.filter(link => !passage.removed.includes(link.id)).map(link => [link.id, link]));
-        receive.matchesGraph = graph => !!graph && graph.edges.length === remaining.size && graph.edges.every(edge => {
-            const link = remaining.get(edge.id);
-            return link && edge.source === link.source && edge.target === link.target &&
-                edge.state === (edge.id === linkId ? 'removed' : 'retained');
-        });
+        bindStep(receive, current, passage.links.filter(link => !passage.removed.includes(link.id)), linkId);
 
         let result;
         try { result = await state.chainStep(linkId, receive); } catch (_) { /* Unconfirmed, never retry. */ }
@@ -509,10 +512,23 @@
                 },
             };
         };
-        const settled = () => {
+        if (chain) bindStep(receive, current, state.report.links, linkId);
+        const settled = result => {
             if (pendingPreview !== pending || !pending) return;
             pendingPreview = undefined;
-            if (!pending.message || active || document.querySelector('dialog[open]')) return;
+            if (active || document.querySelector('dialog[open]')) return;
+            if (chain && (result?.status === 'graph-changed' || result?.status === 'not-dispatched')) {
+                const refusal = window._networkCsrfToken !== state.session ? copy.chainSessionChanged
+                    : result.status === 'graph-changed' ? copy.chainChanged : copy.chainNotSent;
+                // The advisory is closed during a one-step handoff. Show the
+                // stop reason without old inventory or an automatic new read.
+                active = { ...state, report: undefined, phase: 'unavailable', refusal };
+                dialog.showModal();
+                close.focus({ preventScroll: true });
+                render(active);
+                return;
+            }
+            if (!pending.message) return;
             active = { ...state, refusal: pending.message, refusedLink: linkId };
             dialog.showModal();
             void load(active);

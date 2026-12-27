@@ -95,7 +95,7 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
     const removed = new Set();
     let visibleLocale = 'ru', availability = 'complete', mode = 'passive', exit, retirementReads = 0, retired = false, pages = 0;
     let three = false, holdDelete, holdInventory;
-    const nextLink = () => (mode === 'legacy-exit' ? [head] : three ? [tail, middleLink, head] : [tail, head])
+    const nextLink = () => (mode.startsWith('legacy-exit') ? [head] : three ? [tail, middleLink, head] : [tail, head])
         .find(id => !removed.has(id));
     const server = createServer(async (req, res) => {
         const { pathname, searchParams } = new URL(req.url, 'http://fixture.invalid');
@@ -124,7 +124,7 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
                 const component = inventory(visibleLocale, 'link', linkId, { removed, three });
                 const previewGraph = { version: 1, kind: 'remove-link', nodes: component.hosts.map(({ id, label }) => ({ id, label, state: 'retained' })),
                     edges: component.links.map(({ id, source, target }) => ({ id, source, target, state: id === linkId ? 'removed' : 'retained' })) };
-                if (mode === 'preview-graph-change' && removed.has(tail)) {
+                if (mode === 'legacy-exit-graph-change' || mode === 'preview-graph-change' && removed.has(tail)) {
                     const edge = previewGraph.edges.find(row => row.id === head);
                     [edge.source, edge.target] = [edge.target, edge.source];
                 }
@@ -186,7 +186,7 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
                         actions: { standard: false, unreachable: false, retire: true, chain: false } });
                 }
                 const value = inventory(visibleLocale, kind, id, { partial: availability === 'partial', removed, three,
-                    protectedExit: mode === 'legacy-exit' || mode === 'passive' && visibleLocale === 'zh-CN' });
+                    protectedExit: mode.startsWith('legacy-exit') || mode === 'passive' && visibleLocale === 'zh-CN' });
                 if (mode === 'graph-change' && removed.has(tail)) value.links.find(row => row.id === head).source = bridge;
                 if (mode === 'session-change' && removed.has(tail)) await holdInventory.promise;
                 return send(value);
@@ -533,6 +533,12 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
         assert.equal(await browser.evaluate(`${modal}.open`), false);
         assert.deepEqual(wire.slice(beforeLegacy), [['GET', precheck('link', head)], ['POST', preview], ['DELETE', removeLink(head)]]);
         await record('exit-refusal-legacy-single-step', beforeLegacy, ['chain', 'rebuildPreviewApply']);
+
+        const beforeLegacyMismatch = await open('legacy-exit-graph-change', 'en', head);
+        assert.equal(await browser.evaluate(`${progress}.textContent`), '');
+        await browser.click(chain); await expectStatus(en.chainChanged); await noAction(); await stockClosed();
+        assert.deepEqual(wire.slice(beforeLegacyMismatch), [['GET', precheck('link', head)], ['POST', preview]]);
+        await record('exit-refusal-preview-graph-mismatch', beforeLegacyMismatch, ['chain']);
 
         mode = 'retirement-refused';
         const beforeRetire = wire.length;
