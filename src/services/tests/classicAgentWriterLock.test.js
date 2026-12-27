@@ -173,7 +173,7 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false, certMtime }
         './rebuildClientConfigOwnership': {},
         './rebuildNodeDeleteGuard': { describeStockNodeDeleteError() {} },
         './rebuildExit': { exitRefusalForError() {} },
-    }, ['node:util', './rebuildMode', './rebuildLocks', './rebuildRelayReserveAdmission']);
+    }, ['node:crypto', 'node:util', './rebuildMode', './rebuildLocks', './rebuildRelayReserveAdmission']);
     const sync = load('../syncService', {
         '../models/hyNodeModel': Node, '../models/hyUserModel': {
             find(filter) {
