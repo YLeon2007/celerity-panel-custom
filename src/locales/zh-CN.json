@@ -271,7 +271,8 @@
       "trackingUnavailable": "此标签页无法保存操作编号，未发送新的请求。",
       "continuationInvalid": "一次性安装授权已失效，安装请求被拒绝，未自动重试。",
       "notFresh": "此中继不是全新环境。请检查是否已安装 L2TP，或选择未使用的中继。",
-      "pppNotChecked": "客户端 PPP 会话：未检查。",
+      "serviceInstalled": "服务：已安装",
+      "pppNotChecked": "客户端连接：未检查",
       "checkResult": "检查结果",
       "openNetwork": "打开网络拓扑图检查中继链路",
       "openLinkPreview": "预览链路"

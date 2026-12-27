@@ -3689,7 +3689,8 @@
       "trackingUnavailable": "This tab cannot save the operation reference. No new request was sent.",
       "continuationInvalid": "The one-time installation approval is no longer valid. Installation was refused. No automatic retry was made.",
       "notFresh": "This relay is not fresh. Check for an existing L2TP installation or choose an unused relay.",
-      "pppNotChecked": "Client PPP session: not checked.",
+      "serviceInstalled": "Service: installed",
+      "pppNotChecked": "Client connection: not checked",
       "checkResult": "Check result",
       "openNetwork": "Open the network map to review the relay links",
       "openLinkPreview": "Preview the link"

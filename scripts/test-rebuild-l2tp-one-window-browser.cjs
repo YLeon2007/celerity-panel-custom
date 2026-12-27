@@ -58,9 +58,9 @@ const roster = [
     ['confirm', { challenge: verify.challenge }, grant], ['install', installBody, installed],
 ];
 const localized = {
-    ru: ['Установить L2TP', 'L2TP установлен.', 'Клиентская PPP-сессия не проверена.', 'Допуск выдан. Установка не запускалась.'],
-    en: ['Install L2TP', 'L2TP was installed.', 'Client PPP session: not checked.', 'Grant issued. Installation was not started.'],
-    'zh-CN': ['安装 L2TP', 'L2TP 已安装。', '客户端 PPP 会话：未检查。', '已授权，尚未启动安装。'],
+    ru: ['Установить L2TP', 'L2TP установлен.', 'Клиентское подключение: не проверено', 'Допуск выдан. Установка не запускалась.'],
+    en: ['Install L2TP', 'L2TP was installed.', 'Client connection: not checked', 'Grant issued. Installation was not started.'],
+    'zh-CN': ['安装 L2TP', 'L2TP 已安装。', '客户端连接：未检查', '已授权，尚未启动安装。'],
 };
 const assetPaths = ['/css/style.min.css', '/css/rebuild-progress.css', '/js/rebuild-operation-progress.js',
     '/js/rebuild-l2tp-install-progress.js', '/js/rebuild-l2tp.js', '/js/rebuild-preview.js'];
@@ -304,16 +304,19 @@ if (process.argv.includes('--assets-only')) {
         return `(${visible(selector)} && ${label(selector)} === ${JSON.stringify(copy)})`;
     };
     const expectText = async (selector, copy) => ff.wait(textIs(selector, copy), 6500);
-    const snap = async (state, step) => {
+    const snap = async (state, step, width = 1440) => {
         await ff.evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))');
         const { data } = await ff.send('browsingContext.captureScreenshot', { context: ff.context });
         const png = Buffer.from(data, 'base64');
         assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
-        assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [1440, 1000]);
+        assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [width, width === 390 ? 820 : 1000]);
         const filename = `${state.locale}-${state.label}-${step}.png`;
         save(filename, png);
         report.screenshots.push(filename);
     };
+    const viewport = width => ff.send('browsingContext.setViewport', {
+        context: ff.context, viewport: { width, height: width === 390 ? 820 : 1000 }, devicePixelRatio: 1,
+    });
     const checkAssetGets = requests => {
         for (const path of assetPaths) assert.ok(requests.some(r => r.method === 'GET' && r.url === assetUrl(path) && r.status === 200), path);
     };
@@ -378,7 +381,8 @@ if (process.argv.includes('--assets-only')) {
     const expectInstalled = async (w, locale) => {
         await phase(w, 'finished', 100);
         await expectText(status, localized[locale][1]);
-        await expectText(ppp, localized[locale][2]);
+        await expectText(field('service-installed'), w.oneWindow.serviceInstalled);
+        await expectText(field('client-status'), localized[locale][2]);
         assert.notEqual(localized[locale][1], localized[locale][2]);
         assert.equal(await marker(), null);
     };
@@ -491,13 +495,26 @@ if (process.argv.includes('--assets-only')) {
                 assert.equal(await ff.evaluate(visible(ppp)), false);
                 heldInstall.resolve();
                 await expectInstalled(w, locale);
-                await expectText(`${row} .badge-success`, w.status.installed);
+                await expectText(`${row} .badge-success`, w.oneWindow.serviceInstalled);
+                await expectText(`${row} [data-relay-client-status]`, localized[locale][2]);
                 await snap(state, 'installed');
+                await viewport(390);
+                await expectText(field('service-installed'), w.oneWindow.serviceInstalled);
+                await expectText(field('client-status'), localized[locale][2]);
+                await snap(state, 'installed-390', 390);
+                await viewport(1440);
                 await ff.wait(ready(closeDialog));
                 await ff.evaluate(`(${$(modal)}.addEventListener('close', () => { window.fixtureClosed = true; }, { once:true }), true)`);
                 await ff.click(closeDialog);
                 await ff.wait(`window.fixtureClosed && !${$(modal)}.open && ${$(stock)} === null`);
                 await expectText(`${row} [data-relay-action-status]`, localized[locale][1]);
+                await viewport(390);
+                await reload(state);
+                await expectText(`${row} .badge-success`, w.oneWindow.serviceInstalled);
+                await expectText(`${row} [data-relay-client-status]`, localized[locale][2]);
+                await ff.evaluate(`(${$(`${row} [data-relay-client-status]`)}.scrollIntoView({ block: 'center' }), true)`);
+                await snap(state, 'card-after-reload-390', 390);
+                await viewport(1440);
                 checkRoster(state, roster);
                 state.evidence.push('stock modal closed; row acknowledged; install and PPP-not-checked are separate');
             } finally { pending(); pending = null; }
@@ -618,7 +635,7 @@ if (process.argv.includes('--assets-only')) {
             .filter(url => /^https?:/.test(url) && new URL(url).origin !== origin), []);
         assert.equal(fixture.all.length, grantReadbackOnly || linkPreviewOnly ? 3 : 20);
         assert.ok(fixture.all.every(state => state.passed && state.posts.length === state.recipe.length));
-        assert.equal(report.screenshots.length, grantReadbackOnly || linkPreviewOnly ? 6 : 28);
+        assert.equal(report.screenshots.length, grantReadbackOnly || linkPreviewOnly ? 6 : 34);
     } catch (error) {
         failure = error;
         report.failure = error.message;

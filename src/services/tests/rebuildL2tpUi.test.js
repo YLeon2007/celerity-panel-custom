@@ -242,7 +242,9 @@ test('renders EN, RU and English fallback for every relay status and fails close
         // zh-CN has two explicit status translations; the rest still fall back to EN.
         const translated = lang === 'zh-CN' ? { not_installed: '未安装', installed: '已安装' } : {};
         for (const status of statuses) {
-            const expected = translated[status] ?? files.status[status];
+            const expected = status === 'installed'
+                ? t('rebuildL2tp.oneWindow.serviceInstalled', lang)
+                : translated[status] ?? files.status[status];
             assert.ok(expected, `${lang}: missing ${status}`);
             assert.ok(content.includes(`>${expected}</`), `${lang}: did not render ${status}`);
         }

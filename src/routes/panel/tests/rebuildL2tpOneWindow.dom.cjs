@@ -166,7 +166,15 @@ for (const [lang, label] of Object.entries({ en: 'Install L2TP', ru: 'Устан
     }
     assert.equal(new Set(server.posts.map(post => post.journalId)).size, 4);
     assert.equal(f.$('[data-admission-status]').textContent, f.words.messages.installed);
-    assert.equal(f.$('[data-admission-install-ppp]').textContent.trim(), f.words.oneWindow.pppNotChecked);
+    const expected = {
+        ru: ['Служба: установлена', 'Клиентское подключение: не проверено'],
+        en: ['Service: installed', 'Client connection: not checked'],
+        'zh-CN': ['服务：已安装', '客户端连接：未检查'],
+    }[lang];
+    assert.deepEqual([...f.$('[data-admission-install-ppp]').children].map(row => row.textContent.trim()), expected);
+    const card = await launch(context, server, { lang });
+    assert.equal(card.$(`#relay-${id} .badge-success`).textContent.trim(), expected[0]);
+    assert.equal(card.$(`#relay-${id} [data-relay-client-status]`).textContent.trim(), expected[1]);
     assert.equal(f.$('[data-admission-install-ppp]').hidden, false);
     assert.deepEqual(f.storage(), {});
 });
@@ -230,6 +238,8 @@ for (const stage of ['probe', 'verify', 'confirm', 'install']) test(`lost ${stag
     const restored = await launch(context, server, { storage: pointer });
     await until(() => restored.$(modal).open, 'reload shows original operation');
     assert.equal(restored.$('[data-admission-manual-install]').hidden, true);
+    assert.equal(restored.$('[data-admission-install-ppp]').hidden, true);
+    assert.equal(restored.$(`#relay-${id} [data-relay-client-status]`), null);
     assert.equal(restored.button('[data-install-url]').disabled, true);
     restored.button('[data-install-url]').click();
     await until(() => server.reads.some(get => get.path.endsWith(`/${sent.journalId}/journal`)), 'observes the exact original journal');
@@ -390,6 +400,20 @@ for (const [code, check] of [
     assert.equal(f.$('[data-admission-install-guide]').hidden, !check);
     assert.equal(f.$('[data-admission-install-guide]').getAttribute('href'), '/panel/network');
     assert.doesNotMatch(f.$(modal).textContent, /<raw>/);
+    assert.equal(server.posts.length, 4);
+});
+
+test('confirmed Install with uncertain cleanup keeps the warning and both independent status lines', async context => {
+    const server = state();
+    server.replies.push([200, probe], [200, verify], [200, grant], [409, { error: {
+        code: 'REBUILD_L2TP_INSTALLED_CLEANUP_FAILED', outcome: 'installed',
+    } }]);
+    const f = await launch(context, server);
+    await reachConfirm(f);
+    f.click(f.approve('confirm'));
+    await until(() => f.$('[data-admission-status]').textContent === f.words.messages.installCleanupFailed, 'cleanup warning');
+    assert.equal(f.$('[data-admission-install-ppp]').hidden, false);
+    assert.equal(f.$('[data-admission-install-ppp]').children.length, 2);
     assert.equal(server.posts.length, 4);
 });
 

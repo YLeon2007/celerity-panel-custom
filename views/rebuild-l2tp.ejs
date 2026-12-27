@@ -156,8 +156,12 @@ function secretControl(kind, url, index, login) {
                                 <th scope="row"><%= relay.name %></th>
                                 <td><code><%= relay.ip %></code></td>
                                 <td>
-                                    <span class="badge <%= status === 'installed' ? 'badge-success' : 'badge-secondary' %>"><%= l(`status.${status}`) %></span>
-                                    <% if (status === 'installed') { %><p class="text-muted"><%= l('oneWindow.pppNotChecked') %></p><% } %>
+                                    <% if (status === 'installed') { %>
+                                        <span class="badge badge-success"><%= l('oneWindow.serviceInstalled') %></span>
+                                        <p class="text-muted" data-relay-client-status><%= l('oneWindow.pppNotChecked') %></p>
+                                    <% } else { %>
+                                        <span class="badge badge-secondary"><%= l(`status.${status}`) %></span>
+                                    <% } %>
                                     <% if (actionable && !changed && ['pending', 'protected', 'unspecified', 'unreadable'].includes(relay.installBlockedReason)) { %>
                                         <p class="text-muted" data-install-blocked><%= l(`installBlocked.${relay.installBlockedReason}`) %></p>
                                     <% } %>
@@ -358,7 +362,10 @@ function secretControl(kind, url, index, login) {
             </div>
             <p data-admission-step="revoke" hidden><%= l('admission.revokeInstructions') %></p>
             <p data-admission-status role="status"></p>
-            <p data-admission-install-ppp hidden><%= l('oneWindow.pppNotChecked') %></p>
+            <div data-admission-install-ppp hidden>
+                <p data-admission-service-installed><%= l('oneWindow.serviceInstalled') %></p>
+                <p data-admission-client-status><%= l('oneWindow.pppNotChecked') %></p>
+            </div>
             <div class="l2tp-admission-actions">
                 <a class="btn btn-secondary" href="/panel/network" data-admission-install-guide hidden><%= l('oneWindow.openNetwork') %></a>
                 <button type="button" class="btn btn-secondary" data-l2tp-link-preview hidden><%= l('oneWindow.openLinkPreview') %></button>
