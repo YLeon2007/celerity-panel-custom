@@ -2865,6 +2865,17 @@
           "confirmStale": "确认先前的执行程序及其在节点上的命令都已停止？是否解除这个过期锁？",
           "staleReleased": "已解除过期锁。",
           "inspectUnavailable": "无法确认锁定状态。",
+          "heldOperation": {
+            "main-reattest": "重新验证 L2TP MAIN",
+            "draft-save": "保存草稿批次",
+            "draft-cancel": "取消草稿批次",
+            "node-delete": "删除节点",
+            "db-restore": "恢复数据库",
+            "node-setup": "自动配置（节点卡片）",
+            "wizard": "初始设置向导",
+            "binary-update": "更新节点二进制文件",
+            "remove-unreachable": "移除不可达链路"
+          },
           "retained": "锁定已保留。请勿重复应用。",
           "available": "日志确认未发送变更。可以解除此锁。",
           "release": "解除已验证的锁",

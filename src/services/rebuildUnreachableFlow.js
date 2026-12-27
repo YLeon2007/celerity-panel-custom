@@ -309,6 +309,7 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
             (ticket.mode === 'panel-only') === panelOnly, invalidToken);
         tickets.delete(token); // Exact consumption before the first await (including lock contention).
         await enabled();
+        const operationId = randomUUID();
         let committed = false;
         try {
             const outcome = await locks.run(async (ownerVerify, retain) => withNodes(ticket.nodeIds, async () => {
@@ -355,7 +356,7 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
                     // For settlement and audit, `skipped` means no host cleanup
                     // was done, not that the endpoint was necessarily offline.
                     const cleanupSkipped = writerEnd ? skippedIds : scope.ends.map(end => end.nodeId);
-                    const operation = Object.freeze({ version: 1, operationId: randomUUID(), action: 'remove-unreachable',
+                    const operation = Object.freeze({ version: 1, operationId, action: 'remove-unreachable',
                         linkId, nodeIds: ticket.nodeIds, skipped: Object.freeze(cleanupSkipped), mode: writerEnd ? mode : 'panel-only',
                         beforeSha256: scope.beforeSha256, scopeSha256: scope.scopeSha256,
                         ...(ticket.planSha256 && { planSha256: ticket.planSha256 }) });
@@ -450,7 +451,7 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
                     // lock release. Project definite refusals only after run.
                     return { refusal: error instanceof Refusal ? error.code : scopeUnproved };
                 }
-            }), { allowStaleUnlock: false });
+            }), { allowStaleUnlock: false, heldOperation: { kind: 'remove-unreachable', operationId } });
             if (outcome?.refusal) fail(outcome.refusal);
             progress?.advance?.('finish');
             return outcome;

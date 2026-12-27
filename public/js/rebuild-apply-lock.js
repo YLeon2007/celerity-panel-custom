@@ -73,7 +73,12 @@
                 status.textContent = copy.stale;
                 action = { path: 'unlock', body: { token: data.token } };
                 release.textContent = copy.releaseStale;
-            } else status.textContent = copy.busy;
+            } else {
+                const held = data.heldOperation;
+                const label = ownLabel(copy.heldOperation, held?.kind);
+                status.textContent = data.stale === false && label && typeof held.operationId === 'string'
+                    && operationSyntax.test(held.operationId) ? `${label} · ${held.operationId}` : copy.busy;
+            }
             if (action) release.hidden = release.disabled = false;
         } catch { status.textContent = copy.inspectUnavailable; }
         finally { busy = inspect.disabled = false; }

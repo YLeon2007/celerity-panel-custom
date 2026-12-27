@@ -1,5 +1,6 @@
 'use strict';
 
+const { randomUUID } = require('node:crypto');
 const { isIP } = require('node:net');
 const { isDeepStrictEqual: equal } = require('node:util');
 const { withNodes } = require('./rebuildLocks');
@@ -94,7 +95,7 @@ async function reattestRelayMain({ Link, Node, State, locks, env, relayGrantStor
                 throw unknown();
             }
         }
-    }, { allowStaleUnlock: false });
+    }, { allowStaleUnlock: false, heldOperation: { kind: 'main-reattest', operationId: randomUUID() } });
     if (mainReattestCheckId(result)) throw result;
     return result;
 }

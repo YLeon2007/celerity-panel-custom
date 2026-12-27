@@ -34,6 +34,15 @@ const one = (reply, field) => reply?.acknowledged === true && reply[field] === 1
 const ownerDigest = token => createHash('sha256').update(token).digest('hex');
 const generation = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const validGeneration = value => typeof value === 'string' && value.length === 36 && generation.test(value);
+const heldOperationKinds = new Set(['main-reattest', 'draft-save', 'draft-cancel', 'node-delete',
+    'db-restore', 'node-setup', 'wizard', 'binary-update', 'remove-unreachable']);
+// Display metadata only. It is never an owner, recovery selector or ticket.
+function copyHeldOperation(value, token) {
+    if (!value || Object.getPrototypeOf(value) !== Object.prototype || Reflect.ownKeys(value).length !== 2) return;
+    const kind = Object.getOwnPropertyDescriptor(value, 'kind')?.value;
+    const operationId = Object.getOwnPropertyDescriptor(value, 'operationId')?.value;
+    if (heldOperationKinds.has(kind) && validGeneration(operationId) && operationId !== token) return { kind, operationId };
+}
 const retryableClaim = value => value && Object.getPrototypeOf(value) === Object.prototype
     && Object.keys(value).length === 2 && validGeneration(value.id) && value.phase === 'retryable';
 // Only the nonsecret identity of the file journal's plan, never the plan itself.
@@ -412,8 +421,11 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
     // This owner never expires, has no heartbeat to drain, and cannot be
     // claimed by stale unlock, Install recovery, or cutover handback.
     async function runRestore(restore) {
-        const row = { _id: rowId, token: randomUUID(), heartbeat: new Date(clock()), allowStaleUnlock: false, restore: true };
+        const token = randomUUID();
+        const heldOperation = copyHeldOperation({ kind: 'db-restore', operationId: randomUUID() }, token);
         const unknown = () => error('BACKUP_RESTORE_UNCONFIRMED');
+        if (!heldOperation) throw unknown();
+        const row = { _id: rowId, token, heartbeat: new Date(clock()), allowStaleUnlock: false, restore: true, heldOperation };
         try {
             if ((await store.insertOne(row, majority))?.acknowledged !== true) throw unknown();
         } catch (e) {
@@ -437,12 +449,18 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         }
         if (result === notStarted) throw error('BACKUP_RESTORE_NOT_STARTED');
     }
-    const run=async (fn,{allowStaleUnlock=true,ordinaryMembership=false,reclaimHealthOrphan=true,binaryUpdate=false}={},kind)=>{
+    const run=async (fn,{allowStaleUnlock=true,ordinaryMembership=false,reclaimHealthOrphan=true,binaryUpdate=false,heldOperation}={},kind)=>{
         const token=randomUUID(), beat=()=>new Date(clock());
         // Stamp this generation at acquisition, before any Install reservation or dispatch.
         // Marking it only on retain() would leave a crash window after the first write.
         const health=kind===healthPublication;
         const row={_id:rowId,token,heartbeat:beat(),allowStaleUnlock:!health&&allowStaleUnlock===true,...(health&&{healthOnly:true})};
+        if (heldOperation !== undefined) {
+            const metadata = copyHeldOperation(heldOperation, token);
+            if (!metadata || allowStaleUnlock !== false || health || ordinaryMembership || metadata.kind === 'db-restore'
+                || binaryUpdate !== (metadata.kind === 'binary-update')) throw error('REBUILD_LOCK_LOST');
+            row.heldOperation = metadata;
+        }
         const insert=async()=>{
             if(row.allowStaleUnlock)await store.insertOne(row);
             else if ((await store.insertOne(row,majority))?.acknowledged!==true)throw error('REBUILD_LOCK_LOST');
@@ -752,8 +770,8 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                 &&callbackResult?.status==='not-dispatched')noDispatchHandbacks.add(callbackResult);
         }
     };
-    const status=async({inspectCutover=false,inspectMembership=false}={})=>{
-        const row=await store.findOne({_id:rowId},inspectCutover||inspectMembership ? cutoverRead : undefined);
+    const status=async({inspectCutover=false,inspectMembership=false,inspectHeldOperation=false}={})=>{
+        const row=await store.findOne({_id:rowId},inspectCutover||inspectMembership||inspectHeldOperation ? cutoverRead : undefined);
         if(!row)return {locked:false};
         const eligible=row.allowStaleUnlock===true&&!Object.hasOwn(row,'cutover')&&!Object.hasOwn(row,'membershipOperation')&&!Object.hasOwn(row,'binaryUpdate');
         if(inspectCutover&&Object.hasOwn(row,'cutover')){
@@ -780,8 +798,12 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                     return {locked:true,stale:false,membershipOperation:{operationId:row.membershipOperation}};
             } catch { /* A malformed roster still holds the lock, without a recovery action. */ }
         }
+        const heldOperation = inspectHeldOperation && row.allowStaleUnlock === false &&
+            !['cutover', 'membershipOperation', 'healthOnly', 'installRecovery', 'installRecoveryClaim'].some(key => Object.hasOwn(row, key))
+            ? copyHeldOperation(row.heldOperation, row.token) : undefined;
         return {locked:true,...(eligible&&{token:row.token}),
-            stale:eligible&&!active.has(row.token)&&new Date(row.heartbeat).getTime()<=clock()-staleMs};
+            stale:eligible&&!active.has(row.token)&&new Date(row.heartbeat).getTime()<=clock()-staleMs,
+            ...(heldOperation&&{heldOperation})};
     };
     async function releaseCutover(ticket) {
         const blocked=()=>error('REBUILD_MAIN_CUTOVER_RELEASE_BLOCKED');

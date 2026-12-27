@@ -15,7 +15,7 @@ const { i18nMiddleware } = require('../../middleware/i18n');
 const { cards, pair } = require('../../services/tests/helpers/setupIdentityFixture');
 const { identityError } = require('../../services/nodeSetupIdentityErrors');
 
-async function mount(t, { rebuild, modeledInstaller = false, mongo, userModel }) {
+async function mount(t, { rebuild, modeledInstaller = false, mongo, userModel, checkSingleton = false }) {
     const id = 'a'.repeat(24);
     const hyId = 'b'.repeat(24);
     const setTimeout = global.setTimeout;
@@ -128,10 +128,31 @@ async function mount(t, { rebuild, modeledInstaller = false, mongo, userModel })
         return { status: 200, data: { errors: 0 } };
     };
     let authRequest;
-    const lease = async (fn, majority = rebuild) => {
+    let singleton;
+    const locks = checkSingleton && require('../../services/rebuildLocks').makeLocks({
+        async insertOne(row, options) {
+            assert.equal(singleton, undefined);
+            assert.equal(options.writeConcern.w, 'majority');
+            singleton = structuredClone(row);
+            (state.singletonInserts ??= []).push(singleton);
+            return { acknowledged: true };
+        },
+        async findOne({ _id, token }) { return singleton?._id === _id && singleton.token === token ? singleton : null; },
+        async deleteMany({ _id, token }) {
+            assert.equal(singleton._id, _id);
+            assert.equal(singleton.token, token);
+            singleton = undefined;
+            return { acknowledged: true, deletedCount: 1 };
+        },
+    });
+    const lease = async (fn, options) => {
         if (underFence) throw Object.assign(new Error('fixture busy'), { code: 'REBUILD_BUSY' });
         underFence = true;
-        try { return await fn(majority ? { writeConcern: { w: 'majority' } } : {}, async () => {}); }
+        const writes = rebuild ? { writeConcern: { w: 'majority' } } : {};
+        try {
+            if (locks && options?.allowStaleUnlock === false) return await locks.run(verify => fn(writes, verify), options);
+            return await fn(writes, async () => {});
+        }
         finally { underFence = false; }
     };
     const Settings = mongo ? require('../../models/settingsModel') : {
@@ -250,10 +271,15 @@ async function mount(t, { rebuild, modeledInstaller = false, mongo, userModel })
             '../../services/sshKeyService': {}, '../../services/nodeSetup': fixtures.setup,
             '../../services/xrayNodeAutoSetup': { setupXrayForRole: modeledInstaller ? install : remote, isXrayBridge: () => false },
             '../../services/nodeSSH': remote,
-            '../../services/rebuildRelayRoleGuard': { withNodeWriterFence: lease, assertRelaySetupAllowed: async () => {}, describeRoleError: () => null,
+            '../../services/rebuildRelayRoleGuard': { withNodeWriterFence(fn, opts) {
+                    state.finishLockMetadata = opts?.heldOperation;
+                    return lease(fn, opts);
+                }, assertRelaySetupAllowed: async () => {}, describeRoleError: () => null,
                 withNodeWrite: (id, fn, mode) => {
-                    assert.deepEqual(mode, { fullSetup: true });
-                    return lease((opts, verify) => fn(opts, state.rows.get(id), verify, id));
+                    assert.equal(mode.fullSetup, true);
+                    state.setupLockMetadata = mode.heldOperation;
+                    return lease((opts, verify) => fn(opts, state.rows.get(id), verify, id),
+                        { allowStaleUnlock: false, heldOperation: mode.heldOperation });
                 } },
             '../../services/rebuildLocks': { withNodes: (_ids, fn) => fn(String) },
             '../../utils/helpers': { getActiveGroups: async () => [], invalidateNodesCache: async () => {},
@@ -589,13 +615,18 @@ test('a typed dependency refusal after explicit consent does not open SSH or cal
 });
 
 test('an ordinary Xray agent accepts the scoped starter delta, proves runtime and syncs after publication', async t => {
-    const { request, state, id, csrf } = await mount(t, { rebuild: true, modeledInstaller: true });
+    const { request, state, id, csrf } = await mount(t, { rebuild: true, modeledInstaller: true, checkSingleton: true });
     state.agentAcceptsDelta = true;
     const { location } = await request(wizard, { ...submission, _csrf: csrf });
     const { route, options } = await approval(request, location, id, csrf);
     assert.equal((await request(route, { identity: { trustOnFirstUse: true } }, options)).status, 202);
     const outcome = await settled(request, location, 'succeeded');
     assert.equal(outcome.subscription.userId, 'admin');
+    assert.deepEqual(state.finishLockMetadata, state.setupLockMetadata);
+    assert.deepEqual(state.finishLockMetadata, { kind: 'wizard', operationId: state.deployment.setupTask.id });
+    assert.deepEqual(state.singletonInserts.map(({ heldOperation }) => heldOperation),
+        [undefined, state.setupLockMetadata, state.finishLockMetadata]);
+    assert.ok(state.singletonInserts.every(({ token, heldOperation }) => token !== heldOperation?.operationId));
     assert.deepEqual(state.agent.map(row => [row.id, row.endpoint]), [[id, '/users'], [id, '/sync']]);
 });
 
@@ -880,6 +911,7 @@ test('an installer error after verified dispatch remains unknown across read-onl
     const view = await settled(request, location, 'unknown');
     assert.equal(view.nodes[0].state, 'unknown');
     assert.equal(view.subscription, undefined);
+    assert.deepEqual(state.setupLockMetadata, { kind: 'wizard', operationId: state.deployment.setupTask.id });
     assert.equal((await request('/panel/wizard')).location, location);
     assert.equal((await request(route, consent, options)).status, 409);
     assert.equal((await request('/panel/wizard/skip', { _csrf: csrf })).location, location);
@@ -916,6 +948,8 @@ test('Rebuild saves inactive unpinned cards and finishes onboarding without Setu
     assert.equal(saved.location, card);
     assert.deepEqual(state.reads, [id]);
     assert.deepEqual([state.deployment.completed, state.deployment.profile], [true, 'self-host']);
+    assert.equal(state.setupLockMetadata, undefined);
+    assert.equal(state.finishLockMetadata, undefined);
     assert.equal(state.rows.get(id).active, false);
     for (const key of ['machineId', 'sshHostKeySha256', 'setupIdentityTrustSource']) assert.equal(state.rows.get(id)[key], undefined);
     const opened = await request(saved.location);

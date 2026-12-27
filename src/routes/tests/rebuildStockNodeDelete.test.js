@@ -346,6 +346,9 @@ test('lost COMMIT acknowledgement has no replay and retains the writer fence', {
     assert.deepEqual(f.effects, ['delete', 'pull', 'commit']);
     assert.equal(f.locked, true);
     assert.equal(f.lock.allowStaleUnlock, false);
+    assert.equal(f.lock.heldOperation?.kind, 'node-delete');
+    assert.match(f.lock.heldOperation.operationId, /^[a-f0-9-]{36}$/);
+    assert.notEqual(f.lock.heldOperation.operationId, f.lock.token);
     assert.equal(f.releaseAttempts, 0);
     assert.deepEqual(f.invalidations, []);
     assert.equal((await f.call(browserHeaders, `${key}/status`, 'GET')).status, 404);

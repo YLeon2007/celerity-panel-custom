@@ -4,10 +4,11 @@
 // the card route's existing imports; only the HTTP/progress host differs.
 async function executePanelNodeSetup({ HyNode, setupIdentity, describeSetupIdentityError, withNodeWrite, describeRoleError,
     setupXrayForRole, isXrayBridge, nodeSetup, isSameVpsAsPanel, syncService, invalidateNodesCache, logger },
-{ nodeId, body, ifMatch, isJson, translate, progress, checkCard, onAdmitted, onSuccess, confirmServiceStart }) {
+{ nodeId, body, ifMatch, isJson, translate, progress, checkCard, onAdmitted, onSuccess, confirmServiceStart, wizardTaskId }) {
     let setupStarted = false, confirmed;
     try {
         const approval = setupIdentity.parseSetupApproval(body, ifMatch, isJson);
+        const heldOperation = wizardTaskId === undefined ? undefined : { kind: 'wizard', operationId: wizardTaskId };
         const reply = (status, body) => ({ status, body: { ...body, ...(confirmed && { identity: confirmed }) } });
         const result = await withNodeWrite(nodeId, async (options, current, verify, nodeLock) => {
             const node = current ?? await HyNode.findById(nodeId, '+setupIdentityTrustSource');
@@ -74,7 +75,7 @@ async function executePanelNodeSetup({ HyNode, setupIdentity, describeSetupIdent
                     return reply(500, { success: false, error: result.error, logs: result.logs || [] });
                 }
             }, { ...approval, onVerified(identity) { confirmed = identity; setupStarted = true; } });
-        }, { fullSetup: true });
+        }, { fullSetup: true, heldOperation });
         const receipt = result ?? { status: 404, body: { success: false, error: 'Нода не найдена', logs: [] } };
         return { ...receipt, outcome: !setupStarted ? 'refused' : result?.body.success === true ? 'succeeded' : 'unknown' };
     } catch (error) {

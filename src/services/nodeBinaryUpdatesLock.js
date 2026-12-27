@@ -107,7 +107,8 @@ function createUpdateNodeLock({ Node, Link, locks, enabled, checkAccounts, loadS
                     if (error?.code === 'REBUILD_BUSY' && !result) return { status:'skipped', reason:'REBUILD_BUSY' };
                     throw error;
                 }
-            }, { allowStaleUnlock:false, reclaimHealthOrphan:false, binaryUpdate:true });
+            }, { allowStaleUnlock:false, reclaimHealthOrphan:false, binaryUpdate:true,
+                heldOperation:{ kind:'binary-update', operationId } });
         } catch (error) {
             if (error?.code === 'UPDATE_RETAINED' && result?.status === 'unknown') return result;
             if (retainedSnapshot && result?.status === 'succeeded') return { ...result, reason:'SNAPSHOT_REVIEW_REQUIRED', stop:true };

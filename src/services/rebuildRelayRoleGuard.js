@@ -1,5 +1,6 @@
 'use strict';
 
+const { randomUUID } = require('node:crypto');
 const { isRebuildEnabled, validateRebuildMode } = require('./rebuildMode');
 const { makeLocks, withNode, nodeLockVerifier, applyWriterVerifier } = require('./rebuildLocks');
 const { t: translate } = require('../middleware/i18n');
@@ -200,15 +201,17 @@ async function withStockNodeDeleteProof(nodeId, write, select, onDeleteAcknowled
             }
             throw error;
         }
-    }), { allowStaleUnlock: false }).catch(error => {
+    }), { allowStaleUnlock: false, heldOperation: { kind: 'node-delete', operationId: randomUUID() } }).catch(error => {
         if (error instanceof StockNodeDeleteRefusal || stockDeleteGuardCodes.has(error?.code)) throw error;
         throw unavailable();
     });
 }
 
-async function withNodeWrite(nodeId, write, { bareDelete = false, requireRemoval = false, fullSetup = false, select, onDeleteAcknowledged } = {}) {
+async function withNodeWrite(nodeId, write, { bareDelete = false, requireRemoval = false, fullSetup = false, select, onDeleteAcknowledged, heldOperation } = {}) {
     if (!isRebuildEnabled()) return write({}, undefined, async () => {});
     if (bareDelete && stockNodeDeleteProofEnabled()) return withStockNodeDeleteProof(nodeId, write, select, onDeleteAcknowledged);
+    const lockOptions = fullSetup ? { allowStaleUnlock: false,
+        heldOperation: heldOperation === undefined ? { kind: 'node-setup', operationId: randomUUID() } : heldOperation } : undefined;
     // Same singleton and lock ordering as Apply / Install / Remove. Never
     // admit from a route's previously loaded card or from a pending read made
     // outside the lock. Keep it held through host actions and related writes.
@@ -247,7 +250,7 @@ async function withNodeWrite(nodeId, write, { bareDelete = false, requireRemoval
             setupIdentityFences.delete(node);
             currentWrites.delete(node);
         }
-    }), fullSetup ? { allowStaleUnlock: false } : undefined);
+    }), lockOptions);
 }
 
 async function assertRelayNodeWritable(nodeId, code = WRITE_BLOCKED, bareDelete = false) {

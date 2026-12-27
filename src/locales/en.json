@@ -2708,6 +2708,17 @@
           "confirmStale": "Have the previous executor and its commands on the nodes stopped? Release this exact stale lock?",
           "staleReleased": "The stale lock was released.",
           "inspectUnavailable": "Lock status could not be confirmed.",
+          "heldOperation": {
+            "main-reattest": "L2TP MAIN reattestation",
+            "draft-save": "Save draft batch",
+            "draft-cancel": "Cancel draft batch",
+            "node-delete": "Delete node",
+            "db-restore": "Restore database",
+            "node-setup": "Auto Setup (node card)",
+            "wizard": "Onboarding wizard",
+            "binary-update": "Node binary update",
+            "remove-unreachable": "Remove unreachable link"
+          },
           "retained": "Lock retained. Do not repeat Apply.",
           "available": "The journal confirms that no changes were dispatched. This lock can be released.",
           "release": "Release verified lock",

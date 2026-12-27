@@ -217,7 +217,7 @@ async function checkExact(Link, row, session) {
     need(proof.size === row.members.length && row.members.every(m => proof.get(id(m._id)) === m.digest), changed);
 }
 
-async function mutate(models, work, observe) {
+async function mutate(models, heldOperation, work, observe) {
     const { service, Link, Node, progress } = models;
     progress?.advance?.('draft-save');
     progress?.plan?.(['draft-save', 'verify', 'finish']);
@@ -253,7 +253,7 @@ async function mutate(models, work, observe) {
                 }
                 throw fail(unknown);
             }
-        }, lockOptions);
+        }, { ...lockOptions, heldOperation });
     } catch (error) {
         if (committing) throw fail(unknown);
         if (error?.name === 'ValidationError' || error?.name === 'CastError') throw fail(invalid);
@@ -265,7 +265,7 @@ async function saveRebuildChainDraft(models, owner, body) {
     const input = parse(body), { Link } = models;
     const { batchId, reserveRelayId } = input;
     const batches = storeFor(models, owner, batchId);
-    return mutate(models, async (session, verify, stockVerify) => {
+    return mutate(models, { kind: 'draft-save', operationId: batchId }, async (session, verify, stockVerify) => {
         const prior = await batches.findOne({ _id: batchId }, read(session));
         if (prior) throw fail(prior.owner === owner ? inUse : notFound);
         await assertRelayReserveFree(Link, { nodeIds: input.ids, session });
@@ -312,7 +312,7 @@ async function readRebuildChainDraft(models, owner, batchId) {
 async function cancelRebuildChainDraft(models, owner, batchId) {
     const { Link, Node } = models;
     const batches = storeFor(models, owner, batchId);
-    return mutate(models, async (session, verify) => {
+    return mutate(models, { kind: 'draft-cancel', operationId: batchId }, async (session, verify) => {
         const row = owned(await batches.findOne({ _id: batchId }, read(session)), owner);
         need(!Object.hasOwn(row, 'admittedApply'), changed);
         await checkExact(Link, row, session);

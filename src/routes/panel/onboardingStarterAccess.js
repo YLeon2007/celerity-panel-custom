@@ -255,7 +255,7 @@ async function finish(task, onAdmitted) {
                     }
                 }
             });
-        }, { allowStaleUnlock: false });
+        }, { allowStaleUnlock: false, heldOperation: { kind: 'wizard', operationId: task.id } });
     } catch (error) {
         if (current.phase === 'finalizing') {
             // If an agent write may have started, there is no blind retry.

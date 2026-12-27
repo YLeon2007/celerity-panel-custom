@@ -74,7 +74,8 @@ async function setup(req, res, task) {
         const admitted = await tasks.replace(task, { ...task, nodes: rowWith(task, { state: 'running' }) }, {}, rev);
         const { runNodeSetup } = require('./nodes');
         let receipt;
-        const result = await runNodeSetup({ nodeId, body: req.body, ifMatch: header, isJson, translate: res.locals.t, progress, confirmServiceStart: true,
+        const result = await runNodeSetup({ nodeId, body: req.body, ifMatch: header, isJson, translate: res.locals.t, progress,
+            confirmServiceStart: true, wizardTaskId: admitted.id,
             checkCard(node, options) {
                 if (!options.writeConcern || node.active !== false || node.type !== selected.type
                     || node.updatedAt?.getTime() !== selected.stagedAt) throw identityError('STALE');

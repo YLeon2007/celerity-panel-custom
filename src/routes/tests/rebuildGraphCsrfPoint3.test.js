@@ -1454,6 +1454,58 @@ test('a refused preview without native dialog can be read but never approved', a
 
 const lockPath = '/api/cascade/rebuild/lock';
 const releasePath = '/api/cascade/rebuild/release-cutover';
+test('held operation is visible only to the panel inspector, with localized text and no new action', async () => {
+    const { makeLocks } = require('../../services/rebuildLocks');
+    const heldOperation = { kind: 'node-setup', operationId: randomUUID() };
+    let row;
+    const locks = makeLocks({ async insertOne(value) { row = value; return { acknowledged: true }; },
+        async findOne() { return row; }, async deleteMany() { assert.fail('not a release'); } });
+    await assert.rejects(locks.run((_verify, retain) => { retain(); throw Error('modeled uncertainty'); },
+        { allowStaleUnlock: false, heldOperation }), /modeled uncertainty/);
+    const app = makeApp(undefined, undefined, locks);
+    const browser = 'fixture=session';
+    for (const [headers, expected] of [
+        [{ cookie: browser, origin, 'sec-fetch-site': 'same-origin' }, heldOperation],
+        [{ cookie: `fixture=${'other'}` }, heldOperation],
+        [{ cookie: `fixture=${'api-write'}`, origin, 'sec-fetch-site': 'same-origin' }, undefined],
+        [{ cookie: browser, origin: 'https://foreign.invalid' }, undefined],
+        [{ cookie: browser, origin, 'sec-fetch-site': 'same-site' }, undefined],
+    ]) {
+        const res = await app.request(lockPath, { headers });
+        assert.equal(res.status, 200);
+        assert.equal(res.headers.get('cache-control'), 'no-store');
+        assert.equal(res.headers.get('access-control-allow-origin'), null);
+        assert.deepEqual(await res.json(), { locked: true, stale: false, ...(expected && { heldOperation: expected }) });
+    }
+    assert.equal((await app.request(lockPath)).status, 401);
+    for (const [view, lang, useModernMap] of [['nodes', 'ru', true], ['network', 'en', false], ['nodes', 'zh-CN', false]]) {
+        const ui = mount(view, lang, app.stale, true, call => dispatch(app, call), { useModernMap });
+        const get = suffix => ui.document.getElementById('rebuildApplyLock' + suffix);
+        const labels = require(`../../locales/${lang}.json`).network.rebuildPreview.mainCutover.lock.heldOperation;
+        assert(ui.resources.includes(assetUrl('rebuild-apply-lock.js')));
+        await get('Inspect').onclick();
+        assert.equal(get('Status').textContent, `${labels['node-setup']} · ${heldOperation.operationId}`);
+        assert.equal(get('Release').hidden, true);
+        assert.equal(get('Release').disabled, true);
+        await get('Release').onclick();
+        assert.deepEqual(ui.requests.map(({ pathname, method }) => [pathname, method ?? 'GET']), [[lockPath, 'GET']]);
+    }
+});
+
+test('the shipped lock inspector ignores unknown labels and malformed held operation IDs', async () => {
+    const labels = require('../../locales/en.json').network.rebuildPreview.mainCutover.lock;
+    for (const heldOperation of [undefined, { kind: 'constructor', operationId: randomUUID() },
+        { kind: 'node-setup', operationId: '<em>untrusted</em>' }]) {
+        const ui = mount('nodes', 'en', 'fixture-csrf', true, ({ pathname }) => response(origin + pathname,
+            { locked: true, stale: false, heldOperation }));
+        const get = suffix => ui.document.getElementById('rebuildApplyLock' + suffix);
+        await get('Inspect').onclick();
+        assert.equal(get('Status').textContent, labels.busy);
+        assert.equal(get('Release').hidden, true);
+        await get('Release').onclick();
+        assert.deepEqual(ui.requests.map(({ pathname, method }) => [pathname, method ?? 'GET']), [[lockPath, 'GET']]);
+    }
+});
 for (const [lang, outcome] of [['ru', 'succeeded'], ['en', 'not-dispatched'], ['zh-CN', 'unknown']]) {
     test(`lock inspector ${lang} resolves a retained membership operation as ${outcome}`, async () => {
         const operationId = '89ab0123-4567-489a-89ab-456789ab0123';

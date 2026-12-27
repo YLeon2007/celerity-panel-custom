@@ -579,6 +579,9 @@ for (const [name, cut] of [
     assert.deepEqual(response.json.error, { code: unknown, retryAllowed: false });
     assert.match(response.json.message, /Не повторяйте/);
     assert.equal(f.lock.allowStaleUnlock, false);
+    assert.equal(f.lock.heldOperation?.kind, 'main-reattest');
+    assert.match(f.lock.heldOperation.operationId, /^[a-f0-9-]{36}$/);
+    assert.notEqual(f.lock.heldOperation.operationId, f.lock.token);
     assert.equal(f.deletes, 0);
     assert.equal(f.frames.length, f.failWrite ? 0 : 1);
     assert.equal(f.raw, !!f.failWrite);

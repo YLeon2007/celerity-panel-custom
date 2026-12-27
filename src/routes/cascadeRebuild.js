@@ -691,9 +691,12 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         return savePublicationDraft({service,...models},req.body);
     }));
  }
- router.get('/rebuild/lock',lockNoStore,requireScope('nodes:write'),wrap(req=>
-    service.locks.status({inspectCutover:!req.apiKey&&req.session?.authenticated===true&&originMatchesHost(req)
-        && [undefined,'same-origin'].includes(req.get('Sec-Fetch-Site')),inspectMembership:applySession(req)})));
+ router.get('/rebuild/lock',lockNoStore,requireScope('nodes:write'),wrap(req=>{
+    const panelInspector=applySession(req);
+    return service.locks.status({inspectCutover:!req.apiKey&&req.session?.authenticated===true&&originMatchesHost(req)
+        && [undefined,'same-origin'].includes(req.get('Sec-Fetch-Site')),inspectMembership:panelInspector,
+        inspectHeldOperation:panelInspector});
+ }));
  router.post('/rebuild/unlock',...write,wrap(req=>service.locks.unlock(req.body?.token)));
  const unreachableSession=(req,res,next)=>{
      if(req.apiKey||req.session?.authenticated!==true||typeof req.sessionID!=='string'||

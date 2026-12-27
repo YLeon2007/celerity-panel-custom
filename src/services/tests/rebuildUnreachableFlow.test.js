@@ -407,6 +407,8 @@ test('lost host ACK preserves original fence and intent, never falls back or ret
     await refuses(f.confirm(p.token), applyUnknown);
     assert.strictEqual(f.owner, original);
     assert.deepEqual(f.intent.map(r => r.phase), ['apply-intent']);
+    assert.deepEqual(original.heldOperation, { kind: 'remove-unreachable', operationId: f.intent[0].operationId });
+    assert.notEqual(original.token, original.heldOperation.operationId);
     assert.ok(f.events.includes('close-confirm'));
     assert.equal(f.effects, 1);
     f.status = ['unreachable', 'unreachable'];
