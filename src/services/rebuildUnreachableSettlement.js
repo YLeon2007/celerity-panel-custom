@@ -66,7 +66,7 @@ function checkedCount(reply) {
 // Caller owns retention after unknown COMMIT or an earlier possible remote
 // effect. Never retry it.
 function createUnreachableSettlement({ Link }) {
-    return async function settle({ before, skipped, completed, operator, verify, assertUnused }) {
+    return async function settle({ before, skipped, completed, operator, verify, assertUnused, proof }) {
         let commitState;
         try {
             requireThat(Buffer.isBuffer(before) && before.length >= 5 && before.length <= 1024 * 1024 &&
@@ -83,6 +83,7 @@ function createUnreachableSettlement({ Link }) {
             // Snapshot only bounded and allowlisted audit facts. No preimage,
             // host/address, profile, key material, verifier data or error text.
             const mode = skipped.length === 2 ? 'panel-only' : 'one-sided';
+            requireThat(!proof || mode === 'panel-only', unavailable);
             const auditId = randomUUID();
             const audit = { _id: auditId, schemaVersion: 1, action: 'remove-unreachable', at: new Date(),
                 linkId: _id.toHexString(), portalNodeId: endpoints[0], bridgeNodeId: endpoints[1], mode,
@@ -111,7 +112,8 @@ function createUnreachableSettlement({ Link }) {
                 const inserted = await db.command({ insert: auditCollection, documents: [audit] }, options);
                 requireThat(checkedCount(inserted) === 1, unavailable);
                 await guard(verify, 'REBUILD_LOCK_LOST');
-            }, () => { commitState = 'attempted'; }, () => { commitState = 'acknowledged'; });
+                if (proof) await proof.seal(Link.db, session, audit);
+            }, () => { commitState = 'attempted'; }, () => { commitState = 'acknowledged'; proof?.committed(); });
             return { removed: true, mode, auditId };
         } catch (error) {
             // There is no post-error readback path that can upgrade the ACK.

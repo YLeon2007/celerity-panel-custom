@@ -203,7 +203,21 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
     // Reentry must use the active verifier issued by this service, not an
     // arbitrary callback passed to execute().
     const heldVerifiers=new WeakMap();
-    const guardedLocks = { ...locks, run: (fn,options) => locks.run((raw,retain)=>checked(raw,async()=>{
+    const invalidateTopology = () => require('./cascadeService')._invalidateTopologyCache();
+    const invalidateUnreachable = async () => {
+        try { await cache.invalidateAllSubscriptions(); }
+        finally { invalidateTopology(); }
+    };
+    const invalidateResolvedMongo = async kind => {
+        switch (kind) {
+        case 'draft-save': case 'draft-cancel': return invalidateTopology();
+        case 'node-delete': return require('../utils/helpers').invalidateNodesCache();
+        case 'remove-unreachable': return invalidateUnreachable();
+        }
+    };
+    const guardedLocks = { ...locks,
+        resolveMongoOnly: id => locks.resolveMongoOnly?.(id, invalidateResolvedMongo),
+        run: (fn,options) => locks.run((raw,retain)=>checked(raw,async()=>{
         const verify=async note=>{
             const scope=heldVerifiers.get(verify);
             if(!scope||await raw(note)===false||heldVerifiers.get(verify)!==scope)throw fail('REBUILD_LOCK_LOST');
@@ -3331,8 +3345,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 // No host adapter: Confirm settles panel rows only. Any stock
                 // Preview/Apply on a reachable node is a separate action.
                 settle:createUnreachableSettlement({Link}),
+                mongoOnlyPanel:true,
                 persistIntent:(record,{retain})=>persistUnreachableIntent(retain,record),
-                async invalidate(){try{await cache.invalidateAllSubscriptions();}finally{require('./cascadeService')._invalidateTopologyCache();}},
+                invalidate:invalidateUnreachable,
             });
         }
         return unreachable;

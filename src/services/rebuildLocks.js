@@ -8,6 +8,7 @@ const { logTerminalCheck, terminalCheck: check, terminalCheckSync: checkSync } =
 const { legacyOwner, proveLegacyOwner } = require('./rebuildLegacyMembershipJournal');
 const { proveMainCutoverOwner, proveUnchangedCutoverBusiness } = require('./rebuildMainCutoverOwnerHistory');
 const { transactOnce } = require('./rebuildRelayInstallTransaction');
+const { createMongoOnlyLocks } = require('./rebuildMongoOnlyLocks');
 const inFlight = require('./rebuildInFlight');
 const error = code => Object.assign(new Error(code), {code});
 const installOwners = new WeakMap();
@@ -210,6 +211,8 @@ function applyWriterVerifier(db) {
 function mongoStore(){return require('mongoose').connection.collection(lockName);}
 function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=MAIN_CUTOVER_JOURNAL_DIR}={}) {
     const sameDb = db => db?.collection(lockName) === store;
+    const mongoOnlyLocks = createMongoOnlyLocks({ store, sameDb, releaseOrphanHealth,
+        wrapWriter: (verify, work) => applyWriter.run({ sameDb, verify }, work) });
     async function withIdlePathSource(nodeId, read) {
         const key = nodeKey(nodeId);
         if (writerAdmissions || queues.has(key)) return;
@@ -449,7 +452,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         }
         if (result === notStarted) throw error('BACKUP_RESTORE_NOT_STARTED');
     }
-    const run=async (fn,{allowStaleUnlock=true,ordinaryMembership=false,reclaimHealthOrphan=true,binaryUpdate=false,heldOperation}={},kind)=>{
+    const run=async (fn,{allowStaleUnlock=true,ordinaryMembership=false,reclaimHealthOrphan=true,binaryUpdate=false,heldOperation,mongoOnly=false}={},kind)=>{
         const token=randomUUID(), beat=()=>new Date(clock());
         // Stamp this generation at acquisition, before any Install reservation or dispatch.
         // Marking it only on retain() would leave a crash window after the first write.
@@ -460,6 +463,10 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
             if (!metadata || allowStaleUnlock !== false || health || ordinaryMembership || metadata.kind === 'db-restore'
                 || binaryUpdate !== (metadata.kind === 'binary-update')) throw error('REBUILD_LOCK_LOST');
             row.heldOperation = metadata;
+        }
+        if (mongoOnly) {
+            if (!row.heldOperation || row.allowStaleUnlock || health || ordinaryMembership || binaryUpdate) throw error('REBUILD_LOCK_LOST');
+            return mongoOnlyLocks.run(row, fn, reclaimHealthOrphan);
         }
         const insert=async()=>{
             if(row.allowStaleUnlock)await store.insertOne(row);
@@ -803,7 +810,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
             ? copyHeldOperation(row.heldOperation, row.token) : undefined;
         return {locked:true,...(eligible&&{token:row.token}),
             stale:eligible&&!active.has(row.token)&&new Date(row.heartbeat).getTime()<=clock()-staleMs,
-            ...(heldOperation&&{heldOperation})};
+            ...(heldOperation&&{heldOperation: {...heldOperation, ...(mongoOnlyLocks.inspect(row)&&{resolveAvailable:true})}})};
     };
     async function releaseCutover(ticket) {
         const blocked=()=>error('REBUILD_MAIN_CUTOVER_RELEASE_BLOCKED');
@@ -907,7 +914,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
     }
     return {run:(fn,options)=>afterPathReaders(()=>run(fn,options)),runLinkHealth:fn=>run(fn,undefined,healthPublication),
         runRestore:fn=>afterPathReaders(()=>runRestore(fn)),withIdlePathSource,status,unlock,releaseCutover,readInstallRecovery,assertAgentWriterAllowed,
-        withMainCutoverRecovery,withMembershipRecovery,membershipActive:id=>activeMembership.has(id)};
+        withMainCutoverRecovery,withMembershipRecovery,membershipActive:id=>activeMembership.has(id), resolveMongoOnly:mongoOnlyLocks.resolve};
 }
 const assertAgentWriterAllowed = async nodeId => makeLocks().assertAgentWriterAllowed(nodeId);
 module.exports={withNode,withNodes,withIdleNodes,withClassicAgentWriter,nodeLockVerifier,applyWriterVerifier,makeLocks,installOwner,cutoverOwner,membershipOwner,noDispatchHandedBack,assertAgentWriterAllowed,persistUnreachableIntent,REBUILD_LOCK_COLLECTION:lockName};

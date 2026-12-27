@@ -6,6 +6,7 @@ const {createRebuildService,mainMarkRefusalAfterHandback,mainMarkRefusedBeforeDi
 const {removalRefusalForError}=require('../services/rebuildRemovalPlan');
 const {deletionApplied}=require('../services/rebuildDeletionReceipt');
 const {noDispatchHandedBack}=require('../services/rebuildLocks');
+const {resolveChecks}=require('../services/rebuildMongoOnlyLocks');
 const inFlight=require('../services/rebuildInFlight');
 const { startPanelOperation, adminAdmissionStatus }=require('../services/panelAdminAdmission');
 const {componentFor,previewForError,deleteRefusedBeforeDispatch,liveScopedTransitionUnavailable,guardedTransitRefusal,
@@ -697,6 +698,36 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         && [undefined,'same-origin'].includes(req.get('Sec-Fetch-Site')),inspectMembership:panelInspector,
         inspectHeldOperation:panelInspector});
  }));
+ router.post('/rebuild/held-operations/:id/resolve',lockNoStore,requireScope('nodes:write'),(req,res,next)=>{
+    const origin=req.get('Origin');
+    if(!applySession(req)||!origin||origin==='null')return res.sendStatus(403);
+    try { if(new URL(origin).origin!==origin)return res.sendStatus(403); }
+    catch { return res.sendStatus(403); }
+    return requirePanelCsrf(req,res,next);
+ },async(req,res)=>{
+    const operationId=req.params.id, body=req.body;
+    if(!applyId(operationId)||!req.is('application/json')||!body||Object.getPrototypeOf(body)!==Object.prototype||Reflect.ownKeys(body).length)
+        return res.status(400).json({error:{code:'REBUILD_INVALID_REQUEST'}});
+    let admission;
+    try { admission=await admitPanel(req,'rebuild-resolve',{}); }
+    catch(e){
+        const status=adminAdmissionStatus(e);
+        if(!status)throw e;
+        return res.status(status).json({error:{code:e.code}});
+    }
+    const inconclusive=check=>({operationId,outcome:'not-proved',retryAllowed:false,check});
+    try {
+        const reply=await service.locks.resolveMongoOnly?.(operationId);
+        if(reply?.operationId===operationId&&reply.retryAllowed===false){
+            if(['committed','not-committed'].includes(reply.outcome)&&reply.check===undefined)
+                return res.json({operationId,outcome:reply.outcome,retryAllowed:false});
+            if(reply.outcome==='not-proved'&&resolveChecks.includes(reply.check))
+                return res.json(inconclusive(reply.check));
+        }
+        return res.json(inconclusive('row'));
+    } catch { return res.json(inconclusive('row')); }
+    finally { admission.finish(); }
+ });
  router.post('/rebuild/unlock',...write,wrap(req=>service.locks.unlock(req.body?.token)));
  const unreachableSession=(req,res,next)=>{
      if(req.apiKey||req.session?.authenticated!==true||typeof req.sessionID!=='string'||

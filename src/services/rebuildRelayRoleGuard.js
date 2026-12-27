@@ -150,7 +150,8 @@ async function withNodeWriterFence(write, lockOptions) {
     }, lockOptions);
 }
 
-async function withStockNodeDeleteProof(nodeId, write, select, onDeleteAcknowledged) {
+const stockDeleteWriter = Symbol('stock node and user delete');
+async function withStockNodeDeleteProof(nodeId, write, select, onDeleteAcknowledged, mongoOnly) {
     const unavailable = () => new StockNodeDeleteRefusal('REBUILD_NODE_DELETE_UNAVAILABLE');
     if (typeof nodeId !== 'string' || !/^[a-f0-9]{24}(?![\s\S])/i.test(nodeId)) throw unavailable();
     const id = nodeId.toLowerCase();
@@ -167,6 +168,9 @@ async function withStockNodeDeleteProof(nodeId, write, select, onDeleteAcknowled
     const L2tpUser = require('../modules/relay-l2tp/models/l2tpUserModel');
     const { transactOnce, AcknowledgedCommitCleanupError } = require('./rebuildRelayInstallTransaction');
     return withNodeWriterFence((_options, verify, retain) => withNode(id, async () => {
+        const proof = require('./rebuildMongoOnlyLocks').mongoOnlyWriter(retain);
+        if (mongoOnly && !proof) throw unavailable();
+        const missing = Symbol('no node');
         const ownsNode = nodeLockVerifier(id);
         const verifyHeld = async () => {
             if (!ownsNode() || await verify() === false || !ownsNode()) throw fail('REBUILD_LOCK_LOST');
@@ -178,7 +182,10 @@ async function withStockNodeDeleteProof(nodeId, write, select, onDeleteAcknowled
                 const query = Node.findById(id).session(session).maxTimeMS(5000);
                 if (select) query.select(select);
                 const node = await query;
-                if (!node) return null;
+                if (!node) {
+                    if (proof) throw missing;
+                    return null;
+                }
                 // A fresh raw census in the settlement snapshot, never a card
                 // link list. No nested Rebuild service invocation/reacquisition.
                 await assertStockNodeDependencies({ Link, Node, State, L2tpUser }, id, session);
@@ -190,9 +197,11 @@ async function withStockNodeDeleteProof(nodeId, write, select, onDeleteAcknowled
                 await verifyHeld();
                 result = await write({ session }, node, verifyHeld);
                 await verifyHeld();
+                if (proof) await proof.seal(Node.db, session);
                 return result;
-            }, () => { committing = true; }, () => onDeleteAcknowledged?.(result));
+            }, () => { committing = true; }, () => { proof?.committed(); onDeleteAcknowledged?.(result); });
         } catch (error) {
+            if (error === missing) return null;
             // Cleanup after a known majority commit cannot revoke the result.
             if (error instanceof AcknowledgedCommitCleanupError) return result;
             if (committing) {
@@ -201,15 +210,16 @@ async function withStockNodeDeleteProof(nodeId, write, select, onDeleteAcknowled
             }
             throw error;
         }
-    }), { allowStaleUnlock: false, heldOperation: { kind: 'node-delete', operationId: randomUUID() } }).catch(error => {
+    }), { allowStaleUnlock: false, mongoOnly, heldOperation: { kind: 'node-delete', operationId: randomUUID() } }).catch(error => {
         if (error instanceof StockNodeDeleteRefusal || stockDeleteGuardCodes.has(error?.code)) throw error;
         throw unavailable();
     });
 }
 
-async function withNodeWrite(nodeId, write, { bareDelete = false, requireRemoval = false, fullSetup = false, select, onDeleteAcknowledged, heldOperation } = {}) {
+async function withNodeWrite(nodeId, write, { bareDelete = false, requireRemoval = false, fullSetup = false, select, onDeleteAcknowledged, heldOperation,
+    [stockDeleteWriter]: mongoOnly = false } = {}) {
     if (!isRebuildEnabled()) return write({}, undefined, async () => {});
-    if (bareDelete && stockNodeDeleteProofEnabled()) return withStockNodeDeleteProof(nodeId, write, select, onDeleteAcknowledged);
+    if (bareDelete && stockNodeDeleteProofEnabled()) return withStockNodeDeleteProof(nodeId, write, select, onDeleteAcknowledged, mongoOnly);
     const lockOptions = fullSetup ? { allowStaleUnlock: false,
         heldOperation: heldOperation === undefined ? { kind: 'node-setup', operationId: randomUUID() } : heldOperation } : undefined;
     // Same singleton and lock ordering as Apply / Install / Remove. Never
@@ -294,7 +304,7 @@ async function deleteStockNodeOriginal(nodeId, started) {
                 if (!options.session && pull?.acknowledged === true) acknowledged = deleted;
             }
             return deleted;
-        }, { bareDelete: true, onDeleteAcknowledged: deleted => { acknowledged = deleted; } });
+        }, { bareDelete: true, [stockDeleteWriter]: true, onDeleteAcknowledged: deleted => { acknowledged = deleted; } });
     } catch (error) {
         // In the transactional branch only the original majority COMMIT ACK
         // proves deletion, not a staged write, row absence or a lock error.

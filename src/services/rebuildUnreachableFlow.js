@@ -192,7 +192,7 @@ function inspectPlan(plan, nodeId) {
  * is not provided here. settle is the existing createUnreachableSettlement API.
  */
 function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, openHost, settle, invalidate,
-    persistIntent, clock = () => performance.now() }) {
+    persistIntent, mongoOnlyPanel = false, clock = () => performance.now() }) {
     if (![locks?.run, gate, snapshot, probe, getDependencies, settle, invalidate, persistIntent, clock]
         .every(fn => typeof fn === 'function') || (openHost !== undefined && typeof openHost !== 'function')) {
         throw new TypeError('Incomplete unreachable removal adapters');
@@ -310,10 +310,13 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
         tickets.delete(token); // Exact consumption before the first await (including lock contention).
         await enabled();
         const operationId = randomUUID();
+        const mongoOnly = mongoOnlyPanel === true && openHost === undefined && ticket.mode === 'panel-only';
         let committed = false;
         try {
             const outcome = await locks.run(async (ownerVerify, retain) => withNodes(ticket.nodeIds, async () => {
                 need(typeof ownerVerify === 'function' && typeof retain === 'function', lost);
+                const proof = require('./rebuildMongoOnlyLocks').mongoOnlyWriter(retain);
+                need(!mongoOnly || proof, lost);
                 const nodeFences = ticket.nodeIds.map(nodeLockVerifier);
                 let phase, closeUnconfirmed = false;
                 const verify = async () => {
@@ -365,7 +368,10 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
                         beforePublish?.();
                         phase = next; // Lost intent acknowledgement is not permission to dispatch or to clear it.
                         const row = Object.freeze({ ...operation, phase, ...(auditId && { auditId }) });
-                        need(await persistIntent(row, { verify, retain }) === true, lost);
+                        // The new pending/committed Mongo proof is the only
+                        // persistent intent for this lane. Leave the original
+                        // remote-capable phases and recovery format alone.
+                        if (!proof) need(await persistIntent(row, { verify, retain }) === true, lost);
                         await verify();
                     };
                     const verifyHost = async () => { await current(); return true; };
@@ -421,7 +427,7 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
                     try {
                         ack = await settle({ before: scope.before, skipped: [...cleanupSkipped],
                             completed: writerEnd ? [writerEnd.nodeId] : [], operator: actor, verify,
-                            assertUnused: session => unusedInTransaction(session) });
+                            assertUnused: session => unusedInTransaction(session), ...(proof && { proof }) });
                     } catch (error) {
                         if (error?.code === commitCleanup) { committed = true; fail(commitCleanup); }
                         if (!writerEnd && settlementRefusals.has(error?.code)) {
@@ -451,7 +457,7 @@ function createUnreachableFlow({ locks, gate, snapshot, probe, getDependencies, 
                     // lock release. Project definite refusals only after run.
                     return { refusal: error instanceof Refusal ? error.code : scopeUnproved };
                 }
-            }), { allowStaleUnlock: false, heldOperation: { kind: 'remove-unreachable', operationId } });
+            }), { allowStaleUnlock: false, ...(mongoOnly && { mongoOnly }), heldOperation: { kind: 'remove-unreachable', operationId } });
             if (outcome?.refusal) fail(outcome.refusal);
             progress?.advance?.('finish');
             return outcome;

@@ -9,15 +9,16 @@ C³ displays the recorded kind and ID of a held Rebuild operation to the panel a
 | Node Setup | Identify the original writer and prove the terminal outcome of every affected phase. |
 | Setup wizard | Prove each affected member's outcome and the `finalizing` phase separately. |
 | Database restore | Identify the exact archive, attest the child process results, and prove the affected collection images. |
-| Mongo-only draft Save and Cancel, node DELETE, and panel-only removal of an unreachable link | Mongo-only Resolve is not included in 1.6.103. See the transaction proof and restore limitation below. |
+| One-sided removal of an unreachable link | A write to the reachable node falls outside the MongoDB transaction. The held operation's kind is shown, but Mongo-only Resolve does not classify or release it. |
+| Mongo-only draft Save and Cancel, node DELETE, and panel-only removal of an unreachable link | Resolve uses the exact transaction fence below. |
 
 Current status and lock age do not prove an outcome. An unproved outcome must leave the exact held lock in place. Do not infer release from the absence of a row after a lost acknowledgement, retry the operation, or compensate for an unknown outcome.
 
 ## Mongo-only transaction proof and audit check
 
-The proposed proof of COMMIT is the `committed` marker in the exact lock row, written in the same transaction as the business records and any companion audit. Before deleting the lock once, Resolve must verify the matching audit for panel-only link removal. A missing or changed audit at that read gives `not-proved` and leaves the lock in place. An audit change after that read neither undoes the transaction nor invalidates a matching `committed` marker. This is the boundary for the deferred design, not behavior enabled in this release.
+The `committed` marker in the exact Apply lock row proves COMMIT. The same MongoDB transaction writes the marker, the business records, and any companion audit. Removing a `pending` row fences the original writer: its business transaction must modify the same row and cannot commit after the resolver removes it. Resolve makes one exact majority deletion attempt. If the acknowledgement is missing, it returns `not-proved` and does not retry the deletion or the operation. Only a panel session with same-origin and CSRF checks may Resolve; API keys cannot.
 
-The stock writer only inserts into `c3_rebuild_unreachable_removal_audit`; it does not install a TTL index. Local and S3 backup rotation deletes backup objects, not audit rows. Panel restore holds the same Apply singleton while it runs, so it cannot replace the audit during a different held operation. However, restore accepts the audit collection's index metadata and passes it to `mongorestore`. A restored TTL index on the audit's `at` field can delete an audit later while a different operation holds Apply, because MongoDB's TTL monitor does not take that lock. Mongo-only Resolve remains excluded until audit retention is covered across restore as well as ordinary writes.
+For panel-only link removal, Resolve reads and checks the matching audit before sending the lock deletion. The stock writer inserts into `c3_rebuild_unreachable_removal_audit` and does not create a TTL index. Backup rotation removes backup objects, not audit rows. Restore preserves an existing TTL index from the archive; MongoDB can then expire its audit rows without taking the Apply lock. If the audit is missing or changed at the check, Resolve returns `not-proved` with `check: audit` and does not send the lock deletion. If the audit expires after the check, the exact, transactionally written `committed` marker still proves the business outcome. Expiry can prevent Resolve from clearing an already committed lock, but it cannot turn an uncommitted operation into a committed one.
 
 ## Deferred DIRECT hook
 

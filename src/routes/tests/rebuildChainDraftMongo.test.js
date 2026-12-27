@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { randomUUID, generateKeyPairSync } = require('node:crypto');
 const { once } = require('node:events');
-const { readFileSync } = require('node:fs');
+const { readFileSync, readdirSync } = require('node:fs');
 const { resolve } = require('node:path');
 const { runInNewContext } = require('node:vm');
 const express = require('express');
@@ -141,7 +141,15 @@ test('mounted chain drafts: snapshot save, owner lookup, exact cancellation and 
         code(await post(request), 409, 'REBUILD_CHAIN_DRAFT_ID_IN_USE');
         const commands = mongo.commands.slice(start);
         assert.ok(commands.some(c => c.startTransaction && c.readConcern?.level === 'snapshot'));
-        assert.ok(commands.some(c => c.name === 'commitTransaction' && c.writeConcern?.w === 'majority'));
+        const commits = commands.filter(c => c.name === 'commitTransaction' && c.writeConcern?.w === 'majority');
+        assert.equal(commits.length, 2);
+        for (const commit of commits) {
+            const transaction = commands.filter(c => c.lsid === commit.lsid && c.txnNumber === commit.txnNumber && c.autocommit === false);
+            assert.equal(transaction.filter(c => c.name === 'update' && c.collection === REBUILD_LOCK_COLLECTION
+                && c.updateFields?.some(fields => fields.includes('mongoProof'))).length, 1,
+            'business COMMIT must write-fence the original pending lock row');
+            assert.ok(transaction.some(c => c.collection === 'c3_rebuild_chain_drafts'));
+        }
         assert.ok(commands.some(c => c.name === 'find' && c.collection === Link.collection.name && c.readConcern?.level === 'majority'));
     });
 
@@ -282,7 +290,10 @@ test('mounted chain drafts: snapshot save, owner lookup, exact cancellation and 
         const settled = await send('GET', request.batchId);
         assert.equal(settled.status, 200, JSON.stringify(settled.body));
         assert.equal(settled.body.linkIds.length, 2);
-        code(await post(request), 409, 'REBUILD_CHAIN_DRAFT_ID_IN_USE');
+        const held = await Link.db.collection(REBUILD_LOCK_COLLECTION).findOne({ _id: 'apply' }, read);
+        const id = held.heldOperation.operationId;
+        assert.deepEqual((await requestAt(`/api/cascade/rebuild/held-operations/${id}/resolve`, 'POST', {}, { Origin: base })).body,
+            { operationId: id, outcome: 'committed', retryAllowed: false });
         assert.equal((await send('DELETE', request.batchId)).status, 200);
     });
 
@@ -429,6 +440,50 @@ test('mounted chain drafts: snapshot save, owner lookup, exact cancellation and 
         code(await send('DELETE', request.batchId), 409, 'REBUILD_CHAIN_DRAFT_CHANGED');
         assert.deepEqual((await send('GET', request.batchId)).body, saved.body);
         assert.deepEqual(await rows(), before);
+    });
+
+    await t.test('lost Draft Save and Cancel COMMIT replies are resolved in the same process with topology-only invalidation', async st => {
+        const portal = '3'.repeat(24), bridge = '4'.repeat(24);
+        const body = { batchId: randomUUID(), portalId: portal, relayIds: [], gatewayIds: [bridge], links: [edge(portal, bridge)] };
+        await Node.collection.insertMany([card(portal, 'portal', 9), { ...card(bridge, 'bridge', 8), ip: '192.0.2.10' }], write);
+        const singleton = Link.db.collection(REBUILD_LOCK_COLLECTION);
+        const observe = () => singleton.findOne({ _id: 'apply' }, read);
+        const proto = Object.getPrototypeOf(mongo.connection.getClient().db('admin'));
+        const original = proto.command;
+        const helpers = require('../../utils/helpers');
+        const topology = require('../../services/cascadeService');
+        st.mock.method(helpers, 'invalidateNodesCache', () => assert.fail('draft invalidated node/subscription caches'));
+        const invalidated = st.mock.method(topology, '_invalidateTopologyCache', () => {});
+        for (const [kind, action] of [['draft-save', () => post(body)], ['draft-cancel', () => send('DELETE', body.batchId)]]) {
+            let commits = 0;
+            const lostAck = st.mock.method(proto, 'command', async function (cmd, ...args) {
+                const ack = await original.call(this, cmd, ...args);
+                if (cmd.commitTransaction === 1) {
+                    assert.equal(ack.ok, 1);
+                    assert.equal(ack.writeConcernError, undefined);
+                    commits++;
+                    throw Error('fixture withholds majority COMMIT reply');
+                }
+                return ack;
+            });
+            try { code(await action(), 503, 'REBUILD_CHAIN_DRAFT_OUTCOME_UNKNOWN'); }
+            finally { lostAck.mock.restore(); }
+            assert.equal(commits, 1);
+            const locked = await observe(), id = locked.heldOperation.operationId;
+            assert.equal(locked.heldOperation.kind, kind);
+            assert.deepEqual(locked.mongoProof, { version: 'mongo-only-v1', state: 'committed' });
+            assert.equal(invalidated.mock.callCount(), kind === 'draft-save' ? 0 : 1);
+            const resource = `/api/cascade/rebuild/held-operations/${id}/resolve`;
+            assert.equal((await requestAt(resource, 'POST', {}, { Origin: base, 'X-Fixture-Key': 'api' })).status, 403);
+            assert.deepEqual(await observe(), locked);
+            const reply = await requestAt(resource, 'POST', {}, { Origin: base });
+            assert.equal(reply.status, 200);
+            assert.deepEqual(reply.body, { operationId: id, outcome: 'committed', retryAllowed: false });
+            assert.equal(await observe(), null);
+            assert.equal(invalidated.mock.callCount(), kind === 'draft-save' ? 1 : 2);
+            assert.equal((await send('GET', body.batchId)).status, kind === 'draft-save' ? 200 : 404);
+        }
+        if (process.env.C3_TEST_ARCHIVE) assert.deepEqual(readdirSync('/app/data'), []);
     });
 
     await t.test('keeps the original writer when a commit has no exact majority readback', async () => {

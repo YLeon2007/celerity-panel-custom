@@ -1506,6 +1506,38 @@ test('the shipped lock inspector ignores unknown labels and malformed held opera
         assert.deepEqual(ui.requests.map(({ pathname, method }) => [pathname, method ?? 'GET']), [[lockPath, 'GET']]);
     }
 });
+for (const [lang, outcome, check] of [['ru', 'committed'], ['en', 'not-committed'], ['zh-CN', 'not-proved', 'owner']]) {
+    test(`shipped Mongo Resolve ${lang} displays only the exact ${outcome} receipt`, async () => {
+        const operationId = randomUUID();
+        const path = `/api/cascade/rebuild/held-operations/${operationId}/resolve`;
+        const labels = require(`../../locales/${lang}.json`).network.rebuildPreview.mainCutover.lock.mongoOnly;
+        const calls = [];
+        const ui = mount('nodes', lang, 'fixture-csrf', true, ({ pathname, method, body, headers }) => {
+            if (pathname === lockPath) {
+                calls.push([method ?? 'GET', pathname]);
+                return response(origin + pathname, { locked: true, stale: false,
+                    heldOperation: { kind: 'draft-cancel', operationId, resolveAvailable: true } });
+            }
+            if (pathname === path) {
+                calls.push([method, pathname]);
+                assert.equal(new Headers(headers).get('x-csrf-token'), 'fixture-csrf');
+                assert.deepEqual(JSON.parse(body), {});
+                return response(origin + pathname, { operationId, outcome, retryAllowed: false, ...(check && { check }) });
+            }
+            assert.notEqual(method, 'POST');
+            return response(origin + pathname, { nodes: [], links: [] });
+        });
+        const get = suffix => ui.document.getElementById('rebuildApplyLock' + suffix);
+        assert(ui.resources.includes(assetUrl('rebuild-apply-lock.js')));
+        await get('Inspect').onclick();
+        assert.equal(get('Release').hidden, false);
+        assert.equal(get('Release').textContent, labels.resolve);
+        await Promise.all([get('Release').onclick(), get('Release').onclick()]);
+        assert.deepEqual(calls, [['GET', lockPath], ['POST', path]]);
+        assert.equal(get('Release').hidden, true);
+        assert.equal(get('Status').textContent, [labels[outcome], check && labels.check[check]].filter(Boolean).join(' '));
+    });
+}
 for (const [lang, outcome] of [['ru', 'succeeded'], ['en', 'not-dispatched'], ['zh-CN', 'unknown']]) {
     test(`lock inspector ${lang} resolves a retained membership operation as ${outcome}`, async () => {
         const operationId = '89ab0123-4567-489a-89ab-456789ab0123';

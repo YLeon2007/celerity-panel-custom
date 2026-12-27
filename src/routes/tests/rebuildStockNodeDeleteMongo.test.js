@@ -4,10 +4,10 @@
 // replica set. The launcher passes the outer namespace identity, not a URI.
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, fork } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const { once } = require('node:events');
-const { mkdtempSync, readFileSync, readlinkSync, rmSync } = require('node:fs');
+const { mkdtempSync, readFileSync, readlinkSync, readdirSync, rmSync } = require('node:fs');
 const { request } = require('node:http');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
@@ -50,13 +50,14 @@ function mount(t) {
     const authMiddleware = require('../../middleware/auth');
     const { routerForRebuild } = require('../cascadeRebuild');
     const { createRebuildService } = require('../../services/rebuildService');
-    const service = createRebuildService({ cache: { async invalidateAllSubscriptions() {} } });
+    const serviceCache = { async invalidateAllSubscriptions() {} };
+    const service = createRebuildService({ cache: serviceCache });
     require('../panel/deletePrecheck').mount(app, { ipWhitelist: (_req, _res, next) => next() });
     require('../panel/rebuildIncidentLinks').mount(app);
     app.use('/api/cascade', authMiddleware, routerForRebuild({ service }));
     app.use('/api/nodes', authMiddleware, require('../nodes'));
     require('../../services/sshPoolService').cleanupTimer.unref();
-    return { app, headers: { host, origin, cookie, 'x-csrf-token': token } };
+    return { app, serviceCache, headers: { host, origin, cookie, 'x-csrf-token': token } };
 }
 
 function call(socketPath, path, headers, method, body) {
@@ -71,7 +72,9 @@ function call(socketPath, path, headers, method, body) {
                 try {
                     const wire = Buffer.concat(chunks).toString();
                     assert.ok(!wire.includes(marker), 'private fixture detail leaked in HTTP');
-                    resolve({ status: res.statusCode, body: JSON.parse(wire), headers: res.headers });
+                    resolve({ status: res.statusCode,
+                        body: /^application\/json\b/.test(res.headers['content-type'] || '') ? JSON.parse(wire) : undefined,
+                        headers: res.headers });
                 } catch (err) { reject(err); }
             });
         });
@@ -137,7 +140,7 @@ function withholdReply(t, native, client, db, commands, mode, id) {
         t.mock.method(native.Collection.prototype, 'deleteMany', async function (filter, ...args) {
             const owner = commands.find(row => row.command.insert === lockName && row.reply?.n === 1)?.command.documents[0];
             if (this.client !== client || this.dbName !== db.databaseName || this.collectionName !== lockName ||
-                Object.keys(filter).length !== 2 || filter._id !== 'apply' || !owner || filter.token !== owner.token) {
+                !filter.$expr || filter._id !== 'apply' || !owner || filter.token !== owner.token) {
                 return deleteMany.call(this, filter, ...args);
             }
             return suppress(await deleteMany.call(this, filter, ...args));
@@ -173,10 +176,10 @@ test('native Mongo stock bare node DELETE', { skip: !parent, timeout: 48_000 }, 
     const native = mongoose.mongo;
     const { MongoClient, ObjectId } = native;
     const dbName = `node_delete_${randomUUID().replaceAll('-', '')}`;
-    const uri = `mongodb://${endpoint}/${dbName}?directConnection=true&replicaSet=${replica}`;
+    const uri = `mongodb://${endpoint}/${dbName}?replicaSet=${replica}`;
     const options = { serverSelectionTimeoutMS: 1500, timeoutMS: 5000 };
     const independent = new MongoClient(uri, options);
-    const { app, headers } = mount(t);
+    const { app, headers, serviceCache } = mount(t);
     const dir = mkdtempSync(join(tmpdir(), 'nd-'));
     const socketPath = join(dir, 'http');
     let server;
@@ -202,6 +205,60 @@ test('native Mongo stock bare node DELETE', { skip: !parent, timeout: 48_000 }, 
         const nodes = observer.collection(nodeName), users = observer.collection(userName);
         const owner = () => observer.collection(lockName).findOne({ _id: 'apply' }, read);
         const contender = () => makeLocks(observer.collection(lockName)).run(() => assert.fail('competing writer was admitted'));
+        const resolvePath = id => `/api/cascade/rebuild/held-operations/${id}/resolve`;
+        await t.test('mounted Mongo Resolve is panel-only, exact JSON and same-origin; absence is not proof', async () => {
+            const id = randomUUID();
+            const post = (h = headers, body = {}) => call(socketPath, resolvePath(id), h, 'POST', body);
+            assert.equal((await post({ host, origin })).status, 401);
+            assert.equal((await post({ ...headers, origin: 'http://foreign.invalid' })).status, 403);
+            const { origin: _origin, ...noOrigin } = headers;
+            assert.equal((await post(noOrigin)).status, 403);
+            assert.equal((await post({ host, origin, cookie: headers.cookie })).status, 403);
+            assert.equal((await post(headers, { state: 'pending' })).status, 400);
+            const response = await post();
+            assert.equal(response.status, 200);
+            assert.equal(response.headers['cache-control'], 'no-store');
+            assert.deepEqual(response.body, { operationId: id, outcome: 'not-proved', retryAllowed: false, check: 'row' });
+            assert.ok(!commands.some(row => ['insert', 'update', 'delete'].includes(row.name)));
+        });
+        const lock = observer.collection(lockName);
+        const inspect = () => call(socketPath, '/api/cascade/rebuild/lock', headers, 'GET');
+        const resolve = id => call(socketPath, resolvePath(id), headers, 'POST', {});
+        const protocolOutcome = (id, outcome, check) => ({ operationId: id, outcome, retryAllowed: false, ...(check && { check }) });
+        async function retainPending(id) {
+            await makeLocks().run(async (_verify, retain) => retain(),
+                { allowStaleUnlock: false, mongoOnly: true, heldOperation: { kind: 'draft-cancel', operationId: id } })
+                .then(() => assert.fail('retained without release ACK'), error => assert.equal(error.code, 'REBUILD_LOCK_RELEASE_UNCONFIRMED'));
+        }
+        await t.test('native Resolve does not replace a drifted exact CAS or upgrade a lost delete ACK', async st => {
+            const original = native.Collection.prototype.deleteMany;
+            for (const mode of ['drift', 'lost-ack']) await st.test(mode, async sub => {
+                const id = randomUUID();
+                await retainPending(id);
+                const row = await owner();
+                let calls = 0;
+                sub.mock.method(native.Collection.prototype, 'deleteMany', async function (filter, ...args) {
+                    if (this.client !== client || this.collectionName !== lockName) return original.call(this, filter, ...args);
+                    calls++;
+                    if (mode === 'drift') await lock.updateOne({ _id: 'apply' }, { $set: { heartbeat: new Date(+row.heartbeat + 1) } }, write);
+                    const result = await original.call(this, filter, ...args);
+                    assert.equal(result.deletedCount, mode === 'drift' ? 0 : 1);
+                    if (mode === 'lost-ack') throw Error('fixture withholds original delete ACK');
+                    return result;
+                });
+                assert.deepEqual((await resolve(id)).body, protocolOutcome(id, 'not-proved', 'delete-ack'));
+                assert.equal(calls, 1);
+                if (mode === 'drift') {
+                    const drifted = { ...row, heartbeat: new Date(+row.heartbeat + 1) };
+                    assert.deepEqual(await owner(), drifted);
+                    assert.equal((await lock.deleteOne(drifted, write)).deletedCount, 1); // fixture-only disposal
+                } else {
+                    assert.equal(await owner(), null);
+                    assert.deepEqual((await resolve(id)).body, protocolOutcome(id, 'not-proved', 'row'));
+                }
+                assert.equal(calls, 1);
+            });
+        });
         const peer = { _id: new ObjectId(), name: 'fixture-peer', type: 'xray', ip: '192.0.2.2', active: true };
         await nodes.insertOne(peer, write);
         const seed = async () => {
@@ -232,6 +289,152 @@ test('native Mongo stock bare node DELETE', { skip: !parent, timeout: 48_000 }, 
                 }
             } };
         };
+        for (const mode of ['resolve-first', 'commit-first']) await t.test(`live separate stock writer: ${mode}`, async st => {
+            const cache = cacheFixture(st);
+            const fixture = await seed();
+            const child = fork(join(__dirname, 'fixtures/rebuildMongoOnlyOwner.cjs'), [uri, mode, String(fixture.id)], {
+                execArgv: [], stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+            });
+            const exit = once(child, 'exit');
+            const readChild = () => Promise.race([once(child, 'message').then(([message]) => message), exit.then(() => 'exited')]);
+            const deleteDispatched = Promise.withResolvers();
+            const onCommand = ({ commandName, command }) => {
+                if (commandName === 'delete' && command.delete === lockName) deleteDispatched.resolve();
+            };
+            client.on('commandStarted', onCommand);
+            try {
+                assert.deepEqual(await readChild(), { phase: 'ready', pid: child.pid });
+                assert.notEqual(child.pid, process.pid);
+                const row = await owner(), id = row.heldOperation.operationId;
+                assert.deepEqual(row.mongoProof, { version: 'mongo-only-v1', state: 'pending' });
+                assert.deepEqual((await inspect()).body, { locked: true, stale: false,
+                    heldOperation: { kind: 'node-delete', operationId: id, resolveAvailable: true } });
+                await fixture.check(false);
+                const result = resolve(id);
+                if (mode === 'resolve-first') {
+                    assert.deepEqual((await result).body, protocolOutcome(id, 'not-committed'));
+                    assert.equal(await owner(), null);
+                    await fixture.check(false);
+                    cache(false);
+                } else await Promise.race([deleteDispatched.promise, result.then(() => assert.fail('no pending CAS dispatch'))]);
+                const finished = readChild();
+                child.send('resume');
+                const report = await finished;
+                assert.equal(report.phase, 'finished');
+                assert.deepEqual(await exit, [0, null]);
+                assert.equal(report.effects, 2, 'only original node delete and user pull were staged');
+                assert.equal(report.cache, 0, 'no business cache work from unresolved original writer');
+                const deletes = () => commands.filter(event => event.command.delete === lockName);
+                assert.equal(deletes().length, 1);
+                const [pending] = deletes();
+                assert.equal(pending.command.writeConcern.w, 'majority');
+                assert.equal(pending.command.txnNumber, undefined, 'Mongo cannot retry this delete');
+                assert.equal(pending.command.deletes[0].limit, 0);
+                assert.deepEqual(pending.command.deletes[0].q.$expr.$eq[1].$literal, row);
+                if (mode === 'resolve-first') {
+                    assert.equal(pending.reply.n, 1);
+                    assert.equal(report.commit, 0);
+                    assert.equal(report.abort, 1);
+                    assert.equal(report.outcome, 'REBUILD_NODE_DELETE_UNAVAILABLE');
+                    await fixture.check(false);
+                    assert.deepEqual((await resolve(id)).body, protocolOutcome(id, 'not-proved', 'row'));
+                    cache(false);
+                } else {
+                    assert.deepEqual((await result).body, protocolOutcome(id, 'not-proved', 'delete-ack'));
+                    assert.equal(pending.reply.n, 0);
+                    assert.equal(report.commit, 1);
+                    assert.equal(report.abort, 0);
+                    assert.equal(report.outcome, 'REBUILD_NODE_DELETE_COMMIT_UNKNOWN');
+                    assert.equal(await nodes.findOne({ _id: fixture.id }, read), null);
+                    assert.equal(await users.countDocuments({ nodes: fixture.id }, read), 0);
+                    assert.equal((await owner()).mongoProof.state, 'committed');
+                    cache(false);
+                    assert.deepEqual((await resolve(id)).body, protocolOutcome(id, 'committed'));
+                    assert.equal(deletes().length, 2);
+                    assert.equal(await owner(), null);
+                    cache(true);
+                }
+            } finally {
+                client.off('commandStarted', onCommand);
+                if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+                await exit;
+            }
+        });
+        await t.test('same-process panel-only COMMIT with lost ACK requires its exact audit; cache failure cannot change outcome', async st => {
+            const fixture = await seed();
+            const linkId = new ObjectId();
+            const links = observer.collection(linkName);
+            const audits = observer.collection('c3_rebuild_unreachable_removal_audit');
+            await observer.createCollection(audits.collectionName);
+            await links.insertOne({ _id: linkId, portalNode: fixture.id, bridgeNode: peer._id,
+                name: 'fixture-held-removal', mode: 'forward', active: false }, write);
+            const action = (stage, body = {}) => call(socketPath,
+                `/api/cascade/rebuild/links/${linkId}/remove-unreachable/${stage}`, headers, 'POST', body);
+            const preview = await action('preview');
+            assert.equal(preview.body.mode, 'panel-only');
+            const command = native.Db.prototype.command;
+            const cut = st.mock.method(native.Db.prototype, 'command', async function (doc, opts) {
+                const ack = await command.call(this, doc, opts);
+                if (this.client === client && doc.commitTransaction === 1) {
+                    assert.equal(ack.ok, 1);
+                    assert.equal(ack.writeConcernError, undefined);
+                    throw Error(marker);
+                }
+                return ack;
+            });
+            const confirmation = await action('confirm', { token: preview.body.token, panelOnly: true });
+            cut.mock.restore();
+            assert.equal(confirmation.body.error.code, 'REBUILD_UNREACHABLE_SETTLEMENT_UNKNOWN');
+            assert.equal(commands.filter(row => row.name === 'commitTransaction').length, 1);
+            const row = await owner();
+            assert.equal(row?.mongoProof?.state, 'committed');
+            assert.equal(row.heldOperation.kind, 'remove-unreachable');
+            assert.equal(await links.findOne({ _id: linkId }, read), null);
+            await fixture.check(false);
+            const id = row.heldOperation.operationId;
+            const key = { _id: row.mongoProof.audit.id };
+            const audit = await audits.findOne(key, read);
+            assert.equal(audit?.linkId, String(linkId));
+            assert.equal(audit.mode, 'panel-only');
+            assert.deepEqual(audit.completed, []);
+            assert.equal((await audits.updateOne(key, { $set: { mode: 'one-sided' } }, write)).modifiedCount, 1);
+            assert.deepEqual((await resolve(id)).body, protocolOutcome(id, 'not-proved', 'audit'));
+            assert.deepEqual(await owner(), row);
+            assert.equal((await audits.replaceOne(key, audit, write)).modifiedCount, 1);
+            await st.test('audit removed before Resolve leaves the exact lock BSON and dispatches no delete', async () => {
+                const rawLock = () => observer.collection(lockName).findOne({ _id: 'apply' }, { ...read, raw: true });
+                const rawBefore = await rawLock();
+                assert.ok(Buffer.isBuffer(rawBefore));
+                // Reproduce the durable state after expiry, without waiting on the TTL monitor.
+                assert.equal((await audits.deleteOne(key, write)).deletedCount, 1);
+                assert.equal(await audits.findOne(key, read), null);
+                try {
+                    const start = commands.length;
+                    const refused = await resolve(id);
+                    assert.deepEqual(refused.body, protocolOutcome(id, 'not-proved', 'audit'));
+                    const observed = commands.slice(start);
+                    assert.equal(observed.filter(({ command }) => command.find === audits.collectionName).length, 1);
+                    assert.equal(observed.filter(({ command }) => command.delete === lockName).length, 0);
+                    assert.deepEqual(await rawLock(), rawBefore);
+                } finally {
+                    assert.equal((await audits.insertOne(audit, write)).acknowledged, true);
+                }
+            });
+            const log = require('../../utils/logger');
+            const touches = [];
+            st.mock.method(serviceCache, 'invalidateAllSubscriptions', async () => {
+                assert.equal(await owner(), null);
+                touches.push('subscriptions');
+                throw Error(marker);
+            });
+            st.mock.method(require('../../services/cascadeService'), '_invalidateTopologyCache', () => touches.push('topology'));
+            st.mock.method(log, 'error', message => touches.push(message));
+            assert.deepEqual((await resolve(id)).body, protocolOutcome(id, 'committed'));
+            assert.deepEqual(touches, ['subscriptions', 'topology', '[Rebuild Resolve] Cache invalidation failed after acknowledged release']);
+            assert.deepEqual(await audits.findOne(key, read), audit);
+            assert.equal(await owner(), null);
+            await audits.drop(); // the following existing case creates its own collection
+        });
         const commits = () => commands.filter(row => row.name === 'commitTransaction');
         const handbacks = () => commands.filter(row => row.command.delete === lockName);
         function verifyCommit(id) {
@@ -255,6 +458,8 @@ test('native Mongo stock bare node DELETE', { skip: !parent, timeout: 48_000 }, 
             assert.equal(writes.length, 2, 'one node DELETE and one user pull');
             const [remove, pull] = writes;
             assert.ok(txn.includes(remove) && txn.includes(pull));
+            const [fence] = txn.filter(row => row.command.update === lockName);
+            assert.equal(fence?.reply?.nModified, 1, 'the COMMIT must mutate the exact original singleton');
             assert.equal(remove.command.findAndModify, nodeName);
             assert.equal(remove.command.remove, true);
             assert.ok(id.equals(remove.command.query._id));
@@ -371,8 +576,10 @@ test('native Mongo stock bare node DELETE', { skip: !parent, timeout: 48_000 }, 
                 assert.deepEqual(audit.completed, []);
                 const log = commands.slice(start);
                 const settlement = log.filter(row => row.command.delete === linkName || row.command.insert === audits.collectionName
+                    || row.command.update === lockName && row.command.autocommit === false
                     || row.name === 'commitTransaction');
-                assert.deepEqual(settlement.map(row => row.name), ['delete', 'insert', 'commitTransaction']);
+                assert.deepEqual(settlement.map(row => row.name), ['delete', 'insert', 'update', 'commitTransaction']);
+                assert.equal(settlement[2].reply?.nModified, 1);
                 const commit = settlement.at(-1).command;
                 assert.equal(commit.writeConcern.w, 'majority');
                 for (const { command, reply } of settlement) {
@@ -514,6 +721,8 @@ test('native Mongo stock bare node DELETE', { skip: !parent, timeout: 48_000 }, 
                         assert.equal(retained?.token, admitted.token);
                         assert.equal(retained.allowStaleUnlock, false);
                         await assert.rejects(contender(), { code: 'REBUILD_BUSY' });
+                        assert.deepEqual((await resolve(retained.heldOperation.operationId)).body,
+                            protocolOutcome(retained.heldOperation.operationId, 'not-proved', 'owner'));
                     }
                     await fixture.check(true); // separate driver, primary + majority
                     cache(false);
@@ -541,14 +750,28 @@ test('native Mongo stock bare node DELETE', { skip: !parent, timeout: 48_000 }, 
                     assert.equal(advisory.status, 200);
                     assert.ok(advisory.body.blockers.includes('operation-unknown'));
                     assert.equal(advisory.body.operation, undefined);
+                    const id = retained.heldOperation.operationId;
+                    assert.deepEqual((await resolve(id)).body, protocolOutcome(id, 'committed'));
+                    assert.equal(await owner(), null);
+                    cache(true);
                 }
                 await statusGone(fixture.id);
                 await fixture.check(true);
                 verifyCommit(fixture.id);
-                assert.equal(handbacks().length, mode === 'release' ? 1 : 0);
+                assert.equal(handbacks().length, 1);
                 assert.ok(!JSON.stringify(require('../../utils/logger').getRecentLogs()).includes(marker));
             });
         }
+        await t.test('ordinary transaction immediately follows same-process Resolve', async st => {
+            const cache = cacheFixture(st);
+            const fixture = await seed();
+            assert.equal((await send(fixture.id)).status, 200);
+            verifyRelease(verifyCommit(fixture.id));
+            assert.equal(await owner(), null);
+            await fixture.check(true);
+            cache(true);
+            if (process.env.C3_TEST_ARCHIVE) assert.deepEqual(readdirSync('/app/data'), []);
+        });
     } finally {
         try {
             if (server) await new Promise(resolve => server.close(resolve));

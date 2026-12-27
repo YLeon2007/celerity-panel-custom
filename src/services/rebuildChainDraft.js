@@ -1,6 +1,6 @@
 'use strict';
 
-const { createHash } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const { isDeepStrictEqual: equal } = require('node:util');
 const { mongo: { BSON }, Types: { ObjectId } } = require('mongoose');
 const { prepareRebuildDraft, isChainDraftField } = require('./rebuildDraftLink');
@@ -8,6 +8,7 @@ const { assertRelayExitDraftsAllowed } = require('./rebuildExtraInboundExitStore
 const { id, assertExitsUnused } = require('./rebuildExit');
 const { componentFor } = require('./rebuildCoordinator');
 const { applyWriterVerifier } = require('./rebuildLocks');
+const { mongoOnlyWriter } = require('./rebuildMongoOnlyLocks');
 const { transactOnce } = require('./rebuildRelayInstallTransaction');
 const { isRelayReserveEnabled } = require('./rebuildMode');
 const { requireAvailableReserveRelay, isStockReserveEdge } = require('./rebuildRelayReserveDraft');
@@ -217,13 +218,15 @@ async function checkExact(Link, row, session) {
     need(proof.size === row.members.length && row.members.every(m => proof.get(id(m._id)) === m.digest), changed);
 }
 
-async function mutate(models, heldOperation, work, observe) {
+async function mutate(models, heldOperation, mongoOnly, work, observe) {
     const { service, Link, Node, progress } = models;
     progress?.advance?.('draft-save');
     progress?.plan?.(['draft-save', 'verify', 'finish']);
     let committing = false;
     try {
         return await service.locks.run(async (stockVerify, retain) => {
+            const proof = mongoOnlyWriter(retain);
+            if (mongoOnly && !proof) throw fail(unavailable);
             const verify = applyWriterVerifier(Link.db);
             let proposed;
             try {
@@ -231,8 +234,9 @@ async function mutate(models, heldOperation, work, observe) {
                     await verify();
                     proposed = await work(session, verify, stockVerify);
                     await verify();
+                    if (proof) await proof.seal(Link.db, session);
                     return proposed;
-                }, () => { committing = true; });
+                }, () => { committing = true; }, proof?.committed);
                 progress?.advance?.('verify');
                 const result = await observe(expected);
                 await verify();
@@ -241,6 +245,12 @@ async function mutate(models, heldOperation, work, observe) {
                 return result;
             } catch (error) {
                 if (!committing) throw error;
+                // Leave the exact Mongo-only generation for explicit Resolve.
+                // A readback is neither the original COMMIT nor a delete ACK.
+                if (proof) {
+                    retain();
+                    throw fail(unknown);
+                }
                 // Missing rows don't prove that an already sent COMMIT will
                 // not complete. Retain the existing writer in that case.
                 // Only exact majority readback can permit normal handback.
@@ -253,7 +263,7 @@ async function mutate(models, heldOperation, work, observe) {
                 }
                 throw fail(unknown);
             }
-        }, { ...lockOptions, heldOperation });
+        }, { ...lockOptions, heldOperation, mongoOnly });
     } catch (error) {
         if (committing) throw fail(unknown);
         if (error?.name === 'ValidationError' || error?.name === 'CastError') throw fail(invalid);
@@ -265,13 +275,19 @@ async function saveRebuildChainDraft(models, owner, body) {
     const input = parse(body), { Link } = models;
     const { batchId, reserveRelayId } = input;
     const batches = storeFor(models, owner, batchId);
-    return mutate(models, { kind: 'draft-save', operationId: batchId }, async (session, verify, stockVerify) => {
+    // TLS/REALITY (including the non-KCP default) can contact a host via
+    // verifyAdmission. Keep their original writer and read-only diagnosis.
+    const mongoOnly = input.links.every(row => row.tunnelSecurity === 'none' ||
+        !Object.hasOwn(row, 'tunnelSecurity') && row.tunnelTransport === 'kcp');
+    return mutate(models, { kind: 'draft-save', operationId: mongoOnly ? randomUUID() : batchId }, mongoOnly,
+        async (session, verify, stockVerify) => {
         const prior = await batches.findOne({ _id: batchId }, read(session));
         if (prior) throw fail(prior.owner === owner ? inUse : notFound);
         await assertRelayReserveFree(Link, { nodeIds: input.ids, session });
         const prepared = [];
         for (const row of input.links) prepared.push(await prepareRebuildDraft({ ...models, body: row, verify: stockVerify, session, chain: true }));
         for (const { link } of prepared) await link.validate();
+        need(!mongoOnly || prepared.every(({ link }) => link.tunnelSecurity === 'none'), unavailable);
         await checkGraph(models, input, prepared.map(({ link }) => link.toObject({ transform: false })), session);
         for (const draft of prepared) await draft.verifyAdmission();
         await verify();
@@ -312,7 +328,7 @@ async function readRebuildChainDraft(models, owner, batchId) {
 async function cancelRebuildChainDraft(models, owner, batchId) {
     const { Link, Node } = models;
     const batches = storeFor(models, owner, batchId);
-    return mutate(models, { kind: 'draft-cancel', operationId: batchId }, async (session, verify) => {
+    return mutate(models, { kind: 'draft-cancel', operationId: randomUUID() }, true, async (session, verify) => {
         const row = owned(await batches.findOne({ _id: batchId }, read(session)), owner);
         need(!Object.hasOwn(row, 'admittedApply'), changed);
         await checkExact(Link, row, session);

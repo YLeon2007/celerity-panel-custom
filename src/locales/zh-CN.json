@@ -2883,6 +2883,19 @@
           "released": "锁已解除。此次应用未向节点发送任何变更，可以重试。",
           "releaseBlocked": "拒绝解除锁定。请重新检查锁定状态。",
           "releaseUnconfirmed": "无法确认已解除锁定。请勿重复应用；请先检查锁定状态。",
+          "mongoOnly": {
+            "resolve": "核实 MongoDB 结果",
+            "resolving": "正在核实仍被锁定的操作…",
+            "committed": "事务已提交，对应的锁已释放。请勿重复操作。",
+            "not-committed": "事务未提交，且已不可能再提交。对应的锁已释放。",
+            "not-proved": "无法证实操作结果。请勿重复操作。",
+            "check": {
+              "row": "无法核实对应的锁记录。",
+              "owner": "当前面板进程仍在执行写入。",
+              "audit": "无法核实对应的审计记录。",
+              "delete-ack": "MongoDB 未确认已删除对应的锁记录。"
+            }
+          },
           "membership": {
             "retained": "尚未确认添加或移除操作的结果。",
             "resolve": "检查操作结果",

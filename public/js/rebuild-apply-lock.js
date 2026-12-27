@@ -10,6 +10,7 @@
     const ownLabel = (map, key) => map && typeof key === 'string' && Object.hasOwn(map, key) ? map[key] : '';
     const ticketSyntax = /^[a-f0-9]{64}(?![\s\S])/;
     const operationSyntax = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\s\S])/;
+    const mongoKinds = new Set(['draft-save', 'draft-cancel', 'node-delete', 'remove-unreachable']);
     let action = null, busy = false;
 
     async function request(path, body, signal) {
@@ -39,6 +40,14 @@
             await new Promise(resolve => setTimeout(resolve, 750));
         } while (Date.now() < deadline);
         return labels.unknown;
+    }
+    async function resolveMongo(operationId) {
+        const labels = copy.mongoOnly;
+        const { ok, data } = await request(`held-operations/${operationId}/resolve`, {}, globalThis.AbortSignal?.timeout?.(25000));
+        if (!ok || data?.operationId !== operationId || data.retryAllowed !== false) return labels['not-proved'];
+        if (['committed', 'not-committed'].includes(data.outcome) && Object.keys(data).length === 3) return labels[data.outcome];
+        const reason = data.outcome === 'not-proved' && ownLabel(labels.check, data.check);
+        return reason ? `${labels['not-proved']} ${reason}` : labels['not-proved'];
     }
     function clearAction() {
         action = null;
@@ -76,8 +85,12 @@
             } else {
                 const held = data.heldOperation;
                 const label = ownLabel(copy.heldOperation, held?.kind);
-                status.textContent = data.stale === false && label && typeof held.operationId === 'string'
-                    && operationSyntax.test(held.operationId) ? `${label} · ${held.operationId}` : copy.busy;
+                const identified = data.stale === false && label && typeof held.operationId === 'string' && operationSyntax.test(held.operationId);
+                status.textContent = identified ? `${label} · ${held.operationId}` : copy.busy;
+                if (identified && copy.mongoOnly && held.resolveAvailable === true && mongoKinds.has(held.kind)) {
+                    action = { operationId: held.operationId, mongoOnly: true };
+                    release.textContent = copy.mongoOnly.resolve;
+                }
             }
             if (action) release.hidden = release.disabled = false;
         } catch { status.textContent = copy.inspectUnavailable; }
@@ -85,15 +98,19 @@
     };
     release.onclick = async () => {
         if (busy || !action) return;
-        const { path, body, operationId } = action;
+        const { path, body, operationId, mongoOnly } = action;
         const cutover = path === 'release-cutover';
         if (!operationId && !cutover && !window.confirm(copy.confirmStale)) return;
         // Consume the inspected generation before I/O. Never repeat a POST or
         // trigger an Apply. The next action needs its own fresh inspection.
         busy = inspect.disabled = true;
         clearAction();
-        status.textContent = operationId ? copy.membership.resolving : copy.releasing;
+        status.textContent = mongoOnly ? copy.mongoOnly.resolving : operationId ? copy.membership.resolving : copy.releasing;
         try {
+            if (mongoOnly) {
+                status.textContent = await resolveMongo(operationId);
+                return;
+            }
             if (operationId) {
                 status.textContent = await resolveMembership(operationId);
                 return;
@@ -103,7 +120,7 @@
                 data.outcome === 'not-dispatched' && data.retryAllowed === false)
                 ? (cutover ? copy.released : copy.staleReleased)
                 : data?.error?.code === 'REBUILD_MAIN_CUTOVER_RELEASE_BLOCKED' ? copy.releaseBlocked : copy.releaseUnconfirmed;
-        } catch { status.textContent = operationId ? copy.membership.unknown : copy.releaseUnconfirmed; }
+        } catch { status.textContent = mongoOnly ? copy.mongoOnly['not-proved'] : operationId ? copy.membership.unknown : copy.releaseUnconfirmed; }
         finally { busy = inspect.disabled = false; }
     };
 })();
