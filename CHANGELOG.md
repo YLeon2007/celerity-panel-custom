@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.6.103 · Фикстура блокировки Classic / Classic writer lock fixture
+
+### RU
+
+- Тестовая фикстура блокировки записи Classic теперь разрешает загрузку встроенного модуля `node:crypto`. Работа панели не изменилась.
+
+### EN
+
+- The Classic writer lock test fixture now allows the built-in `node:crypto` module. Panel behavior is unchanged.
+
+### zh-CN
+
+- Classic 写入锁测试现在允许加载内置的 `node:crypto` 模块。面板行为保持不变。
+
 ## v1.6.102 · Вид и ID удержанной операции Rebuild / Held Rebuild operation details
 
 ### RU
