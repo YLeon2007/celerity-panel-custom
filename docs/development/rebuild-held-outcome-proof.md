@@ -1,6 +1,6 @@
 # Rebuild held-operation outcomes: evidence still needed
 
-C³ 1.6.102 displays the kind and ID of an annotated held Rebuild operation to the panel administrator. The new label does not authorize release or replay and does not change the existing recovery rules. This note records deferred work for 1.6.103; it is not an implementation contract.
+C³ displays the recorded kind and ID of a held Rebuild operation to the panel administrator. These details do not authorize release or replay and do not change the existing recovery rules.
 
 | Operation | Evidence still needed before classification and release |
 | --- | --- |
@@ -9,9 +9,15 @@ C³ 1.6.102 displays the kind and ID of an annotated held Rebuild operation to t
 | Node Setup | Identify the original writer and prove the terminal outcome of every affected phase. |
 | Setup wizard | Prove each affected member's outcome and the `finalizing` phase separately. |
 | Database restore | Identify the exact archive, attest the child process results, and prove the affected collection images. |
-| Mongo-only draft Save and Cancel, node DELETE, and panel-only removal of an unreachable link | The same-row transaction fence was exercised locally, but removal also needs an audit proof that remains valid through the exact lock delete. Changing the audit after Resolve read it and before the delete produced an incorrect `committed` outcome. No Mongo-only Resolve is included in 1.6.102. |
+| Mongo-only draft Save and Cancel, node DELETE, and panel-only removal of an unreachable link | Mongo-only Resolve is not included in 1.6.103. See the transaction proof and restore limitation below. |
 
 Current status and lock age do not prove an outcome. An unproved outcome must leave the exact held lock in place. Do not infer release from the absence of a row after a lost acknowledgement, retry the operation, or compensate for an unknown outcome.
+
+## Mongo-only transaction proof and audit check
+
+The proposed proof of COMMIT is the `committed` marker in the exact lock row, written in the same transaction as the business records and any companion audit. Before deleting the lock once, Resolve must verify the matching audit for panel-only link removal. A missing or changed audit at that read gives `not-proved` and leaves the lock in place. An audit change after that read neither undoes the transaction nor invalidates a matching `committed` marker. This is the boundary for the deferred design, not behavior enabled in this release.
+
+The stock writer only inserts into `c3_rebuild_unreachable_removal_audit`; it does not install a TTL index. Local and S3 backup rotation deletes backup objects, not audit rows. Panel restore holds the same Apply singleton while it runs, so it cannot replace the audit during a different held operation. However, restore accepts the audit collection's index metadata and passes it to `mongorestore`. A restored TTL index on the audit's `at` field can delete an audit later while a different operation holds Apply, because MongoDB's TTL monitor does not take that lock. Mongo-only Resolve remains excluded until audit retention is covered across restore as well as ordinary writes.
 
 ## Deferred DIRECT hook
 
