@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.6.104 · Статус L2TP и размер файла агента / L2TP status and agent file size
+
+### RU
+
+- В карточке установленного релея и на последнем шаге установки L2TP панель показывает два статуса: «Служба: установлена» и «Клиентское подключение: не проверено». Если установка не подтверждена, панель сохраняет её фактический исход.
+- Журнал автонастройки в карточке узла и мастере показывает полный размер проверенного файла агента при передаче его из панели. Для загрузки на узле и вложенных установщиков журнал по-прежнему показывает только название стадии.
+
+### EN
+
+- The installed relay card and final L2TP setup step show separate statuses: “Service: installed” and “Client connection: not checked.” If installation was not confirmed, its actual outcome remains visible.
+- The node card and wizard show the total size of the verified agent file in the Auto Setup log when the panel transfers it. Downloads on the node and nested installers still show only the stage name.
+
+### zh-CN
+
+- 已安装的中继卡片和 L2TP 安装的最后一步分别显示“服务：已安装”和“客户端连接：未检查”。安装结果未获确认时，面板仍显示实际结果。
+- 面板传输已验证的代理文件时，节点卡片和向导中的自动设置日志会显示文件的完整大小。在节点上下载或运行子安装程序时，日志仍只显示阶段名称。
+
 ## v1.6.103 · Разбор удержаний Rebuild и удаление цепочки / Rebuild lock recovery and chain removal
 
 ### RU
