@@ -29,7 +29,7 @@ const retireConfirm = `/panel/rebuild/relays/${relay}/retire/confirm`;
 const journal = id => `/api/cascade/rebuild/operations/${id}/journal`;
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const digest = bytes => createHash('sha256').update(bytes).digest('hex').slice(0, 16);
-const published = new Set(['/js/network/dist/index.js', '/js/network/dist/preview-graph.js', '/js/delete-window.js', '/js/rebuild-preview.js', '/js/rebuild-relay-retire.js']);
+const published = new Set(['/js/network/dist/index.js', '/js/network/dist/preview-graph.js', '/js/delete-window.js', '/js/rebuild-preview.js', '/js/rebuild-relay-retire.js', '/js/rebuild-operation-progress.js']);
 const names = {
     ru: ['Основной вход', 'Транзитный релей', 'Северный выход', 'Вход → релей', 'Релей → выход'],
     en: ['Primary ingress', 'Transit relay', 'North exit', 'Ingress to relay', 'Relay to exit'],
@@ -121,8 +121,16 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
                     const code = 'REBUILD_MAIN_ROUTING_SERVICE_REQUIRED';
                     return send({ allowed: false, removal: true, removalRefusal: { code, nodeId: relay } });
                 }
+                const component = inventory(visibleLocale, 'link', linkId, { removed, three });
+                const previewGraph = { version: 1, kind: 'remove-link', nodes: component.hosts.map(({ id, label }) => ({ id, label, state: 'retained' })),
+                    edges: component.links.map(({ id, source, target }) => ({ id, source, target, state: id === linkId ? 'removed' : 'retained' })) };
+                if (mode === 'preview-graph-change' && removed.has(tail)) {
+                    const edge = previewGraph.edges.find(row => row.id === head);
+                    [edge.source, edge.target] = [edge.target, edge.source];
+                }
                 return send({ allowed: true, removal: true, previewId: previewId(linkId), nodes: [{ nodeId: relay, role: 'relay',
-                    profiles: [{ profile: 'main', change: 'replace', protectedChanged: false, sections: ['routing'] }] }] });
+                    profiles: [{ profile: 'main', change: 'replace', protectedChanged: false, sections: ['routing'] }] }],
+                    ...(mode !== 'preview-graph-missing' && { previewGraph }) });
             }
             if (req.method === 'POST' && pathname === retirePreview) {
                 assert.ok(['retirement-refused', 'retirement-confirmed'].includes(mode));
@@ -235,7 +243,11 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
     const noWrite = () => assert.deepEqual(wire.filter(([method]) => method !== 'GET'), []);
     try {
         server.listen(0, '127.0.0.1');
-        await once(server, 'listening'); await browser.start(scratch, { headless: process.env.C3_DELETE_X11 !== '1' });
+        await once(server, 'listening');
+        // Use a light system preference for the sole Firefox run so that the
+        // assertion actually exercises the removed media rule.
+        process.env.GTK_THEME = 'Adwaita';
+        await browser.start(scratch, { headless: process.env.C3_DELETE_X11 !== '1' });
         await browser.send('session.subscribe', { events: ['network.beforeRequestSent'] });
         const origin = `http://127.0.0.1:${server.address().port}`;
         const last = '[data-delete-rebuild-node="' + bridge + '"]';
@@ -249,6 +261,7 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
                 const graph = ${q(graph)}, modal = ${modal}, rect = modal.getBoundingClientRect();
                 const blocked = graph.querySelector('.preview-blocking');
                 return { width: innerWidth, height: innerHeight, theme: getComputedStyle(modal).colorScheme,
+                    systemLight: matchMedia('(prefers-color-scheme: light)').matches,
                     background: getComputedStyle(modal).backgroundColor, dialog: [rect.left,rect.right,rect.bottom], cards: graph.querySelectorAll('.nmg-card').length,
                     nodeCross: graph.querySelectorAll('.rebuild-graph-node-cross').length, linkCross: graph.querySelectorAll('.rebuild-graph-lines .rebuild-graph-cross.removed').length,
                     flags: [...graph.querySelectorAll('.flag')].map(x => x.textContent),
@@ -264,9 +277,9 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
             assert.equal(view.nodeCross, kind === 'node' ? 1 : 0); assert.equal(view.linkCross, kind === 'link' ? 1 : 0);
             assert.deepEqual(view.order, kind === 'node' ? [names[lang][4]] : lang === 'zh-CN' ? [names[lang][3]] : [names[lang][4], names[lang][3]]);
             assert.deepEqual(view.flags.sort(), ['🇫🇮', '🇯🇵', '🇱🇻']);
-            assert.equal(view.background, view.theme === 'light' ? 'rgb(248, 250, 252)' : 'rgb(17, 24, 39)');
-            if (process.env.C3_DELETE_THEME) assert.equal(view.theme, process.env.C3_DELETE_THEME);
-            assert.equal(view.blocking, view.theme === 'light' ? 'rgb(146, 64, 14)' : 'rgb(251, 191, 36)');
+            assert.equal(view.theme, 'dark');
+            assert.equal(view.background, 'rgb(17, 24, 39)');
+            assert.equal(view.blocking, 'rgb(251, 191, 36)');
             assert.ok(view.legend.includes(copy.graphBlockingLink) && view.legend.includes(names[lang][4]));
             assert.equal(view.graphAboveLists, true);
             const selected = names[lang][kind === 'node' ? 2 : 3];
@@ -317,6 +330,7 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
         assert.deepEqual(wire, []);
         await page('ru', false); await chooseNode(false); await screen('delete-ru', 'node', 'ru'); await close();
         await page('en', true); await chooseLink('en'); await screen('delete-en', 'link', 'en'); await close();
+        assert.equal(geometry.at(-1).systemLight, true);
         await page('zh-CN', true); await chooseLink('zh-CN'); await screen('delete-zh-CN', 'link', 'zh-CN'); await close();
         await browser.send('browsingContext.setViewport', { context: browser.context, viewport: { width: 390, height: 820 }, devicePixelRatio: 1 });
         await page('zh-CN', false); await chooseNode(true); await screen('delete-zh-CN-narrow', 'node', 'zh-CN'); await close();
@@ -342,7 +356,8 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
                 return {width:innerWidth,height:innerHeight,theme:s.colorScheme,background:s.backgroundColor,
                     dialog:[r.left,r.top,r.right,r.bottom], progress:${progress}.textContent};})()`);
             assert.ok(view.dialog[0] >= 0 && view.dialog[1] >= 0 && view.dialog[2] <= view.width && view.dialog[3] <= view.height);
-            if (process.env.C3_DELETE_THEME) assert.equal(view.theme, process.env.C3_DELETE_THEME);
+            assert.equal(view.theme, 'dark');
+            assert.equal(view.background, 'rgb(17, 24, 39)');
             geometry.push({ file, ...view });
             if (captures) {
                 const { data } = await browser.send('browsingContext.captureScreenshot', { context: browser.context });
@@ -435,6 +450,44 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
             assert.deepEqual(wire.slice(start), [['GET', precheck('link', middleLink)], ['POST', preview],
                 ...(write ? [['DELETE', removeLink(tail)]] : []), ...(followup ? [['GET', precheck('link', head)]] : [])]);
             await record(variant, start, write ? ['chain', 'rebuildPreviewApply'] : ['chain']);
+        }
+
+        const beforeMismatch = await open('preview-graph-change', 'en', middleLink);
+        await begin(); await approve(); await expectStatus(en.chainNext);
+        await browser.wait(`!!${q(chain)}`); await browser.click(chain);
+        await expectStatus(en.chainChanged); await noAction(); await stockClosed();
+        assert.deepEqual(wire.slice(beforeMismatch), [['GET', precheck('link', middleLink)], ['POST', preview],
+            ['DELETE', removeLink(tail)], ['GET', precheck('link', head)], ['POST', preview]]);
+        await record('changed-preview-graph-no-consent', beforeMismatch, ['chain', 'rebuildPreviewApply', 'chain']);
+
+        const beforeMissing = await open('preview-graph-missing', 'en', middleLink);
+        await begin(); await approve(); await expectStatus(en.chainPreviewMissing); await noAction();
+        assert.deepEqual(wire.slice(beforeMissing), [['GET', precheck('link', middleLink)], ['POST', preview], ['DELETE', removeLink(tail)]]);
+        assert.ok(await browser.evaluate(`${progress}.textContent.includes(${wrap(en.chainRemoved)})`));
+        await record('missing-preview-graph-one-step', beforeMissing, ['chain', 'rebuildPreviewApply']);
+
+        for (const variant of ['session-before-send', 'closed-before-send']) {
+            const start = await open(variant, 'en', middleLink);
+            const readsBefore = journalReads.length;
+            await begin();
+            await browser.evaluate(`(() => {
+                const original = window.C3RebuildProgress;
+                window.C3RebuildProgress = {...original, track(...args) {
+                    window.fixturePending = sessionStorage.getItem('c3.rebuild.pendingDelete');
+                    queueMicrotask(() => { ${variant === 'session-before-send'
+                        ? `window._networkCsrfToken = ${wrap('B'.repeat(43))}` : `${modal}.close()`}; });
+                    return original.track(...args);
+                }};
+            })()`);
+            await approve();
+            if (variant === 'session-before-send') { await expectStatus(en.chainSessionChanged); await noAction(); }
+            else await browser.wait(`!${modal}.open`);
+            await browser.wait(`!!window.fixturePending && !sessionStorage.getItem('c3.rebuild.pendingDelete')`);
+            const cancelledId = await browser.evaluate('window.fixturePending');
+            assert.match(cancelledId, uuid);
+            assert.ok(!journalReads.slice(readsBefore).some(([, path]) => path === journal(cancelledId)));
+            assert.deepEqual(wire.slice(start), [['GET', precheck('link', middleLink)], ['POST', preview]]);
+            await record(variant, start, ['chain', 'rebuildPreviewApply']);
         }
 
         const beforeReload = await open('reload', 'en', middleLink);

@@ -1937,6 +1937,8 @@
     "chainCancelled": "The current step was cancelled.",
     "chainRefused": "The panel did not approve this step.",
     "chainUnknown": "The original deletion response did not confirm this step.",
+    "chainNotSent": "The deletion request was not sent.",
+    "chainPreviewMissing": "This link was removed, but its Preview did not include a graph of the remaining links.",
     "chainReopen": "The sequence has stopped. Close this window and open a new deletion check to review the current state.",
     "checkAgain": "Check again",
     "chainOperationStatus": "View original operation status: {id}",

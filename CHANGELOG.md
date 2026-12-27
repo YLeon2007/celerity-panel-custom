@@ -5,19 +5,19 @@
 ### RU
 
 - Администратор может разобрать удержание после сохранения черновика без TLS/REALITY, отмены черновика, удаления узла в транзакции или удаления недоступной связи только из панели. Если исход не доказан или точное снятие блокировки не подтверждено, панель сообщает об этом и не повторяет операцию. Удаление с записью на доступный узел по-прежнему только показывает вид удержания.
-- После подтверждённого удаления связи окно проверяет остаток цепочки и предлагает следующий шаг. У каждой связи свой Preview и своё подтверждение. При расхождении, отказе или неизвестном исходе проход останавливается. После F5 доступно только наблюдение исходной операции.
+- После подтверждённого удаления связи окно проверяет остаток цепочки и предлагает следующий шаг. Перед подтверждением окно сверяет граф нового Preview с остатком цепочки, а перед отправкой DELETE проверяет окно, шаг и сессию. Если Preview пришёл без графа, можно подтвердить один шаг, а затем открыть проверку вручную. При расхождении, отказе или неизвестном исходе проход останавливается. После F5 доступно только наблюдение исходной операции. Окно остаётся тёмным при любой теме системы.
 - Фикстура блокировки записи Classic теперь разрешает встроенный модуль `node:crypto`.
 
 ### EN
 
 - Panel administrators can resolve a held lock after a draft save without TLS/REALITY, draft cancellation, transactional node deletion, or panel-only removal of an unreachable link. If the outcome or exact lock release cannot be confirmed, the panel reports it without replaying the operation. One-sided removal that writes to a reachable node still shows only the held operation details.
-- After an acknowledged link deletion, the window checks the remaining chain and offers the next step. Every link has its own Preview and approval. A mismatch, refusal, or unknown outcome stops the passage. Reload resumes observation of the original operation only.
+- After an acknowledged link deletion, the window checks the remaining chain and offers the next step. It checks the new Preview graph before asking for consent and verifies the window, step, and session before sending DELETE. With no graph in the Preview, the operator can approve one step, then reopen the check manually. A mismatch, refusal, or unknown outcome stops the sequence. Reload resumes observation of the original operation only. The window stays dark regardless of the system theme.
 - The Classic writer lock test fixture now allows the built-in `node:crypto` module.
 
 ### zh-CN
 
 - 面板管理员可以处理以下操作留下的锁：不使用 TLS/REALITY 的草稿保存、取消草稿、事务内删除节点，以及仅从面板移除不可达链路。如果无法证实操作结果或确认锁已解除，面板会提示原因，不会重试。涉及写入可达节点的单侧移除仍只显示持锁操作信息。
-- 确认删除一条链路后，窗口会检查链路的剩余部分并提供下一步。每条链路都需要单独预览和确认。遇到不一致、拒绝或结果不明时，流程会停止。刷新页面后只能查看原操作的状态。
+- 确认删除一条链路后，窗口会检查剩余链路并提供下一步。请求确认前会核对新预览中的链路图，发送 DELETE 前会再次检查窗口、步骤和会话。预览没有链路图时，可以确认当前一步，然后手动重新检查。遇到不一致、拒绝或结果不明时，流程会停止。刷新后只能查看原操作的状态。无论系统主题如何，窗口都保持深色。
 - Classic 写入锁测试现在允许加载内置的 `node:crypto` 模块。
 
 ## v1.6.102 · Вид и ID удержанной операции Rebuild / Held Rebuild operation details

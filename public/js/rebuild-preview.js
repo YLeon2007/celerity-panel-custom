@@ -1038,7 +1038,7 @@
 
     async function confirmPreview(options, onStop, consentKind) {
         const labels = window._networkRebuildPreviewI18n;
-        const { report, removing, lookupNode, linkId, onCancel, cancelWarning, requireReserveRestart, readOnly, stepCurrent } = options ?? {};
+        const { report, removing, lookupNode, linkId, onCancel, cancelWarning, requireReserveRestart, readOnly, stepCurrent, stepGraph } = options ?? {};
         const stop = message => { onStop?.(message); return null; };
         if (!labels || typeof removing !== 'boolean' || typeof lookupNode !== 'function') {
             return stop(labels?.unavailable);
@@ -1186,6 +1186,7 @@
         if (allowed && cancelWarning) text.warning = [text.warning, cancelWarning].filter(Boolean).join('\n\n');
         const previewGraph = previewGraphFor(report.previewGraph, removing ? ['remove-link']
             : allowed && report.allowed === true ? ['remove-reserve', 'apply', 'add-reserve'] : ['remove-reserve']);
+        if (allowed && stepGraph && !stepGraph(previewGraph, Object.hasOwn(report, 'previewGraph'))) return null;
         const accepted = await showRebuildPreview({ title, ...text, allowed, applyLabel, explicit,
             onCancel: allowed ? onCancel : undefined, progressWaiting: true, previewGraph, stepCurrent }, labels);
         if (removing && !readOnly && !allowed) noteRemovalPreviewRefusal(linkId, text.warning || title);
@@ -1632,6 +1633,13 @@
         // Existing one-step callers have no passage guard. The chain keeps
         // its own window/step identity through the stock Preview and consent.
         const stepCurrent = typeof onStepReceipt?.current === 'function' ? onStepReceipt.current : undefined;
+        let manualRecheck = false;
+        const stepGraph = typeof onStepReceipt?.matchesGraph === 'function' ? (graph, present) => {
+            if (!present) { manualRecheck = true; return true; }
+            if (onStepReceipt.matchesGraph(graph)) return true;
+            result = ordinaryDeleteResult(linkId, 'graph-changed');
+            return false;
+        } : undefined;
         try {
             if (stepCurrent && !stepCurrent()) return result;
             const { status, data: report } = await requestPreview({ linkId, remove: true }, csrf);
@@ -1642,7 +1650,7 @@
                 if (refusal?.message) noteRemovalPreviewRefusal(linkId, refusal.message);
                 return result;
             }
-            const approval = await confirmRemove({ report, lookupNode, linkId, stepCurrent }, reason => {
+            const approval = await confirmRemove({ report, lookupNode, linkId, stepCurrent, stepGraph }, reason => {
                 if (stepCurrent && reason === window._networkRebuildPreviewI18n?.cancelled) result = ordinaryDeleteResult(linkId, 'cancelled');
             });
             if (!approval) return result;
@@ -1660,16 +1668,25 @@
                 return result;
             }
             result = ordinaryDeleteResult(linkId, 'unknown', operationId);
-            let refusal;
-            const send = () => cascadeJson(`/links/${linkId}`, { method: 'DELETE', csrf, body: approval, timeout: 120000, operationId });
+            let refusal, notDispatched = false;
+            const send = () => {
+                if (stepCurrent && (!stepCurrent() || window._networkCsrfToken !== csrf)) {
+                    notDispatched = true;
+                    finishApply(operationId);
+                    return;
+                }
+                return cascadeJson(`/links/${linkId}`, { method: 'DELETE', csrf, body: approval, timeout: 120000, operationId });
+            };
             const classify = ({ value }) => deleteReceipt(value, linkId, expectedPreview, operationId);
             try {
                 const progress = window.C3RebuildProgress;
-                const { value, recovered } = progress ? await progress.track(operationId, 'delete', send, classify) : { value: await send() };
+                const { value, recovered } = progress ? await progress.track(operationId, 'delete', send, classify,
+                    stepCurrent && { mayNotDispatch: true }) : { value: await send() };
                 const acknowledged = classify({ value });
                 // Stock progress can recover its display verdict from the journal.
                 // A chain can advance only on the original link/Preview/ID-bound DELETE reply.
-                if (acknowledged === 'succeeded') result = Object.freeze({ ...ordinaryDeleteResult(linkId, 'succeeded', operationId), expectedPreview });
+                if (acknowledged === 'succeeded') result = Object.freeze({ ...ordinaryDeleteResult(linkId, 'succeeded', operationId), expectedPreview,
+                    ...(manualRecheck && { manualRecheck }) });
                 if (recovered || acknowledged === 'succeeded') key = 'ordinaryDeleted';
                 else if (acknowledged === 'failed') {
                     result = ordinaryDeleteResult(linkId, 'refused', operationId);
@@ -1677,6 +1694,7 @@
                     if (key === 'confirmRefused') refusal = describeRemovalFailure(value.status, value.data, lookupNode);
                 }
             } catch (_) { /* A lost reply does not prove that Remove was not dispatched. */ }
+            if (notDispatched) return ordinaryDeleteResult(linkId, 'not-dispatched');
             if (key === 'confirmUnknown') {
                 const readback = () => refreshRemovedLink(linkId);
                 if (stepCurrent && !stepCurrent()) {

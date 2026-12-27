@@ -337,6 +337,14 @@
             return true;
         };
         receive.current = current;
+        // Precheck and Preview both describe the remaining connected component.
+        // Order belongs to precheck; Preview binds only the directed edges and one removal.
+        const remaining = new Map(passage.links.filter(link => !passage.removed.includes(link.id)).map(link => [link.id, link]));
+        receive.matchesGraph = graph => !!graph && graph.edges.length === remaining.size && graph.edges.every(edge => {
+            const link = remaining.get(edge.id);
+            return link && edge.source === link.source && edge.target === link.target &&
+                edge.state === (edge.id === linkId ? 'removed' : 'retained');
+        });
 
         let result;
         try { result = await state.chainStep(linkId, receive); } catch (_) { /* Unconfirmed, never retry. */ }
@@ -344,8 +352,12 @@
         passage.flight = undefined;
         if (original && result === original) passage.removed.push(linkId);
         if (window._networkCsrfToken !== state.session) return stopPassage(state, copy.chainSessionChanged);
-        if (original && result === original) return checkPassage(state);
-        const reason = result?.status === 'cancelled' ? copy.chainCancelled : result?.status === 'refused' ? copy.chainRefused : copy.chainUnknown;
+        if (original && result === original) {
+            if (result.manualRecheck === true) return stopPassage(state, copy.chainPreviewMissing);
+            return checkPassage(state);
+        }
+        const reason = ({ cancelled: copy.chainCancelled, refused: copy.chainRefused,
+            'graph-changed': copy.chainChanged, 'not-dispatched': copy.chainNotSent })[result?.status] || copy.chainUnknown;
         stopPassage(state, reason, operationIdOk(result?.operationId) ? { id: result.operationId, status: 'journal' } : undefined);
     }
 

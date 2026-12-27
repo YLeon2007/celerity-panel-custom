@@ -2103,6 +2103,8 @@
     "chainCancelled": "当前步骤已取消。",
     "chainRefused": "面板未批准当前步骤。",
     "chainUnknown": "原始删除响应未确认当前步骤。",
+    "chainNotSent": "未发送删除请求。",
+    "chainPreviewMissing": "链路已删除，但预览未提供剩余链路图。",
     "chainReopen": "流程已停止。请关闭此窗口并重新打开删除检查，查看当前状态。",
     "checkAgain": "重新检查",
     "chainOperationStatus": "查看原操作状态：{id}",

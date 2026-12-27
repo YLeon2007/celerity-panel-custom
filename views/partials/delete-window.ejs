@@ -7,7 +7,7 @@ const deleteCopy = Object.fromEntries([
     'chainPreview', 'checkAgain', 'chainOperationStatus', 'firstLink', 'exitPortal', 'graphBlockingLink',
     'chainConsent', 'chainRemoved', 'chainCurrent', 'chainRemaining', 'chainWaiting', 'chainNext',
     'chainDone', 'chainNodeDone', 'chainChanged', 'chainSessionChanged', 'chainCancelled', 'chainRefused',
-    'chainUnknown', 'chainReopen',
+    'chainUnknown', 'chainNotSent', 'chainPreviewMissing', 'chainReopen',
     'reasonUnknown', 'graphNodeTitle', 'graphLinkTitle', 'graphSelectedNode', 'graphSelectedLink',
     'graphOtherNode', 'graphOtherLink', 'graphUnavailable',
 ].map(key => [key, t('deleteWindow.' + key)]));
@@ -110,21 +110,6 @@ deleteCopy.graph.roles.relay = t('deleteWindow.relayRole');
     #deleteWindowGraph .rebuild-graph-icon.edge { isolation: isolate; }
     #deleteWindowGraph .rebuild-graph-icon.edge::before { content: ''; position: absolute; inset: 50% 0 auto;
         border-top: 2px solid currentColor; z-index: -1; }
-    @media (prefers-color-scheme: light) {
-        #deleteWindow { color-scheme: light; background: #f8fafc; color: #111827; }
-        #deleteWindow :focus-visible { outline-color: #4338ca; }
-        #deleteWindowStatus[data-tone="warning"] { color: #9f1239; }
-        #deleteWindowFooter .btn-secondary { background: #e2e8f0; color: #111827; border-color: #64748b; }
-        #deleteWindowFooter .btn-secondary:hover { background: #cbd5e1; }
-        #deleteWindowGraph { --nm-stage: #f1f5f9; }
-        #deleteWindowGraph .nmg-card { background: #fff; border-color: #64748b; }
-        #deleteWindowGraph .meta { color: #475569; }
-        #deleteWindowGraph path.nm-conn { stroke: #64748b; }
-        #deleteWindowGraph path.nm-conn.preview-removed { stroke: #be123c; }
-        #deleteWindowGraph path.nm-conn.preview-blocking { stroke: #92400e; }
-        #deleteWindowGraph .rebuild-graph-cross { fill: #be123c; }
-        #deleteWindowGraph .rebuild-graph-cross.blocking { fill: #92400e; }
-    }
     @media (max-width: 660px) { #deleteWindowGraph .rebuild-graph-viewport { max-height: none; } }
 </style>
 <dialog id="deleteWindow" aria-labelledby="deleteWindowTitle" aria-describedby="deleteWindowStatus">
@@ -147,4 +132,4 @@ deleteCopy.graph.roles.relay = t('deleteWindow.relayRole');
     </footer>
 </dialog>
 <script type="application/json" id="deleteWindowCopy"><%- JSON.stringify(deleteCopy).replace(/</g, '\\u003c') %></script>
-<script src="/js/delete-window.js?v=109ac0179b56b0d7" defer></script>
+<script src="/js/delete-window.js?v=3a066a2f9325b0aa" defer></script>

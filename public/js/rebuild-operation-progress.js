@@ -370,14 +370,22 @@
     }
 
     const isReceipt = (data, status) => data?.status === status && Object.keys(data).length === 2;
-    async function track(id, kind, send, acknowledge) {
+    async function track(id, kind, send, acknowledge, { mayNotDispatch = false } = {}) {
         const epoch = nextGeneration();
         const display = (status, detail) => { if (epoch === generation) render(status, detail); };
         let last;
         display('running');
         // Exactly one invocation can send the business request. Polling and
         // later reconciliation use only GET and never invoke it again.
-        const write = Promise.resolve().then(send).then(value => ({ value }), error => ({ error }));
+        const dispatch = mayNotDispatch ? Promise.resolve().then(() => ({ request: send() })) : undefined;
+        const write = (dispatch ? dispatch.then(({ request }) => request) : Promise.resolve().then(send))
+            .then(value => ({ value }), error => ({ error }));
+        // In this opt-in lane an undefined synchronous return proves no request
+        // exists. Wait for that dispatch decision before starting any journal GET.
+        if (dispatch && await dispatch.then(({ request }) => request === undefined, () => false)) {
+            display('refused');
+            return {};
+        }
         let polling = true;
         const observer = (async () => {
             while (polling && epoch === generation) {

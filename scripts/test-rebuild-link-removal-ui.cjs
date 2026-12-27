@@ -63,12 +63,13 @@ async function fixture(t, lang, path, respond, { canRemoveUnreachable = false, r
         querySelectorAll: () => [], createElement: () => ({}) };
     const window = { _c3Rebuild: true, _networkRebuildPreviewI18n: labels, _networkCsrfToken: sessionToken,
         location: { origin }, crypto: webcrypto, showToast() {} };
-    const calls = [], deadlines = [], errors = [], toasts = [];
+    const calls = [], deadlines = [], errors = [], toasts = [], reads = [];
     window.showToast = message => toasts.push(message);
     const fetch = async (input, init = {}) => {
         const url = new URL(input, origin);
         const method = init.method || 'GET';
         if (method === 'GET') {
+            reads.push(url.pathname);
             if (url.pathname.endsWith('/delete') && readReceipt) {
                 return { status: 200, ok: true, url: url.href, headers: new Headers({ 'content-type': 'application/json' }),
                     json: async () => readReceipt(url.pathname) };
@@ -96,7 +97,7 @@ async function fixture(t, lang, path, respond, { canRemoveUnreachable = false, r
             throw error;
         }
     };
-    const context = vm.createContext({ window, document, cytoscape() {}, fetch, URL, URLSearchParams, AbortController, AbortSignal,
+    const context = vm.createContext({ window, document, location: window.location, performance, cytoscape() {}, fetch, URL, URLSearchParams, AbortController, AbortSignal,
         setTimeout: (_, ms) => deadlines.push(ms), clearTimeout() {}, console: { error() {} } });
     vm.runInContext(shared, context);
     let remove;
@@ -116,8 +117,73 @@ async function fixture(t, lang, path, respond, { canRemoveUnreachable = false, r
         remove = () => window.C3RebuildPreview.removeUnreachable({ linkId, ordinaryOnly: path === 'ordinaryOnly' });
     }
     t.after(() => assert.deepEqual(errors, []));
-    return { window, labels, calls, deadlines, remove, toasts, dialog: get('rebuildPreview'), part: key => get(`rebuildPreview${key}`) };
+    return { window, labels, calls, reads, deadlines, remove, toasts, dialog: get('rebuildPreview'), part: key => get(`rebuildPreview${key}`),
+        loadProgress() {
+            const element = { addEventListener() {}, removeAttribute() {}, replaceChildren() {}, closest: () => ({}) };
+            const pane = { dataset: { words: JSON.stringify({ status: {}, error: {} }) }, lang,
+                querySelector: selector => selector === '[data-setup-live-log]' ? null : element };
+            document.getElementById = id => ['rebuildOperationProgress', 'rebuildOperationJournal'].includes(id) ? pane : get(id);
+            vm.runInContext(source('public/js/rebuild-operation-progress.js'), context);
+            return window.C3RebuildProgress;
+        } };
 }
+
+const plainRemove = () => ({ allowed: true, removal: true, previewId: 'a'.repeat(128), nodes: deletionReport().nodes.map(row =>
+    ({ ...row, profiles: row.profiles.map(profile => ({ ...profile, protectedChanged: false })) })) });
+const simpleGraph = () => ({ version: 1, kind: 'remove-link', nodes: [nodeId, peerId].map(id => ({ id, label: id, state: 'retained' })),
+    edges: [{ id: linkId, source: nodeId, target: peerId, state: 'removed' }] });
+const deleteAck = call => ({ data: { kind: 'delete', operationId: call.operationId, executionMode: 'rebuild', allowed: true,
+    deleted: linkId, previewId: call.body.expectedPreview, deleteOutcome: 'applied' } });
+
+for (const invalidation of ['window closed', 'session replaced']) test(`dispatch boundary: ${invalidation} after consent sends no DELETE and polls no delete journal`, async t => {
+    const ui = await fixture(t, 'en', 'ordinaryOnly', call => call.method === 'POST' ? { data: plainRemove() } : deleteAck(call));
+    const stock = ui.loadProgress(), store = new Map();
+    ui.window.sessionStorage = { getItem: key => store.get(key), setItem: (key, id) => store.set(key, id), removeItem: key => store.delete(key) };
+    let current = true, pendingAtTrack;
+    ui.window.C3RebuildProgress = { waiting: () => () => {}, track(...args) {
+        pendingAtTrack = store.get('c3.rebuild.pendingDelete');
+        // Insert the state change after consent and track entry, ahead of the stock send microtask.
+        queueMicrotask(() => {
+            if (invalidation === 'window closed') current = false;
+            else ui.window._networkCsrfToken = 'x'.repeat(43);
+        });
+        return stock.track(...args);
+    } };
+    const onStepReceipt = Object.assign(() => assert.fail('No receipt can be acknowledged'), {
+        current: () => current && ui.window._networkCsrfToken === sessionToken,
+        matchesGraph: () => true,
+    });
+    const operation = ui.window.C3RebuildPreview.removeUnreachable({ linkId, ordinaryOnly: true, onStepReceipt });
+    await flush();
+    assert.equal(ui.part('Apply').hidden, false);
+    ui.part('Apply').onclick({ detail: 1, isTrusted: true });
+    const result = await operation;
+    assert.match(pendingAtTrack, operationIdPattern);
+    assert.deepEqual(ui.calls.map(({ method }) => method), ['POST'], 'A stale step must not dispatch DELETE');
+    assert.deepEqual(ui.reads.filter(path => path.includes(pendingAtTrack)), []);
+    assert.deepEqual([...store], []);
+    assert.equal(result.status, 'not-dispatched');
+    assert.equal(result.operationId, undefined);
+    assert.equal(ui.dialog.open, false);
+});
+
+test('graph boundary: a returned removal Preview inconsistent with the passage cannot ask for consent', async t => {
+    const graph = simpleGraph();
+    [graph.edges[0].source, graph.edges[0].target] = [graph.edges[0].target, graph.edges[0].source];
+    const ui = await fixture(t, 'en', 'ordinaryOnly', () => ({ data: { ...plainRemove(), previewGraph: graph } }));
+    const onStepReceipt = Object.assign(() => assert.fail('No receipt can be acknowledged'), {
+        current: () => true,
+        matchesGraph: graph => graph?.edges[0]?.source === nodeId && graph.edges[0].target === peerId,
+    });
+    const operation = ui.window.C3RebuildPreview.removeUnreachable({ linkId, ordinaryOnly: true, onStepReceipt });
+    await flush();
+    const offered = !ui.part('Apply').hidden;
+    if (ui.dialog.open) ui.part('Cancel').click();
+    const result = await operation;
+    assert.equal(offered, false, 'An inconsistent graph must not offer consent');
+    assert.equal(result.status, 'graph-changed');
+    assert.deepEqual(ui.calls, [previewCall]);
+});
 
 for (const [entry, outcome] of [
     ['modern', 'succeeded'], ['classicChain', 'succeeded'], ['modern', 'closed'],

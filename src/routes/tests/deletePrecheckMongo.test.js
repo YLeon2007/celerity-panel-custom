@@ -815,3 +815,186 @@ test('mounted delete precheck on native MongoDB', { skip: !parent, timeout: 40_0
         }
     });
 });
+
+test('1.3 mounted Mongo precheck and stock removal Preview across a linear cascade', { skip: !parent, timeout: 40_000 }, async t => {
+    assert.match(parent, /^net:\[\d+\]$/);
+    assert.notEqual(readlinkSync('/proc/self/ns/net'), parent);
+    const ip = (...args) => JSON.parse(execFileSync('/usr/sbin/ip', ['-j', ...args], { timeout: 1000 }));
+    const interfaces = ip('link', 'show');
+    assert.deepEqual(interfaces.map(link => link.ifname), ['lo']);
+    assert.ok(interfaces[0].flags.includes('UP'));
+    assert.deepEqual(ip('-4', 'route', 'show'), []);
+    assert.deepEqual(ip('-6', 'route', 'show'), []);
+
+    const mongoose = require('mongoose');
+    const { MongoClient, ObjectId } = mongoose.mongo;
+    const dbName = `delete_precheck_pair_${randomUUID().replaceAll('-', '')}`;
+    const uri = `mongodb://${endpoint}/${dbName}?replicaSet=${replica}`;
+    const options = { serverSelectionTimeoutMS: 1500, timeoutMS: 5000 };
+    const fixture = new MongoClient(uri, options);
+    t.after(() => fixture.close());
+    const hello = await fixture.db('admin').command({ hello: 1 });
+    assert.deepEqual([hello.isWritablePrimary, hello.setName, hello.hosts], [true, replica, [endpoint]]);
+    assert.equal((await fixture.db('admin').command({ buildInfo: 1 })).version, '7.0.24');
+    const db = fixture.db(dbName);
+    assert.deepEqual(await db.listCollections().toArray(), []);
+    await mongoose.connect(uri, { ...options, autoCreate: false, autoIndex: false, monitorCommands: true });
+    t.after(() => mongoose.disconnect());
+
+    const { appliedLink } = require('../../services/rebuildAppliedLink');
+    const { composeRebuildProfiles } = require('../../modules/relay-l2tp/services/rebuildTopologyComposer');
+    const cards = ['portal', 'relay', 'relay', 'bridge'].map((cascadeRole, i) => ({
+        _id: new ObjectId(`a0000000000000000000000${i + 1}`), name: `Window node ${i + 1}`, cascadeRole,
+        active: true, type: 'xray', ip: `192.0.2.${i + 1}`, port: 12000 + i,
+        xray: { inboundTag: `window-${i + 1}`, apiPort: 13000 + i, transport: 'tcp', security: 'none' },
+    }));
+    // Neither BSON ID order nor wire listener placement is the teardown order.
+    const edges = [3, 1, 2].map((n, i) => {
+        const edge = { _id: new ObjectId(`b0000000000000000000000${n}`), name: ['Head', 'Middle', 'Tail'][i],
+            portalNode: cards[i]._id, bridgeNode: cards[i + 1]._id, mode: i === 1 ? 'forward' : 'reverse',
+            active: true, status: 'deployed', priority: 100, tunnelPort: 15000 + i, tunnelProtocol: 'vless',
+            tunnelTransport: 'tcp', tunnelSecurity: 'none', tunnelEncryption: 'none', tunnelUuid: randomUUID() };
+        return { ...edge, rebuildApplied: appliedLink(edge) };
+    });
+    const [head, middle, tail] = edges.map(row => String(row._id));
+    const nodes = db.collection('hynodes'), links = db.collection('cascadelinks');
+    const write = { writeConcern: { w: 'majority' } }, read = { readConcern: { level: 'majority' }, readPreference: 'primary' };
+    await nodes.insertMany(cards, write);
+    await links.insertMany([edges[2], edges[0], edges[1]], write);
+
+    const transportCalls = [], effects = [], commands = [];
+    const attemptedEffect = action => { effects.push(action); assert.fail(`unexpected host effect: ${action}`); };
+    const profiles = new Map();
+    const env = { ...process.env, C3_REBUILD_ENABLED: 'true' };
+    const { createRebuildService } = require('../../services/rebuildService');
+    const service = createRebuildService({ env, async connect(node) {
+        const id = String(node._id);
+        transportCalls.push([id, 'open']);
+        return {
+            async requireSupportedCore() { return '26.1.23'; },
+            async read(profile) {
+                transportCalls.push([id, profile]);
+                assert.ok(profiles.has(`${id}:${profile}`));
+                return structuredClone(profiles.get(`${id}:${profile}`));
+            },
+            async checkActivation(options) { assert.deepEqual(options, { readOnly: true, reattestRuntime: false }); },
+            async close() { transportCalls.push([id, 'close']); },
+            stagePair: () => attemptedEffect('stagePair'), putPair: () => attemptedEffect('putPair'),
+            prepareActivation: () => attemptedEffect('prepareActivation'),
+        };
+    }, connectBoundRelay: () => attemptedEffect('connectBoundRelay') });
+    require('../../services/sshPoolService').cleanupTimer.unref();
+    const { get, path, cookie, csrf } = await wire(t, () => mongoose.connection.db, env,
+        require('../panel/helpers').checkIpWhitelist, app => {
+            const index = require('node:fs').readFileSync(join(__dirname, '../../../index.js'), 'utf8');
+            const start = index.indexOf('app.use((req, res, next) => {', index.indexOf('// Sanitize error details from 500 responses'));
+            const end = index.indexOf("app.set('view engine'", start);
+            assert.ok(start > 0 && end > start);
+            new Function('app', index.slice(start, end))(app);
+            app.use('/api/cascade', require('../../middleware/auth'), require('../cascadeRebuild').routerForRebuild({ service, env }));
+        });
+    mongoose.connection.getClient().on('commandStarted', ({ databaseName, commandName, command }) => {
+        commands.push({ databaseName, commandName, collection: command[commandName] });
+    });
+    const reads = ['find', 'aggregate', 'getMore', 'killCursors'];
+    async function getReadOnly(kind, id) {
+        const start = commands.length;
+        const reply = await get(kind, id);
+        const observed = commands.slice(start);
+        assert.ok(observed.some(row => row.commandName === 'find'));
+        assert.ok(observed.every(row => row.databaseName === dbName && reads.includes(row.commandName)));
+        return reply;
+    }
+    const roster = rows => rows.map(row => ({ id: String(row._id), source: String(row.portalNode), target: String(row.bridgeNode), label: row.name }))
+        .sort((a, b) => a.id.localeCompare(b.id));
+    const triples = rows => rows.map(({ id, source, target }) => ({ id, source, target }));
+    async function precheck(kind, id, expectedLinks, steps, state, incident) {
+        const reply = await getReadOnly(kind, id);
+        const { coverage, target, hosts, links, actions, chain, dependencies } = reply.body;
+        const incidentIds = dependencies?.filter(row => row.kind === 'incident-link').map(row => row.id);
+        t.diagnostic(JSON.stringify({ route: 'precheck', status: reply.status, coverage, target, hosts: hosts?.map(row => row.id), links, chain, incidentIds, actions }));
+        assert.equal(reply.status, 200);
+        assert.equal(reply.headers['cache-control'], 'no-store');
+        assert.equal(coverage, 'complete');
+        assert.deepEqual([target.kind, target.id, target.presence], [kind, id, 'present']);
+        assert.deepEqual(links, roster(expectedLinks));
+        assert.deepEqual(chain, { state, steps });
+        assert.equal(actions.chain, steps.length > 0);
+        if (incident) assert.deepEqual(incidentIds, [...incident].sort());
+        return reply.body;
+    }
+
+    const stepsBySuffix = [[tail, middle, head], [middle, head], []];
+    const nodeSteps = [[tail, middle], [middle], []];
+    const nodeId = String(cards[2]._id);
+    for (const [i, steps] of stepsBySuffix.entries()) {
+        const current = edges.slice(0, edges.length - i);
+        const survivingCards = cards.slice(0, current.length + 1);
+        const incident = current.filter(edge => String(edge.portalNode) === nodeId || String(edge.bridgeNode) === nodeId);
+        const state = steps.length ? 'ordered' : 'none';
+        const linkId = steps[0] ?? head;
+        const advisory = await precheck('link', head, current, steps, state);
+        if (linkId !== head) assert.equal((await precheck('link', linkId, current, steps, state)).actions.standard, true);
+        const node = await precheck('node', nodeId, incident.length ? current : [], nodeSteps[i],
+            incident.length ? 'ordered' : 'none', incident.map(edge => String(edge._id)));
+        if (!i) await precheck('node', String(cards[1]._id), current, [], 'ambiguous', [head, middle]);
+        assert.equal(advisory.actions.standard, true);
+        assert.deepEqual(transportCalls.splice(0), []);
+
+        // Only model the successive installed profile observations. Do not
+        // derive them from any wire DTO or invoke stock DELETE/Apply.
+        profiles.clear();
+        for (const { nodeId, profile, config } of composeRebuildProfiles({ nodes: survivingCards, links: current,
+            panelTls: { serverName: host }, controlPlaneAddresses: [host, ...survivingCards.map(card => card.ip)] })) {
+            profiles.set(`${nodeId}:${profile}`, config);
+        }
+        const body = JSON.stringify({ linkId, remove: true });
+        const reply = await send(path, '/api/cascade/rebuild/preview', { cookie, origin: `http://${host}`, 'x-csrf-token': csrf,
+            'content-type': 'application/json', 'content-length': Buffer.byteLength(body) }, 'POST', body);
+        const { allowed, removal, removalRefusal, transitRefusal, previewGraph, error } = reply.body;
+        t.diagnostic(JSON.stringify({ route: 'stock-preview', linkId, status: reply.status, allowed, removal,
+            removalRefusal, transitRefusal, previewGraph, error }));
+        assert.deepEqual([reply.status, allowed, removal], [200, true, true]);
+        assert.deepEqual([previewGraph.version, previewGraph.kind], [1, 'remove-link']);
+        assert.deepEqual(previewGraph.nodes.map(({ id }) => id), survivingCards.map(card => String(card._id)));
+        assert.deepEqual(previewGraph.nodes.map(({ id }) => id), advisory.hosts.map(({ id }) => id));
+        assert.deepEqual(previewGraph.edges, triples(advisory.links).map(edge => ({ ...edge, state: edge.id === linkId ? 'removed' : 'retained' })));
+        if (nodeSteps[i].length) {
+            assert.deepEqual(triples(node.links), triples(previewGraph.edges));
+            assert.equal(node.chain.steps[0], linkId);
+            assert.ok(node.chain.steps.every(id => incident.some(row => String(row._id) === id)));
+        }
+        const calls = transportCalls.splice(0);
+        for (const card of survivingCards) {
+            const id = String(card._id);
+            assert.deepEqual([...new Set(calls.filter(row => row[0] === id).map(row => row[1]))].sort(), ['bridge', 'close', 'main', 'open']);
+        }
+        assert.deepEqual([...new Set(calls.map(row => row[0]))].sort(), survivingCards.map(card => String(card._id)));
+        assert.deepEqual(effects, []);
+        assert.deepEqual(await db.collection('c3_rebuild_locks').find({}, read).toArray(), []);
+        assert.deepEqual(await nodes.find({}, read).sort({ _id: 1 }).toArray(), cards);
+        assert.deepEqual(await links.find({}, read).sort({ _id: 1 }).toArray(), [...current].sort((a, b) => String(a._id).localeCompare(String(b._id))));
+
+        // The suffix is explicitly fixture-only, not a successful DELETE.
+        assert.equal((await links.deleteOne({ _id: new ObjectId(linkId) }, write)).deletedCount, 1);
+        const absent = await getReadOnly('link', linkId);
+        t.diagnostic(JSON.stringify({ route: 'fixture-only absence', status: absent.status, target: absent.body.target,
+            coverage: absent.body.coverage, blockers: absent.body.blockers }));
+        assert.equal(absent.status, 200);
+        assert.deepEqual([absent.body.target.kind, absent.body.target.id, absent.body.target.presence, absent.body.coverage],
+            ['link', linkId, 'absent', 'partial']);
+        assert.deepEqual(absent.body.blockers, ['target-absent']);
+        assert.deepEqual(absent.body.actions, blocked);
+    }
+    await precheck('node', nodeId, [], [], 'none', []);
+    assert.deepEqual(await links.find({}, read).toArray(), []);
+    assert.deepEqual(transportCalls, []);
+    const operationalWrites = commands.filter(row => !reads.includes(row.commandName));
+    t.diagnostic(JSON.stringify({ route: 'effects', hostEffects: effects, mongoCommands: operationalWrites.map(({ commandName }) => commandName) }));
+    assert.deepEqual(operationalWrites.filter(row => row.commandName !== 'update').map(row => row.commandName),
+        ['insert', 'delete', 'insert', 'delete', 'insert', 'delete'], 'each Preview must acquire and release the stock lock');
+    for (const { databaseName, collection } of operationalWrites) {
+        assert.equal(databaseName, dbName);
+        assert.equal(collection, 'c3_rebuild_locks');
+    }
+});
