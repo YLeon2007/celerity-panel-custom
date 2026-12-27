@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const { once } = require('node:events');
-const { mkdtempSync, readFileSync, rmSync } = require('node:fs');
+const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
 const { createServer } = require('node:http');
 const { networkInterfaces } = require('node:os');
 const { join } = require('node:path');
@@ -270,10 +270,27 @@ test('Firefox wizard: trusted consent, native F5, one POST after dropped body, s
             await browser.click(`${nodeLog(hy)} summary`);
             await browser.wait(`${$(nodeLog(hy))}.open`);
             await browser.evaluate(`void (window.fixtureOpenLog = ${$(nodeLog(hy))})`);
-            state.nodes[0].setupLog.push({ at, code: 'node-config-ready' });
+            state.nodes[0].setupLog.push({ at, code: 'node-config-ready' }, { at, code: 'agent-transfer', fileBytes: 12_345_678 });
             await browser.wait(`${nodeItems(hy)}.innerText.includes(${JSON.stringify(t('nodes.setupLiveLog.node-config-ready', 'en'))})`, 3000);
             assert.equal(await browser.evaluate(`${$(nodeLog(hy))} === window.fixtureOpenLog && window.fixtureOpenLog.open && !${$(nodeLog(xray))}.open`), true);
             assert.equal(await browser.evaluate(`Boolean(${$('[data-wizard-start]')})`), false);
+            const fileSize = 'File size: 12,345,678 bytes';
+            await browser.wait(`${nodeItems(hy)}.innerText.includes(${JSON.stringify(fileSize)})`);
+            for (const width of [390, 1440]) {
+                await browser.send('browsingContext.setViewport', { context: browser.context,
+                    viewport: { width, height: width === 390 ? 820 : 1000 }, devicePixelRatio: 1 });
+                assert.equal(await browser.evaluate(`(() => {
+                    const item = ${nodeItems(hy)}.lastElementChild;
+                    item.scrollIntoView({ block: 'center', behavior: 'instant' });
+                    const rect = item.getBoundingClientRect();
+                    return item.checkVisibility() && rect.left >= 0 && rect.right <= innerWidth;
+                })()`), true);
+                if (process.env.C3_OPERATOR_WINDOW_SCREENSHOTS) {
+                    const { data } = await browser.send('browsingContext.captureScreenshot', { context: browser.context });
+                    writeFileSync(join(process.env.C3_OPERATOR_WINDOW_SCREENSHOTS, `wizard-agent-size-en-dark-${width}.png`),
+                        Buffer.from(data, 'base64'), { flag: 'wx' });
+                }
+            }
             const marker = await browser.evaluate('JSON.stringify(sessionStorage)');
             for (const forbidden of [url, freshTag.slice(1, -1), 'trustOnFirstUse', csrf]) assert.ok(!marker.includes(forbidden));
             state.nodes[0].state = 'succeeded';
@@ -297,7 +314,8 @@ test('Firefox wizard: trusted consent, native F5, one POST after dropped body, s
             assert.deepEqual(await browser.evaluate(`[${sub}.textContent, ${sub}.href, sessionStorage.length]`), [url, url, 0]);
             await browser.wait(`${nodeItems(hy)}.textContent.includes(${JSON.stringify(t('nodes.setupLiveLog.node-config-ready', 'en'))}) &&
                 ${nodeItems(xray)}.textContent.includes(${JSON.stringify(t('nodes.setupLiveLog.core-xray-fetch-installer', 'en'))})`);
-            assert.deepEqual(await browser.evaluate(`[${nodeItems(hy)}.childElementCount, ${nodeItems(xray)}.childElementCount]`), [2, 1]);
+            assert.deepEqual(await browser.evaluate(`[${nodeItems(hy)}.childElementCount, ${nodeItems(xray)}.childElementCount]`), [3, 1]);
+            assert.ok(await browser.evaluate(`${nodeItems(hy)}.textContent.includes(${JSON.stringify(fileSize)})`));
             const terminalReads = state.ledger.length;
             await sleep(1700);
             assert.equal(state.ledger.length, terminalReads, 'terminal status stops the polling loop');

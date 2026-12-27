@@ -3,7 +3,7 @@
 const { Schema, model } = require('mongoose');
 const { steps, statuses, results, errors, kinds } = require('../services/rebuildOperationProgress');
 const { types, metrics, nodePattern } = require('../services/rebuildOperationTiming');
-const { codes: setupLogCodes, isoTime, maxSetupLog } = require('../services/setupOperationLog');
+const { codes: setupLogCodes, isoTime, maxSetupLog, validSetupFileBytes } = require('../services/setupOperationLog');
 const { nativeDetailCodes } = require('../services/rebuildOrdinaryScopedNativeDiagnostics');
 const { ordinaryScopedReasons, pythonStdlibMissing, activationRefusalCode, scopedUnknownCode, activationDetailCodes, pinDiffs, acquisitionReasons } = require('../services/rebuildOrdinaryScopedRefusals');
 const phase = {
@@ -15,7 +15,9 @@ const event = new Schema({ ...phase, at: Date, result: { type: String, enum: res
     nodeId: { type: String, match: nodePattern }, durationMs: Number, count: Number, errors: Number,
     incomplete: Boolean, failed: Boolean }, { _id: false, strict: 'throw' });
 const setupEvent = new Schema({ at: { type: String, required: true, validate: at => !!isoTime(at) },
-    code: { type: String, required: true, enum: setupLogCodes } }, { _id: false, strict: 'throw' });
+    code: { type: String, required: true, enum: setupLogCodes },
+    fileBytes: { type: Number, validate(value) { return validSetupFileBytes(this.code, value); } },
+}, { _id: false, strict: 'throw' });
 
 // All detail expires. This is not an admission registry.
 const schema = new Schema({ _id: String, binding: String, kind: { type: String, enum: kinds }, status: { type: String, enum: statuses },

@@ -102,7 +102,10 @@ async function mount(t, { rebuild, modeledInstaller = false, mongo, userModel, c
         progress.plan(['snapshot', 'ssh-connect', 'core-install', 'finish']);
         progress.advance('core-install', node.name);
         progress.log?.(node.type === 'hysteria' ? 'core-hysteria-install' : 'core-xray-fetch-installer');
-        for (const code of state.extraLog?.[node._id] ?? []) progress.log?.(code);
+        for (const code of state.extraLog?.[node._id] ?? []) {
+            if (Array.isArray(code)) progress.log?.(...code);
+            else progress.log?.(code);
+        }
         progress.log?.('fixture-private installer output');
         await state.installGate;
         return state.failInstall ? { success: false, error: 'fixture-private' } : { success: true, useTlsFiles: true,
@@ -733,6 +736,7 @@ test('dual-protocol Setup is sequential, verifies starter credentials and retrie
     const hy = await approval(request, location, hyId, csrf);
     const xr = await approval(request, location, id, csrf);
     const consent = { identity: { trustOnFirstUse: true } };
+    state.extraLog = { [hyId]: [['agent-transfer', 12_345_678], ['agent-transfer', Infinity]] };
     assert.equal((await request(xr.route, consent, xr.options)).status, 409);
     let releaseInstall;
     state.installGate = new Promise(resolve => { releaseInstall = resolve; });
@@ -758,7 +762,9 @@ test('dual-protocol Setup is sequential, verifies starter credentials and retrie
     const event = /^id: [a-f0-9]+\nevent: setup-progress\ndata: (.+)\n\n$/.exec(initial.text);
     assert.ok(event);
     assert.deepEqual(JSON.parse(event[1]), (await settled(request, location, 'running')).progress);
-    assert.deepEqual(JSON.parse(event[1]).setupLog.map(entry => entry.code), ['core-hysteria-install']);
+    const log = JSON.parse(event[1]).setupLog;
+    assert.deepEqual(log.map(entry => entry.code), ['core-hysteria-install', 'agent-transfer', 'agent-transfer']);
+    assert.deepEqual(log.map(entry => entry.fileBytes), [undefined, 12_345_678, undefined]);
     assert.deepEqual(JSON.parse(event[1]).setupNode, { id: hyId,
         setupStage: { step: 'core-install', index: 3, count: 4 }, setupLog: JSON.parse(event[1]).setupLog });
     releaseInstall();
@@ -784,7 +790,9 @@ test('dual-protocol Setup is sequential, verifies starter credentials and retrie
     assert.ok([...state.rows.values()].every(node => node.active && node.groups.includes(state.group._id)));
     assert.equal(final.subscription.userId, 'admin');
     assert.equal(final.subscription.url, `http://panel.local/api/files/${state.user.subscriptionToken}`);
-    assert.deepEqual(final.progress.setupLog.map(entry => entry.code), ['core-hysteria-install', 'core-xray-fetch-installer']);
+    assert.deepEqual(final.progress.setupLog.map(entry => entry.code),
+        ['core-hysteria-install', 'agent-transfer', 'agent-transfer', 'core-xray-fetch-installer']);
+    assert.deepEqual(final.nodes[0].setupLog, log);
     const terminal = await request(events);
     const terminalEvent = /^id: ([a-f0-9]+)\nevent: setup-progress\ndata: (.+)\n\n$/.exec(terminal.text);
     assert.ok(terminalEvent);

@@ -125,7 +125,7 @@
 
         const log = live?.setupLog ?? node.setupLog;
         const lines = (Array.isArray(log) ? log.slice(-64) : []).flatMap(entry => {
-            const text = label(progressWords.setupLog, entry?.code);
+            const text = window.C3RebuildProgress?.setupLogLabel?.(entry) ?? label(progressWords.setupLog, entry?.code);
             if (!text || typeof entry.at !== 'string' || !isoTime.test(entry.at)) return [];
             const at = new Date(entry.at);
             return Number.isFinite(+at) && at.toISOString() === entry.at ? [`${dateFormat.format(at)} · ${text}`] : [];

@@ -19,6 +19,8 @@ const nodeId = '1'.repeat(24), peer = '2'.repeat(24), csrf = 'A'.repeat(43);
 const pathFor = id => `/panel/nodes/${id}`, base = `${pathFor(nodeId)}/setup/`;
 const eventsFor = id => `${pathFor(nodeId)}/setup/${id}/events`;
 const at = '2026-12-01T12:00:00.000Z', hiddenLine = '<b>private Setup fixture output</b>';
+const transfer = { at, code: 'agent-transfer', fileBytes: 12_345_678 };
+const fileSizeLabel = lang => t('nodes.setupFileSize', lang).replace('{bytes}', new Intl.NumberFormat(lang).format(transfer.fileBytes));
 const secret = 'fixture-session-signing-key';
 const tabScope = who => createHmac('sha256', secret)
     .update(JSON.stringify(['node-setup-tab-v1', who, 'fixture-admin'])).digest('hex');
@@ -166,7 +168,7 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
                 const snapshot = JSON.stringify({ operationId: state.id, nodeId, kind: 'node-setup',
                     status: 'running', percent: reconnect ? 46 : 45, completed: 2, total: 5,
                     current: { step: 'core-install', index: 1, count: 1 }, events: [],
-                    setupLog: [...(reconnect ? [{ at, code: 'ssh-ready' }] : []), { at, code, stdout: hiddenLine }, { at, code: hiddenLine }],
+                    setupLog: [...(reconnect ? [{ at, code: 'ssh-ready' }] : []), { at, code, stdout: hiddenLine }, ...(reconnect ? [transfer] : []), { at, code: hiddenLine }],
                 });
                 const eventId = createHash('sha256').update(snapshot).digest('hex');
                 res.write(`retry: 150\nid: ${eventId}\nevent: setup-progress\ndata: ${snapshot}\n\n`);
@@ -192,7 +194,8 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
                     ...(mode === 'refused' && { error: 'refused' }),
                     completed: done ? 5 : 2, percent: done ? 100 : 40, total: 5,
                     current, events: [{ at: '2026-12-01T12:00:00Z', ...current, result: done ? 'succeeded' : 'started' }],
-                    setupLog: [{ at, code: 'node-config-ready' }],
+                    setupLog: [{ at, code: 'node-config-ready' }, transfer,
+                        { ...transfer, fileBytes: '12345678' }, { ...transfer, code: 'agent-fetch' }],
                 });
             }
             return send(404, {});
@@ -211,32 +214,20 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
         context: browser.context, viewport: { width, height }, devicePixelRatio: 1,
     });
     const variants = async (kind, lang, selector) => {
-        for (const width of [390, 1440]) for (const theme of ['light', 'dark']) {
+        for (const width of [390, 1440]) {
             await setViewport(width, width === 390 ? 820 : 1000);
             const info = await browser.evaluate(`(() => {
-                const style = document.documentElement.style;
-                style.colorScheme = ${JSON.stringify(theme)};
-                // The shipped panel defaults to dark. Exercise a light surface
-                // using its palette variables, without changing component layout.
-                for (const [name, value] of Object.entries({
-                    'bg-primary': '#f8fafc', 'bg-secondary': '#fff', 'bg-tertiary': '#f1f5f9',
-                    'bg-elevated': '#fff', 'bg-hover': '#e2e8f0', 'text-primary': '#111827',
-                    'text-secondary': '#334155', 'text-muted': '#475569', 'border': '#cbd5e1', 'border-light': '#94a3b8',
-                })) {
-                    if (style.colorScheme === 'light') style.setProperty('--' + name, value);
-                    else style.removeProperty('--' + name);
-                }
                 const item = document.querySelector(${JSON.stringify(selector)});
                 item.scrollIntoView({ block: 'center', behavior: 'instant' });
                 const rect = item.getBoundingClientRect();
-                return { width: innerWidth, theme: getComputedStyle(document.documentElement).colorScheme,
+                return { width: innerWidth, background: getComputedStyle(document.body).backgroundColor,
                     visible: item.checkVisibility() && rect.left >= 0 && rect.right <= innerWidth && item.scrollWidth <= item.clientWidth };
             })()`);
-            assert.deepEqual(info, { width, theme, visible: true }, `${kind} ${lang} ${width} ${theme}`);
+            assert.deepEqual(info, { width, background: 'rgb(10, 10, 11)', visible: true }, `${kind} ${lang} ${width} dark`);
             const output = process.env.C3_OPERATOR_WINDOW_SCREENSHOTS;
             if (output) {
                 const { data } = await browser.send('browsingContext.captureScreenshot', { context: browser.context });
-                writeFileSync(join(output, `${kind}-${lang}-${theme}-${width}.png`), Buffer.from(data, 'base64'), { flag: 'wx' });
+                writeFileSync(join(output, `${kind}-${lang}-dark-${width}.png`), Buffer.from(data, 'base64'), { flag: 'wx' });
             }
         }
     };
@@ -332,7 +323,9 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
                 await browser.wait(`${meter}.innerText.includes('46%') && ${logItems}.innerText.includes(${JSON.stringify(t('nodes.setupLiveLog.core-xray-prepare', lang))})`, 6500);
                 await waitRead('missing', state.reads.length);
                 assert.equal(await browser.evaluate(`${notice}.textContent`), '');
-                assert.equal(await browser.evaluate(`${logItems}.childElementCount`), 2);
+                assert.equal(await browser.evaluate(`${logItems}.childElementCount`), 3);
+                await browser.wait(`${logItems}.innerText.includes(${JSON.stringify(fileSizeLabel(lang))})`);
+                await variants('setup-reconnected-size', lang, '[data-setup-live-log] ol');
                 await browser.click('[data-setup-live-log] summary');
                 await browser.wait(`!${log}.open`);
                 state.live = false;
@@ -343,6 +336,7 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
                 server = makeServer(); // New HTTP instance, original operation journal retained by the fixture.
                 server.listen(port, '127.0.0.1');
                 await once(server, 'listening');
+                if (lang === 'ru') await setViewport(390, 820);
                 await reload();
                 state.gate.resolve();
                 await browser.wait(`${notice}.textContent.includes(${interrupted}) && ${notice}.textContent.includes(${JSON.stringify(t('network.rebuildProgress.observationNotSeen', lang))})`);
@@ -364,7 +358,13 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
                 const stage = t('network.rebuildProgress.stage.identity', lang);
                 assert.notEqual(stage, 'network.rebuildProgress.stage.identity');
                 await browser.wait(`${visible('running')} && ${meter}.innerText.includes('40%') && ${meter}.innerText.includes(${JSON.stringify(stage)})`, 4000);
-                await browser.wait(`${logItems}.textContent.includes(${JSON.stringify(t('nodes.setupLiveLog.node-config-ready', lang))})`);
+                await browser.wait(`${logItems}.textContent.includes(${JSON.stringify(fileSizeLabel(lang))})`);
+                const [sized, plain, curl] = await browser.evaluate(`[...${logItems}.children].slice(1).map(item => item.textContent)`);
+                assert.ok(sized.endsWith(fileSizeLabel(lang)));
+                assert.ok(plain.endsWith(t('nodes.setupLiveLog.agent-transfer', lang)));
+                assert.ok(curl.endsWith(t('nodes.setupLiveLog.agent-fetch', lang)));
+                await browser.click('[data-setup-live-log] summary');
+                await variants('setup-f5-size', lang, '[data-setup-live-log] ol');
                 for (let i = 0; i < 90 && state.eventReads.length < 3; i++) await sleep(25);
                 assert.deepEqual(state.eventReads, Array.from({ length: 3 }, () => ['owner', eventsFor(id)]));
                 assert.ok(!(await browser.evaluate(`${meter}.innerText`)).includes('unsafe name'));

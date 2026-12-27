@@ -14,7 +14,7 @@ const id = 'a'.repeat(24);
 const operationId = '708b7bd9-57c1-4588-9095-4a1ca0bb0e37';
 const secret = 'fixture-private-host-data';
 const runtime = require('../xraySetupRuntime');
-const { codes: setupLogCodes } = require('../setupOperationLog');
+const { codes: setupLogCodes, createSetupLog, projectSetupLog } = require('../setupOperationLog');
 const identity = require('./helpers/setupIdentityFixture');
 const { classicWriterFixture } = require('./helpers/setupClassicFixture');
 const csrf = 'a'.repeat(43);
@@ -323,11 +323,24 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
         }
         return { response: published[0], terminal, plan, events,
             stages: events.filter(([kind]) => kind === 'stage').map(([, stage]) => stage),
-            live: events.filter(([kind]) => kind === 'live').map(([, ...args]) => { assert.equal(args.length, 1); return args[0]; }),
+            live: events.filter(([kind]) => kind === 'live').map(([, ...args]) => { assert.ok(args.length === 1 || (args.length === 2 && args[0] === 'agent-transfer')); return args[0]; }),
             effects: events.filter(([kind]) => kind === 'effect').map(([, effect]) => effect) };
     }
     return { run };
 }
+
+test('only bounded integral file sizes on agent-transfer survive append and readback', () => {
+    const at = '2026-12-28T00:00:00.000Z', cap = 32 * 1024 * 1024;
+    const invalid = [undefined, null, {}, '123', 0, -1, 1.5, NaN, Infinity, cap + 1];
+    const input = [1, cap, ...invalid].map(fileBytes => ({ at, code: 'agent-transfer', fileBytes }));
+    input.push({ at, code: 'agent-fetch', fileBytes: 1 });
+    const log = createSetupLog(() => new Date(at));
+    for (const { code, fileBytes } of input) assert.equal(log.append(code, fileBytes), true);
+    const expected = [input[0], input[1], ...invalid.map(() => ({ at, code: 'agent-transfer' })), { at, code: 'agent-fetch' }];
+    assert.deepEqual(log.snapshot(), expected);
+    assert.deepEqual(projectSetupLog(input), expected);
+    assert.deepEqual(createSetupLog(() => new Date(at), expected).snapshot(), expected);
+});
 
 test('every closed Setup log code has explicit copy in all three locales', () => {
     for (const locale of ['en', 'ru', 'zh-CN']) {
@@ -400,6 +413,8 @@ test('offline agent progress starts transfer at native stdin dispatch and stops 
     const result = await fixture({ locks, offline: true, fail: 'agent-transfer' }).run();
     assert.equal(result.response[0], 500);
     assert.deepEqual(result.live.slice(-3), ['agent-ssh-opening', 'agent-ssh-ready', 'agent-transfer']);
+    assert.deepEqual(result.events.filter(([kind, code]) => kind === 'live' && code === 'agent-transfer'),
+        [['live', 'agent-transfer', Buffer.byteLength('kit-fixture')]]);
     assert.ok(!result.live.some(code => [fetchInstaller, runInstaller, 'agent-fetch', 'agent-binary-ready', 'agent-config-begin'].includes(code)));
     const at = (kind, value) => result.events.findIndex(([k, v]) => k === kind && v === value);
     assert.ok(at('effect', 'agent-architecture') < at('live', 'agent-transfer'));
@@ -407,6 +422,8 @@ test('offline agent progress starts transfer at native stdin dispatch and stops 
     const good = await fixture({ locks, offline: true, nodeId: 'b'.repeat(24) }).run();
     assert.equal(good.response[0], 200);
     assert.ok(!good.live.includes('agent-fetch'));
+    assert.deepEqual(good.events.filter(([kind, code]) => kind === 'live' && code === 'agent-transfer'),
+        [['live', 'agent-transfer', Buffer.byteLength('kit-fixture')]]);
     assert.deepEqual(good.live.slice(good.live.indexOf('agent-transfer'), good.live.indexOf('agent-config-begin')),
         ['agent-transfer', 'agent-binary-ready']);
 });

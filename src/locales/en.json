@@ -498,6 +498,7 @@
     "autoSetup": "Setup Automatically",
     "autoSetupConfirm": "Setup node automatically via SSH?\n\nThis will:\n• Install Hysteria (if not installed)\n• Generate certificate\n• Upload configuration\n• Setup port hopping\n• Restart service",
     "autoSetupConfirmXray": "Setup node automatically via SSH?\n\nThis will:\n• Install Xray-core (latest version)\n• Generate Reality keys (if needed)\n• Install CC Agent (no-SSH management)\n• Configure firewall\n• Start services",
+    "setupFileSize": "File size: {bytes} bytes",
     "setupLiveLog": {
       "title": "Setup log",
       "empty": "No setup events yet.",

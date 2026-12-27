@@ -134,7 +134,7 @@ function createProgress(save, now, { timed = false, monotonicNow, firstStep, set
     }
     return {
         start, success, plan, advance,
-        ...(setupLog && { log(code) { if (status === 'running' && setupLog.append(code)) changed(); } }),
+        ...(setupLog && { log(code, fileBytes) { if (status === 'running' && setupLog.append(code, fileBytes)) changed(); } }),
         ...(timing && { timing }),
         heartbeat() { if (status === 'running') changed(); },
         readbackMismatch() { mismatch = true; },

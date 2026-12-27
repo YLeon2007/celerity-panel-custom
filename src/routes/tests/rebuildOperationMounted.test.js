@@ -41,7 +41,10 @@ test('Setup journal projects only the exact request card and remains session-own
             if (req.params.id === portal) {
                 for (let i = 0; i < 69; i++) {
                     store.advance(1);
-                    progress.log?.(i === 68 ? 'verify-ready' : 'ssh-opening', 'fixture-private ignored argument');
+                    if (i === 65) progress.log?.('agent-transfer', 1234567);
+                    else if (i === 66) progress.log?.('agent-transfer', '2718');
+                    else if (i === 67) progress.log?.('agent-fetch', 1234567);
+                    else progress.log?.(i === 68 ? 'verify-ready' : 'ssh-opening', 'fixture-private ignored argument');
                 }
                 for (const code of ['fixture-private', 'verify-ready\n', ['ssh-ready'], { code: 'ssh-ready' }]) progress.log?.(code);
             }
@@ -76,12 +79,21 @@ test('Setup journal projects only the exact request card and remains session-own
     const lookup = () => reader.get(id, binding(req), { setupNodeId: portal });
     const card = await lookup();
     assert.equal(card.setupLog.length, 64);
-    assert.deepEqual(card.setupLog.at(-1), { at: store.now().toISOString(), code: 'verify-ready' });
+    assert.deepEqual(card.setupLog.slice(-4), [
+        { at: new Date(+store.now() - 3).toISOString(), code: 'agent-transfer', fileBytes: 1234567 },
+        { at: new Date(+store.now() - 2).toISOString(), code: 'agent-transfer' },
+        { at: new Date(+store.now() - 1).toISOString(), code: 'agent-fetch' },
+        { at: store.now().toISOString(), code: 'verify-ready' },
+    ]);
     assert.equal(card.setupLog[0].at, new Date(+store.now() - 63).toISOString());
     assert.ok(card.setupLog.every(({ at }, i, rows) => i === 0 || at >= rows[i - 1].at));
     const persisted = store.rows.get(id).setupLog;
     assert.equal(persisted.length, 64);
-    assert.ok(persisted.every(row => Object.keys(row).sort().join(',') === 'at,code'));
+    assert.equal(persisted.filter(row => Object.hasOwn(row, 'fileBytes')).length, 1);
+    assert.deepEqual(persisted.at(-4), card.setupLog.at(-4));
+    assert.ok(persisted.filter(row => !Object.hasOwn(row, 'fileBytes')).every(row => Object.keys(row).sort().join(',') === 'at,code'));
+    persisted.at(-3).fileBytes = 32 * 1024 * 1024 + 1;
+    persisted.at(-2).fileBytes = 100;
     persisted.at(-1).stderr = 'fixture-private';
     persisted[0].code = 'fixture-private';
     [persisted[1], persisted[2]] = [persisted[2], persisted[1]];
@@ -909,11 +921,15 @@ test('native Mongo journal survives a fresh reader and enforces inactive retenti
     const setupId = randomUUID(), setupBinding = 'c'.repeat(64);
     const setup = writer.track(setupId, setupBinding, 'node-setup', { nodeId: portal });
     setup.log('ssh-opening');
+    setup.log('agent-transfer', 32 * 1024 * 1024);
     setup.log('private stdout');
     await setup.finish('unknown');
     const savedSetup = await collection.findOne({ _id: setupId }, { readConcern: { level: 'majority' } });
     assert.equal(model.hydrate(savedSetup).validateSync(), undefined);
-    assert.deepEqual(savedSetup.setupLog, [{ at: new Date(ms).toISOString(), code: 'ssh-opening' }]);
+    assert.deepEqual(savedSetup.setupLog, [
+        { at: new Date(ms).toISOString(), code: 'ssh-opening' },
+        { at: new Date(ms).toISOString(), code: 'agent-transfer', fileBytes: 32 * 1024 * 1024 },
+    ]);
     const freshSetup = await reader.get(setupId, setupBinding, { setupNodeId: portal });
     assert.equal(freshSetup.status, 'unknown');
     assert.deepEqual(freshSetup.setupLog, savedSetup.setupLog);

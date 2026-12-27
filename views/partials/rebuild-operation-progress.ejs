@@ -19,6 +19,7 @@ const setupLogCodes = [
     'agent-firewall-attempt', 'agent-firewall-skipped', 'agent-start-begin', 'agent-start-ready', 'verify-begin', 'verify-ready',
 ];
 progressWords.setupLog = Object.fromEntries(setupLogCodes.map(code => [code, t('nodes.setupLiveLog.' + code)]));
+progressWords.setupFileSize = t('nodes.setupFileSize');
 if (maintenanceMode) {
     const steps = ['backup', 'trigger', 'write-tag', 'pull', 'fetch', 'checkout', 'build', 'rollback-checkout', 'recreate', 'verify-version',
         'fetch-releases', 'read-updater-status', 'dump', 'archive', 's3', 's3-rotation', 'rotation', 'upload', 'extract-validate', 'restore', 'cleanup',
@@ -55,4 +56,4 @@ if (maintenanceMode) {
     </div>
     <form method="dialog"><button class="btn btn-outline" type="submit"><%= t('common.close') %></button></form>
 </dialog>
-<script src="/js/rebuild-operation-progress.js?v=3aa1edc4b32895bb"></script>
+<script src="/js/rebuild-operation-progress.js?v=d9942dbaa30a6edf"></script>

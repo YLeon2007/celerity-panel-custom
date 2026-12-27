@@ -33,6 +33,16 @@
     const setupRows = setupLog?.querySelector('ol');
     const setupEmpty = setupLog?.querySelector('[data-setup-live-empty]');
     const isoTime = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z(?![\s\S])/;
+    const fileSizeNumber = new Intl.NumberFormat(root.lang || 'en');
+    function setupLogLabel(entry) {
+        const text = label(words.setupLog ?? {}, entry?.code);
+        if (!text) return '';
+        const bytes = entry.fileBytes;
+        // The size describes the whole file, not bytes already sent.
+        if (entry.code !== 'agent-transfer' || !Number.isSafeInteger(bytes) || bytes < 1 || bytes > 32 * 1024 * 1024 ||
+            typeof words.setupFileSize !== 'string') return text;
+        return `${text} · ${words.setupFileSize.replace('{bytes}', fileSizeNumber.format(bytes))}`;
+    }
     let logScope, logKey;
 
     function renderSetupLog(scope, entries) {
@@ -45,7 +55,7 @@
         const texts = [];
         if (scope && Array.isArray(entries)) {
             for (const entry of entries.slice(-64)) {
-                const text = label(words.setupLog ?? {}, entry?.code);
+                const text = setupLogLabel(entry);
                 if (!text || typeof entry.at !== 'string' || !isoTime.test(entry.at) || !Number.isFinite(Date.parse(entry.at))) continue;
                 texts.push(`${dateFormat.format(new Date(entry.at))} · ${text}`);
             }
@@ -497,5 +507,5 @@
         nextGeneration();
         render(status, detail);
     }
-    window.C3RebuildProgress = Object.freeze({ track, restore, resolvedApplyStatus, resolutionStatus, watchResolution, newId, headers, observe, resume, watchSetup, setupEvents, waiting, paintMaintenance });
+    window.C3RebuildProgress = Object.freeze({ track, restore, resolvedApplyStatus, resolutionStatus, watchResolution, newId, headers, observe, resume, watchSetup, setupEvents, setupLogLabel, waiting, paintMaintenance });
 })();

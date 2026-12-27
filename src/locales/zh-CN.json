@@ -665,6 +665,7 @@
     "autoSetup": "自动设置",
     "autoSetupConfirm": "通过 SSH 自动设置节点？\n\n这将：\n• 安装 Hysteria（如果尚未安装）\n• 生成证书\n• 上传配置\n• 设置端口跳跃\n• 重启服务",
     "autoSetupConfirmXray": "通过 SSH 自动设置节点？\n\n这将：\n• 安装 Xray-core（最新版本）\n• 生成 Reality 密钥（如需要）\n• 安装 CC Agent（无 SSH 管理）\n• 配置防火墙\n• 启动服务",
+    "setupFileSize": "文件大小：{bytes} 字节",
     "setupLiveLog": {
       "title": "设置日志",
       "empty": "暂无设置事件。",

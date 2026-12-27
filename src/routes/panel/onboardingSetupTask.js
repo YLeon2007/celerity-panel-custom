@@ -143,11 +143,11 @@ function monitor(task, start = 'snapshot', node) {
     return { setPlan(steps) {
         if (Array.isArray(steps) && steps.length && steps.every(step => stepNames.has(step))) plan = steps.slice();
     }, plan(steps) { this.setPlan(steps); }, advance(step) { move(step, 'started'); },
-    log(code) {
+    log(code, fileBytes) {
         if (finished) return;
         logAt = new Date();
-        if (!setupLog.append(code)) return;
-        nodeLog?.append(code);
+        if (!setupLog.append(code, fileBytes)) return;
+        nodeLog?.append(code, fileBytes);
         const group = observers.get(observerKey(task.id, task.owner));
         if (group?.size) {
             const running = runtime.journal('running', true);

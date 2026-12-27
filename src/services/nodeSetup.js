@@ -22,8 +22,8 @@ const { confirmMainWrite, MARK_UNCONFIRMED } = require('./mainDrift');
 function setupCommandLog(progress) {
     try {
         const log = progress?.log;
-        if (typeof log === 'function') return code => {
-            try { void Promise.resolve(log.call(progress, code)).catch(() => {}); }
+        if (typeof log === 'function') return (...args) => {
+            try { void Promise.resolve(log.apply(progress, args)).catch(() => {}); }
             catch { /* Ignore a broken observer. */ }
         };
     } catch { /* Ignore a broken observer. */ }
@@ -1583,7 +1583,7 @@ fi`;
     const downloadResult = kit
         ? await offlineAgentKit.installSelectedKit(kit, (cmd, opts) => {
             // The architecture read is not a transfer. Report only the actual kit stdin command.
-            if (opts?.stdin !== undefined) report?.('agent-transfer');
+            if (opts?.stdin !== undefined) report?.('agent-transfer', Buffer.isBuffer(opts.stdin) ? opts.stdin.length : undefined);
             return execSSH(conn, cmd, opts);
         })
         : await execSSH(conn, `
