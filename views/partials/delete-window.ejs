@@ -5,6 +5,9 @@ const deleteCopy = Object.fromEntries([
     'clientImpact', 'impactUnknown', 'impactAssignments', 'impactTraffic', 'impactCount',
     'standardNode', 'standardLink', 'unreachable', 'retire', 'chainTitle', 'chainOrdered', 'chainAmbiguous',
     'chainPreview', 'checkAgain', 'chainOperationStatus', 'firstLink', 'exitPortal', 'graphBlockingLink',
+    'chainConsent', 'chainRemoved', 'chainCurrent', 'chainRemaining', 'chainWaiting', 'chainNext',
+    'chainDone', 'chainNodeDone', 'chainChanged', 'chainSessionChanged', 'chainCancelled', 'chainRefused',
+    'chainUnknown', 'chainReopen',
     'reasonUnknown', 'graphNodeTitle', 'graphLinkTitle', 'graphSelectedNode', 'graphSelectedLink',
     'graphOtherNode', 'graphOtherLink', 'graphUnavailable',
 ].map(key => [key, t('deleteWindow.' + key)]));
@@ -54,7 +57,10 @@ deleteCopy.graph.roles.relay = t('deleteWindow.relayRole');
     #deleteWindow h3 { margin: .9rem 0 .3rem; font-size: 1rem; }
     #deleteWindow p { margin: .35rem 0; }
     #deleteWindowTarget { font-weight: 700; }
-    #deleteWindowBody ul, #deleteWindowBody ol, #deleteWindowCodes { margin: .25rem 0; padding-inline-start: 1.4rem; }
+    #deleteWindowBody ul, #deleteWindowBody ol, #deleteWindowProgress ol, #deleteWindowCodes { margin: .25rem 0; padding-inline-start: 1.4rem; }
+    #deleteWindowProgress:not(:empty) { margin: .625rem 0; padding: .5rem .75rem; border: 1px solid; border-radius: .5rem; }
+    #deleteWindowProgress > p { font-weight: 700; }
+    #deleteWindowProgress h3:first-child { margin-top: .25rem; }
     #deleteWindowDetails { margin-top: .75rem; }
     #deleteWindowDetails summary { cursor: pointer; }
     #deleteWindowFooter, #deleteWindowActions { display: flex; flex-wrap: wrap; gap: .5rem; justify-content: end; }
@@ -104,12 +110,28 @@ deleteCopy.graph.roles.relay = t('deleteWindow.relayRole');
     #deleteWindowGraph .rebuild-graph-icon.edge { isolation: isolate; }
     #deleteWindowGraph .rebuild-graph-icon.edge::before { content: ''; position: absolute; inset: 50% 0 auto;
         border-top: 2px solid currentColor; z-index: -1; }
+    @media (prefers-color-scheme: light) {
+        #deleteWindow { color-scheme: light; background: #f8fafc; color: #111827; }
+        #deleteWindow :focus-visible { outline-color: #4338ca; }
+        #deleteWindowStatus[data-tone="warning"] { color: #9f1239; }
+        #deleteWindowFooter .btn-secondary { background: #e2e8f0; color: #111827; border-color: #64748b; }
+        #deleteWindowFooter .btn-secondary:hover { background: #cbd5e1; }
+        #deleteWindowGraph { --nm-stage: #f1f5f9; }
+        #deleteWindowGraph .nmg-card { background: #fff; border-color: #64748b; }
+        #deleteWindowGraph .meta { color: #475569; }
+        #deleteWindowGraph path.nm-conn { stroke: #64748b; }
+        #deleteWindowGraph path.nm-conn.preview-removed { stroke: #be123c; }
+        #deleteWindowGraph path.nm-conn.preview-blocking { stroke: #92400e; }
+        #deleteWindowGraph .rebuild-graph-cross { fill: #be123c; }
+        #deleteWindowGraph .rebuild-graph-cross.blocking { fill: #92400e; }
+    }
     @media (max-width: 660px) { #deleteWindowGraph .rebuild-graph-viewport { max-height: none; } }
 </style>
 <dialog id="deleteWindow" aria-labelledby="deleteWindowTitle" aria-describedby="deleteWindowStatus">
     <h2 id="deleteWindowTitle"></h2>
     <div id="deleteWindowScroll">
         <p id="deleteWindowStatus" role="status" aria-live="polite"></p>
+        <section id="deleteWindowProgress"></section>
         <div id="deleteWindowGraph" hidden></div>
         <p id="deleteWindowGraphFallback" hidden><%= deleteCopy.graphUnavailable %></p>
         <p id="deleteWindowTarget" hidden></p>
@@ -125,4 +147,4 @@ deleteCopy.graph.roles.relay = t('deleteWindow.relayRole');
     </footer>
 </dialog>
 <script type="application/json" id="deleteWindowCopy"><%- JSON.stringify(deleteCopy).replace(/</g, '\\u003c') %></script>
-<script src="/js/delete-window.js?v=2325c0a7551fe33d" defer></script>
+<script src="/js/delete-window.js?v=109ac0179b56b0d7" defer></script>

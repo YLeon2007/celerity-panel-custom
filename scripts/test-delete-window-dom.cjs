@@ -46,7 +46,8 @@ function fixture(lang = 'en', { realGraph = false, importGraph } = {}) {
     let stockModal = null;
     const document = {
         getElementById: id => elements.get(id) || null,
-        querySelector: selector => selector === 'dialog[open]' ? (dialog.open ? dialog : stockModal) : null,
+        querySelector: selector => selector === 'dialog[open]' ? (dialog.open ? dialog : stockModal)
+            : selector === 'dialog[open]:not(#deleteWindow)' ? stockModal : null,
         createElement: tag => new Element(tag),
         createElementNS: (_ns, tag) => new Element(tag),
         createTextNode: value => String(value),
@@ -494,6 +495,107 @@ test('an absent target reports row absence without treating it as the original s
     assert.equal(ui.part('Status').textContent, ui.copy.absent);
     assert.equal(ui.part('Actions').children.length, 0);
     assert.equal(ui.requests.length, 1);
+});
+
+const threeLinks = [...links, { id: third, source: '000000000000000000000007', target: peer, label: 'Hop 3' }];
+const linkChain = (id, remaining = threeLinks) => report('link', id, {
+    links: remaining, chain: { state: 'ordered', steps: remaining.map(link => link.id) },
+    actions: { standard: true, unreachable: false, retire: false, chain: true },
+});
+const originalFor = id => ({ ...receiptFor(id), expectedPreview: 'a'.repeat(128) });
+
+test('Part 2: an original checked receipt refreshes the pinned last-link selector, without previewing the next link', async () => {
+    const ui = fixture();
+    const inFlight = Promise.withResolvers(), invoked = [];
+    let acknowledge;
+    ui.open({ kind: 'link', id: second, chainStep: (id, receive) => {
+        invoked.push(id);
+        acknowledge = receive;
+        return inFlight.promise;
+    } });
+    await ui.read(0, linkChain(second));
+    ui.action('chain').click();
+    assert.deepEqual(invoked, [first]);
+    assert.equal(ui.requests.length, 1, 'no successor read before original acknowledgement');
+    const receipt = originalFor(first);
+    acknowledge(receipt);
+    inFlight.resolve(receipt);
+    await tick();
+    assert.equal(ui.requests[1]?.url, `/panel/delete-precheck/link/${third}`, 'the original last step remains the read anchor');
+    await ui.read(1, linkChain(third, [{ ...links[1], label: 'Relabelled survivor' }, threeLinks[2]]));
+    assert.equal(ui.dialog.open, true);
+    assert.match(ui.action('chain')?.textContent, /Relabelled survivor/);
+    assert.deepEqual(invoked, [first], 'rendering the next step is not consent or a Preview');
+});
+
+test('Part 2: closing and reopening rejects a late original receipt and its stale action', async () => {
+    const ui = fixture();
+    const prior = Promise.withResolvers(), replacement = Promise.withResolvers(), called = [];
+    let receivePrior, receiveCurrent;
+    ui.open({ kind: 'link', id: second, chainStep(id, receive) { called.push(id); receivePrior = receive; return prior.promise; } });
+    await ui.read(0, linkChain(second));
+    const staleButton = ui.action('chain');
+    staleButton.click();
+    ui.part('Close').click();
+    ui.open({ kind: 'link', id: first, chainStep(id, receive) { called.push(id); receiveCurrent = receive; return replacement.promise; } });
+    await ui.read(1, linkChain(first));
+    staleButton.click();
+    assert.deepEqual(called, [first]);
+    ui.action('chain').click();
+    assert.deepEqual(called, [first, first]);
+    assert.equal(receivePrior.current(), false);
+    assert.equal(receivePrior(originalFor(first)), false);
+    prior.resolve(originalFor(first));
+    await tick();
+    assert.equal(ui.requests.length, 2);
+    assert.equal(ui.part('Status').textContent, ui.copy.chainWaiting);
+    assert.equal(receiveCurrent.current(), true);
+    const fresh = { ...originalFor(first), operationId: '91000000-2345-4abc-8967-000000000002' };
+    assert.equal(receiveCurrent(fresh), true);
+    replacement.resolve(fresh);
+    await tick();
+    assert.equal(ui.requests[2].url, `/panel/delete-precheck/link/${third}`);
+    await ui.read(2, linkChain(third, threeLinks.slice(1)));
+    assert.equal(ui.part('Status').textContent, ui.copy.chainNext);
+});
+
+test('Part 2: an obsolete successor read cannot replace a newer opening even if abort is ignored', async () => {
+    const ui = fixture();
+    ui.open({ kind: 'link', id: second, chainStep(id, receive) { const result = originalFor(id); receive(result); return result; } });
+    await ui.read(0, linkChain(second));
+    ui.action('chain').click();
+    await tick();
+    assert.equal(ui.requests[1].url, `/panel/delete-precheck/link/${third}`);
+    ui.cancel();
+    ui.open({ kind: 'node', id: node, proceed: () => assert.fail('no automatic action') });
+    assert.equal(ui.requests[1].signal.aborted, true);
+    await ui.read(2, report('node', node));
+    await ui.read(1, linkChain(third, threeLinks.slice(1)));
+    assert.equal(ui.part('Target').textContent, report('node', node).target.label);
+    assert.ok(ui.action('standard'));
+    assert.equal(ui.action('chain'), undefined);
+});
+
+test('Part 2: unavailable, partial, and unknown successor reads stop without falling back', async () => {
+    const valid = linkChain(third, threeLinks.slice(1));
+    for (const [body, status, reason] of [
+        [{}, 503, 'refreshUnavailable'],
+        [{ ...valid, coverage: 'partial' }, 200, 'truncated'],
+        [{ ...valid, blockers: ['operation-unknown'], operation: { id: op, status: 'journal' },
+            actions: { standard: false, unreachable: false, retire: false, chain: false } }, 200, 'operation-unknown'],
+    ]) {
+        const ui = fixture();
+        ui.open({ kind: 'link', id: second, chainStep(id, receive) { const result = originalFor(id); receive(result); return result; },
+            proceed: () => assert.fail('no ordinary fallback'), unreachable: () => assert.fail('no panel-only fallback') });
+        await ui.read(0, linkChain(second));
+        ui.action('chain').click();
+        await tick();
+        await ui.read(1, body, status);
+        assert.equal(ui.part('Status').textContent, ui.copy[reason] || ui.copy.reasons[reason]);
+        assert.equal(ui.part('Actions').childElementCount, 0);
+        assert.ok(ui.part('Body').textContent.includes(ui.copy.chainReopen));
+        assert.equal(ui.requests.length, 2);
+    }
 });
 
 test('advisory graph selects only the requested node or link and is disposed on close', async () => {

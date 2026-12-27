@@ -416,7 +416,7 @@
     }
 
     async function showRebuildPreview({ title, warning, details, allowed, applyLabel = '', followupLabel,
-        explicit, lookup, resolution, onCancel, progressWaiting, previewGraph, success = false }, labels) {
+        explicit, lookup, resolution, onCancel, progressWaiting, previewGraph, success = false, stepCurrent }, labels) {
         const dialog = document.getElementById('rebuildPreview');
         // Never replace a pending question with a different Preview.
         if (previewDialogPending || dialog?.open) return false;
@@ -424,7 +424,7 @@
         const endWaiting = cleanup => { if (typeof cleanup === 'function') cleanup(); };
         if (typeof dialog?.showModal !== 'function') {
             const text = [warning, title, details].filter(Boolean).join('\n\n');
-            if (!allowed || explicit) { window.alert(text); return false; }
+            if (!allowed || explicit || stepCurrent) { window.alert(text); return false; }
             const cleanup = waiting();
             try { return window.confirm(text); } finally { endWaiting(cleanup); }
         }
@@ -490,6 +490,7 @@
                 if (onCancel) dialog.addEventListener('cancel', markCancelled);
                 apply.onclick = event => {
                     if (!allowed || !dialog.open || (explicit && event?.detail > 1)) return;
+                    if (stepCurrent && (!event?.isTrusted || event.detail > 1 || !stepCurrent())) return;
                     accepted = true;
                     dialog.close();
                 };
@@ -1037,7 +1038,7 @@
 
     async function confirmPreview(options, onStop, consentKind) {
         const labels = window._networkRebuildPreviewI18n;
-        const { report, removing, lookupNode, linkId, onCancel, cancelWarning, requireReserveRestart, readOnly } = options ?? {};
+        const { report, removing, lookupNode, linkId, onCancel, cancelWarning, requireReserveRestart, readOnly, stepCurrent } = options ?? {};
         const stop = message => { onStop?.(message); return null; };
         if (!labels || typeof removing !== 'boolean' || typeof lookupNode !== 'function') {
             return stop(labels?.unavailable);
@@ -1186,13 +1187,13 @@
         const previewGraph = previewGraphFor(report.previewGraph, removing ? ['remove-link']
             : allowed && report.allowed === true ? ['remove-reserve', 'apply', 'add-reserve'] : ['remove-reserve']);
         const accepted = await showRebuildPreview({ title, ...text, allowed, applyLabel, explicit,
-            onCancel: allowed ? onCancel : undefined, progressWaiting: true, previewGraph }, labels);
+            onCancel: allowed ? onCancel : undefined, progressWaiting: true, previewGraph, stepCurrent }, labels);
         if (removing && !readOnly && !allowed) noteRemovalPreviewRefusal(linkId, text.warning || title);
-        if (!allowed || accepted !== true) return stop(allowed ? labels.cancelled : title);
+        if (!allowed || accepted !== true || stepCurrent && !stepCurrent()) return stop(allowed ? labels.cancelled : title);
         if (explicit) {
             const confirmed = await showRebuildPreview({ title: restart ? restartCopy.confirmTitle : removing ? removalCopy.confirmTitle : copy.title,
                 ...text, allowed: true, applyLabel: restart ? restartCopy.confirm : removing ? removalCopy.confirm : copy.apply,
-                explicit: true, progressWaiting: true, previewGraph }, labels);
+                explicit: true, progressWaiting: true, previewGraph, stepCurrent }, labels);
             if (!confirmed) return stop(labels.cancelled);
         }
         if (!removing) lookupApprovedNode = lookupNode;
@@ -1628,16 +1629,24 @@
     async function removeOrdinary(linkId, csrf, lookupNode, copy, onStepReceipt) {
         copy = { ...copy, title: copy.ordinaryTitle };
         let result = ordinaryDeleteResult(linkId, 'refused');
+        // Existing one-step callers have no passage guard. The chain keeps
+        // its own window/step identity through the stock Preview and consent.
+        const stepCurrent = typeof onStepReceipt?.current === 'function' ? onStepReceipt.current : undefined;
         try {
+            if (stepCurrent && !stepCurrent()) return result;
             const { status, data: report } = await requestPreview({ linkId, remove: true }, csrf);
+            if (stepCurrent && !stepCurrent()) return result;
             if (status !== 200 || !report || Object.hasOwn(report, 'error')) {
                 const refusal = describeRemovalFailure(status, report, lookupNode);
                 await showRefusal(refusal?.message || copy.refused, refusal?.title || copy.title);
                 if (refusal?.message) noteRemovalPreviewRefusal(linkId, refusal.message);
                 return result;
             }
-            const approval = await confirmRemove({ report, lookupNode, linkId });
+            const approval = await confirmRemove({ report, lookupNode, linkId, stepCurrent }, reason => {
+                if (stepCurrent && reason === window._networkRebuildPreviewI18n?.cancelled) result = ordinaryDeleteResult(linkId, 'cancelled');
+            });
             if (!approval) return result;
+            if (stepCurrent && !stepCurrent()) return result;
             const { expectedPreview } = approval;
             if (window._networkCsrfToken !== csrf) {
                 await showRefusal(copy.sessionChanged);
@@ -1660,7 +1669,7 @@
                 const acknowledged = classify({ value });
                 // Stock progress can recover its display verdict from the journal.
                 // A chain can advance only on the original link/Preview/ID-bound DELETE reply.
-                if (acknowledged === 'succeeded') result = ordinaryDeleteResult(linkId, 'succeeded', operationId);
+                if (acknowledged === 'succeeded') result = Object.freeze({ ...ordinaryDeleteResult(linkId, 'succeeded', operationId), expectedPreview });
                 if (recovered || acknowledged === 'succeeded') key = 'ordinaryDeleted';
                 else if (acknowledged === 'failed') {
                     result = ordinaryDeleteResult(linkId, 'refused', operationId);
@@ -1670,24 +1679,32 @@
             } catch (_) { /* A lost reply does not prove that Remove was not dispatched. */ }
             if (key === 'confirmUnknown') {
                 const readback = () => refreshRemovedLink(linkId);
-                await Promise.all([readback(), showApplyUnknown(operationId, copy.confirmUnknown, readback)]);
+                if (stepCurrent && !stepCurrent()) {
+                    if (applyAttempt?.id === operationId) Object.assign(applyAttempt, { detail: copy.confirmUnknown, readback, unknown: true });
+                    await readback();
+                } else await Promise.all([readback(), showApplyUnknown(operationId, copy.confirmUnknown, readback)]);
                 return result;
             }
             finishApply(operationId);
-            if (refusal) await Promise.all([refreshRemovedLink(linkId), showRefusal(refusal.message, refusal.title)]);
+            const quiet = stepCurrent && !stepCurrent();
+            if (refusal) await Promise.all([refreshRemovedLink(linkId), !quiet && showRefusal(refusal.message, refusal.title)]);
             else await showRemovalResult(linkId, key, copy, { success: result.status === 'succeeded',
-                recheck: result.status === 'succeeded' ? onStepReceipt?.(result) : undefined });
+                quiet, recheck: !quiet && result.status === 'succeeded' ? onStepReceipt?.(result) : undefined });
         } catch (error) {
+            if (stepCurrent && !stepCurrent()) return result;
             const timeout = previewTimeoutMessage(error);
             await showRefusal(timeout || copy.refused, timeout ? window._networkRebuildPreviewI18n?.operationErrorTitle : undefined);
         }
         return result;
     }
 
-    async function showRemovalResult(linkId, key, copy, { code, recheck, success = false } = {}) {
+    async function showRemovalResult(linkId, key, copy, { code, recheck, success = false, quiet = false } = {}) {
         const warning = removalWarning(copy, key, code);
         const result = { title: copy.title, warning, allowed: false, success };
         if (!['ordinaryStale', 'confirmRefused'].includes(key)) removalResults.set(linkId, result);
+        // Only the original checked acknowledgement can transfer the success
+        // display back to the same advisory dialog; always retain stock readback.
+        if (quiet || recheck === true) return refreshRemovedLink(linkId);
         // Readback cannot certify the mutation or hide the result if it fails.
         const labels = window._networkRebuildPreviewI18n;
         const [, selected] = await Promise.all([refreshRemovedLink(linkId),

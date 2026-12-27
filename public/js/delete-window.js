@@ -8,6 +8,7 @@
     const copy = JSON.parse(part('Copy').textContent);
     const title = part('Title'), subject = part('Target'), status = part('Status'), body = part('Body');
     const details = part('Details'), codes = part('Codes'), graphArea = part('Graph'), graphFallback = part('GraphFallback');
+    const progress = part('Progress');
     const actions = part('Actions'), close = part('Close');
     const graphUrl = '/js/network/dist/preview-graph.js?v=9640072fd55205bd';
     const MAX_ROWS = 128, MAX_BYTES = 256 * 1024, READ_MS = 7500;
@@ -201,6 +202,153 @@
         return steps.every(Boolean) ? steps : [];
     }
 
+    function matchesOrder(report, steps, kind) {
+        if (report.chain.state !== 'ordered' || !report.actions.chain || report.chain.steps.length !== steps.length ||
+            !steps.every((step, i) => step.id === report.chain.steps[i])) return false;
+        const scoped = kind === 'link' ? report.links : report.links.filter(link =>
+            link.source === report.target.id || link.target === report.target.id);
+        return scoped.length === steps.length && steps.every(({ id, source, target }, i) =>
+            source !== target && scoped.some(link => link.id === id) && (i === 0 || target === steps[i - 1].source));
+    }
+
+    function passageBlocker(report, kind) {
+        if (!report) return copy.refreshUnavailable;
+        const refused = report.exitRefusals?.[0];
+        if (refused) {
+            const link = report.links.find(row => row.id === refused.linkId);
+            return fmt(refused.portalNames.length ? copy.exitPortal : copy.reasons['exit-in-use'],
+                { link: display(link?.label, refused.linkId), portals: refused.portalNames.join(', ') });
+        }
+        const blocker = report.blockers.find(code => code !== 'unreachable-dependencies' &&
+            !(kind === 'node' && ['bare-delete-dependencies', 'retire-required'].includes(code)));
+        if (blocker && blocker !== 'target-absent') return knownCopy(copy.reasons, blocker, copy.blocked);
+        if (report.target.presence !== 'present') return copy.chainChanged;
+        if (report.coverage !== 'complete') return copy.truncated;
+    }
+
+    function pinPassage(state, report) {
+        if (!report || typeof state.chainStep !== 'function' || !state.session || state.refusal || state.recheck ||
+            passageBlocker(report, state.kind)) return;
+        const steps = chainSteps(report);
+        if (!steps.length || !matchesOrder(report, steps, state.kind) ||
+            state.kind === 'link' && !steps.some(step => step.id === state.id)) return;
+        // Retain values, not the mutable render/report. Names are for display only.
+        return { target: { ...report.target }, links: report.links.map(link => ({ ...link })),
+            steps: steps.map(step => step.id), removed: [], labels: new Map(steps.map(step => [step.id, step.label])) };
+    }
+
+    function renderProgress(passage) {
+        const next = passage.steps[passage.removed.length];
+        const name = id => display(passage.labels.get(id), id);
+        list(progress, copy.chainRemoved, passage.removed.map(name), 'ol');
+        if (next) progress.append(text('p', fmt(copy.chainCurrent, { link: name(next) })));
+        list(progress, copy.chainRemaining, passage.steps.slice(passage.removed.length + 1).map(name), 'ol');
+    }
+
+    function renderPassage(state) {
+        const passage = state.passage;
+        if (passage.stopped) {
+            setStatus(passage.stopped, true);
+            body.append(text('p', copy.chainReopen));
+            if (passage.operation) appendOperationStatus(passage.operation.id, passage.operation.status);
+            return;
+        }
+        if (passage.done) {
+            setStatus(state.kind === 'node' ? copy.chainNodeDone : copy.chainDone);
+            return;
+        }
+        if (passage.flight || passage.checking) {
+            setStatus(passage.checking ? copy.loading : copy.chainWaiting);
+            return;
+        }
+        const next = passage.steps[passage.removed.length];
+        const link = state.report.links.find(link => link.id === next);
+        setStatus(copy.chainNext);
+        button(state, passage.singleton ? 'standard' : 'chain', passage.singleton ? copy.standardLink :
+            fmt(copy.chainPreview, { link: display(link.label, link.id) }), () => runChainStep(state));
+        showGraph(state, { ...state.report, target: { ...link, kind: 'link' } }, state.report.links, new Set());
+    }
+
+    function stopPassage(state, reason, operation) {
+        state.passage.stopped = reason;
+        state.passage.operation = operation;
+        render(state);
+    }
+
+    async function checkPassage(state) {
+        const passage = state.passage;
+        const nextSteps = passage.steps.slice(passage.removed.length);
+        if (state.kind === 'link' && !nextSteps.length) {
+            passage.done = true; // The last original DELETE itself proved the last removal.
+            render(state);
+            return;
+        }
+        passage.checking = true;
+        render(state);
+        // The last link still spans the surviving component even if the
+        // originally selected link was in its middle and is now gone.
+        const anchor = state.kind === 'link' ? passage.steps.at(-1) : state.id;
+        const report = await read(state, state.kind, anchor);
+        if (active !== state || !dialog.open) return;
+        passage.checking = false;
+        if (window._networkCsrfToken !== state.session) return stopPassage(state, copy.chainSessionChanged);
+        const blocker = passageBlocker(report, state.kind);
+        if (blocker) return stopPassage(state, blocker, report?.operation);
+        if (!nextSteps.length) {
+            // The passage never approves a bare node DELETE or retirement.
+            if (report.links.length || report.chain.state !== 'none') return stopPassage(state, copy.chainChanged);
+            passage.done = true;
+            render(state);
+            return;
+        }
+        const expected = passage.links.filter(link => !passage.removed.includes(link.id));
+        if (report.links.length !== expected.length || !expected.every(({ id, source, target }) =>
+            report.links.some(link => link.id === id && link.source === source && link.target === target))) {
+            return stopPassage(state, copy.chainChanged);
+        }
+        const singleton = state.kind === 'link' && nextSteps.length === 1 && report.chain.state === 'none';
+        if (singleton ? !report.actions.standard : !matchesOrder(report, nextSteps.map(id => expected.find(link => link.id === id)), state.kind)) {
+            return stopPassage(state, copy.chainChanged);
+        }
+        for (const link of report.links) passage.labels.set(link.id, link.label);
+        state.report = report;
+        passage.singleton = singleton;
+        render(state);
+    }
+
+    async function runChainStep(state) {
+        const passage = state.passage;
+        if (passage.flight || passage.stopped || passage.done || passage.checking) return;
+        if (window._networkCsrfToken !== state.session) return stopPassage(state, copy.chainSessionChanged);
+        const linkId = passage.steps[passage.removed.length];
+        const flight = {};
+        passage.flight = flight;
+        passage.started = true;
+        render(state);
+        close.focus({ preventScroll: true });
+        const currentWindow = () => active === state && dialog.open && passage.flight === flight;
+        const current = () => currentWindow() && window._networkCsrfToken === state.session;
+        let original;
+        const receive = receipt => {
+            if (!current() || original || receipt?.kind !== 'delete' || receipt.linkId !== linkId || receipt.status !== 'succeeded' ||
+                !operationIdOk(receipt.operationId) || typeof receipt.expectedPreview !== 'string' ||
+                !/^(?:[a-f0-9]{64}|[a-f0-9]{128})(?![\s\S])/.test(receipt.expectedPreview)) return false;
+            original = receipt;
+            return true;
+        };
+        receive.current = current;
+
+        let result;
+        try { result = await state.chainStep(linkId, receive); } catch (_) { /* Unconfirmed, never retry. */ }
+        if (!currentWindow()) return;
+        passage.flight = undefined;
+        if (original && result === original) passage.removed.push(linkId);
+        if (window._networkCsrfToken !== state.session) return stopPassage(state, copy.chainSessionChanged);
+        if (original && result === original) return checkPassage(state);
+        const reason = result?.status === 'cancelled' ? copy.chainCancelled : result?.status === 'refused' ? copy.chainRefused : copy.chainUnknown;
+        stopPassage(state, reason, operationIdOk(result?.operationId) ? { id: result.operationId, status: 'journal' } : undefined);
+    }
+
     function appendOperationStatus(operationId, lookup = 'journal') {
         if (!operationIdOk(operationId)) return;
         const link = text('a', fmt(copy.chainOperationStatus, { id: operationId }));
@@ -227,14 +375,19 @@
         clearActions();
         clearGraph();
         body.replaceChildren();
+        progress.replaceChildren();
         codes.replaceChildren();
         details.hidden = true;
         details.open = false;
         title.textContent = state.kind === 'node' ? copy.nodeTitle : copy.linkTitle;
         const report = state.report;
-        const target = report?.target;
+        const target = state.passage?.target || report?.target;
         subject.hidden = !target;
         subject.textContent = target ? display(target.label, target.id) : '';
+        if (state.passage) {
+            renderProgress(state.passage);
+            if (state.passage.started || state.passage.stopped) return renderPassage(state);
+        }
         if (!report) {
             const loading = state.phase === 'loading';
             if (state.refusal) {
@@ -285,11 +438,11 @@
         if (prerequisite) blockingLinks.add(prerequisite.id);
         if (state.refusedLink) blockingLinks.add(state.refusedLink);
         if (steps.length) {
-            body.append(text('p', copy.chainOrdered));
+            body.append(text('p', state.passage ? copy.chainConsent : copy.chainOrdered));
             list(body, copy.chainTitle, steps.map(step => display(step.label, step.id)), 'ol');
             if (!state.refusal && typeof state.chainStep === 'function') {
                 button(state, 'chain', fmt(copy.chainPreview, { link: display(first.label, first.id) }),
-                    () => handoff(receive => state.chainStep(first.id, receive), first.id, true));
+                    () => state.passage ? runChainStep(state) : handoff(receive => state.chainStep(first.id, receive), first.id, true));
             }
         } else {
             if (report.chain.state !== 'none') body.append(text('p', copy.chainAmbiguous));
@@ -367,6 +520,7 @@
         if (state.recheck && window._networkCsrfToken !== state.session) { dismiss(); return; }
         state.report = report;
         state.phase = report ? 'ready' : 'unavailable';
+        state.passage = pinPassage(state, report);
         render(state);
     }
 
@@ -381,7 +535,7 @@
     window.C3DeleteWindow = Object.freeze({ open(options = {}) {
         const { kind, id, proceed, unreachable, chainStep } = options || {};
         if (!kinds.includes(kind) || !idOk(id)) return false;
-        if (!dialog.open && document.querySelector('dialog[open]')) return false;
+        if (document.querySelector('dialog[open]:not(#deleteWindow)')) return false;
         pendingPreview = undefined;
         const trigger = active?.trigger && dialog.open ? active.trigger : document.activeElement;
         active?.request?.abort();
