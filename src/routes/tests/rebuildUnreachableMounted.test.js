@@ -6,14 +6,14 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { readlinkSync, mkdtempSync, rmSync } = require('node:fs');
 const { execFileSync } = require('node:child_process');
-const { generateKeyPairSync } = require('node:crypto');
+const { createHash, generateKeyPairSync } = require('node:crypto');
 const { once } = require('node:events');
 const { request } = require('node:http');
 const { join } = require('node:path');
 const { tmpdir } = require('node:os');
 const express = require('express');
 const mongoose = require('mongoose');
-const { ObjectId } = mongoose.mongo;
+const { BSON, ObjectId } = mongoose.mongo;
 
 const port = process.env.C3_UNREACHABLE_FIXTURE_PORT;
 const parent = process.env.C3_UNREACHABLE_PARENT_NETNS;
@@ -70,17 +70,94 @@ test('mounted Preview/Confirm uses the real Mongo intent, audit, CAS and owner h
     const locks = db.collection('c3_rebuild_locks'), audits = db.collection('c3_rebuild_unreachable_removal_audit');
     // Avoid driver retry or a timeout falsely appearing to be a positive.
     const events = { commit: 0, audit: 0, delete: 0, phases: [] };
-    client.on('commandStarted', ({ commandName, command }) => {
-        if (commandName === 'commitTransaction') events.commit++;
-        if (command.autocommit === false && commandName === 'delete' && command.delete === links.collectionName) events.delete++;
-        if (command.autocommit === false && commandName === 'insert' && command.insert === audits.collectionName) events.audit++;
+    const ledger = [], requests = new Map();
+    let sequence = 0;
+    client.on('commandStarted', ({ commandName, command, requestId }) => {
+        let role;
+        if (commandName === 'commitTransaction') { events.commit++; role = 'commit'; }
+        if (command.autocommit === false && commandName === 'delete' && command.delete === links.collectionName) {
+            events.delete++; role = 'link-delete';
+        }
+        if (command.autocommit === false && commandName === 'insert' && command.insert === audits.collectionName) {
+            events.audit++; role = 'audit-insert';
+        }
         if (commandName === 'update' && command.update === locks.collectionName) {
+            role = 'lock-update';
             for (const update of command.updates) {
                 const phase = update.u?.$set?.removeUnreachable?.phase;
                 if (phase) events.phases.push(phase);
             }
         }
+        if (commandName === 'insert' && command.insert === locks.collectionName) role = 'lock-insert';
+        if (commandName === 'delete' && command.delete === locks.collectionName) role = 'lock-delete';
+        if (role) {
+            const entry = { role, started: ++sequence, command: BSON.deserialize(BSON.serialize(command)),
+                lsid: command.lsid && BSON.EJSON.stringify(command.lsid), txnNumber: command.txnNumber?.toString() };
+            ledger.push(entry);
+            requests.set(requestId, entry);
+        }
     });
+    client.on('commandSucceeded', ({ requestId, reply }) => {
+        const entry = requests.get(requestId);
+        if (entry) {
+            entry.acknowledged = ++sequence;
+            entry.reply = { ok: reply.ok, n: reply.n, nModified: reply.nModified, writeConcernError: reply.writeConcernError,
+                writeErrors: reply.writeErrors, errorLabels: reply.errorLabels };
+        }
+    });
+    const exact = value => ({ _id: 'apply', token: value.token, $expr: { $eq: ['$$ROOT', { $literal: value }] } });
+    const collation = { locale: 'simple' };
+    const uuidV4 = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+    async function assertPanelProof(start, audit) {
+        const effects = ledger.slice(start);
+        assert.deepEqual(effects.map(entry => entry.role), ['lock-insert', 'link-delete', 'audit-insert', 'lock-update', 'commit', 'lock-delete']);
+        const [acquire, remove, auditInsert, seal, commit, release] = effects;
+        for (const entry of effects) {
+            assert.equal(entry.reply?.ok, 1);
+            assert.equal(entry.reply.writeConcernError, undefined);
+            assert.equal(entry.reply.writeErrors, undefined);
+            assert.equal(entry.reply.errorLabels, undefined);
+            if (entry !== commit) assert.equal(entry.reply.n, 1);
+        }
+        assert.equal(seal.reply.nModified, 1);
+        assert.ok(acquire.acknowledged < remove.started);
+        assert.ok(seal.acknowledged < commit.started);
+        assert.ok(commit.acknowledged < release.started);
+        assert.ok(remove.lsid);
+        assert.match(remove.txnNumber, /^\d+$/);
+        for (const entry of [remove, auditInsert, seal, commit]) {
+            assert.equal(entry.command.autocommit, false);
+            assert.equal(entry.lsid, remove.lsid);
+            assert.equal(entry.txnNumber, remove.txnNumber);
+        }
+        assert.deepEqual(commit.command.writeConcern, { w: 'majority', wtimeout: 5000 });
+        for (const entry of [acquire, release]) {
+            assert.equal(entry.command.autocommit, undefined);
+            assert.equal(entry.txnNumber, undefined);
+            assert.deepEqual(entry.command.writeConcern, { w: 'majority' });
+        }
+        assert.equal(acquire.command.documents.length, 1);
+        const [owner] = acquire.command.documents;
+        const pending = { version: 'mongo-only-v1', state: 'pending' };
+        assert.deepEqual(owner, { _id: 'apply', token: owner.token, heartbeat: owner.heartbeat, allowStaleUnlock: false,
+            heldOperation: { kind: 'remove-unreachable', operationId: owner.heldOperation.operationId }, mongoProof: pending });
+        assert.match(owner.token, uuidV4);
+        assert.match(owner.heldOperation.operationId, uuidV4);
+        assert.notEqual(owner.token, owner.heldOperation.operationId);
+        assert.ok(owner.heartbeat instanceof Date);
+        assert.deepEqual(auditInsert.command.documents, [audit]);
+        const bytes = await audits.findOne({ _id: audit._id }, { raw: true, readConcern: { level: 'majority' } });
+        assert.ok(Buffer.isBuffer(bytes));
+        const mongoProof = { ...pending, state: 'committed', audit: { id: audit._id, sha256: createHash('sha256').update(bytes).digest('hex') } };
+        assert.equal(seal.command.updates.length, 1);
+        const [update] = seal.command.updates;
+        assert.deepEqual(update.q, exact(owner));
+        assert.deepEqual(update.u, { $set: { mongoProof } });
+        assert.deepEqual(update.collation, collation);
+        assert.equal(update.multi, true);
+        assert.deepEqual(release.command.deletes, [{ q: exact({ ...owner, mongoProof }), limit: 0, collation }]);
+        return owner.heldOperation.operationId;
+    }
     const dir = mkdtempSync(join(tmpdir(), 'http-'));
     const socket = join(dir, 'p.sock');
     assert.ok(Buffer.byteLength(socket) < 104);
@@ -275,6 +352,8 @@ test('mounted Preview/Confirm uses the real Mongo intent, audit, CAS and owner h
         const confirm = { token: preview.body.token, panelOnly: true };
         assert.equal((await post(socket, 'confirm', confirm, { 'x-fixture-session': 'other' })).status, 409);
         assert.equal(await links.countDocuments(), 1);
+        assert.equal(ledger.filter(entry => entry.role === 'lock-update' && entry.command.updates.some(update => update.u?.$set?.mongoProof)).length, 0);
+        const firstPanelStart = ledger.length;
         const result = await post(socket, 'confirm', confirm);
         assert.equal(result.status, 200, JSON.stringify(result.body));
         assert.deepEqual(result.body, { outcome: 'panel-only', deleted: String(link) });
@@ -287,10 +366,11 @@ test('mounted Preview/Confirm uses the real Mongo intent, audit, CAS and owner h
         assert.equal(audit.mode, 'panel-only');
         assert.equal(audit.operator, 'fixture-admin');
         assert.equal(audit.linkId, String(link));
+        const firstPanelId = await assertPanelProof(firstPanelStart, audit);
         assert.equal((await post(socket, 'confirm', confirm)).status, 409);
         assert.equal((await post(socket, 'preview', {})).status, 404);
         assert.deepEqual(events, { commit: 3, audit: 3, delete: 3,
-            phases: ['settlement-intent', 'settled', 'settlement-intent', 'settled', 'settlement-intent', 'settled'] });
+            phases: ['settlement-intent', 'settled', 'settlement-intent', 'settled'] });
         assert.equal(await audits.countDocuments(), 1);
         assert.equal(invalidations, 3);
 
@@ -328,6 +408,7 @@ test('mounted Preview/Confirm uses the real Mongo intent, audit, CAS and owner h
         assert.deepEqual(applied.body.dependencies, []);
         assert.deepEqual(applied.body.warnings, [{ kind: 'relay-exit-lost', nodeId: String(portal), nodeName: 'fixture-P' }]);
         const nodeBefore = await nodes.find({}).sort({ _id: 1 }).toArray();
+        const secondPanelStart = ledger.length;
         assert.deepEqual((await post(socket, 'confirm', { token: applied.body.token, panelOnly: true })).body,
             { outcome: 'panel-only', deleted: String(link) });
         assert.equal(await links.countDocuments(), 0);
@@ -335,7 +416,10 @@ test('mounted Preview/Confirm uses the real Mongo intent, audit, CAS and owner h
         assert.deepEqual(await states.findOne({ _id: relayState._id }), relayState);
         assert.deepEqual(await nodes.find({}).sort({ _id: 1 }).toArray(), nodeBefore);
         assert.equal(await audits.countDocuments(), 2);
-        assert.equal(events.commit, 4);
+        const appliedAudit = await audits.findOne({ _id: { $ne: audit._id } });
+        assert.notEqual(await assertPanelProof(secondPanelStart, appliedAudit), firstPanelId);
+        assert.deepEqual(events, { commit: 4, audit: 4, delete: 4,
+            phases: ['settlement-intent', 'settled', 'settlement-intent', 'settled'] });
         assert.equal(invalidations, 4);
     } finally {
         await new Promise(resolve => server.close(resolve));

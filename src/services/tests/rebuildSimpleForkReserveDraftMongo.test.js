@@ -196,69 +196,152 @@ test('chain draft cancellation preserves the lock, transaction and readback prot
     const bytes = BSON.serialize(member);
     const saved = { _id: batchId, owner, version: 1, state: 'saved', reserveRelayId: null,
         members: [{ _id: member._id, digest: createHash('sha256').update(bytes).digest('hex') }] };
+    const cancelled = { _id: batchId, owner, version: 1, state: 'cancelled' };
+    const lockName = 'c3_rebuild_locks', collation = { locale: 'simple' }, bounded = { maxTimeMS: 5000, timeoutMS: 5000 };
+    const majority = { readPreference: 'primary', readConcern: { level: 'majority' } };
+    const pending = { version: 'mongo-only-v1', state: 'pending' }, committed = { ...pending, state: 'committed' };
+    const memberFilter = { _id: { $in: [member._id] } };
     let events;
     t.mock.method(require('../cascadeService'), '_invalidateTopologyCache', () => events.push('invalidate'));
     async function cancel(tracked) {
         events = [];
-        let row = saved, link = member, lock, active;
+        let row = saved, link = member, lock, acquired, active = false, staged;
         const stages = [], plans = [];
-        const scope = (options, work) => {
-            if (options.session) assert.equal(options.session, session);
-            return work();
-        };
+        const exact = filter => assert.deepEqual(filter, { _id: 'apply', token: lock.token,
+            $expr: { $eq: ['$$ROOT', { $literal: lock }] } });
+        const txLockOptions = () => ({ session, timeoutMS: 5000, collation });
+        const readOptions = () => ({ ...bounded, collation, ...(active ? { session } : majority) });
+        const client = { db(name) { return { async command(cmd, options) {
+            assert.equal(name, 'admin');
+            assert.equal(active, true);
+            assert.deepEqual(cmd, { commitTransaction: 1, writeConcern: { ...write.writeConcern, wtimeout: 5000 }, maxTimeMS: 5000 });
+            assert.deepEqual(options, { session, ...bounded });
+            assert.deepEqual({ row, link, lock }, { row: saved, link: member, lock: acquired }, 'nothing durable before COMMIT');
+            assert.deepEqual(staged, { row: cancelled, link: undefined, seal: committed });
+            events.push(['commit', name, cmd]);
+            ({ row, link } = staged);
+            lock = { ...lock, mongoProof: staged.seal };
+            return { ok: 1 };
+        } }; } };
         const session = {
-            transaction: { transition() { events.push('transition'); active = false; } },
-            startTransaction(options) { events.push(['begin', options]); active = true; },
+            client,
+            transaction: { transition(state) { assert.equal(state, 'TRANSACTION_COMMITTED'); events.push('transition'); active = false; } },
+            startTransaction(options) {
+                assert.deepEqual(options, { readConcern: { level: 'snapshot' }, ...write, readPreference: 'primary' });
+                events.push(['begin', options]); active = true; staged = { row, link };
+            },
             inTransaction() { return active; },
-            async abortTransaction() { events.push('abort'); active = false; },
+            async abortTransaction() { events.push('abort'); active = false; staged = undefined; },
             async endSession() { events.push('end'); },
         };
         const store = {
-            async insertOne(row, opts) { events.push(['lock', row.allowStaleUnlock, opts]); lock = row; return { acknowledged: true }; },
-            async findOne({ _id, token }, opts) {
-                events.push(['verify-lock', _id, opts]); assert.equal(token, lock.token); return lock;
+            name: lockName,
+            async findOne(filter, opts) {
+                exact(filter);
+                assert.deepEqual(opts, opts?.session ? txLockOptions() : { ...majority, timeoutMS: 5000, collation });
+                if (opts.session) assert.equal(active, true);
+                events.push(['verify-lock', filter._id, !!opts.session, lock.mongoProof.state]);
+                return structuredClone(lock);
             },
-            async deleteMany({ _id, token }) {
-                events.push(['unlock', _id]); assert.equal(token, lock.token); lock = undefined;
+            async updateMany(filter, update, opts) {
+                assert.equal(active, true);
+                exact(filter);
+                assert.deepEqual(opts, txLockOptions());
+                assert.equal(opts.session, session);
+                assert.deepEqual(update, { $set: { mongoProof: committed } });
+                assert.deepEqual(lock.mongoProof, pending);
+                assert.deepEqual(events.at(-1), ['verify-lock', 'apply', true, 'pending']);
+                assert.equal(staged.seal, undefined);
+                staged.seal = committed;
+                events.push('seal');
+                return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
+            },
+            async deleteMany(filter, opts) {
+                assert.equal(active, false);
+                exact(filter);
+                assert.deepEqual(opts, { ...write, timeoutMS: 5000, collation });
+                assert.deepEqual(lock.mongoProof, committed);
+                assert.deepEqual(events.at(-1), ['verify-lock', 'apply', false, 'committed']);
+                events.push(['unlock', filter._id]); lock = undefined;
                 return { acknowledged: true, deletedCount: 1 };
             },
         };
         const drafts = {
-            async findOne(filter, options) { return scope(options, () => {
-                events.push(['read-draft', filter, !!options.session]); return row;
-            }); },
-            async replaceOne(filter, next, options) { return scope(options, () => {
-                events.push(['tombstone', filter, next]); row = next;
+            async findOne(filter, options) {
+                assert.deepEqual(filter, { _id: batchId });
+                assert.deepEqual(options, readOptions());
+                events.push(['read-draft', filter, !!options.session]);
+                return active ? staged.row : row;
+            },
+            async replaceOne(filter, next, options) {
+                assert.equal(active, true);
+                assert.deepEqual(options, readOptions());
+                assert.deepEqual(filter, { _id: batchId, owner, state: 'saved' });
+                assert.deepEqual(next, cancelled);
+                events.push(['tombstone', filter, next]); staged.row = next;
                 return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
-            }); },
+            },
         };
         const db = {
-            collection() { return store; }, db: { collection() { return drafts; } },
-            async startSession() { events.push('session'); return session; },
-            getClient() { return { db(name) { return { async command(cmd, options) { return scope(options, () => {
-                events.push(['commit', name, cmd]); return { ok: 1 };
-            }); } }; } }; },
+            collection(name) { assert.equal(name, lockName); return store; },
+            db: {
+                collection(name) { assert.equal(name, 'c3_rebuild_chain_drafts'); return drafts; },
+                async command(cmd, opts) {
+                    const [value] = cmd.documents;
+                    assert.equal(lock, undefined);
+                    assert.equal(active, false);
+                    assert.deepEqual(cmd, { insert: lockName, documents: [value], ...write });
+                    assert.deepEqual(opts, { timeoutMS: 5000 });
+                    assert.equal(value._id, 'apply');
+                    assert.equal(value.allowStaleUnlock, false);
+                    assert.deepEqual(value.mongoProof, pending);
+                    assert.equal(value.heldOperation.kind, 'draft-cancel');
+                    assert.match(value.heldOperation.operationId, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+                    assert.notEqual(value.heldOperation.operationId, batchId);
+                    assert.notEqual(value.heldOperation.operationId, value.token);
+                    acquired = structuredClone(value); lock = structuredClone(value);
+                    events.push(['lock', value.allowStaleUnlock, cmd.writeConcern, opts]);
+                    return { ok: 1, n: 1 };
+                },
+            },
+            async startSession() { assert.deepEqual(lock, acquired); events.push('session'); return session; },
+            getClient() { return client; },
         };
+        store.conn = db;
         const query = (name, filter, rows) => ({ select() { return this; }, session(value) { assert.equal(value, session); return this; },
             maxTimeMS() { return this; }, async lean() { events.push([name, filter]); return rows; } });
         const Link = { db, find: filter => query('links', filter, link ? [link] : []), collection: {
-            find(filter, options) { return { async toArray() { return scope(options, () => {
-                events.push(['read-links', filter, !!options.session, options.raw]); return link ? [bytes] : [];
-            }); } }; },
-            async deleteMany(filter, options) { return scope(options, () => {
-                events.push(['delete-links', filter]); assert.ok(link); link = undefined;
+            find(filter, options) { return { async toArray() {
+                assert.deepEqual(filter, memberFilter);
+                assert.deepEqual(options, { ...readOptions(), raw: true });
+                events.push(['read-links', filter, !!options.session, options.raw]);
+                return (active ? staged.link : link) ? [bytes] : [];
+            } }; },
+            async deleteMany(filter, options) {
+                assert.equal(active, true);
+                assert.deepEqual(options, { session, ...bounded });
+                assert.deepEqual(filter, { ...memberFilter, rebuildApplied: { $eq: null, $exists: true }, active: true, status: 'pending' });
+                events.push(['delete-links', filter]); assert.ok(staged.link); staged.link = undefined;
                 return { acknowledged: true, deletedCount: 1 };
-            }); },
+            },
         } };
         const Node = { db, find: filter => query('nodes', filter, []) };
         const progress = tracked ? { advance: step => stages.push(step), plan: steps => plans.push(steps) } : undefined;
         const result = await cancelRebuildChainDraft({ Link, Node, State: { db }, service: { locks: makeLocks(store) }, progress }, owner, batchId);
         assert.equal(lock, undefined);
         assert.equal(link, undefined);
+        assert.deepEqual(row, cancelled);
         assert.deepEqual(result, { batchId, deleted: true });
         assert.deepEqual(stages, tracked ? ['draft-save', 'verify', 'finish'] : []);
         assert.deepEqual(plans, tracked ? [stages] : []);
-        return { events, result, row };
+        assert.deepEqual(events.filter(event => !Array.isArray(event) || !['verify-lock', 'links', 'nodes'].includes(event[0]))
+            .map(event => Array.isArray(event) ? event[0] : event),
+        ['lock', 'session', 'begin', 'read-draft', 'read-links', 'delete-links', 'read-links', 'tombstone', 'seal',
+            'commit', 'transition', 'end', 'read-draft', 'read-links', 'invalidate', 'unlock']);
+        return { events, result, row, operationId: acquired.heldOperation.operationId };
     }
-    assert.deepEqual(await cancel(true), await cancel(false));
+    const { operationId: trackedId, ...tracked } = await cancel(true);
+    const { operationId: untrackedId, ...untracked } = await cancel(false);
+    assert.notEqual(trackedId, untrackedId);
+    assert.deepEqual(tracked, untracked);
 });

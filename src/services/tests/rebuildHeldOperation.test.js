@@ -117,24 +117,69 @@ test('binary update stores the original operation ID before its node pin', async
     assert.equal(row, null);
 });
 
-test('draft Save and Cancel label their existing singleton with the batch UUID', async () => {
-    const { saveRebuildChainDraft, cancelRebuildChainDraft } = require('../rebuildChainDraft');
-    const db = { db: { collection: () => ({}) }, startSession() { assert.fail('no transaction on failed lock ACK'); } };
-    const Link = { db }, Node = { db }, State = { db };
-    const portalId = 'a'.repeat(24), gatewayId = 'b'.repeat(24), owner = 'a'.repeat(64);
-    for (const [kind, run] of [
-        ['draft-save', models => saveRebuildChainDraft(models, owner, { batchId: operationId, portalId,
-            relayIds: [], gatewayIds: [gatewayId], links: [{ portalNodeId: portalId, bridgeNodeId: gatewayId }] })],
-        ['draft-cancel', models => cancelRebuildChainDraft(models, owner, operationId)],
-    ]) {
-        const locks = makeLocks({ async insertOne(row, options) {
-            assert.deepEqual(row.heldOperation, { kind, operationId });
-            assert.equal(options.writeConcern.w, 'majority');
-            return { acknowledged: false };
-        } });
-        await assert.rejects(run({ service: { locks }, Link, Node, State }), { code: 'REBUILD_LOCK_LOST' });
-    }
+const draftOwner = 'a'.repeat(64);
+const portalId = 'a'.repeat(24), gatewayId = 'b'.repeat(24);
+const draft = fields => ({ batchId: operationId, portalId, relayIds: [], gatewayIds: [gatewayId],
+    links: [{ portalNodeId: portalId, bridgeNodeId: gatewayId, ...fields }] });
+
+function draftLockProbe() {
+    const raw = [], legacy = [], afterInsert = [];
+    const name = 'c3_rebuild_locks';
+    const store = { name, async insertOne(row, options) {
+        legacy.push({ row, options });
+        return { acknowledged: false };
+    }, async findOne() { afterInsert.push('read'); }, async deleteMany() { afterInsert.push('delete'); } };
+    const client = {};
+    const db = {
+        collection(collection) { assert.equal(collection, name); return store; },
+        getClient() { return client; },
+        db: {
+            collection(collection) { assert.equal(collection, 'c3_rebuild_chain_drafts'); return {}; },
+            async command(command, options) { raw.push({ command, options }); return { ok: 1, n: 0 }; },
+        },
+        startSession() { afterInsert.push('session'); assert.fail('no transaction on failed lock ACK'); },
+    };
+    store.conn = db;
+    return { raw, legacy, afterInsert, models: { service: { locks: makeLocks(store) }, Link: { db }, Node: { db }, State: { db } } };
+}
+
+test('legacy draft Save keeps the batch UUID on its majority lock insert', async () => {
+    const { saveRebuildChainDraft } = require('../rebuildChainDraft');
+    const f = draftLockProbe();
+    await assert.rejects(saveRebuildChainDraft(f.models, draftOwner, draft({})), { code: 'REBUILD_LOCK_LOST' });
+    assert.deepEqual(f.raw, []);
+    assert.equal(f.legacy.length, 1);
+    const [{ row, options }] = f.legacy;
+    assert.deepEqual(row.heldOperation, { kind: 'draft-save', operationId });
+    assert.equal(row.allowStaleUnlock, false);
+    assert.ok(!Object.hasOwn(row, 'mongoProof'));
+    assert.deepEqual(options, { writeConcern: { w: 'majority' }, timeoutMS: 5000 });
+    assert.deepEqual(f.afterInsert, []);
 });
+
+for (const [kind, run] of [
+    ['draft-cancel', models => require('../rebuildChainDraft').cancelRebuildChainDraft(models, draftOwner, operationId)],
+    ['draft-save', models => require('../rebuildChainDraft').saveRebuildChainDraft(models, draftOwner, draft({ tunnelSecurity: 'none' }))],
+]) {
+    test(`Mongo-only ${kind} inserts a fresh pending operation and refuses a zero insert count`, async () => {
+        const f = draftLockProbe();
+        await assert.rejects(run(f.models), { code: 'REBUILD_LOCK_LOST' });
+        assert.deepEqual(f.legacy, []);
+        assert.equal(f.raw.length, 1);
+        const [{ command, options }] = f.raw;
+        const [row] = command.documents;
+        assert.deepEqual(command, { insert: 'c3_rebuild_locks', documents: [row], writeConcern: { w: 'majority' } });
+        assert.deepEqual(options, { timeoutMS: 5000 });
+        assert.equal(row._id, 'apply');
+        assert.equal(row.allowStaleUnlock, false);
+        assert.deepEqual(row.mongoProof, { version: 'mongo-only-v1', state: 'pending' });
+        assert.equal(row.heldOperation.kind, kind);
+        assert.match(row.heldOperation.operationId, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+        assert.notEqual(row.heldOperation.operationId, operationId);
+        assert.notEqual(row.heldOperation.operationId, row.token);
+        assert.deepEqual(f.afterInsert, []);
+    });
+}
 
 test('full Setup without a Wizard task inserts a separate operation UUID before card lookup', async t => {
     const { connection } = require('mongoose');

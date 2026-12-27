@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { isDeepStrictEqual } = require('node:util');
 const { panelAdminFixture } = require('../../services/tests/helpers/panelAdminFixture');
 const express = require('express');
 const sessionMiddleware = require('express-session');
@@ -36,6 +37,10 @@ const signedSession = { ...admin.session, cookie: { path: '/' } };
 const csrfToken = issuePanelCsrfToken({ session: signedSession });
 const browserHeaders = { cookie, host: 'fixture.invalid', origin, 'x-csrf-token': csrfToken };
 const dto = (kind, id) => ({ kind, id: String(id) });
+const majority = { w: 'majority' }, collation = { locale: 'simple' };
+const pending = { version: 'mongo-only-v1', state: 'pending' };
+const committed = { ...pending, state: 'committed' };
+const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const query = value => {
     const q = { then: (ok, fail) => Promise.resolve(value).then(ok, fail), lean: async () => value };
     for (const method of ['read', 'readConcern', 'maxTimeMS', 'select', 'session']) q[method] = () => q;
@@ -49,23 +54,73 @@ async function fixture(t, fn) {
     t.after(() => { for (const k of ['C3_REBUILD_ENABLED', 'C3_REBUILD_REMOVE_UNREACHABLE']) {
         if (env[k] === undefined) delete process.env[k]; else process.env[k] = env[k];
     } });
-    let lock, inTransaction = false, card = { _id: target, name: 'Fixture' }, staged = [], reads = 0, releaseAttempts = 0;
-    const rows = new Map(), effects = [], invalidations = [];
+    let lock, expectedLock, inTransaction = false, card = { _id: target, name: 'Fixture' }, userNodes = [target, peer];
+    let staged = [], reads = 0, releaseAttempts = 0, seals = 0, sealReads = 0;
+    const rows = new Map(), effects = [], invalidations = [], invalidHandbacks = [];
     const f = { rows, effects, invalidations, get reads() { return reads; }, get lock() { return lock; }, get locked() { return !!lock; },
-        get card() { return card; }, get releaseAttempts() { return releaseAttempts; } };
+        get card() { return card; }, get userNodes() { return userNodes; }, get seals() { return seals; },
+        get releaseAttempts() { return releaseAttempts; } };
     t.mock.method(require('../../models/adminModel'), 'findById', selected => {
         const result = admin.findById(f.revoked ? null : selected);
         if (f.adminUnavailable) result.exec = async () => { throw new Error(marker); };
         return result;
     });
+    const exact = filter => {
+        assert.deepEqual(filter, { _id: 'apply', token: expectedLock.token, $expr: { $eq: ['$$ROOT', { $literal: expectedLock }] } });
+        return isDeepStrictEqual(lock, expectedLock);
+    };
     const store = {
-        async insertOne(row) { if (lock) throw Object.assign(new Error(marker), { code: 11000 }); lock = row; return { acknowledged: true }; },
-        async findOne(filter) { return lock && (!filter.token || lock.token === filter.token) ? lock : null; },
-        async deleteMany({ token }) {
+        name: 'c3_rebuild_locks', conn: connection,
+        async insertOne(row) {
+            if (lock) throw Object.assign(new Error(marker), { code: 11000 });
+            assert.ok(!Object.hasOwn(row, 'mongoProof'));
+            lock = row;
+            return { acknowledged: true };
+        },
+        async findOne(filter, options) {
+            if (filter.healthOnly === true) return null;
+            if (expectedLock) {
+                assert.deepEqual(options, options?.session ? { session, timeoutMS: 5000, collation } :
+                    { readPreference: 'primary', readConcern: { level: 'majority' }, timeoutMS: 5000, collation });
+                if (options.session) { assert.equal(options.session, session); assert.ok(inTransaction); }
+                if (!exact(filter)) return null;
+                if (options.session) sealReads++;
+                return structuredClone(lock);
+            }
+            return lock && lock._id === filter._id && (!filter.token || lock.token === filter.token) ? lock : null;
+        },
+        async updateMany(filter, update, options) {
+            held(); assert.ok(inTransaction);
+            assert.deepEqual(options, { session, timeoutMS: 5000, collation });
+            assert.deepEqual(update, { $set: { mongoProof: committed } });
+            if (!exact(filter)) return { acknowledged: true, matchedCount: 0, modifiedCount: 0 };
+            assert.deepEqual(lock.mongoProof, pending);
+            assert.equal(sealReads, 1, 'exact pending owner was read in the sealing transaction');
+            seals++;
+            staged.push(() => {
+                assert.ok(exact(filter));
+                lock = { ...lock, mongoProof: committed };
+                expectedLock = structuredClone(lock);
+            });
+            return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
+        },
+        async deleteMany(filter, options) {
             releaseAttempts++;
-            if (token !== lock?.token) return { acknowledged: true, deletedCount: 0 };
+            let matches;
+            try {
+                assert.equal(inTransaction, false);
+                if (expectedLock) assert.deepEqual(options, { writeConcern: majority, timeoutMS: 5000, collation });
+                matches = expectedLock ? exact(filter) : filter._id === lock?._id && filter.token === lock?.token;
+            } catch (error) {
+                // The writer intentionally swallows a lost release reply. A
+                // malformed fixture-side selector must still fail the test.
+                invalidHandbacks.push(error);
+                throw error;
+            }
+            if (!matches) return { acknowledged: true, deletedCount: 0 };
             if (f.loseRelease === 'before') throw new Error(marker);
             lock = undefined;
+            expectedLock = undefined;
             if (f.loseRelease === 'after') throw new Error(marker);
             return { acknowledged: true, deletedCount: 1 };
         },
@@ -73,8 +128,12 @@ async function fixture(t, fn) {
     const held = () => assert.ok(lock && nodeLockVerifier(key)(), 'original singleton and canonical node lock must still be held');
     const client = { db(name) {
         assert.equal(name, 'admin');
-        return { async command(command, { session: s }) {
-            held(); assert.equal(s, session); assert.equal(command.commitTransaction, 1);
+        return { async command(command, options) {
+            held(); assert.ok(inTransaction);
+            assert.deepEqual(options, { session, maxTimeMS: 5000, timeoutMS: 5000 });
+            assert.deepEqual(command, { commitTransaction: 1, writeConcern: { ...majority, wtimeout: 5000 }, maxTimeMS: 5000 });
+            assert.deepEqual(lock.mongoProof, pending);
+            assert.equal(staged.length, 3, 'card, assignments, and seal staged together');
             await f.beforeCommit?.();
             effects.push('commit');
             for (const apply of staged) apply();
@@ -83,7 +142,10 @@ async function fixture(t, fn) {
         } };
     } };
     const session = { client, transaction: { transition() { inTransaction = false; } },
-        startTransaction(options) { this.transaction.options = options; inTransaction = true; staged = []; },
+        startTransaction(options) {
+            assert.deepEqual(options, { readConcern: { level: 'snapshot' }, writeConcern: majority, readPreference: 'primary' });
+            this.transaction.options = options; inTransaction = true; staged = []; sealReads = 0;
+        },
         inTransaction: () => inTransaction, async abortTransaction() { inTransaction = false; staged = []; },
         async endSession() { held(); if (f.failEndSession) throw new Error(marker); },
     };
@@ -105,7 +167,22 @@ async function fixture(t, fn) {
             })();
         } };
     }
-    const txDb = { collection };
+    const txDb = { collection, async command(command, options) {
+        assert.equal(inTransaction, false);
+        const [row] = command.documents;
+        assert.deepEqual(command, { insert: store.name, documents: [row], writeConcern: majority });
+        assert.deepEqual(options, { timeoutMS: 5000 });
+        assert.deepEqual(row.mongoProof, pending);
+        assert.equal(row._id, 'apply');
+        assert.equal(row.allowStaleUnlock, false);
+        assert.equal(row.heldOperation.kind, 'node-delete');
+        assert.match(row.heldOperation.operationId, uuid);
+        assert.notEqual(row.heldOperation.operationId, row.token);
+        if (lock) return { ok: 1, n: 0, writeErrors: [{ index: 0, code: 11000 }] };
+        expectedLock = structuredClone(row);
+        lock = structuredClone(row);
+        return { ok: 1, n: 1 };
+    } };
     t.mock.method(connection, 'collection', collection);
     const oldDb = connection.db;
     connection.db = txDb;
@@ -115,18 +192,22 @@ async function fixture(t, fn) {
     t.mock.method(State.collection, 'findOne', none);
     t.mock.method(Account.collection, 'findOne', async () => f.oldAccount ?? null);
     t.mock.method(Node, 'findById', () => query(card));
-    t.mock.method(Node, 'findByIdAndDelete', async (_id, options) => {
+    t.mock.method(Node, 'findByIdAndDelete', async (nodeId, options) => {
         if (process.env.C3_REBUILD_ENABLED === 'true') held();
         effects.push('delete');
-        if (options.session) { assert.equal(options.session, session); staged.push(() => { card = null; }); }
+        if (inTransaction) { assert.equal(options.session, session); assert.deepEqual(nodeId, target); staged.push(() => { card = null; }); }
         else { const old = card; card = null; return old; }
         return card;
     });
-    t.mock.method(Users, 'updateMany', async (_filter, _update, options) => {
+    t.mock.method(Users, 'updateMany', async (filter, update, options) => {
         if (process.env.C3_REBUILD_ENABLED === 'true') held();
+        assert.deepEqual(filter, { nodes: target });
+        assert.deepEqual(update, { $pull: { nodes: target } });
         effects.push('pull');
-        if (options.session) assert.equal(options.session, session);
+        if (inTransaction) assert.equal(options.session, session);
         if (f.failPull) throw new Error(marker);
+        const pull = () => { userNodes = userNodes.filter(node => !node.equals(target)); };
+        if (inTransaction) staged.push(pull); else pull();
         return { acknowledged: true };
     });
     t.mock.method(cache, 'invalidateNodes', async () => {
@@ -171,7 +252,7 @@ async function fixture(t, fn) {
         req.on('error', reject); req.end();
     });
     f.contender = () => makeLocks(store).run(() => assert.fail('competing writer entered'));
-    try { await fn(f); }
+    try { await fn(f); assert.deepEqual(invalidHandbacks, []); }
     finally {
         await new Promise(resolve => server.close(resolve));
         rmSync(dir, { recursive: true });
@@ -237,6 +318,9 @@ test('real guards preserve session and scoped API auth, while clear retry holds 
     f.rows.clear(); f.oldIncident = null;
     f.beforeCommit = async () => {
         assert.ok(f.card, 'card still present before commit');
+        assert.deepEqual(f.userNodes, [target, peer], 'user pull still staged before commit');
+        assert.deepEqual(f.lock.mongoProof, pending, 'seal still staged before commit');
+        assert.equal(f.seals, 1);
         await assert.rejects(f.contender(), { code: 'REBUILD_BUSY' });
     };
     const result = await f.call({ 'x-api-key': 'fixture-key' }, key.toUpperCase());
@@ -244,6 +328,7 @@ test('real guards preserve session and scoped API auth, while clear retry holds 
     assert.equal(result.body.success, true);
     assert.deepEqual(f.effects, ['delete', 'pull', 'commit', 'invalidate']);
     assert.equal(f.card, null);
+    assert.deepEqual(f.userNodes, [peer]);
     assert.equal(f.locked, false);
 }));
 
@@ -291,6 +376,7 @@ for (const when of ['before', 'after']) {
         assert.equal(f.locked, when === 'before');
         if (f.locked) {
             assert.equal(f.lock.allowStaleUnlock, false);
+            assert.deepEqual(f.lock.mongoProof, committed);
             await assert.rejects(f.contender(), { code: 'REBUILD_BUSY' });
         }
         const read = await f.call(browserHeaders, `${key}/status`, 'GET');
@@ -326,6 +412,8 @@ test('failed proof and a pre-COMMIT write error refuse without deleting the card
     assert.ok(!JSON.stringify(result).includes(marker));
     assert.deepEqual(f.effects, ['delete', 'pull']);
     assert.ok(f.card);
+    assert.deepEqual(f.userNodes, [target, peer]);
+    assert.equal(f.seals, 0);
     assert.equal(f.locked, false);
 }));
 
@@ -335,6 +423,8 @@ test('loss of the original writer lock invalidates an otherwise empty dependency
     assert.deepEqual(f.effects, []);
     assert.ok(f.card);
     assert.equal(f.locked, true, 'must not release a different generation');
+    assert.equal(f.lock.token, 'replacement');
+    assert.equal(f.releaseAttempts, 0);
 }));
 
 test('lost COMMIT acknowledgement has no replay and retains the writer fence', { timeout: 5000 }, t => fixture(t, async f => {
@@ -347,6 +437,8 @@ test('lost COMMIT acknowledgement has no replay and retains the writer fence', {
     assert.equal(f.locked, true);
     assert.equal(f.lock.allowStaleUnlock, false);
     assert.equal(f.lock.heldOperation?.kind, 'node-delete');
+    assert.deepEqual(f.lock.mongoProof, committed, 'lost delivery follows the modeled atomic commit');
+    assert.equal(f.seals, 1);
     assert.match(f.lock.heldOperation.operationId, /^[a-f0-9-]{36}$/);
     assert.notEqual(f.lock.heldOperation.operationId, f.lock.token);
     assert.equal(f.releaseAttempts, 0);
