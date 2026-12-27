@@ -44,7 +44,8 @@ function panel(getDb, env, ipWhitelist = (_req, _res, next) => next(), mountExtr
     const store = new session.MemoryStore();
     const secret = 'synthetic-delete-precheck-cookie-secret';
     const sid = 'delete-precheck-fixture';
-    const sessionData = { authenticated: true, adminUsername: 'fixture', cookie: { path: '/' } };
+    const sessionData = { authenticated: true, adminUsername: 'fixture', cookie: { path: '/' },
+        ...(mountExtra ? { adminId: '000000000000000000000001', authVersion: 1 } : {}) };
     const csrf = require('../panel/csrf').issuePanelCsrfToken({ session: sessionData });
     store.set(sid, sessionData);
     const cookie = `connect.sid=${encodeURIComponent(`s:${require('cookie-signature').sign(sid, secret)}`)}`;
@@ -226,6 +227,12 @@ test('mounted delete precheck on native MongoDB', { skip: !parent, timeout: 40_0
         const db = writer.db(`delete_precheck_${randomUUID().replaceAll('-', '')}`);
         const nodeId = new ObjectId();
         const grants = db.collection('c3_rebuild_l2tp_relay_grants');
+        const mongoose = require('mongoose');
+        await db.collection('admins').insertOne({
+            _id: new ObjectId('000000000000000000000001'), username: 'fixture', authVersion: 1,
+        });
+        await mongoose.connect(uri, { dbName: db.databaseName, serverSelectionTimeoutMS: 1500, autoIndex: false, autoCreate: false });
+        st.after(() => mongoose.disconnect());
         await db.collection('hynodes').insertOne({ _id: nodeId, name: 'Relay awaiting revoke', type: 'xray', active: true, cascadeRole: 'relay' });
         await grants.insertOne({ nodeId: String(nodeId) });
         const env = { ...rebuild, C3_REBUILD_L2TP_INSTALL_ENABLED: 'true' };

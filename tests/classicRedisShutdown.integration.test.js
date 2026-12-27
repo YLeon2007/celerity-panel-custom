@@ -1,7 +1,7 @@
 'use strict';
 // Bounded real entry/cron -> real sync/cache/ioredis -> disposable Redis probe.
-// Only the preceding node query/agent reply and cron time are controlled. Mongo,
-// cache commands, Redis close/error handling and index.js shutdown are real.
+// Only the agent reply and cron time are controlled. Mongo, including the
+// node query, cache commands, Redis close/error handling and shutdown are real.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -32,23 +32,27 @@ if (process.argv[2] === '--child') {
                 // Keep node-cron's real execute/stop behavior, without wall-clock
                 // ticks or unrelated daily jobs in this narrow test.
                 const task = schedule('0 0 1 1 *', work);
-                if (!telemetryTask) telemetryTask = task;
+                // The 30-second live statistics job is unique. Its callback is
+                // wrapped by index.js; the first scheduled job is Reality Guard.
+                if (expression === '*/30 * * * * *') {
+                    assert.equal(telemetryTask, undefined, 'exactly one live statistics job');
+                    telemetryTask = task;
+                }
                 return task;
             } };
         }
         if (request === './src/services/syncService' && parent.filename === path.join(ROOT, 'index.js')) {
-            value._agentRequest = async () => {
+            value._agentRequest = async (node, method, route) => {
+                assert.equal(node.name, 'Local shutdown probe');
+                assert.equal(method, 'GET');
+                if (route === '/online') {
+                    emit('ONLINE_SAMPLE');
+                    return { data: { users } };
+                }
+                assert.equal(route, '/stats');
                 emit('POLL_PENDING', ++polls);
                 await reply;
-                return { data: { users } };
-            };
-            const Node = load.call(this, './src/models/hyNodeModel', parent, false);
-            const find = Node.find.bind(Node);
-            Node.find = function(query, ...args) {
-                if (query?.['xray.agentToken']?.$exists === true) {
-                    return Promise.resolve([{ _id: 'local-node', type: 'xray', active: true }]);
-                }
-                return find(query, ...args);
+                return { data: { users: {} } };
             };
         }
         if (request === './src/services/cacheService' && parent.filename === path.join(ROOT, 'index.js')) {
@@ -85,6 +89,7 @@ if (process.argv[2] === '--child') {
         try {
             if (command === 'BEGIN') {
                 assert.ok(cache.isConnected());
+                assert.ok(telemetryTask, 'the real online collector must be scheduled');
                 telemetryTask.execute().then(() => emit('POLL_JOINED'), error => emit('POLL_ERROR', error.message));
             } else if (command === 'LATE_TICK') {
                 await telemetryTask.execute();
@@ -166,6 +171,10 @@ if (process.argv[2] === '--child') {
         const file = path.join(dir, 'settings.json'); fs.writeFileSync(file, JSON.stringify(settings), { mode: 0o600 });
         app = child(process.execPath, [__filename, '--child'], { C3_SETTINGS: file, NODE_ENV: 'production', NODE_PATH: process.env.NODE_PATH }, dir);
         await until(async () => { assert.equal(app.exitCode, null, app.output); const r = await request(hp); assert.equal(r.status, 200); assert.equal(r.body, 'c3-classic-ready-v1\n'); });
+        await mc.db().collection('hynodes').insertOne({
+            name: 'Local shutdown probe', type: 'xray', active: true, status: 'online', ip: '127.0.0.1',
+            xray: { agentToken: 'synthetic-local-probe' }, onlineUsers: 0,
+        });
         app.send('BEGIN');
         await until(() => assert.ok(app.events.some(e => e.event === 'POLL_PENDING')));
         app.kill('SIGTERM');
