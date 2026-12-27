@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.6.102 · Вид и ID удержанной операции Rebuild / Held Rebuild operation details
+
+### RU
+
+- Панель показывает вид и ID удержанной операции Rebuild, если они записаны. По этим данным нельзя снять блокировку или запустить операцию заново. Прежние правила восстановления не изменились.
+- Исправлены тесты предварительной проверки удаления узла, готовности Ordinary и завершения Classic с Redis.
+
+### EN
+
+- The panel shows the kind and ID of a held Rebuild operation when they were recorded. These details cannot release the lock or replay the operation. Existing recovery rules are unchanged.
+- Fixed tests for the node deletion precheck, Ordinary readiness, and Classic shutdown with Redis.
+
+### zh-CN
+
+- 面板会显示已记录的 Rebuild 持锁操作类型和 ID。这些信息不能用来解除锁定或重新执行操作。原有恢复规则保持不变。
+- 修正了节点删除预检、Ordinary 就绪和 Classic 使用 Redis 时的关闭测试。
+
 ## v1.6.101 · Администраторы панели / Panel administrators
 
 ### RU
