@@ -116,7 +116,7 @@ class SwanUpgrade(fixture['RuntimeReattest']):
         self.assertEqual(before['swanInputs'], U7_FULL if addons else U7_BASE)
         self.assertEqual(self.queries, [])
         before['globalFiles'][h['SWAN_CONF']] = h['read'](h['SWAN_CONF'])
-        before['files'] = dict.fromkeys((*h['NAMES'], 'swan'))
+        before['files'] = {**dict.fromkeys((*h['NAMES'], 'swan')), 'chap': before['files']['chap']}
         before['files']['starter'] = h['entry'](data(files('u7', addons)['/etc/ipsec.conf']), 0o644)
         self.put(h['SWAN_PROFILE'], h['SWAN_SETTINGS'], 0o644)
         managed = h['read'](h['SWAN_PROFILE'])

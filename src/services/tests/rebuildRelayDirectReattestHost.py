@@ -233,13 +233,15 @@ class RuntimeReattest(unittest.TestCase):
                  xray_users=lambda *a: [], xray_argv=lambda u, path=None: u['MainPID'])
         records = {k: h['entry'](b'modeled file\n') for k in h['NAMES']}
         starts = h['network_unit'](self.network, False)
+        # Install refuses an absent chap-secrets, so its receipt always has a preimage.
+        stock_chap = h['entry'](b'# Secrets for authentication using CHAP\n')
         records.update(net=h['entry'](starts, 0o644), nft=h['entry'](f'create table inet {h["TABLE"]} {{\n    comment "{self.token}"\n}}\n'.encode(), 0o644),
                        lns=h['entry'](b'[global]\nport = 1701\n\n[lns default]\nip range = 10.60.0.2-10.60.0.20\n'
                                       b'local ip = 10.60.0.1\nrequire authentication = yes\n'
                                       b'pppoptfile = /etc/ppp/options.xl2tpd\nlength bit = yes\n'),
                        options=h['entry'](b'auth\nrefuse-pap\nrefuse-chap\nrefuse-mschap\nrequire-mschap-v2\nrefuse-eap\n'
                                           b'name l2tpd\nmtu 1400\nmru 1400\nnoipv6\nnodefaultroute\nms-dns 192.0.2.53\n'),
-                       chap=h['entry'](h['CHAP_BEGIN'] + b'\n' + h['CHAP_END'] + b'\n'),
+                       chap=h['entry'](h['raw'](stock_chap) + b'\n' + h['CHAP_BEGIN'] + b'\n' + h['CHAP_END'] + b'\n'),
                        starter=h['entry'](b'include ' + h['NAMES']['ike'].encode() + b'\n'),
                        main=h['entry'](h['encode']({'outbounds': [], 'routing': {'rules': []},
                                                    'inbounds': [{'tag': 'relay-l2tp-' + self.node, 'port': 12456},
@@ -282,7 +284,7 @@ class RuntimeReattest(unittest.TestCase):
         original[xl].update(UnitFileState='disabled', ActiveState='inactive', DropInPaths='')
         original[ike].update(ActiveState='inactive', SubState='dead', MainPID='0')
         self.manifest = dict(machineId=self.machine, backupId=self.token, network=self.network, phase='installed',
-                             before=dict(boot=self.old_boot, units=original, files={'chap': None}, sockets=[], globalFiles={}, bridge=None,
+                             before=dict(boot=self.old_boot, units=original, files={'chap': stock_chap}, sockets=[], globalFiles={}, bridge=None,
                                          installBoot=True, ikeSockets=[]),
                              after={k: {**r, 'data': h['digest'](h['raw'](r))} for k, r in records.items()},
                              runtime=dict(nft=h['digest'](h['encode'](self.nft)), files=h['file_generations'](records),
