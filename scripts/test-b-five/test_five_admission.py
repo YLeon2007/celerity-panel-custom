@@ -1,0 +1,291 @@
+"""Effect-denied offline tests; every approval and spend record is ephemeral."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, redirect_stderr
+import errno
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import tempfile
+from threading import Barrier
+import unittest
+from unittest.mock import patch
+
+import five_admission as a
+import launcher as l
+import vm
+
+
+COMMIT, TREE = 'a' * 40, 'b' * 40
+PINS = {'boot/disk': 'c' * 64, 'panel/dependencies': 'd' * 64, 'agent/kit': 'e' * 64}
+OWNER = {'pid': 4321, 'start': '1234', 'boot': 'synthetic-unit-test', 'nonce': 'f' * 32}
+
+
+class AdmissionTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.main = self.root/'control/MAIN'
+        self.spent = self.root/'state/spent'
+        self.main.mkdir(parents=True)
+        self.spent.mkdir(parents=True)
+        for directory in (self.main.parent, self.main, self.spent.parent):
+            directory.chmod(0o755)
+        self.spent.chmod(0o770)
+        for key, value in {'ROOT_UID': os.getuid(), 'ROOT_GID': os.getgid(), 'RUN_UID': os.getuid(),
+                           'RUN_GID': os.getgid(), 'MAIN_DIR': Path('/control/MAIN'), 'SPENT_DIR': Path('/state/spent'),
+                           '_open_root': lambda: os.open(self.root, a.DIR_FLAGS)}.items():
+            stack.enter_context(patch.object(a, key, value))
+        # Filesystem publication and fsync are real; fixture append-only provisioning is modeled.
+        self.append_only = stack.enter_context(patch.object(a, '_persistent'))
+
+    def document(self, exercise='five-ordinary', **changes):
+        return {'version': 1, 'commit': COMMIT, 'tree': TREE, 'backend': 'vm', 'exercise': exercise,
+                'inputs': PINS.copy(), **changes}
+
+    def main_file(self, exercise='five-ordinary'):
+        return self.main/(exercise + '.json')
+
+    def publish(self, exercise='five-ordinary', raw=None, **changes):
+        path = self.main_file(exercise)
+        path.unlink(missing_ok=True)
+        path.write_bytes(json.dumps(self.document(exercise, **changes)).encode() if raw is None else raw)
+        path.chmod(0o444)
+        return path
+
+    def read(self, exercise='five-ordinary', commit=COMMIT, tree=TREE):
+        return a.read_main(commit, tree, 'vm', exercise)
+
+    def mock_launcher(self):
+        lock = self.root/'unit.lock'
+        lock.touch()
+        self.stack.enter_context(patch.object(l, 'LOCK', lock))
+        self.stack.enter_context(patch.object(l, 'LOCK_ID', l.ident(lock.stat())))
+        self.stack.enter_context(patch.dict(os.environ, {'TMPDIR': str(l.SCRATCH)}))
+        for key, value in {'getuid': 1000, 'geteuid': 1000}.items():
+            self.stack.enter_context(patch.object(l.os, key, return_value=value))
+        self.stack.enter_context(patch.object(l.timing, 'host_accel', return_value='tcg'))
+        self.stack.enter_context(patch.object(l, '_five_source_blobs', return_value={'unit': b'fixture'}))
+        self.stack.enter_context(patch.object(l.sp, 'Popen', side_effect=AssertionError('spawn')))
+        reader = self.stack.enter_context(patch.object(vm, 'five_input_pins', create=True, return_value=PINS.copy()))
+        starts = self.stack.enter_context(patch.object(l.tempfile, 'mkdtemp', side_effect=AssertionError('run-directory birth')))
+        return reader, starts
+
+    def test_both_stock_five_modes_stop_at_missing_main_before_runtime_preflight(self):
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(l, 'flock_file', side_effect=AssertionError('opened lock')))
+            stack.enter_context(patch.object(l.timing, 'host_accel', side_effect=AssertionError('timing probe')))
+            stack.enter_context(patch.object(vm, 'five_input_pins', create=True, side_effect=AssertionError('input bytes')))
+            for exercise in a.EXERCISES:
+                with self.subTest(exercise=exercise), self.assertRaisesRegex(l.Hold, '^FIVE_MAIN_MISSING$'):
+                    l.launch(COMMIT, TREE, 'test-b', 'vm', exercise=exercise)
+        self.assertEqual(list(self.spent.iterdir()), [])
+
+    def test_cli_rejects_overlays_before_reading_caller_paths(self):
+        for exercise in a.EXERCISES:
+            stderr = io.StringIO()
+            with self.subTest(exercise=exercise), patch.object(l.sys, 'argv', ['launcher.py', 'test-b', COMMIT, TREE,
+                    '--backend', 'vm', '--exercise', exercise, '--exercise-pins', 'this-must-never-be-opened']), \
+                    patch.object(l, 'load', side_effect=AssertionError('overlay read')), \
+                    patch.object(l.os, 'umask'), redirect_stderr(stderr):
+                self.assertEqual(l.main(), 78)
+            self.assertEqual(stderr.getvalue(), 'HOLD: FIVE_HARNESS_OVERLAY_FORBIDDEN\n')
+
+    def test_missing_wrong_literal_source_backend_and_cross_mode_refuse(self):
+        with self.assertRaisesRegex(a.Refusal, '^FIVE_MAIN_MISSING$'):
+            self.read()
+        for key, value in (('commit', 'c'*40), ('tree', 'c'*40), ('backend', 'oci'), ('exercise', 'five-insert')):
+            with self.subTest(key=key):
+                doc = self.document()
+                doc[key] = value
+                self.publish(raw=json.dumps(doc).encode())
+                with self.assertRaisesRegex(a.Refusal, '^FIVE_MAIN_MISMATCH$'):
+                    self.read()
+        self.publish()
+        with self.assertRaisesRegex(a.Refusal, '^FIVE_MAIN_MISSING$'):
+            self.read('five-insert')
+        for commit, tree in (('HEAD', TREE), (COMMIT, 'B'*40), (COMMIT+'\n', TREE)):
+            with self.subTest(commit=commit, tree=tree), self.assertRaisesRegex(a.Refusal, '^FIVE_SOURCE$'):
+                self.read(commit=commit, tree=tree)
+        self.assertEqual(list(self.spent.iterdir()), [])
+
+    def test_exact_schema_and_duplicate_keys_rejected(self):
+        good = json.dumps(self.document()).encode()
+        for bad in (b'{"version":1,'+good[1:], good.replace(b'"agent/kit":', b'"agent/kit":"x","agent/kit":'),
+                    good+b'\n{}', json.dumps(self.document(version=True)).encode(),
+                    json.dumps(self.document(token='not-a-field')).encode(), json.dumps(self.document(inputs={})).encode(),
+                    json.dumps(self.document(inputs={'bin': 'A'*64})).encode(), b'\xff'):
+            with self.subTest(bad=bad[:30]):
+                self.publish(raw=bad)
+                with self.assertRaisesRegex(a.Refusal, '^FIVE_MAIN_SCHEMA$'):
+                    self.read()
+
+    def test_no_symlinks_unsafe_modes_hardlinks_special_or_oversized_files(self):
+        path = self.publish()
+        path.chmod(0o664)
+        with self.assertRaisesRegex(a.Refusal, '^FIVE_FILE_TRUST$'):
+            self.read()
+        self.publish()
+        alias = self.main/'alias'
+        os.link(path, alias)
+        with self.assertRaisesRegex(a.Refusal, '^FIVE_FILE_TRUST$'):
+            self.read()
+        path.unlink()
+        path.symlink_to(alias)
+        with self.assertRaisesRegex(a.Refusal, '^FIVE_FILE_TRUST$'):
+            self.read()
+        path.unlink()
+        os.mkfifo(path, 0o444)
+        with self.assertRaisesRegex(a.Refusal, '^FIVE_FILE_TRUST$'):
+            self.read()
+        self.publish(raw=b' '* (a.MAX_BYTES + 1))
+        with self.assertRaisesRegex(a.Refusal, '^FIVE_FILE_TRUST$'):
+            self.read()
+        self.main.chmod(0o775)
+        with self.assertRaisesRegex(a.Refusal, '^FIVE_DIRECTORY_TRUST$'):
+            self.read()
+        other = self.main.with_name('alternate')
+        self.main.rename(other)
+        self.main.symlink_to(other, target_is_directory=True)
+        with self.assertRaisesRegex(a.Refusal, '^FIVE_MAIN_IO$'):
+            self.read()
+
+    def test_launcher_missing_changed_extra_inputs_refuse_without_spend_or_runtime(self):
+        for exercise in a.EXERCISES:
+            self.publish(exercise)
+        reader, starts = self.mock_launcher()
+        with patch.object(l, 'enroll_kernel_watch', side_effect=AssertionError('runtime preflight')):
+            for observed in ({'boot/disk': PINS['boot/disk']}, {**PINS, 'agent/kit': '9'*64},
+                             {**PINS, 'extra/unapproved': '9'*64}, None):
+                reader.return_value = observed
+                for exercise in a.EXERCISES:
+                    with self.subTest(observed=observed, exercise=exercise), \
+                            self.assertRaisesRegex(l.Hold, '^FIVE_INPUTS_MISMATCH$'):
+                        l.launch(COMMIT, TREE, 'test-b', 'vm', exercise=exercise)
+                    reader.assert_called_with(exercise)
+                    self.assertEqual(list(self.spent.iterdir()), [])
+        starts.assert_not_called()
+
+    def test_launcher_uses_real_stock_flock_and_claim_is_already_durable_at_first_birth(self):
+        self.publish()
+        reader, starts = self.mock_launcher()
+        for method, result in (('enroll_kernel_watch', (1, 'test')), ('kernel_guard', None), ('room', None),
+                               ('gateway', {}), ('boot', 'fixture'), ('start', '1234')):
+            self.stack.enter_context(patch.object(l, method, return_value=result))
+        with l.directory_fd(self.root) as lock_parent:
+            other = os.open(l.LOCK.name, os.O_RDONLY, dir_fd=lock_parent)
+            try:
+                l.fcntl.flock(other, l.fcntl.LOCK_EX | l.fcntl.LOCK_NB)
+                with self.assertRaisesRegex(l.Hold, 'SHARED_DISPATCH_BUSY'):
+                    l.launch(COMMIT, TREE, 'test-b', 'vm', exercise='five-ordinary')
+                reader.assert_not_called()
+                self.assertEqual(list(self.spent.iterdir()), [])
+            finally:
+                os.close(other)
+        marker = self.spent/'five-ordinary.used'
+        synced = []
+        sync = os.fsync
+        def record_sync(fd):
+            sync(fd)
+            synced.append(stat.S_IFMT(os.fstat(fd).st_mode))
+        def stop_at_birth(**_):
+            self.assertTrue(marker.is_file())
+            self.assertEqual(synced, [stat.S_IFREG, stat.S_IFDIR])
+            raise OSError('fixture stop immediately before run-directory birth')
+        starts.side_effect = stop_at_birth
+        with patch.object(a.os, 'fsync', side_effect=record_sync), self.assertRaisesRegex(OSError, 'fixture stop'):
+            l.launch(COMMIT, TREE, 'test-b', 'vm', exercise='five-ordinary')
+        reader.assert_called_once_with('five-ordinary')
+        old = marker.read_bytes()
+        # Independent new MAIN, same mode: neither its bytes nor new commit/tree creates a new slot.
+        self.publish(raw=json.dumps(self.document(commit='1'*40, tree='2'*40), indent=2).encode())
+        with self.assertRaisesRegex(l.Hold, '^FIVE_ALREADY_SPENT$'):
+            l.launch('1'*40, '2'*40, 'test-b', 'vm', exercise='five-ordinary')
+        self.assertEqual(marker.read_bytes(), old)
+        starts.assert_called_once()
+
+    def test_exclusive_create_selects_one_winner_without_relying_on_lock(self):
+        self.publish()
+        approval = self.read()
+        barrier = Barrier(2)
+        def race(pid):
+            barrier.wait(timeout=5)
+            try:
+                return a.claim(approval, {**OWNER, 'pid': pid})['pid']
+            except a.Refusal as exc:
+                return str(exc)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(race, (4321, 9876)))
+        self.assertEqual(results.count('FIVE_ALREADY_SPENT'), 1)
+        winner, = (pid for pid in results if type(pid) is int)
+        self.assertEqual(json.loads((self.spent/'five-ordinary.used').read_bytes())['pid'], winner)
+        # Separate fixed slot, not shared nor keyed by a user token.
+        self.publish('five-insert')
+        a.claim(self.read('five-insert'), OWNER)
+        self.assertEqual({path.name for path in self.spent.iterdir()}, {'five-ordinary.used', 'five-insert.used'})
+
+    def test_claim_dir_fsync_unknown_is_fail_stop_and_retains_marker(self):
+        self.publish()
+        approval = self.read()
+        sync = os.fsync
+        def fail_directory(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.EIO, 'fixture directory fsync')
+            sync(fd)
+        with patch.object(a.os, 'fsync', side_effect=fail_directory), self.assertRaisesRegex(a.Refusal, '^FIVE_SPENT_IO$'):
+            a.claim(approval, OWNER)
+        with self.assertRaisesRegex(a.Refusal, '^FIVE_ALREADY_SPENT$'):
+            a.claim(approval, OWNER)
+        self.assertTrue((self.spent/'five-ordinary.used').is_file())
+
+    def test_preclaim_main_replacement_even_with_same_content_consumes_nothing(self):
+        original = self.publish()
+        opening = self.read()
+        new = self.main/'fixture-replacement'
+        new.write_bytes(original.read_bytes())
+        new.chmod(0o444)
+        new.replace(original)
+        with self.assertRaisesRegex(a.Refusal, '^FIVE_MAIN_CHANGED$'):
+            a.claim(opening, OWNER)
+        self.assertEqual(list(self.spent.iterdir()), [])
+
+    def test_any_preexisting_marker_is_spent_without_following_it(self):
+        self.publish()
+        marker = self.spent/'five-ordinary.used'
+        marker.symlink_to(self.root/'absent')
+        with self.assertRaisesRegex(a.Refusal, '^FIVE_ALREADY_SPENT$'):
+            a.ensure_unspent('five-ordinary')
+        with self.assertRaisesRegex(a.Refusal, '^FIVE_ALREADY_SPENT$'):
+            a.claim(self.read(), OWNER)
+        self.assertTrue(marker.is_symlink())
+
+    def test_directory_append_only_is_mandatory(self):
+        self.publish()
+        self.append_only.side_effect = a.Refusal('FIVE_SPENT_NOT_APPEND_ONLY')
+        with self.assertRaisesRegex(a.Refusal, '^FIVE_SPENT_NOT_APPEND_ONLY$'):
+            a.claim(self.read(), OWNER)
+        self.assertEqual(list(self.spent.iterdir()), [])
+
+    def test_controller_guard_rejects_direct_pid_wrong_claim_and_cross_mode(self):
+        exercise = 'five-ordinary'
+        owner = {**OWNER, 'exercise': exercise}
+        source = {key: self.document()[key] for key in a.SOURCE_FIELDS} | {'harnessOverlay': {}}
+        ancestor = lambda pid: pid == OWNER['pid']
+        with self.assertRaisesRegex(a.Refusal, '^FIVE_CONTROLLER_CREATOR$'):
+            a.require_controller(owner, source, is_creator_ancestor=lambda _: False)
+        self.publish()
+        with self.assertRaisesRegex(a.Refusal, '^FIVE_CONTROLLER_CLAIM$'):
+            a.require_controller(owner, source, is_creator_ancestor=ancestor)
+        a.claim(self.read(), OWNER)
+        self.assertTrue(a.require_controller(owner, source, is_creator_ancestor=ancestor))
+        for key, value in (('boot', 'foreign'), ('start', 'other'), ('nonce', '0'*32)):
+            with self.subTest(key=key), self.assertRaisesRegex(a.Refusal, '^FIVE_CONTROLLER_CLAIM$'):
+                a.require_controller({**owner, key: value}, source, is_creator_ancestor=ancestor)
+        with self.assertRaisesRegex(a.Refusal, '^FIVE_CONTROLLER_CREATOR$'):
+            a.require_controller(owner, {**source, 'exercise': 'five-insert'}, is_creator_ancestor=ancestor)
+        with self.assertRaisesRegex(a.Refusal, '^FIVE_CONTROLLER_CREATOR$'):
+            a.require_controller({'exercise': 'simple-fork'}, source, is_creator_ancestor=ancestor)
+        self.assertFalse(a.require_controller({'exercise': 'simple-fork'}, {'exercise': 'simple-fork'},
+                                              is_creator_ancestor=lambda _: self.fail('legacy ancestry lookup')))

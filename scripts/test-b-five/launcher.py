@@ -57,11 +57,13 @@ VM_EXERCISE = 'simple-fork'
 VM_FORK_CONTINUATION = 'simple-fork-continuation'
 VM_SIMPLE_FORKS = (VM_EXERCISE, VM_FORK_CONTINUATION)
 VM_FIVE_ORDINARY = 'five-ordinary'
+VM_FIVE_INSERT = 'five-insert'
+VM_FIVE_EXERCISES = (VM_FIVE_ORDINARY, VM_FIVE_INSERT)
 VM_MANAGED_FORK = 'managed-fork'
 VM_SETUP_IDENTITY = 'setup-identity'
 VM_ONBOARDING = 'onboarding-wizard'
 VM_IDENTITY_EXERCISES = (VM_SETUP_IDENTITY, VM_ONBOARDING)
-VM_EXERCISES = (*VM_SIMPLE_FORKS, VM_FIVE_ORDINARY, VM_MANAGED_FORK, *VM_IDENTITY_EXERCISES)
+VM_EXERCISES = (*VM_SIMPLE_FORKS, *VM_FIVE_EXERCISES, VM_MANAGED_FORK, *VM_IDENTITY_EXERCISES)
 VM_SETUP_MODULE = 'vm_setup_identity.py'
 VM_WIZARD_MODULE = 'vm_onboarding_wizard.py'
 VM_EXERCISE_MODULES = ('vm_fork_entry.py', 'simple_fork_baseline.py', 'simple_fork_scenario.py',
@@ -236,9 +238,14 @@ def room(path):
     need(s.f_bavail * s.f_frsize >= 12 * (1 << 30) and s.f_favail >= 200000, 'SCRATCH_CAPACITY')
 
 
+def harness_modules(exercise):
+    # Host/controller only: the guest imports launcher.py but never MAIN.
+    return (*VM_HARNESS, 'five_admission.py') if exercise in VM_FIVE_EXERCISES else VM_HARNESS
+
+
 def exercise_modules(harness, exercise=VM_EXERCISE):
-    if exercise == VM_FIVE_ORDINARY:
-        need(set(harness) <= {*VM_HARNESS, *VM_FIVE_MODULES}, 'VM_FIVE_ROSTER')
+    if exercise in VM_FIVE_EXERCISES:
+        need(set(harness) <= {*harness_modules(exercise), *VM_FIVE_MODULES}, 'VM_FIVE_ROSTER')
         return VM_FIVE_MODULES
     if exercise in VM_IDENTITY_EXERCISES:
         names = (VM_SETUP_MODULE, VM_WIZARD_MODULE) if exercise == VM_ONBOARDING else (VM_SETUP_MODULE,)
@@ -260,30 +267,51 @@ def managed_inputs(run):
     return {str(VM_OLD_XRAY_INPUT): VM_OLD_XRAY[0], **managed_release_inputs(run)}
 
 
-def bind_source(run, commit, tree, backend='oci', *, exercise=None, pins=None, factor=1):
+def _source_check(commit, tree, factor):
     need(all(re.fullmatch(r'[0-9a-f]{40}', x) for x in (commit, tree)), 'LITERAL_COMMIT_AND_TREE_REQUIRED')
+    def git(*args):
+        return sp.check_output([*GIT, *args], env=GIT_ENV, timeout=30 * factor)
+    need(git('rev-parse', f'{commit}^{{commit}}', f'{commit}^{{tree}}').decode().split() == [commit, tree], 'SOURCE_PAIR')
+    return git
+
+
+def _committed_blob(git, commit, name):
+    path = HERE/name
+    need(path.is_file(), 'VM_HARNESS_MISSING:' + name)
+    blob = git('show', f'{commit}:scripts/test-b-five/{name}')
+    need(blob == path.read_bytes(), 'LAUNCHER_GIT_DRIFT:' + name)
+    return blob
+
+
+def _five_source_blobs(commit, tree, exercise, factor):
+    git = _source_check(commit, tree, factor)
+    return {name: _committed_blob(git, commit, name) for name in
+            (*harness_modules(exercise), *exercise_modules({}, exercise))}
+
+
+def bind_source(run, commit, tree, backend='oci', *, exercise=None, pins=None, factor=1, _five_blobs=None):
     need(exercise is None or (exercise in VM_EXERCISES and backend == 'vm'), 'VM_EXERCISE_MODE')
     need(pins is None or (exercise in VM_EXERCISES and type(pins) is dict and all(
          type(k) is str and type(v) is str and re.fullmatch(r'[a-f0-9]{64}', v) for k,v in pins.items())), 'VM_EXERCISE_PINS')
     pins = {} if pins is None else pins
-    def git(*args):
-        return sp.check_output([*GIT, *args], env=GIT_ENV, timeout=30 * factor)
-    need(git('rev-parse', f'{commit}^{{commit}}', f'{commit}^{{tree}}').decode().split() == [commit, tree], 'SOURCE_PAIR')
-    staged = run/'harness'
-    staged.mkdir(mode=0o700)
-    names = ('launcher.py', 'vm_timing.py', 'native.py', 'observe.py') if backend == 'oci' else VM_HARNESS
+    git = _source_check(commit, tree, factor)
+    names = ('launcher.py', 'vm_timing.py', 'native.py', 'observe.py') if backend == 'oci' else harness_modules(exercise)
     if exercise:
         names += exercise_modules(pins, exercise)
+    if _five_blobs is not None:
+        need(exercise in VM_FIVE_EXERCISES and not pins and set(_five_blobs) == set(names), 'VM_FIVE_ROSTER')
+    staged = run/'harness'
+    staged.mkdir(mode=0o700)
     for name in names:
         path = HERE/name
-        if name in pins:
+        if _five_blobs is not None:
+            blob = _five_blobs[name]
+        elif name in pins:
             need(path.resolve() == path and stat.S_ISREG(path.lstat().st_mode), 'VM_EXERCISE_PIN_PATH:' + name)
             blob = path.read_bytes()
             need(hashlib.sha256(blob).hexdigest() == pins[name], 'VM_EXERCISE_PIN:' + name)
         else:
-            need(path.is_file(), 'VM_HARNESS_MISSING:' + name)
-            blob = git('show', f'{commit}:scripts/test-b-five/{name}')
-            need(blob == path.read_bytes(), 'LAUNCHER_GIT_DRIFT:' + name)
+            blob = _committed_blob(git, commit, name)
         with (staged/name).open('xb') as out:
             out.write(blob)
         (staged/name).chmod(0o400)
@@ -344,10 +372,33 @@ def scope_command(work, name, mode, backend, exercise=None, *, factor=None, cap=
             '/usr/bin/python3', '-Bs', entry, work, mode]
 
 
+def _five_preflight(commit, tree, exercise, factor, admission, opening):
+    current = admission.read_main(commit, tree, 'vm', exercise)
+    need(current == opening, 'FIVE_MAIN_CHANGED')
+    admission.ensure_unspent(exercise)
+    blobs = _five_source_blobs(commit, tree, exercise, factor)
+    import vm
+    reader = getattr(vm, 'five_input_pins', None)
+    need(callable(reader), 'FIVE_INPUT_READER_MISSING')
+    current.check_inputs(reader(exercise))
+    return blobs
+
+
 def launch(commit, tree, mode, backend='oci', *, exercise=None, pins=None):
-    # Source preparation only. A distinct authorized entry must bind the final
-    # native inputs and operator decision before dispatch; a draft is not a gate.
-    need(exercise != VM_FIVE_ORDINARY, 'FIVE_DRAFT_NOT_AUTHORIZED')
+    if exercise not in VM_FIVE_EXERCISES:
+        return _launch(commit, tree, mode, backend, exercise=exercise, pins=pins)
+    need(backend == 'vm' and mode == 'test-b', 'VM_EXERCISE_MODE')
+    need(pins is None, 'FIVE_HARNESS_OVERLAY_FORBIDDEN')
+    import five_admission as admission
+    try:
+        opening = admission.read_main(commit, tree, backend, exercise)
+        return _launch(commit, tree, mode, backend, exercise=exercise, five=(admission, opening))
+    except admission.Refusal as exc:
+        raise Hold(str(exc)) from exc
+
+
+def _launch(commit, tree, mode, backend, *, exercise, pins=None, five=None):
+    need((five is not None) == (exercise in VM_FIVE_EXERCISES), 'FIVE_ADMISSION_REQUIRED')
     started = time.monotonic()
     accel = timing.host_accel() if backend == 'vm' else None
     factor = timing.host_factor(accel=accel) if accel is not None else 1
@@ -355,16 +406,27 @@ def launch(commit, tree, mode, backend='oci', *, exercise=None, pins=None):
     need(exercise is None or (exercise in VM_EXERCISES and backend == 'vm' and mode == 'test-b'), 'VM_EXERCISE_MODE')
     need(pins is None or exercise is not None, 'VM_EXERCISE_PINS')
     need(os.getuid() == os.geteuid() == 1000 and os.environ.get('TMPDIR') == str(SCRATCH) and SCRATCH.resolve() == SCRATCH, 'OUTER_CONTEXT')
-    watch = enroll_kernel_watch()
+    watch = enroll_kernel_watch() if five is None else None
     fd = flock_file()
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as e:
             raise Hold('SHARED_DISPATCH_BUSY') from e
+        five_blobs = None
+        if five is not None:
+            admission, opening = five
+            five_blobs = _five_preflight(commit, tree, exercise, factor, admission, opening)
+            watch = enroll_kernel_watch()
         kernel_guard(watch)
         room(SCRATCH)
         before = gateway()
+        if five is not None:
+            # No run directory, log, scope, or boot media before a durable use.
+            pid = os.getpid()
+            owner_epoch = {'pid': pid, 'start': start(pid), 'boot': boot(), 'nonce': os.urandom(16).hex()}
+            need(ident(os.fstat(fd)) == LOCK_ID == ident(LOCK.lstat()) and not LOCK.is_symlink(), 'SHARED_LOCK_CHANGED')
+            admission.claim(opening, owner_epoch)
         run = Path(tempfile.mkdtemp(prefix='test-b-five-', dir=SCRATCH))
         print('Evidence:', run, flush=True)
         name = 'hermes-testb-five-' + os.urandom(8).hex() + '.scope'
@@ -373,10 +435,11 @@ def launch(commit, tree, mode, backend='oci', *, exercise=None, pins=None):
         if backend == 'vm':
             owner.update(lockFd=fd, vmHostNamespaces=ns(fields=('net', 'mnt', 'pid', 'user')), accel=accel)
             if exercise:
-                owner.update(exercise=exercise, nonce=os.urandom(16).hex())
+                owner.update(exercise=exercise)
+                owner.update(owner_epoch if five is not None else {'nonce': os.urandom(16).hex()})
         save(run/'owner.json', owner)
         save(run/'host-before.json', {'watch': watch, 'lock': LOCK_ID, 'gateway': before})
-        bind_source(run, commit, tree, backend, exercise=exercise, pins=pins, factor=factor)
+        bind_source(run, commit, tree, backend, exercise=exercise, pins=pins, factor=factor, _five_blobs=five_blobs)
         if exercise == VM_MANAGED_FORK:
             from vm_panel_seed import build_managed_release
             verify(*VM_OLD_XRAY)
@@ -447,6 +510,10 @@ def launch(commit, tree, mode, backend='oci', *, exercise=None, pins=None):
                     need(result.get('exercise') == exercise and result.get('l2tpInstallPath') ==
                          ('continuation' if exercise == VM_FORK_CONTINUATION else 'existing-grant') and
                          result.get('progressSha256') == digest(run/'vm'/'activation-progress.jsonl'), 'VM_L2TP_INSTALL_PATH')
+                if exercise in VM_FIVE_EXERCISES:
+                    need(result.get('exercise') == exercise and
+                         result.get('caseSha256') == digest(run/'vm'/f'{exercise}-case.json') and
+                         result.get('progressSha256') == digest(run/'vm'/'activation-progress.jsonl'), 'VM_FIVE_RECEIPTS')
                 if exercise == VM_SETUP_IDENTITY:
                     need(result['exercise'] == exercise and
                          result['witnessSha256'] == digest(run/'vm'/'setup-identity-witness.json') and
@@ -481,6 +548,7 @@ def main():
     a = p.parse_args()
     os.umask(0o077)
     try:
+        need(a.exercise not in VM_FIVE_EXERCISES or a.exercise_pins is None, 'FIVE_HARNESS_OVERLAY_FORBIDDEN')
         return launch(a.commit, a.tree, a.mode, a.backend, exercise=a.exercise,
                       pins=load(a.exercise_pins) if a.exercise_pins else None)
     except (Hold, OSError, ValueError, sp.SubprocessError) as e:

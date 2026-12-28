@@ -1,0 +1,250 @@
+"""Host-side, fixed-path MAIN admission for the two stock five-VM exercises.
+
+MAIN is operator-owned; the launcher never publishes or updates it. The
+append-only spent directory must also be provisioned independently. A spent
+slot cannot be reset by replacing MAIN, changing the source pair, or deleting
+scratch. This is a gate on the stock launch chain, not a sandbox for the host
+account (which can of course execute arbitrary other programs).
+"""
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+import errno
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import struct
+
+
+EXERCISES = ('five-ordinary', 'five-insert')
+MAIN_DIR = Path('/etc/celerity/test-b-five/MAIN')
+SPENT_DIR = Path('/var/lib/celerity-test-b-five/spent')
+ROOT_UID = 0
+ROOT_GID = 0
+RUN_UID = 1000
+RUN_GID = 1000
+MAX_BYTES = 128 * 1024
+# Linux FS_IOC_GETFLAGS = _IOR('f', 1, long) on the supported x86_64 host.
+FS_IOC_GETFLAGS = 0x80086601
+FS_APPEND_FL = 0x00000020
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+FIELDS = {'version', 'commit', 'tree', 'exercise', 'backend', 'inputs'}
+SOURCE_FIELDS = ('commit', 'tree', 'exercise', 'backend')
+
+
+class Refusal(RuntimeError):
+    pass
+
+
+def _need(ok, code):
+    if not ok:
+        raise Refusal(code)
+
+
+def _encode(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('ascii')
+
+
+def _sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _decode(raw, code):
+    def object_pairs(pairs):
+        result = dict(pairs)
+        _need(len(pairs) == len(result), code)
+        return result
+
+    def constant(_):
+        raise Refusal(code)
+
+    try:
+        return json.loads(raw.decode('utf-8'), object_pairs_hook=object_pairs, parse_constant=constant)
+    except (ValueError, RecursionError) as exc:
+        raise Refusal(code) from exc
+
+
+def _mark(st):
+    return (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid, st.st_nlink,
+            st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _persistent(fd):
+    flags = bytearray(struct.calcsize('@l'))
+    fcntl.ioctl(fd, FS_IOC_GETFLAGS, flags, True)
+    _need(struct.unpack_from('@I', flags)[0] & FS_APPEND_FL, 'FIVE_SPENT_NOT_APPEND_ONLY')
+
+
+def _open_root():
+    return os.open('/', DIR_FLAGS)
+
+
+@contextmanager
+def _directory(path, *, spent=False):
+    def trusted(st, leaf):
+        return (stat.S_ISDIR(st.st_mode) and st.st_uid == ROOT_UID and
+                (st.st_gid == RUN_GID and stat.S_IMODE(st.st_mode) == 0o770 if leaf and spent else
+                 st.st_gid == ROOT_GID and not (st.st_mode & 0o7022)))
+
+    with ExitStack() as stack:
+        fd = _open_root()
+        stack.callback(os.close, fd)
+        _need(trusted(os.fstat(fd), False), 'FIVE_DIRECTORY_TRUST')
+        for idx, name in enumerate(path.parts[1:], 2):
+            fd = os.open(name, DIR_FLAGS, dir_fd=fd)
+            stack.callback(os.close, fd)
+            _need(trusted(os.fstat(fd), idx == len(path.parts)), 'FIVE_DIRECTORY_TRUST')
+        if spent:
+            _persistent(fd)
+        yield fd
+
+
+def _read(directory, name, *, uid, gid=None):
+    def trusted(st):
+        return (stat.S_ISREG(st.st_mode) and st.st_uid == uid and (gid is None or st.st_gid == gid) and
+                st.st_nlink == 1 and stat.S_IMODE(st.st_mode) == (0o444 if gid is not None else 0o400) and
+                0 < st.st_size <= MAX_BYTES)
+
+    before = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    _need(trusted(before), 'FIVE_FILE_TRUST')
+    fd = os.open(name, READ_FLAGS, dir_fd=directory)
+    try:
+        _need(_mark(os.fstat(fd)) == _mark(before), 'FIVE_FILE_CHANGED')
+        chunks, remaining = [], MAX_BYTES + 1
+        while remaining:
+            block = os.read(fd, remaining)
+            if not block:
+                break
+            chunks.append(block)
+            remaining -= len(block)
+        raw = b''.join(chunks)
+        _need(len(raw) == before.st_size and _mark(os.fstat(fd)) == _mark(before) ==
+              _mark(os.stat(name, dir_fd=directory, follow_symlinks=False)), 'FIVE_FILE_CHANGED')
+        return raw, _mark(before)
+    finally:
+        os.close(fd)
+
+
+def _pin_map(pins):
+    return (type(pins) is dict and bool(pins) and all(
+        type(key) is str and re.fullmatch(r'[!-~]{1,256}', key) and
+        type(digest) is str and re.fullmatch(r'[0-9a-f]{64}', digest) for key, digest in pins.items()))
+
+
+def _source(commit, tree, backend, exercise):
+    _need(exercise in EXERCISES and backend == 'vm' and all(
+        type(value) is str and re.fullmatch(r'[0-9a-f]{40}', value) for value in (commit, tree)), 'FIVE_SOURCE')
+    return dict(commit=commit, tree=tree, exercise=exercise, backend=backend)
+
+
+@dataclass(frozen=True)
+class Approval:
+    document: dict
+    sha256: str
+    metadata: tuple
+
+    def check_inputs(self, observed):
+        _need(_pin_map(observed) and observed == self.document['inputs'], 'FIVE_INPUTS_MISMATCH')
+
+    def receipt(self, owner):
+        return {'version': 1, **{key: self.document[key] for key in SOURCE_FIELDS},
+                'approvalSha256': self.sha256, 'inputsSha256': _sha(_encode(self.document['inputs'])),
+                **{key: owner[key] for key in ('pid', 'start', 'boot', 'nonce')}}
+
+
+def read_main(commit, tree, backend, exercise):
+    source = _source(commit, tree, backend, exercise)
+    try:
+        with _directory(MAIN_DIR) as directory:
+            raw, metadata = _read(directory, exercise + '.json', uid=ROOT_UID, gid=ROOT_GID)
+    except FileNotFoundError as exc:
+        raise Refusal('FIVE_MAIN_MISSING') from exc
+    except OSError as exc:
+        raise Refusal('FIVE_MAIN_IO') from exc
+    data = _decode(raw, 'FIVE_MAIN_SCHEMA')
+    _need(type(data) is dict and set(data) == FIELDS and type(data['version']) is int and data['version'] == 1 and
+          _pin_map(data['inputs']), 'FIVE_MAIN_SCHEMA')
+    _need(all(data[key] == expected for key, expected in source.items()), 'FIVE_MAIN_MISMATCH')
+    return Approval(data, _sha(raw), metadata)
+
+
+def ensure_unspent(exercise):
+    _need(exercise in EXERCISES, 'FIVE_SOURCE')
+    try:
+        with _directory(SPENT_DIR, spent=True) as directory:
+            try:
+                os.stat(exercise + '.used', dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                return
+    except OSError as exc:
+        raise Refusal('FIVE_SPENT_IO') from exc
+    raise Refusal('FIVE_ALREADY_SPENT')
+
+
+def claim(approval, owner):
+    """Consume the exercise slot. The stock launcher calls under its dispatch flock.
+
+    EEXIST for any inode always refuses. Never remove a marker, including on
+    fchmod/write/fsync/close failure or uncertainty after this function returns.
+    """
+    doc = approval.document
+    exercise = doc['exercise']
+    _need(read_main(doc['commit'], doc['tree'], doc['backend'], exercise) == approval, 'FIVE_MAIN_CHANGED')
+    receipt = approval.receipt(owner)
+    raw = _encode(receipt) + b'\n'
+    try:
+        with _directory(SPENT_DIR, spent=True) as directory:
+            try:
+                fd = os.open(exercise + '.used', os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                             0o400, dir_fd=directory)
+            except FileExistsError as exc:
+                raise Refusal('FIVE_ALREADY_SPENT') from exc
+            try:
+                os.fchmod(fd, 0o400)
+                st = os.fstat(fd)
+                _need(stat.S_ISREG(st.st_mode) and st.st_uid == RUN_UID and st.st_nlink == 1 and
+                      stat.S_IMODE(st.st_mode) == 0o400, 'FIVE_SPENT_FILE_TRUST')
+                _need(os.write(fd, raw) == len(raw), 'FIVE_SPENT_WRITE_UNKNOWN')
+                os.fsync(fd)
+                os.fsync(directory)
+                saved = os.fstat(fd)
+                _need((saved.st_dev, saved.st_ino) == (st.st_dev, st.st_ino) and
+                      os.pread(fd, len(raw) + 1, 0) == raw and _mark(saved) == _mark(os.fstat(fd)) ==
+                      _mark(os.stat(exercise + '.used', dir_fd=directory, follow_symlinks=False)),
+                      'FIVE_SPENT_CHANGED')
+            finally:
+                os.close(fd)
+    except OSError as exc:
+        raise Refusal('FIVE_SPENT_IO') from exc
+    return receipt
+
+
+def require_controller(owner, source, *, is_creator_ancestor):
+    """For the host VM controller, before fence/setup or any effects.
+
+    `is_creator_ancestor(pid)` must observe the actual controller's procfs
+    ancestry. The existing vm.fence must still prove PID/start/boot, exact
+    scope, heartbeat, and the original shared flock; this is not its substitute.
+    """
+    exercises = (owner.get('exercise'), source.get('exercise'))
+    if not any(mode in EXERCISES for mode in exercises):
+        return False
+    _need(exercises[0] == exercises[1] and source.get('harnessOverlay') == {} and
+          type(owner.get('pid')) is int and owner['pid'] > 1 and is_creator_ancestor(owner['pid']),
+          'FIVE_CONTROLLER_CREATOR')
+    launch = read_main(source.get('commit'), source.get('tree'), source.get('backend'), exercises[0])
+    try:
+        expected = launch.receipt(owner)
+    except KeyError as exc:
+        raise Refusal('FIVE_CONTROLLER_CLAIM') from exc
+    try:
+        with _directory(SPENT_DIR, spent=True) as directory:
+            raw, _ = _read(directory, exercises[0] + '.used', uid=RUN_UID)
+    except OSError as exc:
+        raise Refusal('FIVE_CONTROLLER_CLAIM') from exc
+    _need(raw == _encode(expected) + b'\n', 'FIVE_CONTROLLER_CLAIM')
+    return True
