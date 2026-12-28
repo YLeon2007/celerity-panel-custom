@@ -107,7 +107,9 @@ test('shipped wizard binds a simple fork reserve and requires explicit clearing 
     assert.equal(hint.textContent, words.reserveModeChanged ?? 'map.chainBuilder.reserveModeChanged');
     await form.fire('submit');
     assert.equal(sent.length, 0);
-    assert.equal(root.find(el => el.getAttribute('role') === 'status').textContent, hint.textContent);
+    const warning = root.find(el => el.className === 'nm-alert warn' && el.getAttribute('role') === 'status');
+    assert.ok(warning, 'the general warning is distinct from per-hop live status');
+    assert.equal(warning.textContent, hint.textContent);
     await label(words.clearReserve).fire('click');
     assert.equal(name('reserveRelayId').disabled, true);
     assert.equal(hint.textContent, words.forkReserveUnsupported ?? 'map.chainBuilder.forkReserveUnsupported');
@@ -1418,10 +1420,19 @@ for (const [code, key] of [...snapshotRefusals, ['REBUILD_RESERVE_IDENTITY_UNPIN
 }
 
 test('all explicit chain-builder locale keys and interpolation slots match', () => {
-    const shape = words => Object.keys(words).sort().map(key => [key, (words[key].match(/\{\w+\}/g) ?? []).sort()]);
+    const leaves = (catalogue, prefix = '') => Object.keys(catalogue).sort().flatMap(key => {
+        const value = catalogue[key];
+        return value && typeof value === 'object' && !Array.isArray(value)
+            ? leaves(value, `${prefix}${key}.`) : [[`${prefix}${key}`, value]];
+    });
+    const shape = catalogue => leaves(catalogue).map(([key, value]) => {
+        assert.equal(typeof value, 'string', key);
+        return [key, (value.match(/\{\w+\}/g) ?? []).sort()];
+    });
+    const english = new Map(leaves(words));
     for (const locale of ['ru', 'zh-CN']) {
         const translated = require(`../src/locales/${locale}.json`).network.map.chainBuilder;
         assert.deepEqual(shape(translated), shape(words));
-        assert.ok(Object.keys(words).every(key => typeof translated[key] === 'string' && translated[key] !== words[key]));
+        for (const [key, value] of leaves(translated)) assert.notEqual(value, english.get(key), `${locale} ${key}`);
     }
 });
