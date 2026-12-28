@@ -314,9 +314,12 @@ class AdmissionTests(unittest.TestCase):
                                               receive=no_packet))
         marker = self.spent/(exercise+'.used')
         original = marker.read_bytes()
-        marker.chmod(0o600)
-        marker.write_bytes(original)
-        marker.chmod(0o400)
+        # Do not depend on the filesystem ticking ctime between two writes.
+        replacement = marker.with_suffix('.replacement')
+        replacement.write_bytes(original)
+        replacement.chmod(0o400)
+        self.assertNotEqual(marker.stat().st_ino, replacement.stat().st_ino)
+        os.replace(replacement, marker)
         with self.assertRaisesRegex(a.Refusal, '^FIVE_CREATOR_BINDING$'):
             verify()
 

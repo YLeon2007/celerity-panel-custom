@@ -15,6 +15,7 @@ EXERCISE = 'five-insert'
 STOCK = (('P','R1'), ('R1','B'), ('R1','A'))
 TAIL, MIDDLE = ('R2','B'), ('R1','R2')
 OLD_DEFAULT, NEW_DEFAULT, GEO = ('P','R1','B'), ('P','R1','R2','B'), ('P','R1','A')
+OLD_PPP, NEW_PPP = ('R1','B'), ('R1','R2','B')
 
 
 class Hold(RuntimeError):
@@ -113,7 +114,7 @@ class NativeRead:
 
 
 class ProbeWindow:
-    """Join two independently owned native sample lanes to the stock HTTP writer.
+    """Join subscriber Main/Geo and an independently attributed PPP lane.
 
     open_samples(phase, deadline) enters a bounded context yielding a queue of
     (lane, observation_monotonic, Sample) or a producer exception. The producers
@@ -125,7 +126,7 @@ class ProbeWindow:
         self.nonces = set()
 
     def __call__(self, phase, before, after, write, deadline):
-        lanes = ('default','geo')
+        lanes = ('default','geo','ppp')
         need(set(before)==set(after)==set(lanes) and all(before[lane] and after[lane] for lane in lanes),
              'FLOW_SCOPE')
         last_ok, interruptions, stamps, switched = {}, {}, {}, set()
@@ -172,7 +173,7 @@ class ProbeWindow:
 
             def collect(writing=None, settled=None):
                 ready = set()
-                while len(ready)<2:
+                while len(ready)<len(lanes):
                     result = next_one(writing,settled)
                     if result is not None:
                         lane, valid = result
@@ -415,8 +416,8 @@ class Window(TopologyWindow):
         self.portal = cards['P']
         anchor, old, geo = (edges[k] for k in STOCK)
         expected = {e.id:(e,True) for e in (anchor,old,geo)}
-        stock = dict(default=OLD_DEFAULT,geo=GEO)
-        inserted = dict(default=NEW_DEFAULT,geo=GEO)
+        stock = dict(default=OLD_DEFAULT,geo=GEO,ppp=OLD_PPP)
+        inserted = dict(default=NEW_DEFAULT,geo=GEO,ppp=NEW_PPP)
         try:
             self.state(expected)
             old = self.save(replace(old,priority=200),expected,'save-priority')

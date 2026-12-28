@@ -216,7 +216,7 @@ class PanelModel:
 
 
 class WindowTest(unittest.TestCase):
-    def exercise(self, model, wrong=False, no_recovery=False):
+    def exercise(self, model, wrong=False, no_recovery=False, *, ppp_fault=None):
         session = SimpleNamespace(check=lambda:3, _unknown=False, _spent=set(), _operations=set(),
                                   _setup_identity=False,_onboarding_wizard=False,_broadcast_wire=None,
                                   _cookie='offline-session',_csrf='offline-csrf')
@@ -225,6 +225,11 @@ class WindowTest(unittest.TestCase):
 
         def push(paths,*,miss=False):
             for lane,path in paths.items():
+                if not miss and lane=='ppp':
+                    if ppp_fault=='absent':
+                        continue
+                    if ppp_fault=='direct' and path==('R1','R2','B'):
+                        path = ('R1',)
                 status = 'miss' if miss else 'ok'
                 stream.put((lane,time.monotonic(),insert.Sample(uuid4().hex,() if miss else path,status,'2'*64)))
 
@@ -259,7 +264,7 @@ class WindowTest(unittest.TestCase):
                 joined(phase,before,after,observed_write,deadline)
 
         return insert.Window(session,read=model.observe,probes=sample,retain=events.append,
-                             timeout=.35 if no_recovery else 3), events
+                             timeout=.35 if no_recovery or ppp_fault=='absent' else 3), events
 
     def test_http_sequence_and_actual_precheck(self):
         with (m := PanelModel()).serve():
@@ -267,14 +272,15 @@ class WindowTest(unittest.TestCase):
             result = w.run(m.cards,m.opening)
         self.assertEqual(len(result['operations']),8)
         self.assertEqual({r['lane'] for r in events if r['kind']=='insert-interruption' and r['boundsNs']},
-                         {'default','geo'})
+                         {'default','geo','ppp'})
+        self.assertIn(('R1','R2','B'), [r['path'] for r in events if r['kind']=='insert-flow' and r['lane']=='ppp'])
         self.assertEqual(m.edges,{})
         pre = [r[1].rsplit('/',1)[1] for r in m.calls if r[1].startswith(stock.PRECHECK)]
         by_phase = {phase:lid for phase,lid,_ in result['operations'] if phase!='delete-chain'}
         self.assertEqual(pre,[by_phase['delete-old'],by_phase['delete-geo'],by_phase['apply-middle'],
                              m.opening['P','R1'].id,m.opening['P','R1'].id])
         self.assertEqual([e['phase'] for e in events if e['kind']=='insert-interruption'],
-                         [phase for phase in ('apply-priority','apply-tail','apply-middle','delete-old') for _ in range(2)])
+                         [phase for phase in ('apply-priority','apply-tail','apply-middle','delete-old') for _ in range(3)])
         self.assertFalse(w.session._unknown)
 
     def test_server_commits_delete_but_ack_is_truncated(self):
@@ -298,6 +304,23 @@ class WindowTest(unittest.TestCase):
                 w.run(m.cards,m.opening)
         self.assertTrue(w.session._unknown)
         self.assertEqual(len([r for r in m.calls if r[0]=='POST' and r[1].endswith('/deploy')]),1)
+
+    def test_ppp_is_required_before_apply(self):
+        with (m := PanelModel()).serve():
+            w,_ = self.exercise(m,ppp_fault='absent')
+            with self.assertRaisesRegex(insert.Hold,'FLOW_NOT_RESTORED'):
+                w.run(m.cards,m.opening)
+        self.assertTrue(w.session._unknown)
+        self.assertFalse(any(route.endswith('/deploy') for _,route,*_ in m.calls))
+
+    def test_ppp_direct_after_insert_stops_before_delete(self):
+        with (m := PanelModel()).serve():
+            w,_ = self.exercise(m,ppp_fault='direct')
+            with self.assertRaisesRegex(insert.Hold,'FLOW_WRONG_PATH'):
+                w.run(m.cards,m.opening)
+        self.assertTrue(w.session._unknown)
+        self.assertEqual(sum(route.endswith('/deploy') for _,route,*_ in m.calls),3)
+        self.assertFalse(any(method=='DELETE' for method,*_ in m.calls))
 
     def test_preview_refusal_precedes_confirmation(self):
         for fault, reason, earlier_applies in (('noChanges','PREVIEW_REFUSED',0),('wrongExit','PREVIEW_WRONG_EXIT',2)):
