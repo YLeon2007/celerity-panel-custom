@@ -37,9 +37,17 @@ FIELDS = {'version', 'commit', 'tree', 'exercise', 'backend', 'inputs'}
 SOURCE_FIELDS = ('commit', 'tree', 'exercise', 'backend')
 ORIGINAL_ORDINARY = '7d617c902c495bba1bfa4f0b33ceccf244d45080'
 ORIGINAL_TREE = 'd3b67ede9663cb3735f33fe198da81bd43411a58'
+RETRY_ORDINARY = '5542a60622f7c0efd69edc27830c8d2e6f725948'
+RETRY_TREE = '239bd282b17d4f66c80ac506fc9c2977983588d4'
 ORIGINAL_SLOT = 'five-ordinary'
 RETRY_SLOT = 'five-ordinary-retry'
+CENSUS_RETRY_SLOT = 'five-ordinary-census-retry'
 PREVIOUS_PIN = 'previousSpendSha256'
+PREVIOUS_RETRY_PIN = 'previousRetrySpendSha256'
+RETRY_SCHEMAS = {
+    RETRY_SLOT: (2, (PREVIOUS_PIN,)),
+    CENSUS_RETRY_SLOT: (3, (PREVIOUS_PIN, PREVIOUS_RETRY_PIN)),
+}
 RECEIPT_FIELDS = {'version', *SOURCE_FIELDS, 'approvalSha256', 'inputsSha256', 'pid', 'start', 'boot', 'nonce'}
 
 CREATOR_SOCKET = 'five-creator.sock'
@@ -154,31 +162,49 @@ def _source(commit, tree, backend, exercise):
 
 def _slot(source):
     exercise = source['exercise']
-    return RETRY_SLOT if exercise == ORIGINAL_SLOT and source['commit'] != ORIGINAL_ORDINARY else exercise
+    if exercise != ORIGINAL_SLOT or source['commit'] == ORIGINAL_ORDINARY:
+        return exercise
+    if source['commit'] == RETRY_ORDINARY:
+        _need(source['tree'] == RETRY_TREE, 'FIVE_SOURCE')
+        return RETRY_SLOT
+    # Every other ordinary commit shares one fixed final slot, not a slot
+    # keyed to the candidate pair or to the replaceable approval bytes.
+    return CENSUS_RETRY_SLOT
 
 
 def _hex(value, size):
     return type(value) is str and re.fullmatch(r'[0-9a-f]{%d}' % size, value) is not None
 
 
-def _previous(directory, approval):
-    if approval.slot != RETRY_SLOT:
-        return
+def _check_predecessor(directory, slot, version, commit, tree, digest, lineage):
+    prefix = 'FIVE_PREVIOUS_SPEND' if slot == ORIGINAL_SLOT else 'FIVE_PREVIOUS_RETRY_SPEND'
     try:
-        raw, _ = _read(directory, ORIGINAL_SLOT + '.used', uid=RUN_UID)
+        raw, _ = _read(directory, slot + '.used', uid=RUN_UID)
     except FileNotFoundError as exc:
-        raise Refusal('FIVE_PREVIOUS_SPEND_MISSING') from exc
-    code = 'FIVE_PREVIOUS_SPEND_MISMATCH'
+        raise Refusal(prefix + '_MISSING') from exc
+    code = prefix + '_MISMATCH'
     row = _decode(raw, code)
-    source = _source(ORIGINAL_ORDINARY, ORIGINAL_TREE, 'vm', ORIGINAL_SLOT)
-    _need(type(row) is dict and row.keys() == RECEIPT_FIELDS and type(row['version']) is int and
-          row['version'] == 1 and all(row[k] == v for k, v in source.items()) and
+    source = _source(commit, tree, 'vm', ORIGINAL_SLOT)
+    _need(type(row) is dict and row.keys() == (RECEIPT_FIELDS | lineage.keys()) and type(row['version']) is int and
+          row['version'] == version and all(row[k] == v for k, v in (source | lineage).items()) and
           _hex(row['approvalSha256'], 64) and _hex(row['inputsSha256'], 64) and
           type(row['pid']) is int and row['pid'] > 1 and type(row['start']) is str and
           re.fullmatch(r'[1-9][0-9]*', row['start']) and type(row['boot']) is str and
           re.fullmatch(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', row['boot']) and
           _hex(row['nonce'], 32) and raw == _encode(row) + b'\n' and
-          _sha(raw) == approval.document[PREVIOUS_PIN], code)
+          _sha(raw) == digest, code)
+
+
+def _previous(directory, approval):
+    slot = approval.slot
+    if slot not in RETRY_SCHEMAS:
+        return
+    original = approval.document[PREVIOUS_PIN]
+    _check_predecessor(directory, ORIGINAL_SLOT, 1, ORIGINAL_ORDINARY, ORIGINAL_TREE, original, {})
+    if slot == CENSUS_RETRY_SLOT:
+        # The v2 receipt must name the same v1 bytes just verified above.
+        _check_predecessor(directory, RETRY_SLOT, 2, RETRY_ORDINARY, RETRY_TREE,
+                           approval.document[PREVIOUS_RETRY_PIN], {PREVIOUS_PIN: original})
 
 
 @dataclass(frozen=True)
@@ -195,16 +221,17 @@ class Approval:
         _need(_pin_map(observed) and observed == self.document['inputs'], 'FIVE_INPUTS_MISMATCH')
 
     def receipt(self, owner):
+        _, pins = RETRY_SCHEMAS.get(self.slot, (1, ()))
         return {'version': self.document['version'], **{key: self.document[key] for key in SOURCE_FIELDS},
                 'approvalSha256': self.sha256, 'inputsSha256': _sha(_encode(self.document['inputs'])),
                 **{key: owner[key] for key in ('pid', 'start', 'boot', 'nonce')},
-                **({PREVIOUS_PIN: self.document[PREVIOUS_PIN]} if self.slot == RETRY_SLOT else {})}
+                **{key: self.document[key] for key in pins}}
 
 
 def read_main(commit, tree, backend, exercise):
     source = _source(commit, tree, backend, exercise)
     slot = _slot(source)
-    retry = slot == RETRY_SLOT
+    version, pins = RETRY_SCHEMAS.get(slot, (1, ()))
     try:
         with _directory(MAIN_DIR) as directory:
             raw, metadata = _read(directory, slot + '.json', uid=ROOT_UID, gid=ROOT_GID)
@@ -213,10 +240,10 @@ def read_main(commit, tree, backend, exercise):
     except OSError as exc:
         raise Refusal('FIVE_MAIN_IO') from exc
     data = _decode(raw, 'FIVE_MAIN_SCHEMA')
-    fields = FIELDS | ({PREVIOUS_PIN} if retry else set())
+    fields = FIELDS.union(pins)
     _need(type(data) is dict and data.keys() == fields and type(data['version']) is int and
-          data['version'] == (2 if retry else 1) and _pin_map(data['inputs']) and
-          (not retry or _hex(data[PREVIOUS_PIN], 64)), 'FIVE_MAIN_SCHEMA')
+          data['version'] == version and _pin_map(data['inputs']) and
+          all(_hex(data[key], 64) for key in pins), 'FIVE_MAIN_SCHEMA')
     _need(all(data[key] == expected for key, expected in source.items()), 'FIVE_MAIN_MISMATCH')
     return Approval(data, _sha(raw), metadata)
 

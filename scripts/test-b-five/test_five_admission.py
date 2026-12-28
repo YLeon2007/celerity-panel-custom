@@ -1,6 +1,6 @@
 """Effect-denied offline tests; every approval and spend record is ephemeral."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, redirect_stderr
+from contextlib import ExitStack, contextmanager, redirect_stderr
 import errno
 import io
 import json
@@ -22,6 +22,9 @@ import vm
 
 COMMIT, TREE = a.ORIGINAL_ORDINARY, a.ORIGINAL_TREE
 REPAIR, REPAIR_TREE = 'a' * 40, 'b' * 40
+HISTORICAL_RETRY = '5542a60622f7c0efd69edc27830c8d2e6f725948'
+HISTORICAL_RETRY_TREE = '239bd282b17d4f66c80ac506fc9c2977983588d4'
+CENSUS_SLOT = 'five-ordinary-census-retry'
 PINS = {'boot/disk': 'c' * 64, 'panel/dependencies': 'd' * 64, 'agent/kit': 'e' * 64}
 OWNER = {'pid': 4321, 'start': '1234', 'boot': '0e64392c-2c5d-4fcb-bc21-26280f6cf95d', 'nonce': 'f' * 32}
 
@@ -62,7 +65,7 @@ class AdmissionTests(unittest.TestCase):
     def read(self, exercise='five-ordinary', commit=COMMIT, tree=TREE):
         return a.read_main(commit, tree, 'vm', exercise)
 
-    def mock_launcher(self):
+    def mock_launcher(self, *, through_claim=False):
         lock = self.root/'unit.lock'
         lock.touch()
         self.stack.enter_context(patch.object(l, 'LOCK', lock))
@@ -75,6 +78,10 @@ class AdmissionTests(unittest.TestCase):
         self.stack.enter_context(patch.object(l.sp, 'Popen', side_effect=AssertionError('spawn')))
         reader = self.stack.enter_context(patch.object(vm, 'five_input_pins', create=True, return_value=PINS.copy()))
         starts = self.stack.enter_context(patch.object(l.tempfile, 'mkdtemp', side_effect=AssertionError('run-directory birth')))
+        if through_claim:
+            for method, result in (('enroll_kernel_watch', (1, 'test')), ('kernel_guard', None), ('room', None),
+                                   ('gateway', {}), ('boot', OWNER['boot']), ('start', OWNER['start'])):
+                self.stack.enter_context(patch.object(l, method, return_value=result))
         return reader, starts
 
     def test_both_stock_five_modes_stop_at_missing_main_before_runtime_preflight(self):
@@ -370,7 +377,7 @@ class AdmissionTests(unittest.TestCase):
             self.assertNotEqual(rc,0)
             self.assertIn(b'FIVE_CREATOR_PEER',err)
 
-    def retry(self, *, commit=REPAIR, tree=REPAIR_TREE, old=None, pin=None):
+    def retry(self, *, old=None, pin=None):
         original = self.spent/'five-ordinary.used'
         if old is None and not original.exists():
             self.publish()
@@ -380,10 +387,10 @@ class AdmissionTests(unittest.TestCase):
             original.chmod(0o400)
         path = self.main_file(a.RETRY_SLOT)
         path.unlink(missing_ok=True)
-        path.write_bytes(a._encode(self.document(version=2, commit=commit, tree=tree,
+        path.write_bytes(a._encode(self.document(version=2, commit=HISTORICAL_RETRY, tree=HISTORICAL_RETRY_TREE,
                   previousSpendSha256=pin or a._sha(original.read_bytes()))) + b'\n')
         path.chmod(0o444)
-        return self.read(commit=commit, tree=tree), original
+        return self.read(commit=HISTORICAL_RETRY, tree=HISTORICAL_RETRY_TREE), original
 
     def test_retry_requires_original_commit_and_exact_old_bytes(self):
         approval, old = self.retry()
@@ -404,7 +411,7 @@ class AdmissionTests(unittest.TestCase):
                     a.claim(altered, OWNER)
                 self.assertFalse((self.spent/'five-ordinary-retry.used').exists())
 
-    def test_retry_race_and_third_attempt_even_with_new_main_pair(self):
+    def test_historical_retry_race_and_replay_even_with_changed_main_bytes(self):
         approval, old = self.retry()
         original = (old.stat().st_ino, old.read_bytes())
         barrier = Barrier(2)
@@ -423,7 +430,9 @@ class AdmissionTests(unittest.TestCase):
         packet = a.creator_packet((receipt, marker), approval, source)
         self.assertEqual(a.require_controller(winner, source, is_creator_ancestor=lambda _:True,
                                               receive=lambda _:packet), receipt['inputsSha256'])
-        new, _ = self.retry(commit='e'*40, tree='f'*40)
+        self.publish(a.RETRY_SLOT, raw=json.dumps(approval.document, indent=2).encode())
+        new = self.read(commit=HISTORICAL_RETRY, tree=HISTORICAL_RETRY_TREE)
+        self.assertNotEqual(new.sha256, approval.sha256)
         self.assertEqual(new.slot, approval.slot)
         for action in (lambda: a.ensure_unspent(new), lambda: a.claim(new, OWNER)):
             with self.assertRaisesRegex(a.Refusal, '^FIVE_ALREADY_SPENT$'):
@@ -441,9 +450,257 @@ class AdmissionTests(unittest.TestCase):
         write = os.write
         with patch.object(a.os, 'write', side_effect=lambda fd, raw:write(fd,raw[:9])), \
                 self.assertRaisesRegex(l.Hold, '^FIVE_SPENT_WRITE_UNKNOWN$'):
-            l.launch(REPAIR, REPAIR_TREE, 'test-b','vm',exercise='five-ordinary')
+            l.launch(HISTORICAL_RETRY, HISTORICAL_RETRY_TREE, 'test-b','vm',exercise='five-ordinary')
         self.assertEqual((self.spent/'five-ordinary-retry.used').stat().st_size,9)
         with self.assertRaisesRegex(l.Hold, '^FIVE_ALREADY_SPENT$'):
-            l.launch(REPAIR, REPAIR_TREE, 'test-b','vm',exercise='five-ordinary')
+            l.launch(HISTORICAL_RETRY, HISTORICAL_RETRY_TREE, 'test-b','vm',exercise='five-ordinary')
         starts.assert_not_called()
         self.assertEqual(old.read_bytes(), original)
+
+    def census_predecessors(self):
+        previous, original = self.retry()
+        a.claim(previous, {**OWNER, 'pid': 5432})
+        return original, self.spent/'five-ordinary-retry.used'
+
+    def publish_census(self, predecessors, **changes):
+        fields = {'version': 3, 'commit': REPAIR, 'tree': REPAIR_TREE,
+                  'previousSpendSha256': a._sha(predecessors[0].read_bytes()),
+                  'previousRetrySpendSha256': a._sha(predecessors[1].read_bytes()), **changes}
+        raw = json.dumps({**self.document(), **fields}).encode()
+        self.publish(CENSUS_SLOT, raw=raw)
+        return self.read(commit=fields['commit'], tree=fields['tree'])
+
+    def test_census_claim_binds_both_predecessors_for_controller(self):
+        predecessors = self.census_predecessors()
+        before = [(path.stat().st_ino, path.read_bytes()) for path in predecessors]
+        approval = self.publish_census(predecessors)
+        self.assertEqual(approval.slot, CENSUS_SLOT)
+        marker_path = self.spent/(CENSUS_SLOT+'.used')
+        reader, starts = self.mock_launcher(through_claim=True)
+        real_sync = os.fsync
+        real_claim = a.claim
+        synced = []
+        claims = []
+        def record_sync(fd):
+            real_sync(fd)
+            synced.append(stat.S_IFMT(os.fstat(fd).st_mode))
+        def record_claim(*args):
+            claims.append(real_claim(*args))
+            return claims[-1]
+        def stop_at_birth(**_):
+            self.assertTrue(marker_path.exists())
+            self.assertEqual(synced, [stat.S_IFREG, stat.S_IFDIR])
+            raise OSError('fixture stops before census birth')
+        starts.side_effect = stop_at_birth
+        with patch.object(a.os, 'fsync', side_effect=record_sync), \
+             patch.object(l.os, 'urandom', return_value=bytes.fromhex(OWNER['nonce'])), \
+             patch.object(a, 'claim', side_effect=record_claim), \
+             self.assertRaisesRegex(OSError, '^fixture stops before census birth$'):
+            l.launch(REPAIR, REPAIR_TREE, 'test-b', 'vm', exercise='five-ordinary')
+        reader.assert_called_once_with('five-ordinary')
+        starts.assert_called_once()
+        owner = {**OWNER, 'exercise': 'five-ordinary', 'pid': os.getpid()}
+        raw = marker_path.read_bytes()
+        claimed, = claims
+        receipt, _ = claimed
+        self.assertEqual(receipt, {'version': 3, 'commit': REPAIR, 'tree': REPAIR_TREE,
+                                  'backend': 'vm', **owner,
+                                  'approvalSha256': a._sha(self.main_file(CENSUS_SLOT).read_bytes()),
+                                  'inputsSha256': a._sha(a._encode(PINS)),
+                                  'previousSpendSha256': a._sha(before[0][1]),
+                                  'previousRetrySpendSha256': a._sha(before[1][1])})
+        self.assertEqual(raw, a._encode(receipt) + b'\n')
+        source = {k: receipt[k] for k in a.SOURCE_FIELDS} | {'harnessOverlay': {}}
+        packet = a.creator_packet(claimed, approval, source)
+        self.assertEqual(a.require_controller(owner, source,
+                                              is_creator_ancestor=lambda pid: pid == owner['pid'],
+                                              receive=lambda _: packet), receipt['inputsSha256'])
+        self.assertEqual([(path.stat().st_ino, path.read_bytes()) for path in predecessors], before)
+
+    def test_census_main_rejects_wrong_source_pair_and_nonexact_schema(self):
+        predecessors = self.census_predecessors()
+        approval = self.publish_census(predecessors)
+        for commit, tree in ((REPAIR, 'c'*40), ('d'*40, REPAIR_TREE)):
+            with self.subTest(commit=commit, tree=tree), self.assertRaisesRegex(a.Refusal, '^FIVE_MAIN_MISMATCH$'):
+                self.read(commit=commit, tree=tree)
+        # The historical commit cannot move into the new slot or authorize a different tree.
+        mismatch = {**approval.document, 'commit': HISTORICAL_RETRY}
+        legacy = {k: v for k, v in mismatch.items() if k != 'previousRetrySpendSha256'} | {'version': 2}
+        self.publish(a.RETRY_SLOT, raw=json.dumps(legacy).encode())
+        self.publish(CENSUS_SLOT, raw=json.dumps(mismatch).encode())
+        with self.assertRaisesRegex(a.Refusal, '^FIVE_SOURCE$'):
+            self.read(commit=HISTORICAL_RETRY, tree=REPAIR_TREE)
+        pins = ('previousSpendSha256', 'previousRetrySpendSha256')
+        for drop in pins:
+            invalid = {k: v for k, v in approval.document.items() if k != drop}
+            self.publish(CENSUS_SLOT, raw=json.dumps(invalid).encode())
+            with self.subTest(missing=drop), self.assertRaisesRegex(a.Refusal, '^FIVE_MAIN_SCHEMA$'):
+                self.read(commit=REPAIR, tree=REPAIR_TREE)
+        for change in ({'version': 2}, {'version': 3.0}, {'extra': None},
+                       {'previousSpendSha256': 'A'*64}, {'previousRetrySpendSha256': ['a'*64]}):
+            with self.subTest(change=change), self.assertRaisesRegex(a.Refusal, '^FIVE_MAIN_SCHEMA$'):
+                self.publish_census(predecessors, **change)
+        self.publish('five-insert', raw=json.dumps({**approval.document, 'exercise': 'five-insert'}).encode())
+        with self.assertRaisesRegex(a.Refusal, '^FIVE_MAIN_SCHEMA$'):
+            self.read('five-insert', commit=REPAIR, tree=REPAIR_TREE)
+        self.assertEqual(set(self.spent.iterdir()), set(predecessors))
+
+    @contextmanager
+    def model_predecessor_damage(self, path, raw=None, mode=0o400):
+        # Simulate corruption only in the disposable fixture, never in the live store.
+        saved = path.with_suffix('.saved')
+        path.rename(saved)
+        try:
+            if raw is not None:
+                path.write_bytes(raw)
+                path.chmod(mode)
+            yield
+        finally:
+            saved.replace(path)
+
+    def test_census_missing_or_mutated_either_predecessor_refuses_launcher_and_controller(self):
+        predecessors = self.census_predecessors()
+        approval = self.publish_census(predecessors)
+        prefixes = ('FIVE_PREVIOUS_SPEND', 'FIVE_PREVIOUS_RETRY_SPEND')
+        reader, starts = self.mock_launcher()
+        marker = self.spent/(CENSUS_SLOT+'.used')
+
+        def reject_launch(code):
+            with self.assertRaisesRegex(l.Hold, f'^{code}$'):
+                l.launch(REPAIR, REPAIR_TREE, 'test-b', 'vm', exercise='five-ordinary')
+            with self.assertRaisesRegex(a.Refusal, f'^{code}$'):
+                a.claim(approval, OWNER)
+            self.assertFalse(marker.exists())
+
+        def damage_checks(reject):
+            for path, prefix in zip(predecessors, prefixes, strict=True):
+                old = path.read_bytes()
+                changed = a._encode({**json.loads(old), 'nonce': '0'*32}) + b'\n'
+                for raw, mode, code in ((None, 0o400, prefix+'_MISSING'),
+                                        (changed, 0o400, prefix+'_MISMATCH'),
+                                        (old, 0o600, 'FIVE_FILE_TRUST')):
+                    with self.subTest(slot=path.name, code=code), self.model_predecessor_damage(path, raw, mode):
+                        reject(code)
+
+        damage_checks(reject_launch)
+        reader.assert_not_called()
+        starts.assert_not_called()
+        receipt, _ = a.claim(approval, OWNER)
+        source = {k: receipt[k] for k in a.SOURCE_FIELDS} | {'harnessOverlay': {}}
+        owner = {**OWNER, 'exercise': 'five-ordinary'}
+        work = l.SCRATCH/'test-b-five-aaaabbbb'
+        before = marker.read_bytes()
+
+        def reject_controller(code):
+            with self.assertRaisesRegex(l.Hold, f'^{code}$'):
+                vm.controller(work, 'test-b', 'five-ordinary')
+            self.assertEqual(marker.read_bytes(), before)
+
+        with patch.object(l, 'load', side_effect=lambda path: owner if path.name == 'owner.json' else source), \
+             patch.object(vm, 'proc_descends', side_effect=lambda _, pid: pid == OWNER['pid']), \
+             patch.object(a, 'receive_creator', side_effect=AssertionError('read packet for a damaged chain')), \
+             patch.object(vm, 'fence', side_effect=AssertionError('fence after a damaged chain')):
+            damage_checks(reject_controller)
+
+    def test_census_repinning_invalid_predecessor_bytes_cannot_bypass_shape_pair_or_lineage(self):
+        predecessors = self.census_predecessors()
+        for index, path in enumerate(predecessors):
+            old = path.read_bytes()
+            row = json.loads(old)
+            prefix = ('FIVE_PREVIOUS_SPEND', 'FIVE_PREVIOUS_RETRY_SPEND')[index]
+            bad = [a._encode(candidate) + b'\n' for candidate in (
+                {**row, 'commit': '0'*40}, {**row, 'tree': '0'*40}, {**row, 'version': float(row['version'])},
+                {**row, 'pid': True}, {**row, 'start': '0'}, {**row, 'extra': None},
+                {key: value for key, value in row.items() if key != 'nonce'},
+            )]
+            if index == 1:
+                bad.extend((a._encode({**row, 'previousSpendSha256': '0'*64}) + b'\n',
+                            a._encode({key: value for key, value in row.items() if key != 'previousSpendSha256'}) + b'\n'))
+            bad.append(old.rstrip(b'\n'))  # Equivalent JSON, not the canonical stored bytes.
+            for raw in bad:
+                with self.subTest(slot=path.name, raw=raw), self.model_predecessor_damage(path, raw):
+                    approval = self.publish_census(predecessors)
+                    with self.assertRaisesRegex(a.Refusal, f'^{prefix}_MISMATCH$'):
+                        a.claim(approval, OWNER)
+                    self.assertFalse((self.spent/(CENSUS_SLOT+'.used')).exists())
+        # A canonically valid, repinned v1 row still has to match the untouched v2 lineage.
+        old = predecessors[0].read_bytes()
+        changed = a._encode({**json.loads(old), 'nonce': '0'*32}) + b'\n'
+        with self.model_predecessor_damage(predecessors[0], changed):
+            with self.assertRaisesRegex(a.Refusal, '^FIVE_PREVIOUS_RETRY_SPEND_MISMATCH$'):
+                a.claim(self.publish_census(predecessors), OWNER)
+        self.assertEqual(set(self.spent.iterdir()), set(predecessors))
+
+    def test_census_exclusive_race_and_fourth_attempt_with_new_pair_and_authorization(self):
+        predecessors = self.census_predecessors()
+        before = [(path.stat().st_ino, path.read_bytes()) for path in predecessors]
+        approval = self.publish_census(predecessors)
+        barrier = Barrier(2)
+        real_open = os.open
+
+        def open_at_race(name, flags, *args, **kwargs):
+            if name == CENSUS_SLOT+'.used' and flags & os.O_EXCL:
+                barrier.wait(timeout=5)
+            return real_open(name, flags, *args, **kwargs)
+
+        def race(pid):
+            try:
+                return a.claim(approval, {**OWNER, 'pid': pid})[0]['pid']
+            except a.Refusal as exc:
+                return str(exc)
+
+        with patch.object(a.os, 'open', side_effect=open_at_race), ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(race, (4567, 9876)))
+        self.assertEqual(results.count('FIVE_ALREADY_SPENT'), 1)
+        winner, = (pid for pid in results if type(pid) is int)
+        marker = self.spent/(CENSUS_SLOT+'.used')
+        spent = marker.stat().st_ino, marker.read_bytes()
+        self.assertEqual(json.loads(spent[1])['pid'], winner)
+        newer_pair = {'commit': 'e'*40, 'tree': 'f'*40}
+        new = self.publish_census(predecessors, **newer_pair, inputs={**PINS, 'agent/kit': '1'*64})
+        self.assertEqual(new.slot, CENSUS_SLOT)
+        self.assertNotEqual(new.sha256, approval.sha256)
+        reader, starts = self.mock_launcher()
+        with self.assertRaisesRegex(l.Hold, '^FIVE_ALREADY_SPENT$'):
+            l.launch(newer_pair['commit'], newer_pair['tree'], 'test-b', 'vm', exercise='five-ordinary')
+        with self.assertRaisesRegex(a.Refusal, '^FIVE_ALREADY_SPENT$'):
+            a.claim(new, OWNER)
+        reader.assert_not_called()
+        starts.assert_not_called()
+        self.assertEqual((marker.stat().st_ino, marker.read_bytes()), spent)
+        self.assertEqual([(path.stat().st_ino, path.read_bytes()) for path in predecessors], before)
+        self.assertEqual(set(self.spent.iterdir()), {*predecessors, marker})
+
+    def check_census_uncertain_claim(self, fault, code):
+        predecessors = self.census_predecessors()
+        before = [(path.stat().st_ino, path.read_bytes()) for path in predecessors]
+        self.publish_census(predecessors)
+        reader, starts = self.mock_launcher(through_claim=True)
+        write, sync = os.write, os.fsync
+
+        def fsync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.EIO, 'fixture directory fsync')
+            return sync(fd)
+
+        with (patch.object(a.os, 'write', side_effect=lambda fd, raw: write(fd, raw[:9])) if fault == 'write'
+              else patch.object(a.os, 'fsync', side_effect=fsync)), self.assertRaisesRegex(l.Hold, f'^{code}$'):
+            l.launch(REPAIR, REPAIR_TREE, 'test-b', 'vm', exercise='five-ordinary')
+        marker = self.spent/(CENSUS_SLOT+'.used')
+        partial = marker.stat().st_ino, marker.read_bytes()
+        if fault == 'write':
+            self.assertEqual(len(partial[1]), 9)
+        else:
+            self.assertEqual(json.loads(partial[1])['version'], 3)
+        with self.assertRaisesRegex(l.Hold, '^FIVE_ALREADY_SPENT$'):
+            l.launch(REPAIR, REPAIR_TREE, 'test-b', 'vm', exercise='five-ordinary')
+        reader.assert_called_once_with('five-ordinary')
+        starts.assert_not_called()
+        self.assertEqual((marker.stat().st_ino, marker.read_bytes()), partial)
+        self.assertEqual([(path.stat().st_ino, path.read_bytes()) for path in predecessors], before)
+
+    def test_census_short_write_blocks_birth_and_retains_marker(self):
+        self.check_census_uncertain_claim('write', 'FIVE_SPENT_WRITE_UNKNOWN')
+
+    def test_census_directory_fsync_fault_blocks_birth_and_retains_marker(self):
+        self.check_census_uncertain_claim('fsync', 'FIVE_SPENT_IO')
