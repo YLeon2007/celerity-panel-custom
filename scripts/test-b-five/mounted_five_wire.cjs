@@ -638,6 +638,30 @@ if (!insertTrace) rebuildService.createRebuildService = () => service;
 if (insertTrace) {
     Link.findById = id => query(() => links.get(String(id)) ?? null);
     let txn;
+    db.startSession = async () => {
+        let before;
+        const session = {
+            startTransaction(options) {
+                assert.equal(txn,undefined);
+                assert.deepEqual(options,{readConcern:{level:'snapshot'},writeConcern:{w:'majority'},readPreference:'primary'});
+                before=new Map(links); txn=session;
+            },
+            inTransaction:()=>txn===session,
+            async abortTransaction() {
+                assert.equal(txn,session);
+                links.clear(); for (const [id,row] of before) links.set(id,row);
+                txn=undefined;
+                hit('insert:modeled-db-abort');
+            },
+            async endSession() { assert.notEqual(txn,session); },
+            transaction:{ transition(next) {
+                assert.equal(next,'TRANSACTION_COMMITTED'); assert.equal(txn,session);
+                txn=undefined; writeInsertModel();
+                hit('insert:modeled-db-exact-commit');
+            } },
+        };
+        return session;
+    };
     db.transaction = async fn => {
         assert.equal(txn,undefined);
         const old=new Map(links);
@@ -651,8 +675,7 @@ if (insertTrace) {
         writeInsertModel();
     };
     Link.updateOne = async (filter,update,{session}={}) => {
-        assert.equal(session,txn);
-        assert.ok(session);
+        assert.ok(session && session===txn);
         const id=String(filter._id), prev=links.get(id);
         if (!prev || !matches(prev,filter)) return {acknowledged:true,matchedCount:0,modifiedCount:0};
         const doc=Link.hydrate(prev.toObject({transform:false}));
@@ -663,8 +686,25 @@ if (insertTrace) {
         hit('insert:modeled-db-link-update');
         return {acknowledged:true,matchedCount:1,modifiedCount:1};
     };
+    Link.deleteMany = async (filter,{session}={}) => {
+        assert.ok(session && session===txn);
+        assert.deepEqual(Object.keys(filter),['_id']);
+        assert.equal(filter._id.$in.length,1);
+        const id=String(filter._id.$in[0]);
+        const deleted = links.delete(id);
+        hit('insert:modeled-db-link-delete');
+        return {acknowledged:true,deletedCount:Number(deleted)};
+    };
 }
-const insertService = insertTrace && rebuildService.createRebuildService({locks:service.locks,
+let insertLockRetained = false;
+const insertService = insertTrace && rebuildService.createRebuildService({locks:{ async run(fn) {
+    assert.equal(insertLockRetained,false);
+    return fn(async()=>assert.equal(insertLockRetained,false),()=>{
+        assert.equal(insertLockRetained,false);
+        insertLockRetained=true;
+        hit('insert:modeled-lock-retained');
+    });
+}},
     grantDb:{collection(name){
         assert.equal(name,get('src/services/rebuildRelayGrantStore').GRANTS);
         return {find(filter,options){
@@ -692,6 +732,19 @@ const insertService = insertTrace && rebuildService.createRebuildService({locks:
             async close(){hit('insert:modeled-native-close');}};
     },
 });
+const insertRouterService = insertTrace && {...insertService, async execute(input) {
+    try { return await insertService.execute(input); }
+    catch (error) {
+        // Keep the stock reply unchanged; the fixture log contains only the
+        // error class/code and stock source locations, not the error message.
+        const locations=String(error?.stack??'').split('\n').slice(1)
+            .map(line=>line.match(/\/(src|scripts)\/[-a-zA-Z0-9_.\/]+:\d+:\d+/)?.[0]).filter(Boolean).slice(0,6);
+        console.error('insert-service-refusal',JSON.stringify({remove:input.remove===true,
+            class:typeof error?.name==='string'&&/^[A-Za-z]+$/.test(error.name)?error.name:null,
+            code:typeof error?.code==='string'&&/^[A-Z_]{1,80}$/.test(error.code)?error.code:null,locations}));
+        throw error;
+    }
+}};
 const adminAdmission = get('src/services/panelAdminAdmission');
 // Keep request validation, auth, CSRF and responding code; do not open the app's operation/lock backend.
 adminAdmission.runPanelOperation = async (_req, _kind, _target, fn) => { hit('panel-admission:modeled'); return fn(); };
@@ -780,7 +833,7 @@ if (hostCounts || insertTrace) {
 app.use('/api/nodes', auth, get('src/routes/nodes'));
 app.use('/api/groups', auth, get('src/routes/groups'));
 app.use('/api/users', auth, get('src/routes/users'));
-app.use('/api/cascade',auth,get('src/routes/cascadeRebuild').routerForRebuild({service:insertService || service,operations}));
+app.use('/api/cascade',auth,get('src/routes/cascadeRebuild').routerForRebuild({service:insertRouterService || service,operations}));
 const panel = get('src/routes/panel');
 app.use('/panel',panel.createPanelRouter({ rebuildRelayAdmission:admission, rebuildL2tpOverview:{async revealPsk(id){
     assert.equal(id,node); assert.ok(account && installed); hit('psk:modeled'); return 's'.repeat(32);

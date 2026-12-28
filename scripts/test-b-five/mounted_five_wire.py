@@ -24,7 +24,7 @@ P.add_argument('--reader', type=Path, help='Directory containing vm_panel.py; de
 P.add_argument('--retained', type=Path, help='Read the exact retained trial (stock replay extension)')
 P.add_argument('--continuation', action='store_true')
 P.add_argument('--managed-controls', action='store_true', help='Also sample the non-ordinary optional agent status/Sync calls')
-P.add_argument('--insert', action='store_true', help='Trace the unchanged five-insert Window until its first refusal')
+P.add_argument('--insert', action='store_true', help='Run the five-insert HTTP Window over modeled inventory and effects')
 P.add_argument('--insert-rate-control', action='store_true', help='Separate loopback saturation control at the stock limit')
 args = P.parse_args()
 if args.insert_rate_control and not args.insert:
@@ -521,7 +521,7 @@ if args.insert:
         print('STOCK_LIMIT_CONTROL: 100 x 200, 1 x 429')
         raise SystemExit(0)
     print(json.dumps(insert_result,sort_keys=True))
-    raise SystemExit(1)  # An observed prefix is never full insertion acceptance.
+    raise SystemExit(0)  # Credit the mounted HTTP seam only, never native acceptance.
 
 require(len(rows)==len({r['case'] for r in rows}),'CASE_DUPLICATE')
 red=[r['case'] for r in rows if r.get('parser')=='rejected' and r.get('error')=='PANEL_HTTP_FRAMING' and r.get('chunked')

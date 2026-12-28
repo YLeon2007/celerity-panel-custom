@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
 from queue import Queue
@@ -16,6 +17,7 @@ import launcher as l
 import vm
 import vm_five_insert as insert
 import vm_guest as guest
+import vm_insert_timing as replay_timing
 
 
 NONCE, SSH, ARCHIVE = 'a'*32, 'b'*32, 'c'*64
@@ -136,7 +138,8 @@ class InsertSerial(unittest.TestCase):
             with patch.object(insert, 'time', SimpleNamespace(monotonic=lambda: clock[0])), patch.object(queue, 'get', get):
                 insert.ProbeWindow(open_samples, ctx.record)('apply-middle', old, new, write, 1001.0)
 
-        rows = [json.loads(line) for line in self.replay(produce).splitlines()]
+        journal = self.replay(produce)
+        rows = [json.loads(line) for line in journal.splitlines()]
         flow = [r for r in rows if r['kind'] == 'insert-flow']
         summary = [r for r in rows if r['kind'] == 'insert-interruption']
         envelope = {'nonce','seq','sha256','atNs'}
@@ -157,6 +160,17 @@ class InsertSerial(unittest.TestCase):
             self.assertEqual((row['nonce'], row['seq']), (NONCE, seq))
             self.assertEqual(row['sha256'], digest({k:v for k,v in row.items() if k not in envelope}))
             self.assertGreater(row['atNs'], 0)
+        replay = replay_timing.recompute_journal(BytesIO(journal), 'apply-middle')
+        self.assertEqual({lane:[(r['missSampleSpanNs'],r['enclosingOkGapNs']) for r in segments]
+                          for lane,segments in replay.items()},
+                         {'default':[(1_000_000,7_000_000),(0,5_000_000)],'geo':[],'ppp':[(0,9_000_000)]})
+        for corrupted, code in (
+            (journal.replace(str(stamps[1]).encode(),str(stamps[1]+1).encode(),1), 'DIGEST'),
+            (b'\n'.join(journal.splitlines()[1:])+b'\n', 'ENVELOPE'),
+            (journal[:-1], 'JOURNAL'),
+        ):
+            with self.subTest(code=code), self.assertRaisesRegex(replay_timing.TimingRefused, code):
+                replay_timing.recompute_journal(BytesIO(corrupted), 'apply-middle')
 
     def test_guest_checks_complete_schema_before_serializing_or_spending_a_sequence(self):
         def produce(ctx, _emit):

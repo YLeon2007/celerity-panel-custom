@@ -43,11 +43,12 @@ class _StockWire:
     The base PanelSession lacks precheck and strict framing for ordinary links.
     Borrow its lease, CSRF/session binding and write fence, not its transport.
     """
-    def __init__(self, session):
+    def __init__(self, session, *, fixed_precheck=False):
         self.session = session
         self.operations = set()
         self.wrote = False
         self.check = session.check
+        self.fixed_precheck = fixed_precheck
 
     def fence(self):
         self.session._unknown |= self.wrote
@@ -75,6 +76,20 @@ class _StockWire:
         timeout = min(timeout, self.check())
         need(timeout > 0, 'DEADLINE')
         deadline = time.monotonic() + timeout
+        if self.fixed_precheck and method == 'GET' and path.startswith(PRECHECK):
+            # The actual mounted report streams chunked identity JSON. Reuse
+            # the closed reader (limits, terminal chunk, trailers and EOF).
+            # Do not change the write or operation-journal wire contract.
+            try:
+                status, _, raw = panel_wire._fixed_http_request(
+                    method, path, timeout, headers, None, wizard=False, identity_json=True)
+            except panel_wire._FixedHTTPRefusal as exc:
+                code = str(exc).removeprefix('PANEL_')
+                raise Hold('HTTP_CONTENT_TYPE' if code == 'HTTP_JSON' else code) from None
+            need(bool(raw), 'HTTP_FRAMING')
+            need(time.monotonic() < deadline, 'HTTP_DEADLINE')
+            need(status == 200, 'HTTP_STATUS_' + str(status))
+            return json.loads(raw, object_pairs_hook=self.unique, parse_constant=self.bad_constant)
         if write:
             # Spend the exact original request before connect. No generic recovery.
             s._spent.add(intent)

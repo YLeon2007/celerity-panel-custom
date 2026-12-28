@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Mounted five-insert RED: use mounted_five_wire.py --mode fixed --insert.
+"""Mounted five-insert: use mounted_five_wire.py --mode fixed --insert.
 
-Run in a private loopback-only netns. Window and its strict wire are unchanged;
-the fixture supplies independent modeled inventory/native readback and invokes
-the owner-thread write callback without claiming traffic observations. The
-precheck's original body is diagnostic only. No later removal HTTP is sent.
+Run in a private loopback-only netns. The stock Window reads the mounted
+wire; this fixture supplies modeled inventory/readback and invokes the
+owner-thread write callback without claiming traffic observations.
 Add --insert-rate-control for an independent stock limiter saturation run.
 """
 import hashlib
@@ -32,7 +31,7 @@ def trace(ready, state, emit):
                               _spent=set(), _operations=set(), _setup_identity=False,
                               _onboarding_wizard=False, _broadcast_wire=None,
                               _cookie=ready['cookie'], _csrf=ready['csrf'])
-    records, calls, rejected_bodies = [], [], []
+    records, calls = [], []
     end = time.monotonic() + 18
 
     def read(_expected=None, _deadline=None):
@@ -69,10 +68,27 @@ def trace(ready, state, emit):
     finally:
         conn.close()
 
+    def body_seen(row, raw):
+        row.update(bodyRead=True, finishedNs=time.monotonic_ns(), bodySha256=hashlib.sha256(raw).hexdigest())
+        dto = json.loads(raw)
+        if type(dto) is not dict:
+            return
+        row['dtoKeys'] = sorted(dto)
+        row['dto'] = {k: dto[k] for k in (
+            'allowed', 'desiredSaved', 'executionMode', 'status', 'operationId', 'kind', 'linkId',
+            'noChanges', 'transitBlocked', 'transitRefusal', 'scopedModeIssue', 'deleted', 'deleteOutcome') if k in dto}
+        if type(dto.get('previewId')) is str:
+            row['dto']['previewIdSha256'] = hashlib.sha256(dto['previewId'].encode()).hexdigest()
+        if type(dto.get('error')) is dict:
+            row['dto']['errorCode'] = dto['error'].get('code')
+        if type(dto.get('nodes')) is list:
+            row['dto']['nodes'] = [dict(nodeId=n['nodeId'], keys=sorted(n), profiles=n['profiles'])
+                                    for n in dto['nodes']]
+
     class Observe(http.client.HTTPConnection):
         def request(self, method, url, body=None, headers=None, **kwargs):
             check(self.host == '127.0.0.1' and self.port == ready['port'], 'outside mounted listener')
-            self.row = dict(group='unchanged-window', method=method, path=url, startedNs=time.monotonic_ns())
+            self.row = dict(group='insert-window', method=method, path=url, startedNs=time.monotonic_ns())
             if body is not None:
                 self.row.update(inputKeys=sorted(json.loads(body)), operationId=headers['X-Rebuild-Operation-Id'],
                                 inputSha256=hashlib.sha256(body).hexdigest())
@@ -91,40 +107,35 @@ def trace(ready, state, emit):
                        retryAfter=response.headers.get('Retry-After'),
                        helmet=response.headers.get('Referrer-Policy'),
                        cors=response.headers.get('Access-Control-Allow-Origin'), bodyRead=False)
-            read_response, close_response = response.read, response.close
+            read_response = response.read
 
             def tap(*args, **kwargs):
                 raw = read_response(*args, **kwargs)
-                row.update(bodyRead=True, finishedNs=time.monotonic_ns(), bodySha256=hashlib.sha256(raw).hexdigest())
                 if response.headers.get_content_type() == 'application/json':
-                    dto = json.loads(raw)
-                    if type(dto) is dict:
-                        row['dtoKeys'] = sorted(dto)
-                        row['dto'] = {k: dto[k] for k in (
-                            'allowed', 'desiredSaved', 'executionMode', 'status', 'operationId', 'kind', 'linkId',
-                            'noChanges', 'transitBlocked', 'transitRefusal', 'scopedModeIssue') if k in dto}
-                        if type(dto.get('previewId')) is str:
-                            row['dto']['previewIdSha256'] = hashlib.sha256(dto['previewId'].encode()).hexdigest()
-                        if type(dto.get('error')) is dict:
-                            row['dto']['errorCode'] = dto['error'].get('code')
-                        if type(dto.get('nodes')) is list:
-                            row['dto']['nodes'] = [dict(nodeId=n['nodeId'], keys=sorted(n), profiles=n['profiles'])
-                                                    for n in dto['nodes']]
+                    body_seen(row, raw)
                 return raw
 
             response.read = tap
-            if row['path']==precheck and response.chunked:
-                def close():
-                    try:
-                        if not row['bodyRead'] and not rejected_bodies:
-                            # Capture from this very response on context exit,
-                            # after the Window's framing check. Never return the
-                            # decoded body to Window or retry the precheck.
-                            rejected_bodies.append(read_response(stock.panel_wire.HTTP_LIMIT+1))
-                    finally:
-                        close_response()
-                response.close=close
             return response
+
+    class ObserveFixed(stock.panel_wire._FixedResponse):
+        def fields(self, *, trailers=False):
+            fields = super().fields(trailers=trailers)
+            if not trailers:
+                row = calls[-1]
+                values = lambda key: [v.decode('latin-1') for v in fields.get(key.encode('ascii'), ())]
+                first = lambda key: next(iter(values(key)), None)
+                row.update(status=self.status, chunked=values('transfer-encoding')==['chunked'],
+                           contentLength=values('content-length'), transferEncoding=values('transfer-encoding'),
+                           contentEncoding=values('content-encoding'), vary=first('vary'),
+                           cacheControl=first('cache-control'), retryAfter=first('retry-after'),
+                           helmet=first('referrer-policy'), cors=first('access-control-allow-origin'), bodyRead=False)
+            return fields
+
+        def response(self, *args, **opts):
+            answer = super().response(*args, **opts)
+            body_seen(calls[-1], answer[2])
+            return answer
 
     def mounted_write_only(phase, _before, _after, write, _deadline):
         # Exact Window callback handoff, on its owner thread; no Sample,
@@ -135,7 +146,8 @@ def trace(ready, state, emit):
     window = insert.Window(session, read=lambda *_: read()[1], probes=mounted_write_only,
                            retain=records.append, timeout=18)
     with patch.dict(stock.panel_wire.PORTS, panel=ready['port']), \
-         patch.object(http.client, 'HTTPConnection', Observe):
+         patch.object(http.client, 'HTTPConnection', Observe), \
+         patch.object(stock.panel_wire, '_FixedResponse', ObserveFixed):
         try:
             window.run(cards, opening)
         except (insert.Hold, stock.Hold) as exc:
@@ -148,40 +160,51 @@ def trace(ready, state, emit):
     for row in records:
         emit(dict(group='window-record', **row))
 
-    check(reason=='FIVE_TOPOLOGY_HTTP_FRAMING' and session._unknown, 'unexpected Window disposition: '+reason)
-    check(calls[-1]['path']==precheck and calls[-1]['method']=='GET' and not calls[-1]['bodyRead'], 'first divergence')
-    check(all(row['status']==200 and row['helmet']=='same-origin' for row in calls), 'Window statuses/Helmet')
+    check(reason=='MOUNTED_WINDOW_COMPLETE_NO_NATIVE_CREDIT' and not session._unknown, 'Window: '+reason)
+    prefix = calls[:20]
+    check(prefix[-1]['path']==precheck and prefix[-1]['method']=='GET' and prefix[-1]['bodyRead'], 'precheck read')
+    check(len(calls)==44 and all(row['status']==200 and row['helmet']=='same-origin' for row in calls), 'Window statuses/Helmet')
     check(all(row['cors']==(None if row['method']=='GET' else 'http://fixture.invalid') for row in calls), 'route CORS')
     check(all('Accept-Encoding' in row['vary'].split(', ') and not row['contentEncoding'] for row in calls),
           'compression negotiation for stock identity requests')
-    check(calls[-1]['cacheControl']=='no-store' and calls[-1]['transferEncoding']==['chunked'] and
-          not calls[-1]['contentLength'] and not calls[-1]['contentEncoding'], 'original framing/no-store')
-    check(len(calls)==20 and all(row['method']!='DELETE' for row in calls), 'unsafe request after refusal')
-    writes=[row for row in calls if 'operationId' in row]
-    journals=[row for row in calls if row['path'].endswith('/journal')]
+    check(prefix[-1]['cacheControl']=='no-store' and prefix[-1]['transferEncoding']==['chunked'] and
+          not prefix[-1]['contentLength'] and not prefix[-1]['contentEncoding'], 'original framing/no-store')
+    writes=[row for row in prefix if 'operationId' in row]
+    journals=[row for row in prefix if row['path'].endswith('/journal')]
     check(len(writes)==9 and len(journals)==10 and all(row['cacheControl']=='no-store' for row in journals), 'operation roster')
     check([(row['dto']['operationId'],row['dto']['kind']) for row in journals if row['dto']['status']=='succeeded']==
           [(row['operationId'],kind) for row,kind in zip(writes,('link-draft','preview','apply')*3)], 'journal join')
     check(journals[0]['path']==journals[1]['path'] and journals[0]['dto']['status']=='running', 'poll repeat')
     poll_ns=journals[1]['startedNs']-journals[0]['finishedNs']
     check(poll_ns>=100_000_000, 'poll earlier than stock cadence')
-    check([r['phase'] for r in records if r['kind']=='ack']==
+    check([r['phase'] for r in records if r['kind']=='ack'][:6]==
           ['save-priority','apply-priority','save-tail','apply-tail','save-middle','apply-middle'], 'Window ACK roster')
     for preview,apply in zip(writes[1::3],writes[2::3]):
         check(preview['dto']['previewIdSha256']==apply['dto']['previewIdSha256'],'fresh Preview/Apply token')
+    check(any(r['kind']=='precheck' and r['linkId']==old_id and r['nextLinkId']==old_id for r in records),
+          'Window did not accept old-link precheck')
+    deletes=[r for r in records if r['kind']=='ack' and r['phase'].startswith('delete-')]
+    saved={r['phase']:r['linkId'] for r in records if r['kind']=='ack' and r['phase'].startswith('save-')}
+    geo=opening['R1','A'].id
+    anchor=opening['P','R1'].id
+    delete_ids=[old_id,geo,saved['save-tail'],saved['save-middle'],anchor]
+    check([r['linkId'] for r in deletes]==delete_ids,'delete order')
+    check(len(records)>0 and records[-1]['kind']=='complete','completion row')
+    for i, ack in enumerate(deletes):
+        preview, preview_journal, delete, delete_journal = calls[20+i*5:24+i*5]
+        precheck_row=calls[19+i*5]
+        lid=delete_ids[i]
+        check(precheck_row['path'].startswith(insert.PRECHECK) and precheck_row['cacheControl']=='no-store', 'fresh precheck')
+        check(preview['method']=='POST' and preview['path']==insert.PREVIEW and preview['inputKeys']==['linkId','remove'] and
+              delete['method']=='DELETE' and delete['path']==insert.LINKS+'/'+lid and delete['inputKeys']==['expectedPreview'], 'deletion wire')
+        check(delete['dto']['previewIdSha256']==preview['dto']['previewIdSha256'] and
+              (delete['dto']['kind'],delete['dto']['deleteOutcome'],delete['dto']['deleted'])==('delete','applied',lid) and
+              delete['dto']['operationId']==ack['operationId']==delete['operationId'], 'delete ACK join')
+        for journal, request, kind in ((preview_journal,preview,'preview'),(delete_journal,delete,'delete')):
+            check((journal['dto']['operationId'],journal['dto']['kind'],journal['dto']['status'])==
+                  (request['operationId'],kind,'succeeded') and journal['cacheControl']=='no-store', 'delete journal join')
     after=read()[1]
-    check(len(after.edges)==5 and after.edges[old_id][0].priority==200 and
-          before.edges[old_id][1]!=after.edges[old_id][1] and all(row[1] for row in after.edges.values()), 'independent model postimage')
-    raw,=rejected_bodies
-    check(0<len(raw)<=stock.panel_wire.HTTP_LIMIT,'diagnostic body bound')
-    dto=json.loads(raw, object_pairs_hook=stock._StockWire.unique)
-    # Pure predicate only, after fencing; this is not a ticket or permission
-    # to continue. Show that the complete DTO cannot reach Window.choose
-    # on the actual wire solely because the frame is rejected first.
-    check(insert.choose(dto,old_id,{lid:row[0] for lid,row in after.edges.items()},single=True)==(old_id,()),
-          'precheck diagnostic projection')
-    emit(dict(group='rejected-precheck-diagnostic', originalResponse=True, dto=dto,
-              bodySha256=hashlib.sha256(raw).hexdigest()))
-    return dict(reason=reason, fenced=session._unknown, windowHttp200=len(calls),
-                journalPollGapNs=poll_ns, oldLinkStillPresent=True, nativeTrafficObserved=False,
+    check(len(before.edges)==3 and not after.edges and records[-1]['digest']==after.digest, 'independent model postimage')
+    return dict(reason=reason, fenced=session._unknown, windowHttp200=sum(r.get('status')==200 for r in calls),
+                journalPollGapNs=poll_ns, deleteAcks=len(deletes), oldLinkStillPresent=False, nativeTrafficObserved=False,
                 modelBeforeSha256=before.digest,modelAfterSha256=after.digest)

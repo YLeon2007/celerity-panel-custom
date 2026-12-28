@@ -13,6 +13,32 @@ from test_vm_five_insert import PanelModel
 
 
 class NativeProbeContract(unittest.TestCase):
+    def test_ppp_samples_outside_the_write_do_not_prove_the_same_session_during(self):
+        epoch = ppp.LacEpoch(31, 41, 7, 28, (1, 2, 3, 4))
+        paths = {'default': insert.OLD_DEFAULT, 'geo': insert.GEO, 'ppp': insert.OLD_PPP}
+        rows, events = Queue(), []
+
+        def push_ok():
+            for lane, path in paths.items():
+                rows.put((lane, time.monotonic(), insert.Sample(uuid4().hex, path, 'ok',
+                          'a' * 64, epoch if lane == 'ppp' else None)))
+
+        @contextmanager
+        def opened(_phase, _deadline):
+            push_ok()
+            yield rows
+
+        def write(*, on_dispatch, on_reply):
+            on_dispatch()
+            on_reply()
+            push_ok()
+
+        probe = insert.ProbeWindow(opened, events.append, ppp_epoch=epoch)
+        with self.assertRaisesRegex(insert.Hold, 'FIVE_INSERT_PPP_DURING_UNPROVED'):
+            probe('apply-middle', paths, paths, write, time.monotonic() + 1)
+        self.assertEqual(sum(row['kind']=='insert-flow' for row in events), 6)
+        self.assertFalse(any(row['kind']=='insert-interruption' for row in events))
+
     def test_kernel_lac_reader_refuses_process_without_pppol2tp(self):
         pp = os.getpid()
         with ppp.observer.pin_process(pp) as fd:

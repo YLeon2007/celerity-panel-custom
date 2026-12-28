@@ -547,13 +547,17 @@ class _FixedResponse:
             _fixed_need(self.read(2) == b'\r\n', 'FRAMING')
             overhead += 2
 
-    def response(self, sock, *, wizard):
+    def response(self, sock, *, wizard, identity_json=False):
         self.sock = sock
         status = _FIXED_STATUS.fullmatch(self.line())
         _fixed_need(status, 'STATUS')
         self.status = int(status[2])
         _fixed_need(self.status >= 200, 'STATUS')  # No informational replies in this protocol.
         fields = self.fields()
+        if identity_json:
+            _fixed_need(b'content-encoding' not in fields, 'FRAMING')
+            mime, = fields.get(b'content-type', [b''])
+            _fixed_need(mime.partition(b';')[0].strip().lower() == b'application/json', 'JSON')
         lengths, encodings = fields.get(b'content-length', []), fields.get(b'transfer-encoding', [])
         if encodings:
             _fixed_need(not lengths and len(encodings) == 1 and encodings[0].lower() == b'chunked' and
@@ -583,7 +587,7 @@ class _FixedResponse:
         return self.status, meta, body
 
 
-def _fixed_http_request(method, path, timeout, headers, body, *, wizard):
+def _fixed_http_request(method, path, timeout, headers, body, *, wizard, identity_json=False):
     _fixed_need(type(timeout) in (int, float) and 0 < timeout <= scaled(180), 'TIMEOUT')
     reader = _FixedResponse(time.monotonic() + timeout)
     conn = http.client.HTTPConnection(LO, PORTS['panel'], timeout=timeout)
@@ -592,7 +596,7 @@ def _fixed_http_request(method, path, timeout, headers, body, *, wizard):
             conn.connect()
         conn.sock.settimeout(reader.remaining())
         conn.request(method, path, body, headers)
-        return reader.response(conn.sock, wizard=wizard)
+        return reader.response(conn.sock, wizard=wizard, **({'identity_json': True} if identity_json else {}))
     except (_FixedHTTPRefusal, OSError, http.client.HTTPException) as exc:
         code = (str(exc) if isinstance(exc, _FixedHTTPRefusal) else
                 'PANEL_HTTP_TIMEOUT' if isinstance(exc, TimeoutError) else 'PANEL_HTTP_IO')

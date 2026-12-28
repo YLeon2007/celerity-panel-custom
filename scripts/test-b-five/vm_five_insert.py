@@ -155,9 +155,11 @@ class ProbeWindow:
         need(set(before)==set(after)==set(lanes) and all(before[lane] and after[lane] for lane in lanes),
              'FLOW_SCOPE')
         last_ok, interruptions, stamps, switched = {}, {}, {}, set()
+        ppp_during = False
         opening = time.monotonic()
         with self.open_samples(phase,deadline) as receipts:
             def next_one(writing=None, settled=None, *, ready_only=False):
+                nonlocal ppp_during
                 left = deadline-time.monotonic()
                 need(left>0, 'FLOW_NOT_RESTORED')
                 try:
@@ -193,6 +195,8 @@ class ProbeWindow:
                         episodes[-1][2] = at
                     else:
                         episodes.append([last_ok.get(lane),at,at,None])
+                if epoch is not None and writing is not None and writing < at < settled:
+                    ppp_during = True
                 self.record(dict(kind='insert-flow',phase=phase,lane=lane,status=s.status,path=s.path,
                                  evidenceSha256=s.digest,observedNs=round(at*1e9)))
                 target = b if writing is None else a
@@ -244,6 +248,7 @@ class ProbeWindow:
         # disposal/identity failed. These are bounds, not inferred downtime.
         if self.ppp_epoch is not None:
             need(time.monotonic() < deadline, 'FLOW_NOT_RESTORED')
+            need(ppp_during, 'PPP_DURING_UNPROVED')
         for lane in lanes:
             self.record(dict(kind='insert-interruption',phase=phase,lane=lane,
                              boundsNs=[[None if t is None else round(t*1e9) for t in row]
@@ -300,7 +305,7 @@ class Window(TopologyWindow):
             self.end = min(self.end, deadline)
         self.window, self.ids, self.tickets = str(uuid4()), set(), set()
         self.read_cap, self.change_cap = scaled(18), scaled(120)
-        self.panel = _StockWire(session)
+        self.panel = _StockWire(session, fixed_precheck=True)
         self.ppp_fence = ppp_fence
         self.current = None
         self.operations = []
