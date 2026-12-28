@@ -415,8 +415,8 @@ def _unique_l2tp_object(pairs):
     return obj
 
 
-def _http_request(method, path, timeout, headers, body=None, *, wizard=False, complete=False):
-    framed = complete or _l2tp_write(method, path)
+def _http_request(method, path, timeout, headers, body=None, *, wizard=False, complete=False, fixed=False):
+    framed = fixed or complete or _l2tp_write(method, path)
     conn = http.client.HTTPConnection(LO, PORTS['panel'], timeout=timeout)
     try:
         conn.request(method, path, body, headers)
@@ -424,7 +424,7 @@ def _http_request(method, path, timeout, headers, body=None, *, wizard=False, co
             if framed:
                 lengths = reply.headers.get_all('Content-Length', [])
                 encodings = reply.headers.get_all('Transfer-Encoding', [])
-                need((reply.chunked and not lengths and len(encodings) == 1 and encodings[0].lower() == 'chunked') or
+                need((not fixed and reply.chunked and not lengths and len(encodings) == 1 and encodings[0].lower() == 'chunked') or
                      (not reply.chunked and not encodings and len(lengths) == 1 and
                       re.fullmatch(r'(?:0|[1-9][0-9]{0,6})', lengths[0]) and reply.length == int(lengths[0])),
                      'PANEL_HTTP_FRAMING')
@@ -483,6 +483,7 @@ class PanelSession:
         # Only the trusted TEST exercise can bind a finite Broadcast plan.
         self._broadcast_owner = self._broadcast_wire = None
         self._five_owner = None
+        self._five_fixed = False
 
     def _close(self):
         self._verify = self._cookie = self._csrf = self._observer = None
@@ -503,10 +504,17 @@ class PanelSession:
             raise _ExerciseRefusal('PANEL_EXERCISE_CLOSED')
         return verify()
 
+    def start_five(self):
+        self.check()
+        exercise_need(not self._five_fixed and not self._unknown and not self._spent and not self._operations and
+                      not self._setup_identity and not self._onboarding_wizard and self._broadcast_wire is None,
+                      'FIVE_OPENING')
+        self._five_fixed = True
+
     def bind_five(self, owner):
         from simple_fork_baseline import Baseline, oid
         self.check()
-        exercise_need(not self._unknown and not self._setup_identity and not self._onboarding_wizard and
+        exercise_need(self._five_fixed and not self._unknown and not self._setup_identity and not self._onboarding_wizard and
                       self._broadcast_wire is None and self._five_owner is None and type(owner) is Baseline and
                       getattr(self,'_simple_fork_baseline_ack',None) is owner and oid(owner.plan.primary) and
                       all(type(s) is str and re.fullmatch(OPERATION_ID,s) for s in
@@ -514,7 +522,7 @@ class PanelSession:
         self._five_owner = owner
 
     def five_read(self, owner, kind, *, token=None, timeout=None):
-        """Three private reads and stock read-only census POST; never enter the write ledger."""
+        """Two private GETs and stock read-only census POST; never enter the write ledger."""
         budget = self.check()
         exercise_need(owner is not None and owner is self._five_owner and not self._unknown and
                       self._broadcast_wire is None, 'FIVE_OWNER')
@@ -530,9 +538,7 @@ class PanelSession:
         else:
             exercise_need(token is None, 'FIVE_READ')
             headers['Cookie'] = self._cookie
-            if kind == 'chain':
-                path = f'{CASCADE}/rebuild/chain-drafts/{owner.batch_id}/checks/{owner.apply_operation_id}'
-            elif kind == 'census':
+            if kind == 'census':
                 path, method, body = relay+'/session-census', 'POST', b'{}'
                 headers.update({'Content-Type':'application/json','X-CSRF-Token':self._csrf})
             elif kind == 'remove-preview':
@@ -540,11 +546,11 @@ class PanelSession:
                 content = headers['Accept'] = 'text/html'
             else:
                 raise _ExerciseRefusal('PANEL_EXERCISE_FIVE_READ')
-        cap = scaled(8 if kind in ('chain','subscription') else 30)
+        cap = scaled(8 if kind == 'subscription' else 30)
         timeout = cap if timeout is None else timeout
         exercise_need(type(timeout) in (int,float) and 0<timeout<=cap, 'FIVE_BUDGET')
         try:
-            status, meta, raw = _http_request(method,path,min(timeout,budget),headers,body,wizard=True,complete=True)
+            status, meta, raw = _http_request(method,path,min(timeout,budget),headers,body,wizard=True,complete=True,fixed=True)
             self.check()
             actual=(meta.get('content-type') or '').partition(';')[0].strip().lower()
             directives=(meta.get('cache-control') or '').lower().split(',')
@@ -629,13 +635,15 @@ class PanelSession:
         try:
             if broadcast is None:
                 # Do not retain untrusted error text from the five-only writes.
-                status, _, raw = _http_request(method, path, budget, headers, body, **({'complete':True} if narrow else {}))
+                options = {'fixed':True,'complete':True} if self._five_fixed else {}
+                status, _, raw = _http_request(method, path, budget, headers, body, **options)
             else:
                 status, _, raw = _http_request(method, path, budget, headers, body, complete=True)
             self.check()
             exercise_need(status == expect, 'HTTP_STATUS')
             if broadcast is None:
-                payload = json.loads(raw, object_pairs_hook=_unique_l2tp_object if _l2tp_write(method, path) else None) if raw else None
+                payload = json.loads(raw, object_pairs_hook=_unique_l2tp_object if
+                                     self._five_fixed or _l2tp_write(method, path) else None) if raw else None
             else:
                 payload = json.loads(raw, object_pairs_hook=broadcast.unique_object)
                 broadcast.accept(payload)

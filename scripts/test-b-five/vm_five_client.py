@@ -33,15 +33,12 @@ class Assignment:
     token: str
 
 
-def chain_reply(captured):
-    return {'batchId': captured.batch_id, 'operationId': captured.apply_operation_id, 'applied': 'settled',
-            'traffic': {'main': 'unverified', 'geo': 'unverified'}, 'subscription': 'unverified'}
-
-
-def applied_login(captured, chain, issued, main_bytes, *, email, expected_uuid):
+def applied_login(captured, owner, issued, main_bytes, *, email, expected_uuid):
     """Adapt the ordinary issued URI, not the UUID returned by admin creation."""
     need(type(captured) is baseline.Baseline and captured.snapshot_verified and len(captured.links)==3, 'BASELINE')
-    need(chain == chain_reply(captured), 'CHAIN_APPLY')
+    need(type(owner) is baseline.Baseline and captured.plan is owner.plan and
+         (captured.apply_operation_id,captured.batch_id) == (owner.apply_operation_id,owner.batch_id) and
+         tuple(row[:4] for row in captured.links) == tuple(row[:4] for row in owner.links), 'CHAIN_APPLY')
     p = [row for row in captured.links if row[1]=='P']
     need(len(p)==1 and type(main_bytes) is bytes and 0<len(main_bytes)<=4*1024*1024 and
          sha256(main_bytes).hexdigest()==p[0][4], 'MAIN_PIN')
@@ -152,16 +149,18 @@ def majority_reader(runtime, app, env, uid, *, uri, db, replica, email, verify):
 
 def issue(session, owner, captured, assignment, context):
     need(getattr(session,'_simple_fork_captured',None) is captured and type(assignment) is Assignment and
-         captured.plan is owner.plan and assignment.portal==owner.plan.portal, 'ISSUE_SCOPE')
+         getattr(session,'_five_owner',None) is owner and captured.plan is owner.plan and
+         (captured.apply_operation_id,captured.batch_id) == (owner.apply_operation_id,owner.batch_id) and
+         assignment.portal==owner.plan.portal, 'ISSUE_SCOPE')
     try:
-        chain=session.five_read(owner,'chain')
-        need(chain==chain_reply(captured),'CHAIN_APPLY')
+        # /topology/deploy does not publish the single-link advisory DTO. The
+        # original Apply journal and majority Applied/profile capture are the join.
         read=session.bind_observer(majority_reader,email=assignment.email)
         expected={'portal':assignment.portal,'group':assignment.group,'email':assignment.email,
                   'uuid':assignment.uuid,'token':assignment.token}
         need(read(min(scaled(8),session.check()))==expected,'ASSIGNMENT')
         raw=session.five_read(owner,'subscription',token=assignment.token)
-        return applied_login(captured,chain,raw,native_main(context,session),
+        return applied_login(captured,owner,raw,native_main(context,session),
                              email=assignment.email,expected_uuid=assignment.uuid)
     except Hold:
         raise

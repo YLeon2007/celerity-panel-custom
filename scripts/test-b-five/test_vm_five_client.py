@@ -1,8 +1,9 @@
-"""Inert doubles only: no guest, route, socket, or credential file."""
+"""Offline doubles and local socket pairs, never a guest or credential file."""
 import unittest
 from dataclasses import replace
 from hashlib import sha256
 import json
+import socket
 import time
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -11,6 +12,7 @@ import simple_fork_baseline as baseline
 import simple_fork_scenario as scenario
 import vm_five_client as five
 import vm_five_relay as ppp
+import vm_panel
 from vm_panel import PanelSession
 
 NODE='a'*24
@@ -32,24 +34,19 @@ def fixture():
         ('B','R1',5555,NODE,'f'*64)),BOOT,OP,BOOT, snapshot_verified=True)
 
 
-def settled(s):
-    return dict(batchId=s.batch_id,operationId=s.apply_operation_id,applied='settled',
-                traffic={'main':'unverified','geo':'unverified'},subscription='unverified')
-
-
 class ClientTests(unittest.TestCase):
     def test_issued_stock_config(self):
         b=fixture()
-        login=five.applied_login(b,settled(b),RAW,MAIN,email=EMAIL,expected_uuid=BOOT)
+        login=five.applied_login(b,replace(b,snapshot_verified=False),RAW,MAIN,email=EMAIL,expected_uuid=BOOT)
         self.assertEqual(login.config(12345)['outbounds'][0]['settings']['vnext'][0]['address'],P)
 
     def test_refuses_wrong_apply_pin_and_issued_shape(self):
         b=fixture()
-        for changed in [dict(chain={**settled(b),'operationId':BOOT}),dict(main_bytes=MAIN+b' '),
+        for changed in [dict(owner=replace(b,apply_operation_id=BOOT)),dict(main_bytes=MAIN+b' '),
                         dict(issued=RAW+b'\n'+RAW),dict(issued=RAW.replace(P.encode(),b'127.0.0.1')),
                         dict(expected_uuid=OP),dict(issued=RAW.replace(b'none',b'tls'))]:
             with self.subTest(changed=changed.keys()), self.assertRaises(five.Hold):
-                five.applied_login(**({'captured':b,'chain':settled(b),'issued':RAW,'main_bytes':MAIN,
+                five.applied_login(**({'captured':b,'owner':replace(b,snapshot_verified=False),'issued':RAW,'main_bytes':MAIN,
                                       'email':EMAIL,'expected_uuid':BOOT}|changed))
 
     def test_two_stock_witness_flows_and_path_swap(self):
@@ -70,6 +67,7 @@ class ClientTests(unittest.TestCase):
         with patch('vm_panel._http_request') as http:
             with self.assertRaises(RuntimeError): s.five_read(b,'census')
             http.assert_not_called()
+            s.start_five()
             s.bind_five(b)
             with self.assertRaises(RuntimeError): s.five_read(replace(b),'census')
             http.assert_not_called()
@@ -88,18 +86,19 @@ class ClientTests(unittest.TestCase):
             with self.assertRaises(RuntimeError): s.five_read(b,'census')
             self.assertEqual(http.call_count,4)
 
-    def test_ordinary_bridge_reads_same_chain_and_declines_unbound_user(self):
-        b=fixture(); s=Mock(); s.check.return_value=60; s.five_read.side_effect=[settled(b),RAW]; s._simple_fork_captured=b
+    def test_ordinary_bridge_uses_captured_topology_apply_and_declines_unbound_user(self):
+        b=fixture(); s=Mock(); s.check.return_value=60; s.five_read.return_value=RAW; s._simple_fork_captured=b
+        owner=replace(b,snapshot_verified=False); s._five_owner=owner
         a=five.Assignment(b.plan.portal,'1'*24,EMAIL,BOOT,TOKEN)
         bound=Mock(return_value={'group':a.group,'email':EMAIL,'portal':a.portal,'uuid':BOOT,'token':TOKEN})
         s.bind_observer.return_value=bound
         with patch.object(five,'native_main',return_value=MAIN):
-            self.assertEqual(five.issue(s,b,b,a,SimpleNamespace()),five.Login(BOOT,EMAIL))
-        self.assertEqual([call.args[1] for call in s.five_read.call_args_list],['chain','subscription'])
-        s.five_read.reset_mock(side_effect=True); s.five_read.return_value=settled(b)
+            self.assertEqual(five.issue(s,owner,b,a,SimpleNamespace()),five.Login(BOOT,EMAIL))
+        self.assertEqual([call.args[1] for call in s.five_read.call_args_list],['subscription'])
+        s.five_read.reset_mock()
         bound.return_value['portal']=NODE
-        with self.assertRaises(five.Hold): five.issue(s,b,b,a,SimpleNamespace())
-        self.assertEqual([call.args[1] for call in s.five_read.call_args_list],['chain'])
+        with self.assertRaises(five.Hold): five.issue(s,owner,b,a,SimpleNamespace())
+        s.five_read.assert_not_called()
 
     def test_owned_remove_never_replays_with_a_different_ticket(self):
         b=fixture(); s=PanelSession(lambda:100,'test-cookie','test-csrf'); s._simple_fork_baseline_ack=b
@@ -107,14 +106,51 @@ class ClientTests(unittest.TestCase):
         body={'decision':'confirm','ticket':'c'*64}
         with patch('vm_panel._http_request',return_value=(200,[],b'{}')) as http:
             with self.assertRaises(RuntimeError): s.request('POST',path,expect=200,json_body=body)
+            s.start_five()
             s.bind_five(b)
             with self.assertRaises(RuntimeError): s.request('POST',path.replace(NODE,'b'*24),expect=200,json_body=body)
             http.assert_not_called()
             s.request('POST',path,expect=200,json_body=body)
-            self.assertEqual(http.call_args.kwargs,{'complete':True})
+            self.assertEqual(http.call_args.kwargs,{'complete':True,'fixed':True})
             with self.assertRaisesRegex(RuntimeError,'FIVE_REPLAY'):
                 s.request('POST',path,expect=200,json_body={**body,'ticket':'e'*64})
             http.assert_called_once()
+
+
+    def test_fixed_framing_fences_apply_and_remove_with_no_second_send(self):
+        payload=b'{"status":"succeeded"}'
+        for use_book in (True,False):
+            for framing, body, ok in (
+                (f'Content-Length: {len(payload)}',payload,True),
+                (f'Content-Length: {len(payload)+9}',payload,False),
+                ('Transfer-Encoding: chunked',f'{len(payload):x}\r\n'.encode()+payload+b'\r\n0\r\n',False),
+                ('Content-Length: 13',b'{"x":1,"x":2}',False),
+            ):
+                with self.subTest(baseline=use_book,framing=framing):
+                    client,peer=socket.socketpair()
+                    with client,peer:
+                        session=PanelSession(lambda:60,'fixture-cookie','fixture-csrf')
+                        session.start_five()
+                        if use_book:
+                            book=baseline._Book(session,20,lambda _: {},lambda _: None)
+                            send=lambda:book._wire('apply','POST',scenario.DEPLOY,body={'linkId':NODE},operation=OP)
+                        else:
+                            owner=fixture(); session._simple_fork_baseline_ack=owner; session.bind_five(owner)
+                            path=ppp.ppp.RELAY_ROUTE.format(node=NODE)+'/remove'
+                            send=lambda:session.request('POST',path,expect=200,json_body={'decision':'confirm','ticket':'c'*64})
+                        peer.sendall(f'HTTP/1.1 200 OK\r\n{framing}\r\nConnection: close\r\n\r\n'.encode()+body)
+                        peer.shutdown(socket.SHUT_WR)
+                        conn=vm_panel.http.client.HTTPConnection('unused',timeout=2); conn.sock=client
+                        client.settimeout(2)
+                        with patch.object(vm_panel.http.client,'HTTPConnection',return_value=conn) as connect:
+                            if ok:
+                                self.assertEqual(send(),{'status':'succeeded'})
+                            else:
+                                with self.assertRaises(RuntimeError): send()
+                                self.assertTrue(session._unknown)
+                                with self.assertRaisesRegex(RuntimeError,'APPLY_WIRE' if use_book else 'WRITE_UNKNOWN'):
+                                    send()
+                            connect.assert_called_once()
 
 
 class PppTests(unittest.TestCase):

@@ -174,6 +174,7 @@ def run_ordinary(session, context):
     """Explicit native exercise, no topology Add/Delete or automatic dispatch."""
     need(not context.l2tp_install_continuation,'ORDINARY_INSTALL_SCOPE')
     try:
+        session.start_five()
         return _run(session,context,ordinary=True)
     except Exception:
         session._unknown=True
@@ -226,8 +227,6 @@ def _run(session, context, *, ordinary):
         need(len(clients) == 1, 'SUBSCRIBER_ROSTER')
         if ordinary:
             session.bind_five(settled)
-            # An old/foreign apply authority must stop before touching R1 CHAP.
-            five.need(session.five_read(settled,'chain')==five.chain_reply(settled),'CHAIN_APPLY')
         five_options={'ordinary':True} if ordinary else {}
         relay_readback = session.bind_observer(ppp.majority_reader,node_id=settled.plan.primary,**five_options)
         with ppp.active(session,settled,lac,r1,readback=relay_readback,r1_source=observer,
