@@ -19,8 +19,19 @@ function endpointPort(endpoint, peer) {
     const colon = endpoint.lastIndexOf(':');
     if (colon < 1) return;
     const address = endpoint.slice(0, colon), service = endpoint.slice(colon + 1);
-    const ip = address.startsWith('[') && address.endsWith(']') ? address.slice(1, -1) : address;
-    if (address !== '*' && !isIP(ip)) return;
+    if (address !== '*') {
+        // ss can put the IPv6 device qualifier inside or outside the brackets.
+        // Validate the literal without the qualifier: isIP alone accepts loose IPv6 zones.
+        const outside = /^\[([^%\[\]]+)\]%(.*)$/.exec(address);
+        const bracketed = address.startsWith('[') && address.endsWith(']');
+        const literal = bracketed ? address.slice(1, -1) : address;
+        const zone = literal.indexOf('%');
+        const ip = outside ? outside[1] : zone === -1 ? literal : literal.slice(0, zone);
+        const device = outside ? outside[2] : zone === -1 ? null : literal.slice(zone + 1);
+        const family = isIP(ip);
+        if (!family || (device !== null && (!/^[^\s/\x00]{1,15}$/u.test(device)
+            || ((bracketed || outside) && family !== 6)))) return;
+    }
     if (peer && (service === '*' || service === '0')) return 0;
     if (/^[1-9][0-9]{0,4}$/.test(service) && validPort(Number(service))) return Number(service);
 }

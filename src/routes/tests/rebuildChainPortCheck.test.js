@@ -5,6 +5,7 @@ const test = require('node:test');
 const Module = require('node:module');
 const express = require('express');
 const { createAdminAdmission } = require('../../services/panelAdminAdmission');
+const { checkAccountPorts, portRefusalForError } = require('../../services/rebuildAccountPortPreview');
 const { issuePanelCsrfToken } = require('../panel/csrf');
 const { request } = require('../../services/tests/helpers/rebuildPanelRequest');
 const path = '/api/cascade/rebuild/chain-ports/check';
@@ -14,6 +15,12 @@ const pin = 'a'.repeat(64);
 const tcp = 'tcp LISTEN 0 32 [::]:10086 [::]:*\n';
 const udp = 'udp UNCONN 0 0 0.0.0.0:10087 0.0.0.0:*\n';
 const complete = { code: 0, stderr: '', stdout: tcp + udp };
+const scoped = { ...complete, stdout: complete.stdout + [
+    'udp UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:*\n',
+    'tcp LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:*\n',
+    'udp UNCONN 0 0 [fe80::a]%eth0:546 [::]:*\n',
+    'tcp LISTEN 0 32 [fe80::b%abcdefghijklmno]:544 [::]:*\n',
+].join('') };
 const body = { sourceId: P, targetId: G, mode: 'reverse', tunnelTransport: 'tcp', tunnelPort: 10086, candidates: [10087, 10088] };
 
 function fixture(t, { reply = complete, enabled = true, revoked = false } = {}) {
@@ -179,4 +186,39 @@ test('an alternate is withheld when every requested candidate is occupied on the
     assert.deepEqual(JSON.parse(occupied.body), verdict(P, 'udp', 10087, 'occupied'));
     const alternate = await f.send({ ...request, candidates: [10088, 10089] });
     assert.deepEqual(JSON.parse(alternate.body), verdict(P, 'udp', 10087, 'occupied', 10089));
+});
+
+test('complete scoped IPv4 and both bracketed IPv6 inventories count the port regardless of device', async t => {
+    const f = fixture(t, { reply: scoped });
+    for (const [tunnelTransport, protocol, tunnelPort, state] of [
+        ['tcp', 'tcp', 53, 'occupied'], ['kcp', 'udp', 53, 'occupied'],
+        ['kcp', 'udp', 546, 'occupied'], ['tcp', 'tcp', 544, 'occupied'],
+        ['tcp', 'tcp', 546, 'free'],
+    ]) {
+        const response = await f.send({ ...body, tunnelTransport, tunnelPort, candidates: [] });
+        assert.equal(response.status, 200);
+        assert.deepEqual(JSON.parse(response.body), verdict(P, protocol, tunnelPort, state));
+    }
+});
+
+test('a malformed interface on an unrelated socket still invalidates the whole listener inventory', async t => {
+    for (const address of ['127.0.0.53%', '[fe80::a%]', '[fe80::a]%', '[fe80::a]%abcdefghijklmnop',
+        '[fe80::a%abcdefghijklmnop]', 'fe80::a%abcdefghijklmnop', '%lo', '[]%lo', '*%lo',
+        '127.0.0.53%bad/name', '127.0.0.53%bad name', '[fe80::a%lo]%eth0']) {
+        await t.test(address, async sub => {
+            const f = fixture(sub, { reply: { ...complete, stdout: complete.stdout + `udp UNCONN 0 0 ${address}:53 0.0.0.0:*\n` } });
+            assert.deepEqual(JSON.parse((await f.send()).body), verdict(P, 'tcp', 10086, 'not-checked'));
+        });
+    }
+});
+
+test('L2TP account port check keeps the existing collision guard with scoped listeners', async () => {
+    const transport = { async observeAccountPorts() { return scoped; } };
+    await checkAccountPorts([{ port: 10090 }], transport);
+    for (const [protocol, port] of [['tcp', 53], ['udp', 546], ['tcp', 544]]) {
+        await assert.rejects(checkAccountPorts([{ port }], transport), error => {
+            assert.deepEqual(portRefusalForError(error), { code: 'REBUILD_L2TP_ACCOUNT_PORT_COLLISION', protocol, port });
+            return true;
+        });
+    }
 });
