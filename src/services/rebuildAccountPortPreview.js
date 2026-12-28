@@ -57,4 +57,4 @@ async function checkAccountPorts(accountMap, transport) {
     }
 }
 
-module.exports = { SS_COMMAND, MAX_SS_BYTES, checkAccountPorts, portRefusalForError };
+module.exports = { SS_COMMAND, MAX_SS_BYTES, parseListenerInventory, checkAccountPorts, portRefusalForError };

@@ -13,6 +13,25 @@ const input = (name, type, attrs) => h('input.nm-input', { name, type, ...attrs 
 const number = (name, value, min, max) => input(name, 'number', { value, min, max, step: 1 });
 const button = (label, attrs = {}) => h('button.nm-btn', { type: 'button', ...attrs }, label);
 const field = (label, control) => h('label.nm-field', null, h('span', null, label), control);
+const PORT_CHECK_CANDIDATES = 12;
+const PORT_CHECK_TIMEOUT_MS = 12000;
+
+async function fetchPortCheck(body, token, signal) {
+    if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}(?![\s\S])/.test(token) || token !== window._networkCsrfToken) return null;
+    const url = new URL('/api/cascade/rebuild/chain-ports/check', window.location.origin).href;
+    const res = await fetch(url, {
+        method: 'POST', mode: 'same-origin', credentials: 'same-origin', redirect: 'error', cache: 'no-store', signal,
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'x-csrf-token': token }, body: JSON.stringify(body),
+    });
+    if (!res.ok || res.status !== 200 || res.redirected || res.url !== url
+        || !/^application\/json(?:\s*;|$)/i.test(res.headers.get('content-type') || '')) return null;
+    const receipt = await res.json();
+    if (receipt?.listenerId !== chainListener(body.sourceId, body.targetId, body.mode)
+        || receipt.protocol !== (body.tunnelTransport === 'kcp' ? 'udp' : 'tcp') || receipt.tunnelPort !== body.tunnelPort
+        || !['free', 'occupied'].includes(receipt.state)
+        || (receipt.suggestedPort !== null && (receipt.state !== 'occupied' || !body.candidates.includes(receipt.suggestedPort)))) return null;
+    return receipt;
+}
 
 function connectionControls(port, keepPort) {
     const mode = select('mode', ['reverse', 'forward'].map(value => [value, stock(value)]));
@@ -69,6 +88,7 @@ function connectionControls(port, keepPort) {
 }
 
 export function openChainBuilder({ root, store, actions, reserveEnabled, opener }) {
+    const portCheckToken = window._networkCsrfToken;
     const nodes = [...store.index.nodes.values()].filter(node => node.type === 'xray' && node.active !== false && isObjectId(node.id))
         .sort((a, b) => nodeTitle(a).localeCompare(nodeTitle(b)) || a.id.localeCompare(b.id));
     const names = new Map(nodes.map(node => [node.id, nodeTitle(node) || node.id]));
@@ -169,12 +189,83 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
         const portSummary = h('p', { 'data-chain-port-summary': '' });
         const listenerHint = h('p.hint', { 'data-chain-listener': '' });
         const portHint = h('p.hint', { 'data-chain-port-hint': '' });
+        const liveHint = h('p.hint', { 'data-chain-port-live': '', role: 'status', hidden: true });
+        const checkPort = button(text('portCheckAction'), { 'data-chain-port-check': '' });
+        const usePort = button('', { 'data-chain-port-use': '', hidden: true });
         const familyHint = h('p.hint', { 'data-chain-family-hint': '' });
         const geoFields = h('div');
         const warning = h('p.nm-alert.warn', { hidden: true });
-        const node = h('fieldset.nm-chain-hop', null, legend, portSummary, listenerHint, portHint, familyHint,
+        const node = h('fieldset.nm-chain-hop', null, legend, portSummary, listenerHint, portHint,
+            h('div.nm-chain-row-actions', null, checkPort, usePort), liveHint, familyHint,
             connection.realityHint, connection.settings, geoFields, warning);
         const listener = () => chainListener(a, b, connection.mode.value);
+        const portState = () => ({ listener: listener(), transport: connection.transport.value, pinned, port: port.valueAsNumber });
+        let ticket, offer, localHint;
+        function showLive(key, values) {
+            liveHint.hidden = !key;
+            liveHint.textContent = key ? text(key, values) : '';
+            portHint.hidden = Boolean(key) && localHint === 'portHintLocal';
+        }
+        function resetPortCheck() {
+            if (ticket) {
+                clearTimeout(ticket.timer);
+                ticket.controller.abort();
+                ticket = undefined;
+            }
+            offer = undefined;
+            usePort.hidden = true;
+            checkPort.disabled = !inRange(port.valueAsNumber, 1, 65535);
+            showLive();
+        }
+        function sameSelection(input) {
+            return current() && !pending && !consumed && hops.some(hop => hop.node === node) &&
+                input.tunnelPort === port.valueAsNumber && input.mode === connection.mode.value &&
+                input.tunnelTransport === connection.transport.value;
+        }
+        function candidatePorts() {
+            // Reuse the stock panel reservations, including the current values
+            // of other rows in this unsaved draft. These are not live evidence.
+            const fixed = hops.map(hop => ({ ...hop.portState(), pinned: true }));
+            const candidates = Array(PORT_CHECK_CANDIDATES).fill({ ...portState(), pinned: false });
+            return suggestChainPorts(store.index, [...fixed, ...candidates]).slice(fixed.length)
+                .map(choice => choice.port).filter(value => value != null);
+        }
+        checkPort.addEventListener('click', async () => {
+            if (checkPort.disabled || ticket || !current() || pending || consumed) return;
+            resetPortCheck();
+            const input = { sourceId: a, targetId: b, mode: connection.mode.value, tunnelTransport: connection.transport.value,
+                tunnelPort: port.valueAsNumber, candidates: candidatePorts() };
+            const attempt = { controller: new AbortController() };
+            ticket = attempt;
+            checkPort.disabled = true;
+            showLive('portCheckPending');
+            const finish = receipt => {
+                if (ticket !== attempt) return;
+                resetPortCheck();
+                if (!sameSelection(input)) return;
+                if (!receipt || window._networkCsrfToken !== portCheckToken) { showLive('portCheckUnknown'); return; }
+                showLive(receipt.state === 'free' ? 'portCheckFree' : 'portCheckOccupied', { port: input.tunnelPort });
+                if (receipt.suggestedPort !== null && candidatePorts().includes(receipt.suggestedPort)) {
+                    offer = { input, port: receipt.suggestedPort };
+                    usePort.textContent = text('portCheckUse', { port: offer.port });
+                    usePort.hidden = false;
+                }
+            };
+            attempt.timer = setTimeout(() => finish(null), PORT_CHECK_TIMEOUT_MS);
+            let receipt;
+            try { receipt = await fetchPortCheck(input, portCheckToken, attempt.controller.signal); }
+            catch { /* Unavailable, not free. Do not retry. */ }
+            finish(receipt);
+        });
+        usePort.addEventListener('click', () => {
+            if (!offer || !sameSelection(offer.input) || window._networkCsrfToken !== portCheckToken || !candidatePorts().includes(offer.port)) {
+                resetPortCheck(); return;
+            }
+            const chosen = offer.port;
+            port.value = String(chosen);
+            editPort();
+            showLive('portCheckFree', { port: chosen });
+        });
         function updateFamilyHint() {
             const cards = store.index.nodes, card = cards.get(listener());
             const kcp = connection.transport.value === 'kcp';
@@ -199,7 +290,7 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
             syncPorts();
             syncReserve(); clearIssues();
         });
-        connection.settings.addEventListener('input', clearIssues);
+        connection.settings.addEventListener('input', () => { clearIssues(); resetPortChecks(); });
         function arrange(index) {
             const extra = index > relays.length;
             const data = gateways.includes(b) && geo.get(b);
@@ -222,16 +313,16 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
                 geoFields.append(...controls);
             }
         }
-        return { node, arrange, pin, readReality: connection.readReality,
-            portState: () => ({ listener: listener(), transport: connection.transport.value, pinned, port: port.valueAsNumber }),
+        return { node, arrange, pin, readReality: connection.readReality, portState, resetPortCheck,
             showPort(proposal) {
                 if (!pinned) port.value = proposal.port == null ? '' : String(proposal.port);
                 const valid = inRange(port.valueAsNumber, 1, 65535);
                 keepPort.disabled = pinned || !valid;
                 portSummary.textContent = valid ? text(pinned ? 'chosenPort' : 'proposedPort', { port: port.value }) : '';
                 listenerHint.textContent = `${t('map.listensOn', { name: names.get(listener()) })} · ${TRANSPORTS.find(([key]) => key === connection.transport.value)?.[1]}`;
-                portHint.textContent = text(proposal.conflict ? 'portHintConflict'
-                    : !valid ? pinned ? 'portHintEnter' : 'portHintExhausted' : 'portHintLocal');
+                localHint = proposal.conflict ? 'portHintConflict'
+                    : !valid ? pinned ? 'portHintEnter' : 'portHintExhausted' : 'portHintLocal';
+                portHint.textContent = text(localHint);
                 updateFamilyHint();
             },
             collect: () => ({ ...connection.collect(), ...geo.get(b), tunnelPort: port.valueAsNumber }),
@@ -243,11 +334,14 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
                 }
             } };
     }
+    function resetPortChecks() { hops.forEach(hop => hop.resetPortCheck()); }
     function syncPorts() {
         const proposals = suggestChainPorts(store.index, hops.map(hop => hop.portState()));
         hops.forEach((hop, i) => hop.showPort(proposals[i]));
+        resetPortChecks();
     }
     function syncRows() {
+        resetPortChecks();
         const pairs = ready() ? chainPairs(portal.value, relays, gateways) : [];
         hops = pairs.map(([a, b], index) => {
             const key = `${a}:${b}`;
@@ -274,7 +368,7 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
     clearReserve.addEventListener('click', () => { reserveRelayId = ''; updateTopology(); reserve.focus(); });
     close.addEventListener('click', () => { if (!pending && current()) dialog.close(); });
     dialog.addEventListener('cancel', event => { if (pending) event.preventDefault(); });
-    dialog.addEventListener('close', () => { dialog.remove(); if (opener.isConnected) opener.focus(); }, { once: true });
+    dialog.addEventListener('close', () => { resetPortChecks(); dialog.remove(); if (opener.isConnected) opener.focus(); }, { once: true });
     form.addEventListener('submit', async event => {
         event.preventDefault();
         if (!current() || pending || consumed) return;

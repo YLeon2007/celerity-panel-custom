@@ -307,8 +307,9 @@ async function suggestionFixture(t, { reserveEnabled = false } = {}) {
     global.document = { createElement: tag => new Element(tag), createTextNode(text) { const node = new Element('#text'); node.textContent = text; return node; },
         getElementById: key => key === 'networkI18n' ? i18nEl : null };
     const nodes = inventory(), index = { nodes, links: new Map() }, sent = [];
-    openChainBuilder({ root, store: { index }, reserveEnabled, opener: new Element('button'),
+    const open = () => openChainBuilder({ root, store: { index }, reserveEnabled, opener: new Element('button'),
         actions: { async createChainAndDeploy(body) { sent.push(body); return { status: 'inputRefused', reason: 'portConflict' }; } } });
+    open();
     const control = (name, scope = root) => scope.find(el => el.name === name);
     const click = label => root.find(el => el.getAttribute('aria-label') === label).fire('click');
     const set = async (name, value, scope, type = 'change') => {
@@ -322,8 +323,157 @@ async function suggestionFixture(t, { reserveEnabled = false } = {}) {
     const port = row => control('tunnelPort', row).value;
     const read = (row, key) => row.find(el => el.getAttribute(`data-chain-${key}`) === '')?.textContent;
     const submit = () => root.find(el => el.tagName === 'form').fire('submit');
-    return { nodes, control, set, click, add, rows, port, read, submit, sent };
+    return { root, open, nodes, control, set, click, add, rows, port, read, submit, sent };
 }
+
+async function livePortFixture(t) {
+    const ui = await suggestionFixture(t);
+    // Capture the token when the workflow opens, just like the mounted map.
+    ui.root.find(el => el.tagName === 'dialog').close();
+    const origin = 'https://panel.fixture.invalid', token = 'a'.repeat(43);
+    Object.assign(window, { location: { origin }, _networkCsrfToken: token });
+    const calls = [];
+    global.fetch = (url, options) => new Promise((resolve, reject) => {
+        const body = JSON.parse(options.body);
+        const forward = body.mode === 'forward';
+        const receipt = { listenerId: forward ? body.targetId : body.sourceId, protocol: body.tunnelTransport === 'kcp' ? 'udp' : 'tcp',
+            tunnelPort: body.tunnelPort, state: 'occupied', suggestedPort: body.candidates[0] };
+        calls.push({ url, options, body, reject, reply(overrides = {}) {
+            resolve({ url, ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }),
+                json: async () => ({ ...receipt, ...overrides }) });
+        } });
+        // Deliberately ignore signal: the controller must also check identity.
+    });
+    const choose = async () => { await ui.set('portalId', P); await ui.add('gateways', G); return ui.rows()[0]; };
+    ui.open();
+    return { ...ui, origin, token, calls, choose, row: await choose(),
+        pick: (row, key) => row.find(el => el.getAttribute(`data-chain-${key}`) === '') };
+}
+
+const portCopy = (key, port) => (words[key] ?? `map.chainBuilder.${key}`).replace('{port}', port);
+
+test('live chain port suggestion requires a separate explicit click and avoids saved and sibling draft ports', async t => {
+    const ui = await livePortFixture(t);
+    const { row } = ui;
+    ui.nodes.get(P).chainPortHints = { tcp: [10088], udp: [] };
+    await ui.add('gateways', H);
+    assert.deepEqual(ui.rows().map(ui.port), ['10086', '10087']);
+    await ui.set('tunnelPort', 12000, row, 'input');
+    await ui.set('tunnelPort', 10086, row, 'input');
+    assert.equal(ui.calls.length, 0, 'editing alone never sends SSH observation or save');
+    const check = ui.pick(row, 'port-check'), use = ui.pick(row, 'port-use');
+    assert.ok(check && use, 'manual live port actions');
+    const pending = check.fire('click');
+    const [call] = ui.calls;
+    assert.equal(call.url, `${ui.origin}/api/cascade/rebuild/chain-ports/check`);
+    assert.equal(call.options.method, 'POST');
+    assert.equal(call.options.mode, 'same-origin');
+    assert.equal(call.options.credentials, 'same-origin');
+    assert.equal(call.options.redirect, 'error');
+    assert.equal(call.options.cache, 'no-store');
+    assert.equal(call.options.headers['x-csrf-token'], ui.token);
+    assert.deepEqual(call.body, { sourceId: P, targetId: G, mode: 'reverse', tunnelTransport: 'tcp', tunnelPort: 10086,
+        candidates: Array.from({ length: 12 }, (_, i) => i + 10089) });
+    assert.equal(ui.read(row, 'port-live'), portCopy('portCheckPending'));
+    assert.ok(use.hidden);
+    call.reply();
+    await pending;
+    assert.equal(ui.read(row, 'port-live'), portCopy('portCheckOccupied', 10086));
+    assert.equal(ui.port(row), '10086', 'manual value unchanged by the occupied receipt');
+    assert.equal(use.hidden, false);
+    assert.equal(use.textContent, portCopy('portCheckUse', 10089));
+    await use.fire('click');
+    assert.equal(ui.port(row), '10089');
+    assert.equal(ui.read(row, 'port-live'), portCopy('portCheckFree', 10089));
+    assert.equal(ui.sent.length, 0);
+    await ui.set('mode', 'forward', row);
+    assert.equal(ui.port(row), '10089', 'explicitly chosen alternate stays pinned');
+    await ui.set('domains', 'domain:fixture.invalid', ui.rows()[1], 'input');
+    await ui.submit();
+    assert.equal(ui.sent[0].links[0].tunnelPort, 10089);
+    assert.equal(ui.calls.length, 1, 'save never replays the observation');
+});
+
+test('failed, mismatched, and contradictory live results remain unchecked and preserve the current port', async t => {
+    const ui = await livePortFixture(t);
+    const { row } = ui;
+    const check = ui.pick(row, 'port-check'), use = ui.pick(row, 'port-use');
+    for (const finish of [call => call.reject(new Error('fixture unreachable')),
+        call => call.reply({ state: 'not-checked', suggestedPort: null }),
+        call => call.reply({ state: 'free', suggestedPort: call.body.candidates[0] }),
+        call => call.reply({ listenerId: G }), call => call.reply({ protocol: 'udp' }),
+        call => call.reply({ tunnelPort: 65000 }), call => call.reply({ suggestedPort: 65000 })]) {
+        const pending = check.fire('click');
+        finish(ui.calls.at(-1));
+        await pending;
+        assert.equal(ui.read(row, 'port-live'), portCopy('portCheckUnknown'));
+        assert.ok(use.hidden);
+        assert.equal(ui.port(row), '10086');
+    }
+    assert.equal(ui.sent.length, 0);
+});
+
+test('late live results cannot escape changed input, changed direction, or a closed dialog', async t => {
+    const ui = await livePortFixture(t);
+    const { row } = ui;
+    const check = ui.pick(row, 'port-check'), use = ui.pick(row, 'port-use');
+    const first = check.fire('click');
+    const old = ui.calls[0];
+    await ui.set('tunnelPort', 12010, row, 'input');
+    await ui.set('tunnelPort', 10086, row, 'input');
+    const second = check.fire('click');
+    ui.calls[1].reply({ state: 'free', suggestedPort: null });
+    await second;
+    old.reply();
+    await first;
+    assert.equal(old.options.signal.aborted, true);
+    assert.equal(ui.read(row, 'port-live'), portCopy('portCheckFree', 10086));
+    assert.ok(use.hidden);
+
+    const third = check.fire('click');
+    const reverse = ui.calls[2];
+    await ui.set('mode', 'forward', row);
+    await ui.set('tunnelTransport', 'kcp', row);
+    const fourth = check.fire('click');
+    const forward = ui.calls[3];
+    assert.equal(forward.body.mode, 'forward');
+    assert.equal(forward.body.tunnelTransport, 'kcp');
+    reverse.reply();
+    await third;
+    assert.equal(ui.read(row, 'port-live'), portCopy('portCheckPending'));
+    ui.root.find(el => el.tagName === 'dialog').close();
+    ui.open();
+    const newRow = await ui.choose();
+    forward.reply();
+    await fourth;
+    assert.equal(forward.options.signal.aborted, true);
+    assert.ok(ui.pick(newRow, 'port-live').hidden);
+    assert.ok(ui.pick(newRow, 'port-use').hidden);
+    assert.equal(ui.port(newRow), '10086');
+    assert.equal(ui.sent.length, 0);
+});
+
+test('a port check without delivery times out unchecked even if fetch ignores abort', async t => {
+    const ui = await livePortFixture(t);
+    const { row } = ui;
+    let deadline;
+    const timer = t.mock.method(global, 'setTimeout', (fn, ms) => {
+        assert.equal(ms, 12000);
+        deadline = fn;
+        return 0;
+    });
+    const pending = ui.pick(row, 'port-check').fire('click');
+    timer.mock.restore();
+    deadline();
+    const [call] = ui.calls;
+    assert.equal(call.options.signal.aborted, true);
+    assert.equal(ui.read(row, 'port-live'), portCopy('portCheckUnknown'));
+    call.reply();
+    await pending;
+    assert.equal(ui.read(row, 'port-live'), portCopy('portCheckUnknown'));
+    assert.equal(ui.port(row), '10086');
+    assert.ok(ui.pick(row, 'port-use').hidden);
+});
 
 test('visible local port proposals use the ordered listener and protocol, but Save locks the displayed number', async t => {
     const ui = await suggestionFixture(t);

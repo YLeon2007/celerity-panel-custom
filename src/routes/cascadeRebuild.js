@@ -54,6 +54,7 @@ function formatListenerCollision(req,res,error){
 const {INVALID_KCP_LINK_SETTINGS}=require('../services/cascadeDraftTransport');
 const {saveRebuildDraft}=require('../services/rebuildDraftLink');
 const {saveRebuildChainDraft,readRebuildChainDraft,cancelRebuildChainDraft,chainDraftCodes}=require('../services/rebuildChainDraft');
+const {checkChainPort,parseChainPortCheck}=require('../services/rebuildChainPortCheck');
 const publicChainDraftCodes=new Set([...Object.values(chainDraftCodes),'REBUILD_INVALID_REQUEST','REBUILD_INVALID_GEO']);
 const {readPublicationDraft,savePublicationDraft,INVALID:publicationInvalid,
     UNSUPPORTED:publicationUnsupported,STALE:publicationStale}=require('../services/rebuildPublicationDraft');
@@ -665,6 +666,14 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         outcome.chainDraft=true;
         return fn(req,journalBinding(req),outcome);
     });
+    router.post('/rebuild/chain-ports/check',lockNoStore,requireScope('nodes:write'),chainSession,requirePanelCsrf,wrap(async(req,outcome)=>{
+        outcome.chainDraft=true;
+        if(!req.is('application/json'))throw fail('REBUILD_INVALID_REQUEST');
+        const input=parseChainPortCheck(req.body);
+        // Use the draft's current-admin check without starting a journal or a writer.
+        await admit(req,outcome,'rebuild-chain-draft');
+        return checkChainPort(Node,input);
+    }));
     router.post(chainPath,lockNoStore,requireScope('nodes:write'),chainSession,requirePanelCsrf,chainRoute(async(req,owner,outcome)=>{
         if(!req.is('application/json'))throw fail('REBUILD_INVALID_REQUEST');
         await admit(req,outcome,'rebuild-chain-draft');
