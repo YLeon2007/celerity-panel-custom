@@ -1,5 +1,4 @@
 'use strict';
-const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
@@ -8,6 +7,7 @@ const entry = path.resolve(__dirname, '../../../index.js');
 
 const probe = `
 const assert = require('node:assert/strict');
+const withResolversForTest = require(${JSON.stringify(require.resolve('../../../scripts/test-helpers/with-resolvers.cjs'))});
 const Module = require('node:module');
 const noIO = name => () => assert.fail('unexpected ' + name);
 const net = require('node:net');
