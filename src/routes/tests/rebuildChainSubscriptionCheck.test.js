@@ -97,7 +97,8 @@ test('mounted exact GET reads a signed current session without Redis touch/adopt
     const calls = [];
     const session = { authenticated: true, adminUsername: 'admin', adminId: 'a'.repeat(24), authVersion: 1 };
     let revokeDuringRead = false;
-    let authority;
+    let rotateSameSidDuringRead = false;
+    let authority, leasePin;
     const store = new Proxy({ get(sid, cb) {
         calls.push('get');
         cb(null, sid === 'legacy' ? { authenticated: true, adminUsername: 'admin' } : session);
@@ -113,7 +114,8 @@ test('mounted exact GET reads a signed current session without Redis touch/adopt
             calls.push('admin-read');
             assert.deepEqual(Object.keys(input), ['session', 'sessionID']);
             authority = new AbortController();
-            return { admitted: true, signal: authority.signal, close: () => authority.abort() };
+            leasePin = { id: session.adminId, username: session.adminUsername, version: session.authVersion };
+            return { admitted: true, pin: leasePin, signal: authority.signal, close: () => authority.abort() };
         },
     };
     const app = express();
@@ -125,13 +127,19 @@ test('mounted exact GET reads a signed current session without Redis touch/adopt
         applyStatuses: new Map([[operationId, row]]), journalBinding: () => 'b'.repeat(64), async readCheck() {
             calls.push('batch-and-links');
             if (revokeDuringRead) authority.abort();
+            if (rotateSameSidDuringRead) {
+                leasePin.version++; // The existing same-SID rotation preserves the lease.
+                assert.equal(authority.signal.aborted, false);
+            }
             return { ...reply, raw: 'discarded-private-value' };
         } });
-    app.use('/api/cascade', (req, res, next) => {
-        if (!isChainCheckPath(req.path)) return next();
-        res.set('Access-Control-Allow-Origin', 'http://third-party.invalid');
-        return ingress(req, res, () => router(req, res));
-    });
+    app.use((_req, res, next) => { res.set('Access-Control-Allow-Origin', 'http://third-party.invalid'); next(); });
+    const entry = require('node:fs').readFileSync(require.resolve('../../../index.js'), 'utf8');
+    const first = entry.indexOf("if (rebuildEnabled) app.use('/api/cascade', (req, res, next) => {");
+    const last = entry.indexOf('app.use((req, res, next) => {\n    if (panelAdminSessions.isUpdateSessionProbe(req))', first);
+    assert.ok(first >= 0 && last > first, 'actual composition-root mount must exist before session middleware');
+    new Function('app', 'rebuildEnabled', 'isChainCheckPath', 'rebuildChainCheckSession', 'rebuildCascadeRouter',
+        entry.slice(first, last))(app, true, isChainCheckPath, ingress, { chainCheckRouter: router });
     app.use((_req, res) => { calls.push('generic-middleware'); return res.sendStatus(500); });
     const dir = await mkdtemp(join(tmpdir(), 'c3check-'));
     const socketPath = join(dir, 'x');
@@ -169,5 +177,8 @@ test('mounted exact GET reads a signed current session without Redis touch/adopt
     await check({ Cookie: cookie('legacy') }, 401, ['get']);
     await check({ Cookie: cookie('wrong-owner') }, 404, ['get', 'admin-read']);
     revokeDuringRead = true;
+    await check({}, 404, ['get', 'admin-read', 'batch-and-links']);
+    revokeDuringRead = false;
+    rotateSameSidDuringRead = true;
     await check({}, 404, ['get', 'admin-read', 'batch-and-links']);
 });

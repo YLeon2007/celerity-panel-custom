@@ -15,16 +15,13 @@ const path = nodeId => `/panel/rebuild/relays/${nodeId}/l2tp/session-census`;
 const origin = 'http://fixture.invalid';
 const csrf = 'a'.repeat(43);
 const locales = ['ru', 'en', 'zh-CN'];
-// In shared-tree development the locale owner integrates these leaves. Test
-// the same catalogue both before (via the packet) and after integration.
-const packet = process.env.C3_L2TP_LOCALE_PACKET && JSON.parse(readFileSync(process.env.C3_L2TP_LOCALE_PACKET, 'utf8'));
 const template = resolve(root, 'views/rebuild-l2tp.ejs');
 const script = readFileSync(resolve(root, 'public/js/rebuild-l2tp.js'), 'utf8');
 const digest = createHash('sha256').update(script).digest('hex').slice(0, 16);
 const relay = id => ({ id, name: 'Fixture relay', ip: '192.0.2.1', status: 'installed', bound: true, canRemove: true });
 const words = ['check', 'checking', 'zero', 'active', 'unknown'];
-const key = item => `l2tp.sessionCensus.${item}`;
-const translate = (k, lang) => packet?.[lang]?.[k] ?? t(k, lang);
+const key = item => `rebuildL2tp.sessionCensus.${item}`;
+const translate = t;
 const render = (lang, overrides) => ejs.renderFile(template, {
     t: k => translate(k, lang), lang, csrfToken: csrf, relays: [relay(id), relay(otherId)], accounts: [],
     canCheckRelaySessions: true, canManageAccounts: false, rebuildL2tpScriptVersion: digest, ...overrides,
@@ -67,9 +64,7 @@ function response(url, data, status = 200) {
 }
 
 test('real L2TP EJS renders localized, unobserved census only on actionable installed relay rows', async () => {
-    if (packet) assert.deepEqual(Object.keys(packet).sort(), [...locales].sort());
     for (const locale of locales) {
-        if (packet) assert.deepEqual(Object.keys(packet[locale]).sort(), words.map(key).sort());
         const html = await render(locale);
         assert.ok(html.includes(`<script src="/js/rebuild-l2tp.js?v=${digest}" defer></script>`));
         const widget = widgetFromHtml(html, id);

@@ -164,13 +164,13 @@ function secretControl(kind, url, index, login) {
                                             && typeof canCheckRelaySessions !== 'undefined' && canCheckRelaySessions === true) { %>
                                         <div data-session-census data-node-id="<%= relay.id %>"
                                              data-unchecked="<%= l('oneWindow.pppNotChecked') %>"
-                                             data-checking="<%= t('l2tp.sessionCensus.checking') %>"
-                                             data-zero="<%= t('l2tp.sessionCensus.zero') %>"
-                                             data-active="<%= t('l2tp.sessionCensus.active') %>"
-                                             data-unknown="<%= t('l2tp.sessionCensus.unknown') %>">
+                                             data-checking="<%= l('sessionCensus.checking') %>"
+                                             data-zero="<%= l('sessionCensus.zero') %>"
+                                             data-active="<%= l('sessionCensus.active') %>"
+                                             data-unknown="<%= l('sessionCensus.unknown') %>">
                                             <p class="text-muted" id="relay-session-census-<%= relay.id %>" data-relay-client-status role="status"><%= l('oneWindow.pppNotChecked') %></p>
                                             <button type="button" class="btn btn-sm btn-secondary" disabled data-check-relay-sessions
-                                                    aria-describedby="relay-session-census-<%= relay.id %>"><%= t('l2tp.sessionCensus.check') %></button>
+                                                    aria-describedby="relay-session-census-<%= relay.id %>"><%= l('sessionCensus.check') %></button>
                                         </div>
                                         <% } else { %>
                                         <p class="text-muted" data-relay-client-status><%= l('oneWindow.pppNotChecked') %></p>

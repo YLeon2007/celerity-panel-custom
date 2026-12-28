@@ -44,10 +44,9 @@ test('native Firefox: addressed L2TP PPP read renders three outcomes at 390 and 
     assert.ok(evidence && hostNetns && readlinkSync('/proc/self/ns/net') !== hostNetns, 'dedicated offline Firefox slot only');
     assert.deepEqual(Object.keys(networkInterfaces()), ['lo']);
     assert.ok(css);
-    const packet = process.env.C3_L2TP_LOCALE_PACKET && JSON.parse(readFileSync(process.env.C3_L2TP_LOCALE_PACKET, 'utf8'));
-    const tr = (lang, key) => packet?.[lang]?.[key] ?? t(key, lang);
+    const tr = (lang, key) => t(key, lang);
     const known = (lang, leaf) => {
-        const key = `l2tp.sessionCensus.${leaf}`;
+        const key = `rebuildL2tp.sessionCensus.${leaf}`;
         const value = tr(lang, key);
         assert.notEqual(value, key);
         assert.ok(value);

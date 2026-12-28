@@ -134,7 +134,7 @@ function fixtures(t, { sessionsReady = true } = {}) {
         panelSessions = require(root + '/src/services/panelAdminSessions');
         rollback = require(root + '/src/services/panelSessionRollback');
         const ingress = compileSlice('index.js', 'let sessionMiddleware = null;', 'app.use(cookieParser());',
-            { app, session, config: { SESSION_SECRET: secret }, buildSessionCookieOptions: () => ({}), cacheService: { redis },
+            { app, session, rebuildEnabled: false, config: { SESSION_SECRET: secret }, buildSessionCookieOptions: () => ({}), cacheService: { redis },
                 panelAdminSessions: panelSessions, panelSessionSerializer: rollback.panelSessionSerializer,
                 RedisStore: class extends RedisStore { constructor(options) { super(options); store = this; } } },
             'return { initSessionMiddleware, getMiddleware: () => sessionMiddleware };');

@@ -64,8 +64,12 @@ function chainApplyWitness(linkId, nodes, startedAt, confirmedAt, session) {
 
 function mountRebuildChainSubscriptionCheck(router, { Link, lockNoStore, read, chainSession, draftOrigin,
     applyStatuses, journalBinding, now = Date.now, readCheck = readChainSubscriptionCheck,
-    liveAuthority = req => authority.get(req)?.signal.aborted === false &&
-        (req.session?.cookie?.expires == null || new Date(req.session.cookie.expires).getTime() > now()) }) {
+    liveAuthority = req => {
+        const lease = authority.get(req);
+        return lease?.admitted === true && lease.signal.aborted === false &&
+            lease.pin?.version === req.session?.authVersion &&
+            (req.session?.cookie?.expires == null || new Date(req.session.cookie.expires).getTime() > now());
+    } }) {
     router.get(checkPath, lockNoStore, read, chainSession, draftOrigin, async (req, res) => {
         const { batchId, operationId } = req.params;
         if (req.method !== 'GET' || !isChainOperationId(batchId) || !isChainOperationId(operationId) ||
