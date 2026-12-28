@@ -557,7 +557,7 @@ async function withSetupIdentity(node, work, request) {
     return withClassicSetupWriter(node, aliasIds, run);
 }
 
-async function openSetupSSH(held, onIdentityStage) {
+async function openSetupSSH(held, onIdentityStage, readOnly = false) {
     const current = await readCard(held.store);
     if (!same(held.initial, current, connectionFields) ||
         !sameSetupTimestamp(held.initial, current, held.pinnedWithoutTag)) throw fail('STALE');
@@ -581,7 +581,7 @@ async function openSetupSSH(held, onIdentityStage) {
             if (!same(current, after, connectionFields) || !sameSetupTimestamp(current, after, held.pinnedWithoutTag)) throw fail('STALE');
             await verifyFence(held);
         }
-        await held.fence.beforeSetupEffects?.();
+        if (!readOnly) await held.fence.beforeSetupEffects?.();
         checkScope(held);
         conn.verifyConnection();
         held.connection = conn;
@@ -594,11 +594,51 @@ async function openSetupSSH(held, onIdentityStage) {
     }
 }
 
-async function connectSetupSSH(node, onIdentityStage) {
+function protectedSetupAdmission(node) {
     const held = scope.getStore();
     if (held?.node !== node) throw fail('STALE');
     checkScope(held);
-    return held.open ??= openSetupSSH(held, onIdentityStage).catch(error => {
+    const admitted = () => held.rebuild && require('./rebuildMode').isRebuildEnabled()
+        && require('./rebuildRelayRoleGuard').nodeSetupIdentityFence(node) === held.fence
+        && typeof held.fence.retain === 'function' && typeof held.fence.assertHeld === 'function';
+    const refusal = held.enroll ? 'Защищённый Setup требует заранее закреплённую SSH-идентичность.'
+        : !admitted() ? 'Защищённый Setup требует действующий допуск Rebuild для этой ноды.' : null;
+    const assertRosterAdmission = () => {
+        checkScope(held);
+        if (refusal || !admitted() || !held.attestedAliases
+            || !require('./protectedMainMode').isProtectedMain(node)) throw fail('STALE');
+        held.fence.assertHeld();
+    };
+    const verifyRoster = async () => {
+        assertRosterAdmission();
+        await checkedEffect(held);
+        assertRosterAdmission();
+    };
+    return {
+        refusal,
+        verifyRoster,
+        retain() { if (held.rebuild) held.fence.retain(); },
+        async beginEffects() {
+            if (!held.effectsDeferred) throw fail('STALE');
+            await verifyRoster();
+            await held.fence.beforeSetupEffects?.();
+            assertRosterAdmission();
+            held.effectsDeferred = false;
+        },
+    };
+}
+
+async function connectSetupSSH(node, onIdentityStage, readOnly = false) {
+    const held = scope.getStore();
+    if (held?.node !== node) throw fail('STALE');
+    checkScope(held);
+    if (readOnly) {
+        if (held.open || protectedSetupAdmission(node).refusal) throw fail('STALE');
+        held.effectsDeferred = true;
+    } else if (held.effectsDeferred) {
+        throw fail('STALE');
+    }
+    return held.open ??= openSetupSSH(held, onIdentityStage, readOnly).catch(error => {
         held.failure ??= error;
         throw held.failure;
     });
@@ -645,4 +685,4 @@ async function connectMaintenanceSSH(node, { requirePin = false } = {}) {
 }
 
 module.exports = { withSetupIdentity, connectSetupSSH, beginSetupMainWrite, connectMaintenanceSSH, invalidateSetupConnections,
-    verifySetupIdentity, readSetupIdentity, parseSetupApproval, NodeSetupIdentityError };
+    verifySetupIdentity, readSetupIdentity, parseSetupApproval, NodeSetupIdentityError, protectedSetupAdmission };

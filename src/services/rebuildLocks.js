@@ -200,13 +200,20 @@ async function afterPathReaders(fn) {
 // Bind internal observers to the existing writer generation; never acquire,
 // transfer or export its token for an observation.
 const applyWriter = new AsyncLocalStorage();
-function applyWriterVerifier(db) {
+function applyWriterVerifier(db, { requireNonStale = false } = {}) {
     const owner = applyWriter.getStore();
     if (!owner || !owner.sameDb(db)) throw error('REBUILD_LOCK_LOST');
-    return async () => {
+    const verify = async () => {
         if (applyWriter.getStore() !== owner) throw error('REBUILD_LOCK_LOST');
-        await owner.verify(lockRead);
+        if (requireNonStale) await owner.verify(lockRead, undefined, true);
+        else await owner.verify(lockRead);
     };
+    // The last node observation must not be followed by another Mongo query.
+    // Check only this live, already verified generation at that boundary.
+    verify.assertHeld = () => {
+        if (applyWriter.getStore() !== owner || !owner.isHeld?.(requireNonStale)) throw error('REBUILD_LOCK_LOST');
+    };
+    return verify;
 }
 function mongoStore(){return require('mongoose').connection.collection(lockName);}
 function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=MAIN_CUTOVER_JOURNAL_DIR}={}) {
@@ -505,13 +512,14 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                 throw error('REBUILD_LOCK_LOST');
             } finally { checks--; }
         };
-        const verifyCurrent=async (options,note)=>{
+        const verifyCurrent=async (options,note,requireNonStale=false)=>{
+            if(requireNonStale && (row.allowStaleUnlock || cutoverPhase))throw error('REBUILD_LOCK_LOST');
             if(cutoverPhase)return verifyCutover(note);
             if(!live || lost)throw error('REBUILD_LOCK_LOST');
             const current=await store.findOne({_id:rowId,token,...(health&&{healthOnly:true,allowStaleUnlock:false})},health||binaryUpdate?cutoverRead:options);
             // Mongo scalar equality also matches array elements; the bounded
             // observer must prove the exact original scalar generation.
-            if(!current || ((options||health||binaryUpdate) && (current._id!==rowId || current.token!==token)) ||
+            if(!current || (requireNonStale && current.allowStaleUnlock!==false) || ((options||health||binaryUpdate) && (current._id!==rowId || current.token!==token)) ||
                 (binaryUpdate && (current.allowStaleUnlock !== false || !isDeepStrictEqual(current.binaryUpdate,binaryPin))) ||
                 (health && (current.healthOnly!==true || current.allowStaleUnlock!==false || Reflect.ownKeys(current).length!==5)) ||
                 !live || lost || cutoverPhase)
@@ -703,7 +711,8 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         try {
             // A lifecycle with unconfirmed settlement must not delete its
             // exclusion record on unwind. The token is never transferred.
-            callbackResult=await applyWriter.run({sameDb,verify:verifyCurrent},()=>fn(verify,retain,binaryUpdate ? pinBinaryUpdate : undefined));
+            const isHeld = nonStale => live && !lost && !retained && (!nonStale || !row.allowStaleUnlock && !cutoverPhase);
+            callbackResult=await applyWriter.run({sameDb,verify:verifyCurrent,isHeld},()=>fn(verify,retain,binaryUpdate ? pinBinaryUpdate : undefined));
             completed=true;
             return callbackResult;
         } finally {

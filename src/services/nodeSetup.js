@@ -16,6 +16,7 @@ const { buildAgentConfig } = require('./buildAgentConfig');
 const { writeExecStdin, discardLateExecStream } = require('./sshExecStdin');
 const { writeSetupSftpFile, grantConfigAccess } = require('./sftpWrite');
 const { withSetupIdentity, connectSetupSSH, beginSetupMainWrite, verifySetupIdentity, NodeSetupIdentityError } = require('./nodeSetupIdentity');
+const protectedMainReceipt = Symbol('protectedMainReceipt');
 const { confirmMainWrite, MARK_UNCONFIRMED } = require('./mainDrift');
 
 // Live reporting is advisory. Never await the journal or expose remote text to it.
@@ -29,13 +30,13 @@ function setupCommandLog(progress) {
     } catch { /* Ignore a broken observer. */ }
 }
 
-async function connectReportedSetupSSH(node, progress, report) {
+async function connectReportedSetupSSH(node, progress, report, readOnly = false) {
     report?.('ssh-opening');
     const conn = await connectSetupSSH(node, () => {
         report?.('ssh-ready'); // The SSH handshake and user authentication completed.
         progress?.advance('identity', node.name);
         report?.('identity-begin');
-    });
+    }, ...(readOnly ? [true] : []));
     report?.('identity-ready'); // Machine identity and the Setup scope have been checked.
     return conn;
 }
@@ -988,14 +989,21 @@ async function getNodeLogs(node, lines = 50) {
 
 const xrayInstallMarkers = ['core-xray-fetch-installer', 'core-xray-run-installer'];
 const xrayAlreadyInstalled = 'core-xray-already-installed';
-const xrayInstallScript = (needsPython, observe) => `#!/bin/bash
+const xrayInstallScript = (needsPython, observe, protectedMain) => `#!/bin/bash
 
 echo "=== [1/4] Installing Xray-core ==="
 echo "Checking system..."
 echo "OS: $(cat /etc/os-release 2>/dev/null | grep PRETTY_NAME | cut -d'"' -f2 || uname -a)"
 echo "Arch: $(uname -m)"
 
-${needsPython ? `# Keep Python prerequisites in the existing Debian package step.
+${protectedMain ? `# Install the protected publisher prerequisites before any MAIN work.
+check_python() { /usr/bin/python3 -IB -c 'import fcntl,hashlib,json,lzma,select,zlib'; }
+if ! command -v curl &> /dev/null || ! check_python 2>/dev/null; then
+    if command -v apt-get &> /dev/null; then apt-get update && apt-get install -y curl python3 || exit 1
+    elif command -v yum &> /dev/null; then yum install -y curl python3 || exit 1
+    else apk add curl python3 || exit 1; fi
+    check_python 2>/dev/null || exit 1
+fi` : `${needsPython ? `# Keep Python prerequisites in the existing Debian package step.
 if command -v apt-get &> /dev/null; then
     check_python() { /usr/bin/python3 -IB -c 'import lzma,hashlib,json,select'; }
     if ! command -v curl &> /dev/null ||
@@ -1007,7 +1015,7 @@ if command -v apt-get &> /dev/null; then
 el` : ''}if ! command -v curl &> /dev/null; then
     echo "curl not found, installing..."
     apt-get update && apt-get install -y curl || yum install -y curl || apk add curl
-fi
+fi`}
 
 if ! command -v xray &> /dev/null; then
     echo "Xray not found. Installing via official script..."
@@ -1146,12 +1154,29 @@ echo "ACME setup completed for \${DOMAIN}"
  * @param {Object} options - { restartService, exitOnly }
  * @returns {{ success, serviceVerified, logs, realityKeys? }}
  */
+function checkedSetupMainMode(node) {
+    const mode = require('./protectedMainMode');
+    const protectedMain = mode.isProtectedMain(node);
+    if (protectedMain && !require('./rebuildMode').isRebuildEnabled()) {
+        throw mode.protectedMainError('PROTECTED_MAIN_REBUILD_REQUIRED');
+    }
+    return protectedMain;
+}
+
 function setupXrayNode(node, options = {}) {
+    checkedSetupMainMode(node);
     return withSetupIdentity(node, () => setupXrayNodeLocked(node, options));
 }
 
 async function setupXrayNodeLocked(node, options) {
     const { restartService = true, exitOnly = false, progress } = options;
+    const protectedMain = checkedSetupMainMode(node);
+    let mainWritten = null;
+    let xrayRestarted = null;
+    let mainReceipt;
+    let admission;
+    let inboundPlan;
+    const protectedResult = () => protectedMain ? { mainWritten, xrayRestarted, ...(mainReceipt && { [protectedMainReceipt]: mainReceipt }) } : {};
     const report = setupCommandLog(progress);
 
     const logs = [];
@@ -1192,15 +1217,92 @@ async function setupXrayNodeLocked(node, options) {
 
     let conn;
     let generatedKeys = null;
+    let protectedCandidate;
+    let realityUpdates;
+    const prepareReality = () => {
+        const xrayCfg = node.xray || {};
+        const updates = {};
+        if (xrayCfg.security === 'reality') {
+            // Generate x25519 keys if not set (locally, no dependency on xray binary)
+            if (!xrayCfg.realityPrivateKey) {
+                log('Generating x25519 Reality keys...');
+                generatedKeys = cryptoService.generateX25519KeysLocal();
+                log('Reality keys generated');
+                updates['xray.realityPrivateKey'] = generatedKeys.privateKey;
+                updates['xray.realityPublicKey'] = generatedKeys.publicKey;
+                node.xray = { ...node.xray, realityPrivateKey: generatedKeys.privateKey, realityPublicKey: generatedKeys.publicKey };
+            }
+
+            // Generate shortId if not set or only contains empty string
+            const currentShortIds = xrayCfg.realityShortIds || [''];
+            const hasRealShortId = currentShortIds.some(id => id && id.length > 0);
+            if (!hasRealShortId) {
+                const shortId = require('crypto').randomBytes(8).toString('hex'); // 16 hex chars
+                log('Reality shortId generated');
+                updates['xray.realityShortIds'] = ['', shortId]; // empty + random
+                node.xray = { ...node.xray, realityShortIds: ['', shortId] };
+            }
+
+        }
+        return updates;
+    };
+    const generateSetupConfig = async (generator) => {
+        const syncService = require('./syncService');
+        // Lazy-load manualKey for nodes using tlsSource==='manual' since the
+        // private key is select:false at the schema layer.
+        if (typeof syncService.ensureManualKeyLoaded === 'function') {
+            await syncService.ensureManualKeyLoaded(node);
+        }
+        const users = protectedMain
+            ? await require('./protectedXrayRoster').readProtectedXrayRoster(node, require('../models/hyUserModel'), admission.verifyRoster)
+            : await syncService._getUsersForNode(node);
+        try {
+            const generationNode = await require('./vlessServerConfig').loadVlessServerKeys(node);
+            return { users, configContent: generator.generateXrayConfigWithApi(generationNode, users) };
+        } catch (genErr) {
+            if (genErr.code === 'PANEL_CERT_UNAVAILABLE' || genErr.code === 'MANUAL_CERT_UNAVAILABLE') {
+                const human = genErr.code === 'PANEL_CERT_UNAVAILABLE'
+                    ? `Panel certificate is not available on disk yet — issue/renew the panel cert (${config.PANEL_DOMAIN || '<PANEL_DOMAIN unset>'}) and re-run install.`
+                    : 'Manual TLS PEM is missing — paste both certificate and private key in the node form before installing.';
+                throw new XraySetupError(human);
+            }
+            throw new XraySetupError('Не удалось сформировать конфигурацию Xray.');
+        }
+    };
     const { CONFIG_PATH, XraySetupError, checkedExec, seedBridgeMainCommand, prepareAccessCommand, writeConfigCommand,
-        selfSignedCommand, restartCommand } = xraySetupRuntime;
+        selfSignedCommand, restartCommand, protectedSeedBridgeMainCommand, captureConfig, applyMain, admitProtectedMain } = xraySetupRuntime;
     const exec = (command, opts) => execSSH(conn, command, opts);
 
     try {
+        if (protectedMain && node.initScript) {
+            throw new XraySetupError('Защищённый Setup не запускает пользовательский init-скрипт: он может изменить MAIN.');
+        }
+        if (protectedMain) {
+            admission = require('./nodeSetupIdentity').protectedSetupAdmission(node);
+            if (admission.refusal) throw new XraySetupError(admission.refusal);
+            if (!exitOnly) {
+                const { inbounds, inbound_tag } = buildAgentConfig(node);
+                const tags = inbounds.map(row => row.tag);
+                if (new Set(tags).size !== tags.length || tags.some(tag => typeof tag !== 'string' || !tag
+                    || /^(?:bridge-conn-|conn-down-|fwd-hop-|cascade-in-)/.test(tag))) {
+                    throw new XraySetupError('Защищённый Setup: тег управляемого входа повторяется или зарезервирован для туннеля.');
+                }
+                inboundPlan = { inbounds, inbound_tag };
+            }
+        }
         progress?.advance('ssh-connect', node.name);
         log('Connecting via SSH...');
-        conn = await connectReportedSetupSSH(node, progress, report);
+        conn = await connectReportedSetupSSH(node, progress, report, protectedMain);
         log('SSH connected');
+        if (protectedMain) {
+            await admitProtectedMain(exec, exitOnly);
+            if (!exitOnly) {
+                realityUpdates = prepareReality();
+                protectedCandidate = await generateSetupConfig(configGenerator);
+                xraySetupRuntime.validateProtectedCandidate(protectedCandidate.configContent, inboundPlan);
+            }
+            await admission.beginEffects();
+        }
 
         // Init, bridge seed and the upstream installer can all change MAIN.
         // In exit-only mode none of them proves which bytes were published.
@@ -1211,13 +1313,13 @@ async function setupXrayNodeLocked(node, options) {
         report?.('core-xray-prepare');
 
         if (exitOnly) {
-            await checkedExec(exec, seedBridgeMainCommand, 'Не удалось подготовить начальный профиль Xray для bridge.');
+            await (protectedMain ? xraySetupRuntime.checkedProtectedExec : checkedExec)(exec, protectedMain ? protectedSeedBridgeMainCommand : seedBridgeMainCommand, 'Не удалось подготовить начальный профиль Xray для bridge.');
         }
 
         // Install Xray
         log('Installing Xray-core...');
         const markers = report && setupMarkerReader(xrayInstallMarkers, report, xrayAlreadyInstalled);
-        const installOutput = await checkedExec(exec, xrayInstallScript(exitOnly || ['bridge', 'relay'].includes(node.cascadeRole), markers),
+        const installOutput = await checkedExec(exec, xrayInstallScript(exitOnly || ['bridge', 'relay'].includes(node.cascadeRole), markers, protectedMain),
             'Не удалось установить Xray-core.', { timeoutMs: 0, usePhaseCodes: false, [setupMarkers]: markers });
         report?.('core-xray-ready');
         log('Xray-core installed');
@@ -1227,9 +1329,11 @@ async function setupXrayNodeLocked(node, options) {
 
         progress?.advance('node-config', node.name);
         report?.('node-config-begin');
-        const configGenerator = require('./configGenerator');
-        const prepareAccess = () => checkedExec(exec,
-            prepareAccessCommand(configGenerator.generateXraySystemdService(), { exitOnly }),
+        const setupGenerator = require('./configGenerator');
+        // Pin the installed preimage before any protected access metadata edit.
+        const expectedMain = protectedMain ? await captureConfig(exec) : null;
+        const prepareAccess = () => (protectedMain ? xraySetupRuntime.checkedProtectedExec : checkedExec)(exec,
+            prepareAccessCommand(setupGenerator.generateXraySystemdService(), protectedMain ? { exitOnly, protectedMain } : { exitOnly }),
             'Не удалось подготовить права доступа службы Xray.');
 
         // Cascade owns the actual config and service activation on exit nodes.
@@ -1241,67 +1345,18 @@ async function setupXrayNodeLocked(node, options) {
             return { success: true, serviceVerified: false, logs, realityKeys: null };
         }
 
-        // Generate Reality keys and shortId if needed
         const xrayCfg = node.xray || {};
-        if (xrayCfg.security === 'reality') {
-            const updates = {};
-            let needsUpdate = false;
-
-            // Generate x25519 keys if not set (locally, no dependency on xray binary)
-            if (!xrayCfg.realityPrivateKey) {
-                log('Generating x25519 Reality keys...');
-                generatedKeys = cryptoService.generateX25519KeysLocal();
-                log('Reality keys generated');
-                updates['xray.realityPrivateKey'] = generatedKeys.privateKey;
-                updates['xray.realityPublicKey'] = generatedKeys.publicKey;
-                node.xray = { ...node.xray, realityPrivateKey: generatedKeys.privateKey, realityPublicKey: generatedKeys.publicKey };
-                needsUpdate = true;
-            }
-
-            // Generate shortId if not set or only contains empty string
-            const currentShortIds = xrayCfg.realityShortIds || [''];
-            const hasRealShortId = currentShortIds.some(id => id && id.length > 0);
-            if (!hasRealShortId) {
-                const shortId = require('crypto').randomBytes(8).toString('hex'); // 16 hex chars
-                log('Reality shortId generated');
-                updates['xray.realityShortIds'] = ['', shortId]; // empty + random
-                node.xray = { ...node.xray, realityShortIds: ['', shortId] };
-                needsUpdate = true;
-            }
-
-            // Save to DB
-            if (needsUpdate) {
-                const HyNode = require('../models/hyNodeModel');
-                await verifySetupIdentity(node);
-                await HyNode.updateOne({ _id: node._id }, { $set: updates });
-                log('Reality settings saved to database');
-            }
+        const updates = protectedMain ? realityUpdates : prepareReality();
+        if (Object.keys(updates).length) {
+            const HyNode = require('../models/hyNodeModel');
+            await verifySetupIdentity(node);
+            await HyNode.updateOne({ _id: node._id }, { $set: updates });
+            log('Reality settings saved to database');
         }
-
-        // Generate and upload config
         log('Generating Xray config...');
         const inlineTls = xrayCfg.security === 'tls' && ['panel', 'manual'].includes(xrayCfg.tlsSource || 'panel');
         if (inlineTls) report?.('node-tls-begin');
-        const syncService = require('./syncService');
-        // Lazy-load manualKey for nodes using tlsSource==='manual' since the
-        // private key is select:false at the schema layer.
-        if (typeof syncService.ensureManualKeyLoaded === 'function') {
-            await syncService.ensureManualKeyLoaded(node);
-        }
-        const users = await syncService._getUsersForNode(node);
-        let configContent;
-        try {
-            const generationNode = await require('./vlessServerConfig').loadVlessServerKeys(node);
-            configContent = configGenerator.generateXrayConfigWithApi(generationNode, users);
-        } catch (genErr) {
-            if (genErr.code === 'PANEL_CERT_UNAVAILABLE' || genErr.code === 'MANUAL_CERT_UNAVAILABLE') {
-                const human = genErr.code === 'PANEL_CERT_UNAVAILABLE'
-                    ? `Panel certificate is not available on disk yet — issue/renew the panel cert (${config.PANEL_DOMAIN || '<PANEL_DOMAIN unset>'}) and re-run install.`
-                    : 'Manual TLS PEM is missing — paste both certificate and private key in the node form before installing.';
-                throw new XraySetupError(human);
-            }
-            throw new XraySetupError('Не удалось сформировать конфигурацию Xray.');
-        }
+        const { configContent, users } = protectedMain ? protectedCandidate : await generateSetupConfig(setupGenerator);
         const access = await prepareAccess();
         const gid = /^XRAY_GID=(0|[1-9][0-9]{0,9})\n$/.exec(access)?.[1];
         if (!gid || Number(gid) >= 4294967295) throw new XraySetupError('Не удалось подтвердить группу доступа к конфигурации Xray.');
@@ -1340,16 +1395,18 @@ async function setupXrayNodeLocked(node, options) {
 
         // Stream bytes into a private same-filesystem stage; publish config.json
         // only once the complete upload and private permissions are in place.
-        const cardWrite = await require('./classicCardMainOwnership').prepareCardMain({ node, base: JSON.parse(configContent) });
-        await checkedExec(exec, writeConfigCommand(gid, Buffer.byteLength(configContent)),
-            'Не удалось безопасно записать config.json для Xray.', { stdin: configContent });
-        // No extra agent stop/restart here. An existing writer may still
-        // flush; a later checked Sync can settle the retained union.
-        if (!cardWrite?.needsReadback) await cardWrite?.confirm?.();
-        await confirmMainWrite(mainWrite, node._id, configContent, 'publication');
-        if (inlineTls) report?.('node-tls-ready');
-        report?.('node-config-ready');
-        log(`Config uploaded to ${CONFIG_PATH} (${users.length} users)`);
+        if (!protectedMain) {
+            const cardWrite = await require('./classicCardMainOwnership').prepareCardMain({ node, base: JSON.parse(configContent) });
+            await checkedExec(exec, writeConfigCommand(gid, Buffer.byteLength(configContent)),
+                'Не удалось безопасно записать config.json для Xray.', { stdin: configContent });
+            // No extra agent stop/restart here. An existing writer may still
+            // flush; a later checked Sync can settle the retained union.
+            if (!cardWrite?.needsReadback) await cardWrite?.confirm?.();
+            await confirmMainWrite(mainWrite, node._id, configContent, 'publication');
+            if (inlineTls) report?.('node-tls-ready');
+            report?.('node-config-ready');
+            log(`Config uploaded to ${CONFIG_PATH} (${users.length} users)`);
+        }
 
         // Collect all client-facing ports: main inbound + extra inbounds.
         // apiPort is local-only (127.0.0.1) and does not need a firewall rule.
@@ -1382,7 +1439,25 @@ echo "Done: Firewall configured"
         `);
         log('Firewall configured');
 
-        if (restartService) {
+        if (protectedMain) {
+            await admission.verifyRoster();
+            const status = await applyMain(exec, gid, configContent, expectedMain, Boolean(restartService), inboundPlan, admission.retain);
+            mainReceipt = status.receipt;
+            mainWritten = status.written;
+            xrayRestarted = status.restarted;
+            if (mainWritten) {
+                await confirmMainWrite(mainWrite, node._id, configContent, 'publication');
+                if (inlineTls) report?.('node-tls-ready');
+                report?.('node-config-ready');
+                log(`Config uploaded to ${CONFIG_PATH}`);
+            }
+            if (restartService && mainWritten) {
+                progress?.advance('service-start', node.name);
+                report?.('service-start-begin');
+                if (xrayRestarted) report?.('service-start-ready');
+            }
+            if (status.error) throw new XraySetupError(status.error);
+        } else if (restartService) {
             progress?.advance('service-start', node.name);
             log('Перезапуск и проверка xray.service…');
             report?.('service-start-begin');
@@ -1399,13 +1474,14 @@ echo "Done: Firewall configured"
             await Settings.update({ lastInitScript: node.initScript }).catch(() => {});
         }
 
-        return { success: true, serviceVerified: Boolean(restartService), logs, realityKeys: generatedKeys };
+        return { success: true, serviceVerified: Boolean(restartService), logs, realityKeys: generatedKeys, ...protectedResult() };
 
     } catch (error) {
         if (error instanceof NodeSetupIdentityError || error?.code === MARK_UNCONFIRMED) throw error;
-        const message = error instanceof XraySetupError ? error.message : 'Не удалось завершить настройку Xray. Проверьте SSH и настройки ноды.';
+        const message = error instanceof XraySetupError || (protectedMain && error?.code === 'PROTECTED_MAIN_SETUP_NAME_COLLISION')
+            ? error.message : 'Не удалось завершить настройку Xray. Проверьте SSH и настройки ноды.';
         log(`Error: ${message}`);
-        return { success: false, serviceVerified: false, error: message, logs, realityKeys: generatedKeys };
+        return { success: false, serviceVerified: false, error: message, logs, realityKeys: generatedKeys, ...protectedResult() };
     }
 }
 
@@ -1530,7 +1606,8 @@ async function installCCAgent(node, token, panelSource, sameVps, log, nodeLock) 
     }, nodeLock);
 }
 
-async function installCCAgentFromSource(conn, node, token, panelSource, sameVps, log, kit, report) {
+async function installCCAgentFromSource(conn, node, token, panelSource, sameVps, log, kit, report, receipt) {
+    const protectedDigest = receipt?.digest;
     const agentPort = (node.xray || {}).agentPort || 62080;
     const useTls = (node.xray || {}).agentTls !== false;
     const apiPort = (node.xray || {}).apiPort || 61000;
@@ -1575,12 +1652,14 @@ fi`;
         firewallRules += '\n' + IPTABLES_SAVE_SNIPPET;
     }
 
+    let downloadResult;
+    if (!protectedDigest) {
     // Step 1: The offline branch cannot enter the GitHub downloader, even on failure.
     log(kit ? 'Installing cc-agent from verified MAIN kit...' : 'Downloading cc-agent binary...');
     const binaryMarkers = !kit && report && setupMarkerReader(['agent-fetch', 'agent-binary-install', 'agent-binary-ready'], code => {
         if (code !== 'agent-binary-ready') report(code);
     });
-    const downloadResult = kit
+    downloadResult = kit
         ? await offlineAgentKit.installSelectedKit(kit, (cmd, opts) => {
             // The architecture read is not a transfer. Report only the actual kit stdin command.
             if (opts?.stdin !== undefined) report?.('agent-transfer', Buffer.isBuffer(opts.stdin) ? opts.stdin.length : undefined);
@@ -1635,14 +1714,20 @@ ls -la /usr/local/bin/cc-agent
     // The online downloader's final ls alone can see a previous binary after a failed mv.
     if (kit || binaryMarkers?.complete()) report?.('agent-binary-ready');
     log(kit ? 'Verified offline binary installed' : 'Binary downloaded');
+    }
 
     // Step 2: Write config
     log('Writing agent config...');
     report?.('agent-config-begin');
-    const agentDirs = await execSSH(conn, 'mkdir -p /etc/cc-agent /var/lib/cc-agent');
-    await uploadFile(conn, configJson, '/etc/cc-agent/config.json');
-    const agentMode = await execSSH(conn, 'chmod 600 /etc/cc-agent/config.json');
-    if (agentDirs.success && agentMode.success) report?.('agent-config-ready');
+    if (protectedDigest) {
+        await xraySetupRuntime.configureProtectedAgent((cmd, opts) => execSSH(conn, cmd, opts), protectedDigest, configJson);
+        report?.('agent-config-ready');
+    } else {
+        const agentDirs = await execSSH(conn, 'mkdir -p /etc/cc-agent /var/lib/cc-agent');
+        await uploadFile(conn, configJson, '/etc/cc-agent/config.json');
+        const agentMode = await execSSH(conn, 'chmod 600 /etc/cc-agent/config.json');
+        if (agentDirs.success && agentMode.success) report?.('agent-config-ready');
+    }
     log('Config written');
 
     // Step 3: Generate TLS cert if needed
@@ -1651,18 +1736,20 @@ ls -la /usr/local/bin/cc-agent
         const tlsMarkers = report && setupMarkerReader(['agent-tls-ready']);
         report?.('agent-tls-begin');
         const tlsResult = await execSSH(conn, `
-openssl req -x509 -nodes -newkey rsa:2048 \
+${protectedDigest ? 'set -e\n' : ''}openssl req -x509 -nodes -newkey rsa:2048 \
     -keyout /etc/cc-agent/key.pem \
     -out /etc/cc-agent/cert.pem \
     -subj "/CN=cc-agent" -days 36500 2>&1
 ${tlsMarkers ? 'cc_setup_openssl_status=$?\n' : ''}chmod 600 /etc/cc-agent/key.pem /etc/cc-agent/cert.pem
 ${tlsMarkers ? `if [ "$?" -eq 0 ] && [ "$cc_setup_openssl_status" -eq 0 ]; then ${printSetupMarker('agent-tls-ready')}; fi\n` : ''}echo "OK: TLS cert generated"
 `, { [setupMarkers]: tlsMarkers });
+        if (protectedDigest && !tlsResult.success) throw new Error('Не удалось создать TLS-сертификат защищённого cc-agent.');
         if (tlsResult.success && tlsMarkers?.complete()) report('agent-tls-ready');
         log('TLS certificate ready');
     }
 
-    // Step 4: Install systemd service
+    // Step 4: Install systemd service only in the stock lane.
+    if (!protectedDigest) {
     log('Installing systemd service...');
     const serviceUnit = `[Unit]
 Description=CC Xray Agent
@@ -1682,6 +1769,7 @@ WantedBy=multi-user.target
     await uploadFile(conn, serviceUnit, '/etc/systemd/system/cc-agent.service');
     report?.('agent-unit-ready');
     log('Service unit installed');
+    }
 
     // Step 5: Firewall + start service
     log('Configuring firewall and starting service...');
@@ -1689,6 +1777,18 @@ WantedBy=multi-user.target
     const startMarkers = report && setupMarkerReader([firewallStage, 'agent-start-begin', 'agent-start-ready'], code => {
         if (code !== 'agent-start-ready') report(code);
     });
+    if (protectedDigest) {
+        const exec = (cmd, opts) => execSSH(conn, cmd, opts);
+        await xraySetupRuntime.prestartProtectedAgent(exec, receipt);
+        await xraySetupRuntime.checkedProtectedExec(exec, `
+${startMarkers ? `${printSetupMarker(firewallStage)}\n` : ''}${firewallRules}
+${startMarkers ? `${printSetupMarker('agent-start-begin')}\n` : ''}systemctl restart cc-agent.service || exit 54
+sleep 4
+`, 'Перезапуск защищённого cc-agent не подтверждён.', { [setupMarkers]: startMarkers });
+        await xraySetupRuntime.verifyProtectedMain(exec, receipt);
+        report?.('agent-start-ready');
+        return { success: true, agentVersion: node.agentVersion || 'installed', output: '' };
+    }
     const startResult = await execSSH(conn, `
 ${startMarkers ? `${printSetupMarker(firewallStage)}\n` : ''}${firewallRules}
 systemctl daemon-reload
@@ -1717,6 +1817,7 @@ fi
  * Extends setupXrayNode to also install the agent.
  */
 async function setupXrayNodeWithAgent(node, { nodeLock, ...options } = {}) {
+    checkedSetupMainMode(node);
     const { withClassicAgentWriter } = require('./rebuildLocks');
     return withClassicAgentWriter(node._id,
         () => withSetupIdentity(node, () => setupXrayNodeWithAgentLocked(node, options)), nodeLock);
@@ -1727,17 +1828,22 @@ async function setupXrayNodeWithAgentLocked(node, options) {
     const report = setupCommandLog(options.progress);
     // Validate the whole selected kit before even provisioning a token or starting Xray setup.
     let kit;
-    try { kit = await offlineAgentKit.loadSelectedKit(); }
+    const protectedMain = checkedSetupMainMode(node);
+    try { if (!protectedMain) kit = await offlineAgentKit.loadSelectedKit(); }
     catch (error) { return { success: false, error: error.message, logs: [error.message] }; }
 
     const result = await setupXrayNodeLocked(node, { ...options, async beforeInstall() {
         await options.beforeInstall?.();
+        if (protectedMain && options.exitOnly) return;
         // Token persistence can update the card version; it must not run before
         // the first-session identity readback and compare-and-set.
         await verifySetupIdentity(node);
         ({ token: agentToken } = await ensureXrayAgentToken(node));
     } });
-    if (!result.success) return result;
+    if (!result.success || protectedMain && options.exitOnly) return result;
+    const receipt = result[protectedMainReceipt];
+    const admission = protectedMain && require('./nodeSetupIdentity').protectedSetupAdmission(node);
+    if (protectedMain && !receipt) return { ...result, success: false, error: 'Нет квитанции защищённой записи MAIN.' };
 
     const log = (msg) => {
         const line = `[${new Date().toISOString()}] ${msg}`;
@@ -1765,7 +1871,7 @@ async function setupXrayNodeWithAgentLocked(node, options) {
         }
 
         log('Installing CC Agent...');
-        const agentResult = await installCCAgentFromSource(conn, node, agentToken, panelSource, sameVps, log, kit, report);
+        const agentResult = await installCCAgentFromSource(conn, node, agentToken, panelSource, sameVps, log, kit, report, receipt);
         if (agentResult.output) {
             result.logs.push(agentResult.output);
         }
@@ -1781,7 +1887,9 @@ async function setupXrayNodeWithAgentLocked(node, options) {
             // Recheck the composed setup's final state; never restart a second time here.
             result.serviceVerified = false;
             report?.('verify-begin');
-            await xraySetupRuntime.checkedExec((cmd, opts) => execSSH(conn, cmd, opts), xraySetupRuntime.verifyCommand,
+            const exec = (cmd, opts) => execSSH(conn, cmd, opts);
+            if (receipt) await xraySetupRuntime.verifyProtectedMain(exec, receipt);
+            else await xraySetupRuntime.checkedExec(exec, xraySetupRuntime.verifyCommand,
                 'После установки агента не удалось проверить xray.service.');
             result.serviceVerified = true;
             report?.('verify-ready');
@@ -1801,11 +1909,12 @@ async function setupXrayNodeWithAgentLocked(node, options) {
         result.agentToken = agentToken;
 
     } catch (error) {
+        if (protectedMain) admission.retain();
         if (error instanceof NodeSetupIdentityError) throw error;
         const line = `[${new Date().toISOString()}] Agent install error: ${error.message}`;
         result.logs.push(line);
         logger.error(`[AgentSetup] ${error.message}`);
-        return { ...result, success: false, error: error.message };
+        return { ...result, success: false, ...(protectedMain && { serviceVerified: false }), error: error.message };
     }
 
     return result;

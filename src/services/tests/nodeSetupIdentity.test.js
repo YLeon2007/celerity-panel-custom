@@ -412,6 +412,47 @@ test('borrowed Rebuild Setup stops when the original writer is replaced between 
     assert.equal(remote.commands.length, 2);
 });
 
+test('protected Rebuild Setup refuses a borrowed admission even with retain before SSH', async t => {
+    const old = process.env.C3_REBUILD_ENABLED;
+    process.env.C3_REBUILD_ENABLED = 'true';
+    t.after(() => { if (old === undefined) delete process.env.C3_REBUILD_ENABLED; else process.env.C3_REBUILD_ENABLED = old; });
+    const guard = require('../rebuildRelayRoleGuard');
+    t.mock.method(guard, 'borrowPinnedSetupWriter', () => ({ verify: async () => true, assertHeld() {}, retain() {} }));
+    const remote = await peer(t);
+    const row = card(remote, { machineId, sshHostKeySha256: remote.pin });
+    cards(t, row);
+    t.mock.method(require('../protectedMainMode'), 'isProtectedMain', value => String(value?._id ?? value) === id);
+    const result = await setup.setupXrayNode(row, { exitOnly: true,
+        beforeInstall() { assert.fail('protected preflight did not reject the borrowed writer'); } });
+    assert.equal(result.success, false);
+    assert.match(result.error, /действующий допуск Rebuild для этой ноды/);
+    assert.equal(remote.sessions, 0);
+    assert.deepEqual(remote.commands, []);
+});
+
+test('unknown protected MAIN outcome retains the exact Rebuild Setup admission', async t => {
+    const old = process.env.C3_REBUILD_ENABLED;
+    process.env.C3_REBUILD_ENABLED = 'true';
+    t.after(() => { if (old === undefined) delete process.env.C3_REBUILD_ENABLED; else process.env.C3_REBUILD_ENABLED = old; });
+    const guard = require('../rebuildRelayRoleGuard');
+    const { withSetupIdentity, protectedSetupAdmission } = require('../nodeSetupIdentity');
+    const { applyMain } = require('../xraySetupRuntime');
+    const remote = await peer(t);
+    const row = card(remote, { machineId, sshHostKeySha256: remote.pin });
+    cards(t, row);
+    let retained = 0;
+    const original = { verify: async () => true, assertHeld() {}, retain() { assert.equal(this, original); retained++; } };
+    t.mock.method(guard, 'nodeSetupIdentityFence', node => node === row ? original : assert.fail('wrong node'));
+    await withSetupIdentity(row, async () => {
+        const admission = protectedSetupAdmission(row);
+        assert.equal(admission.refusal, null);
+        await assert.rejects(applyMain(async () => { throw new Error('fixture: SSH vanished after dispatch'); },
+            401, '{}', '0'.repeat(64), true, { inbound_tag: 'managed', inbounds: [{ tag: 'managed', flow: '' }] },
+            admission.retain), /Не получен итог защищённой записи/);
+    });
+    assert.equal(retained, 1);
+});
+
 test('Classic Setup refuses a linked alias without connecting to a verified peer', async t => {
     const remote = await peer(t);
     const row = card(remote, { machineId, sshHostKeySha256: remote.pin });

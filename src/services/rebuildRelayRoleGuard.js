@@ -248,12 +248,16 @@ async function withNodeWrite(nodeId, write, { bareDelete = false, requireRemoval
         currentWrites.set(node, verify);
         if (fullSetup) {
             const ownsNode = nodeLockVerifier(nodeId);
-            const verifyWriter = applyWriterVerifier(Node.db);
+            const protectedSetup = require('./protectedMainMode').isProtectedMain(node);
+            const verifyWriter = protectedSetup ? applyWriterVerifier(Node.db, { requireNonStale: true }) : applyWriterVerifier(Node.db);
             setupIdentityFences.set(node, Object.freeze({ retain, async verify() {
                 if (!ownsNode() || !validateRebuildMode()) throw fail('REBUILD_LOCK_LOST');
                 await verifyWriter();
                 if (!ownsNode()) throw fail('REBUILD_LOCK_LOST');
-            } }));
+            }, ...(protectedSetup && { assertHeld() {
+                if (!ownsNode() || !validateRebuildMode()) throw fail('REBUILD_LOCK_LOST');
+                verifyWriter.assertHeld();
+            } }) }));
         }
         try { return await write(options, node, verify, nodeLock); }
         finally {

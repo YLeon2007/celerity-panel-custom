@@ -145,7 +145,7 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false, certMtime }
             } } },
             get './rebuildRelayRoleGuard'() { return guard; },
         }, ['node:async_hooks', 'node:crypto', 'node:util', './nodeSetupIdentityErrors', './rebuildRelayAuthorization',
-            './rebuildPortalIdentityReferences', './rebuildMode', './mainDrift']),
+            './rebuildPortalIdentityReferences', './rebuildMode', './mainDrift', './protectedMainMode']),
         './xraySetupRuntime': {}, './offlineAgentKit': { async loadSelectedKit() { event('install admission'); throw kitFailure; } },
         './accessLogs/provisionService': { async buildNodeAccessLogsConfig() { event('access logs read'); return { enabled: false }; } },
         net: { createConnection() {
@@ -155,7 +155,7 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false, certMtime }
             else queueMicrotask(() => socket.emit('connect'));
             return socket;
         } },
-    }, ['fs', 'path', './sshExecStdin', './sftpWrite', './buildAgentConfig', './rebuildLocks', './mainDrift']);
+    }, ['fs', 'path', './sshExecStdin', './sftpWrite', './buildAgentConfig', './rebuildLocks', './mainDrift', './protectedMainMode']);
     const inert = names => Object.fromEntries(names.map(name => [name, {}]));
     const guard = load('../rebuildRelayRoleGuard', { ...inert(['./rebuildRelayCounts', './rebuildAccountExitGuard',
         './rebuildRelayBackendStore', './rebuildExtraInboundExitStore']), '../middleware/i18n': { t: key => key }, '../models/hyNodeModel': Node,
@@ -173,7 +173,7 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false, certMtime }
         './rebuildClientConfigOwnership': {},
         './rebuildNodeDeleteGuard': { describeStockNodeDeleteError() {} },
         './rebuildExit': { exitRefusalForError() {} },
-    }, ['node:crypto', 'node:util', './rebuildMode', './rebuildLocks', './rebuildRelayReserveAdmission']);
+    }, ['node:crypto', 'node:util', './rebuildMode', './rebuildLocks', './rebuildRelayReserveAdmission', './protectedMainMode']);
     const sync = load('../syncService', {
         '../models/hyNodeModel': Node, '../models/hyUserModel': {
             find(filter) {

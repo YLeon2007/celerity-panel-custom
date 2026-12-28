@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const { panelAdminFixture } = require('./helpers/panelAdminFixture');
 const { EventEmitter } = require('node:events');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const { createRequire, wrap } = require('node:module');
 const path = require('node:path');
@@ -31,9 +32,9 @@ test.beforeEach(t => {
 });
 
 function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fail, missing = false, nodeId = id,
-    installer, observer, offline = false, weakSuccess, agentTls = false, panelSource = false }) {
+    installer, observer, offline = false, weakSuccess, agentTls = false, panelSource = false, priorAgent, trace }) {
     const node = { _id: nodeId, type, cascadeRole: role, name: 'Fixture Node', ip: '127.0.0.2',
-        ...identity.pair, ...(fail === 'identity' && { machineId: 'cd'.repeat(16) }),
+        ...identity.pair, ...(priorAgent && { agentVersion: priorAgent }), ...(fail === 'identity' && { machineId: 'cd'.repeat(16) }),
         ssh: { password: secret }, xray: { agentToken: secret, agentTls, security: 'tls', tlsSource: 'self-signed' } };
     const events = [], published = [];
     let plan, terminal, generation, opened = 'snapshot';
@@ -141,6 +142,7 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
             try { heldLock(); kind = check(() => classify(command)); }
             catch { return stream._callbacks.shift()(true); }
             mark(kind);
+            trace?.push(['exec', kind, command]);
             const complete = () => queueMicrotask(() => {
                 if (kind === 'xray-core') {
                     if (/::celerity-setup:core-xray-fetch-installer::[^\n]*\n +curl -L /.test(command) &&
@@ -163,12 +165,13 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
                     if (command.includes(marker(code))) stream.emit('data', `${marker(code)}\n`);
                 }
                 const output = kind === 'xray-access' && role !== 'bridge' ? 'XRAY_GID=401\n'
-                    : kind === 'agent-start' && fail !== kind ? 'OK: cc-agent running\n' : secret;
+                    : kind === 'agent-start' && fail !== kind ? `OK: cc-agent running\n${priorAgent && !offline ? 'cc-agent: v1.6.2\n' : ''}` : secret;
                 stream.emit('data', output);
                 stream.stderr.emit('end');
                 stream.emit('close', fail === kind ? 1 : 0);
             });
             stream.eof = () => {
+                trace?.push(['stdin', kind, Buffer.concat(stream.input).toString('hex')]);
                 check(() => {
                     assert.ok(kind === 'xray-config' || kind === 'agent-transfer');
                     assert.deepEqual(Buffer.concat(stream.input), Buffer.from(kind === 'xray-config' ? configContent : 'kit-fixture'));
@@ -190,11 +193,13 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
                     assert.equal(flags, 'w');
                     assert.equal(mode, name.endsWith('.service') ? 0o644 : 0o600);
                     mark(`upload:${name}`);
+                    trace?.push(['open', name, flags, mode]);
                     done(null, Buffer.from('handle'));
                 },
                 fchmod(_handle, _mode, done) { done(); },
                 write(_handle, _data, start, length, position, done) {
                     assert.equal(start, position);
+                    trace?.push(['write', position, Buffer.from(_data).subarray(start, start + length).toString('hex')]);
                     done(null, start + length);
                 },
                 close(_handle, done) { done(); },
@@ -214,8 +219,8 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
     }
     const model = identity.cards(selected => selected === nodeId && !missing ? node : null, {
         async findById() { mark('load-node'); return missing ? null : node; },
-        async findByIdAndUpdate() { mark('node-publication'); },
-        async updateOne() { mark('agent-publication'); },
+        async findByIdAndUpdate(...args) { mark('node-publication'); trace?.push(['node-publication', ...args]); },
+        async updateOne(...args) { mark('agent-publication'); trace?.push(['agent-publication', ...args]); },
     });
     const links = { collection: { async findOne(filter, options) {
         check(() => {
@@ -285,7 +290,7 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
             if (['nodeSetup', 'xrayNodeAutoSetup', 'nodeSetupIdentity', 'rebuildRelayRoleGuard', 'classicCardMainOwnership'].includes(leaf)) {
                 return load(`src/services/${leaf}.js`);
             }
-            if (['xraySetupRuntime', 'mainDrift', 'sshExecStdin', 'sftpWrite', 'nodeSetupIdentityErrors', 'rebuildRelayAuthorization', 'rebuildMode',
+            if (['xraySetupRuntime', 'protectedMainMode', 'protectedXrayRoster', 'mainDrift', 'sshExecStdin', 'sftpWrite', 'nodeSetupIdentityErrors', 'rebuildRelayAuthorization', 'rebuildMode',
                 'rebuildLocks', 'rebuildPortalIdentityReferences', 'classicPortalBridgeAdmission', 'l2tpExecutionAuthorization',
                 'topologyConfigOwnership', 'rebuildNodeDeleteGuard', 'rebuildExit', 'rebuildAccountExitGuard', 'rebuildClientConfigOwnership',
                 'rebuildExtraInboundExitStore', 'i18n', 'csrf'].includes(leaf) || !spec.startsWith('.')) return nativeRequire(spec);
@@ -327,6 +332,28 @@ function fixture({ locks, surface = 'panel', type = 'xray', role = 'portal', fai
             effects: events.filter(([kind]) => kind === 'effect').map(([, effect]) => effect) };
     }
     return { run };
+}
+
+for (const [name, role, priorAgent, offline, fail] of [
+    ['main-current-151', 'portal', '1.5.1', false],
+    ['main-current-161', 'portal', '1.6.1', false],
+    ['main-offline-kit', 'portal', '1.6.1', true],
+    ['bridge-current-151', 'bridge', '1.5.1', false],
+    ['bridge-current-161', 'bridge', '1.6.1', false],
+    ['main-post-agent-refused', 'portal', '1.6.1', false, 'agent-health'],
+]) {
+    test(`OFF setup parity: ${name}`, async t => {
+        const locks = classicWriterFixture(t);
+        t.mock.timers.enable({ apis: ['Date'], now: 0 });
+        const trace = [];
+        const result = await fixture({ locks, role, priorAgent, offline, fail, trace }).run();
+        const commands = trace.filter(([kind]) => kind === 'exec');
+        assert.ok(commands.length > 0);
+        assert.ok(commands.every(([, , cmd]) => !/systemctl\s+stop\s+.*cc-agent|writer-capabilities|celerity-setup-main\.service/.test(cmd)));
+        assert.equal(commands.filter(([, , cmd]) => cmd.includes('/releases/latest/download')).length, role === 'portal' && !offline ? 1 : 0);
+        assert.equal(result.terminal[0], fail ? 'unknown' : 'succeeded');
+        t.diagnostic(`OFF_SETUP_TRACE ${name} ${createHash('sha256').update(JSON.stringify({ trace, result })).digest('hex')}`);
+    });
 }
 
 test('only bounded integral file sizes on agent-transfer survive append and readback', () => {
