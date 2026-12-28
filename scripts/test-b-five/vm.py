@@ -857,12 +857,13 @@ def same_carrier(carrier, row):
 class FaultBridge:
     """Serial RPC server for one existing Fabric and one original owner."""
 
-    def __init__(self, fabric, nonce, deadline, record=lambda _: None, *, allow_cuts=True):
+    def __init__(self, fabric, nonce, deadline, record=lambda _: None, *, allow_cuts=True, exercise=None):
         self.fabric, self.nonce, self.deadline, self.record = fabric, nonce, deadline, record
         self.roster = carrier_roster()
         self.current, self.seq, self.snapshots = None, 0, 0
         self.spent, self.receipts, self.unwound = [], [], False
         self.allow_cuts = allow_cuts
+        self.exercise = exercise
 
     def __enter__(self):
         return self
@@ -930,6 +931,11 @@ class FaultBridge:
                 'snapshots': self.snapshots, 'unwound': self.unwound, 'atNs': time.monotonic_ns()}
 
 
+def activation_fault_bridge(fabric, nonce, deadline, exercise, *, record):
+    return FaultBridge(fabric, nonce, deadline, record=record,
+                       allow_cuts=exercise != l.VM_FIVE_ORDINARY, exercise=exercise)
+
+
 def read_evidence(root, pin, kind):
     l.need(type(pin) is str and re.fullmatch(r'[a-f0-9]{64}', pin), 'VM_NATIVE_EVIDENCE_PIN')
     path = root/(pin+'.json')
@@ -942,10 +948,13 @@ def read_evidence(root, pin, kind):
 def five_hold_fields(row, exercise):
     """Decode the ordinary worker's closed diagnostic labels, never a panel DTO."""
     kind, phase = row.get('kind'), row.get('phase')
-    if kind not in ('five-ppp-count-hold','five-read-hold','five-write-unknown'):
+    if kind not in ('five-ppp-count-hold','five-read-hold','five-write-unknown','five-ordinary-flow-hold'):
         return {}
     l.need(exercise == l.VM_FIVE_ORDINARY and type(phase) is str and
            row.keys() == {'nonce','seq','sha256','kind','phase'}, 'VM_FIVE_HOLD_EVENT')
+    if kind == 'five-ordinary-flow-hold':
+        l.need(phase in ('main','geo'), 'VM_FIVE_HOLD_EVENT')
+        return {'check':phase,'reason':'flow-unproved'}
     if kind == 'five-write-unknown':
         l.need(phase in ('disable','remove'), 'VM_FIVE_HOLD_EVENT')
         return {'check':phase,'reason':'write-unknown'}
@@ -1715,8 +1724,7 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel, exer
                             log.write(json.dumps({'nonce': nonce, 'atNs': time.monotonic_ns(), **event})+'\n')
                             log.flush()
                             os.fsync(log.fileno())
-                        bridge = FaultBridge(fabric, nonce, panel_deadline, record=record,
-                                             allow_cuts=exercise != l.VM_FIVE_ORDINARY)
+                        bridge = activation_fault_bridge(fabric, nonce, panel_deadline, exercise, record=record)
                         try:
                             with bridge:
                                 panel = qualify_panel(vms, rows, plan, panel_deadline,
