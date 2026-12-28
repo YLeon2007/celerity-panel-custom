@@ -140,7 +140,7 @@ async function main() {
         assert.equal(await visible(control('realityPrivateKey')), false);
         assert.deepEqual(wire, [['GET', topologyPath]], 'node selection must not call an advisory API');
         await browser.click(save);
-        await browser.wait(texts(`${scope} [role=status]`, words.portConflict));
+        await browser.wait(texts(`${scope} .nm-alert.warn[role=status]`, words.portConflict));
         const afterRefusal = wire.length;
         await browser.click(`${first} summary`);
         await browser.fill(control('mode'), 'forward');
