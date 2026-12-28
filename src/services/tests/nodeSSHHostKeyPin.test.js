@@ -89,24 +89,6 @@ test('rotation revokes previously opened pinned NodeSSH handles in both modes', 
     assert.deepEqual(counts, before);
 });
 
-test('one-shot observation vetoes after KEX without submitting exec or retrying', async t => {
-    const { node, options, counts } = await serverFixture(t);
-    const observe = extra => new NodeSSH(node, options).execObserverOnce('local-fixture', { timeout: 5000, maxOutputBytes: 64, ...extra });
-    await assert.rejects(observe({ allow: () => false }), /no longer admitted/);
-    assert.equal(counts.connections, 0);
-    await assert.rejects(observe({ verify: async () => false }), /no longer admitted/);
-    assert.equal(counts.connections, 1);
-    assert.equal(counts.exec, 0);
-    let live = true;
-    await assert.rejects(observe({ allow: () => live, verify: async () => { live = false; return true; } }), /no longer admitted/);
-    assert.equal(counts.connections, 2);
-    assert.equal(counts.exec, 0);
-    assert.deepEqual(await observe({ allow: () => true, verify: async () => true }), { code: 0, stdout: 'local-ok', stderr: '' });
-    assert.equal(counts.connections, 3);
-    assert.equal(counts.exec, 1);
-    assert.equal(counts.sftp, 0);
-});
-
 test('pinned pool request cannot reuse an existing unpinned nodeId connection', async t => {
     const { node, options, counts } = await serverFixture(t);
     const legacy = new NodeSSH(node);

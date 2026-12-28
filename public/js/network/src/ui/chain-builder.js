@@ -15,22 +15,17 @@ const button = (label, attrs = {}) => h('button.nm-btn', { type: 'button', ...at
 const field = (label, control) => h('label.nm-field', null, h('span', null, label), control);
 const PORT_CHECK_CANDIDATES = 12;
 const PORT_CHECK_TIMEOUT_MS = 12000;
-const IPV6_CHECK_TIMEOUT_MS = 26000;
 
-async function fetchObservation(path, body, token, signal) {
+async function fetchPortCheck(body, token, signal) {
     if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}(?![\s\S])/.test(token) || token !== window._networkCsrfToken) return null;
-    const url = new URL(path, window.location.origin).href;
+    const url = new URL('/api/cascade/rebuild/chain-ports/check', window.location.origin).href;
     const res = await fetch(url, {
         method: 'POST', mode: 'same-origin', credentials: 'same-origin', redirect: 'error', cache: 'no-store', signal,
         headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'x-csrf-token': token }, body: JSON.stringify(body),
     });
     if (!res.ok || res.status !== 200 || res.redirected || res.url !== url
         || !/^application\/json(?:\s*;|$)/i.test(res.headers.get('content-type') || '')) return null;
-    return res.json();
-}
-
-async function fetchPortCheck(body, token, signal) {
-    const receipt = await fetchObservation('/api/cascade/rebuild/chain-ports/check', body, token, signal);
+    const receipt = await res.json();
     if (receipt?.listenerId !== chainListener(body.sourceId, body.targetId, body.mode)
         || receipt.protocol !== (body.tunnelTransport === 'kcp' ? 'udp' : 'tcp') || receipt.tunnelPort !== body.tunnelPort
         || !['free', 'occupied'].includes(receipt.state)
@@ -198,52 +193,14 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
         const checkPort = button(text('portCheckAction'), { 'data-chain-port-check': '' });
         const usePort = button('', { 'data-chain-port-use': '', hidden: true });
         const familyHint = h('p.hint', { 'data-chain-family-hint': '' });
-        const checkIpv6 = button(text('ipv6CheckAction'), { 'data-chain-ipv6-check': '', hidden: true });
-        const ipv6Hint = h('p.hint', { 'data-chain-ipv6-live': '', role: 'status', hidden: true });
         const geoFields = h('div');
         const warning = h('p.nm-alert.warn', { hidden: true });
         const node = h('fieldset.nm-chain-hop', null, legend, portSummary, listenerHint, portHint,
-            h('div.nm-chain-row-actions', null, checkPort, usePort), liveHint, familyHint, checkIpv6, ipv6Hint,
+            h('div.nm-chain-row-actions', null, checkPort, usePort), liveHint, familyHint,
             connection.realityHint, connection.settings, geoFields, warning);
         const listener = () => chainListener(a, b, connection.mode.value);
         const portState = () => ({ listener: listener(), transport: connection.transport.value, pinned, port: port.valueAsNumber });
         let ticket, offer, localHint;
-        let ipv6Attempt;
-        function showIpv6(key) {
-            ipv6Hint.hidden = !key;
-            ipv6Hint.textContent = key ? text(key) : '';
-        }
-        function resetIpv6Check() {
-            if (ipv6Attempt) {
-                clearTimeout(ipv6Attempt.timer);
-                ipv6Attempt.controller.abort();
-                ipv6Attempt = undefined;
-            }
-            checkIpv6.disabled = false;
-            showIpv6();
-        }
-        checkIpv6.addEventListener('click', async () => {
-            if (checkIpv6.hidden || ipv6Attempt || !current() || pending || consumed) return;
-            const selection = { sourceId: a, targetId: b, mode: connection.mode.value };
-            const attempt = { controller: new AbortController() };
-            ipv6Attempt = attempt;
-            checkIpv6.disabled = true;
-            showIpv6('ipv6CheckPending');
-            const finish = receipt => {
-                if (ipv6Attempt !== attempt) return;
-                resetIpv6Check();
-                if (!current() || pending || consumed || checkIpv6.hidden || !hops.some(hop => hop.node === node)
-                    || selection.mode !== connection.mode.value) return;
-                const reachable = window._networkCsrfToken === portCheckToken && receipt?.state === 'address-reachable'
-                    && receipt.sourceId === a && receipt.targetId === b && receipt.mode === selection.mode;
-                showIpv6(reachable ? 'ipv6CheckReachable' : 'ipv6CheckUnknown');
-            };
-            attempt.timer = setTimeout(() => finish(null), IPV6_CHECK_TIMEOUT_MS);
-            let receipt;
-            try { receipt = await fetchObservation('/api/cascade/rebuild/chain-ipv6/check', selection, portCheckToken, attempt.controller.signal); }
-            catch { /* No retries. */ }
-            finish(receipt);
-        });
         function showLive(key, values) {
             liveHint.hidden = !key;
             liveHint.textContent = key ? text(key, values) : '';
@@ -319,7 +276,6 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
                 families.push(text('familyDual'));
             }
             const { dualStack, ipVersion } = connection.family();
-            checkIpv6.hidden = kcp || (!dualStack && ipVersion !== 6);
             const selected = dualStack ? text('familyDual') : `IPv${ipVersion}`;
             familyHint.textContent = [text('familySelected', { family: selected }),
                 families.length ? text('familyHint', { families: families.join(', ') }) : text('familyHintNone')].join(' ');
@@ -329,16 +285,12 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
         const editPort = () => { pin(); syncPorts(); clearIssues(); };
         port.addEventListener('input', editPort);
         keepPort.addEventListener('click', editPort);
-        const invalidateIpv6 = event => {
-            if (['mode', 'ipVersion', 'dualStack', 'tunnelTransport'].includes(event.target.name)) resetIpv6Check();
-        };
-        connection.settings.addEventListener('change', event => {
-            invalidateIpv6(event);
+        connection.settings.addEventListener('change', () => {
             connection.sync();
             syncPorts();
             syncReserve(); clearIssues();
         });
-        connection.settings.addEventListener('input', event => { invalidateIpv6(event); clearIssues(); resetPortChecks(); });
+        connection.settings.addEventListener('input', () => { clearIssues(); resetPortChecks(); });
         function arrange(index) {
             const extra = index > relays.length;
             const data = gateways.includes(b) && geo.get(b);
@@ -361,7 +313,7 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
                 geoFields.append(...controls);
             }
         }
-        return { node, arrange, pin, readReality: connection.readReality, portState, resetPortCheck, resetIpv6Check,
+        return { node, arrange, pin, readReality: connection.readReality, portState, resetPortCheck,
             showPort(proposal) {
                 if (!pinned) port.value = proposal.port == null ? '' : String(proposal.port);
                 const valid = inRange(port.valueAsNumber, 1, 65535);
@@ -383,14 +335,12 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
             } };
     }
     function resetPortChecks() { hops.forEach(hop => hop.resetPortCheck()); }
-    function resetIpv6Checks() { hops.forEach(hop => hop.resetIpv6Check()); }
     function syncPorts() {
         const proposals = suggestChainPorts(store.index, hops.map(hop => hop.portState()));
         hops.forEach((hop, i) => hop.showPort(proposals[i]));
         resetPortChecks();
     }
     function syncRows() {
-        resetIpv6Checks();
         resetPortChecks();
         const pairs = ready() ? chainPairs(portal.value, relays, gateways) : [];
         hops = pairs.map(([a, b], index) => {
@@ -418,7 +368,7 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
     clearReserve.addEventListener('click', () => { reserveRelayId = ''; updateTopology(); reserve.focus(); });
     close.addEventListener('click', () => { if (!pending && current()) dialog.close(); });
     dialog.addEventListener('cancel', event => { if (pending) event.preventDefault(); });
-    dialog.addEventListener('close', () => { resetPortChecks(); resetIpv6Checks(); dialog.remove(); if (opener.isConnected) opener.focus(); }, { once: true });
+    dialog.addEventListener('close', () => { resetPortChecks(); dialog.remove(); if (opener.isConnected) opener.focus(); }, { once: true });
     form.addEventListener('submit', async event => {
         event.preventDefault();
         if (!current() || pending || consumed) return;
@@ -439,7 +389,6 @@ export function openChainBuilder({ root, store, actions, reserveEnabled, opener 
         // Save used the displayed values. Even a known refusal must not
         // silently replace them on a later change to this ordered pair.
         hops.forEach(hop => hop.pin());
-        resetIpv6Checks();
         syncPorts();
         pending = fields.disabled = submit.disabled = close.disabled = true;
         setStatus(text('working'));
