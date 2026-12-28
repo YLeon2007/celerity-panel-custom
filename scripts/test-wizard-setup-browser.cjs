@@ -274,7 +274,7 @@ test('Firefox wizard: trusted consent, native F5, one POST after dropped body, s
             await browser.wait(`${nodeItems(hy)}.innerText.includes(${JSON.stringify(t('nodes.setupLiveLog.node-config-ready', 'en'))})`, 3000);
             assert.equal(await browser.evaluate(`${$(nodeLog(hy))} === window.fixtureOpenLog && window.fixtureOpenLog.open && !${$(nodeLog(xray))}.open`), true);
             assert.equal(await browser.evaluate(`Boolean(${$('[data-wizard-start]')})`), false);
-            const fileSize = 'File size: 12,345,678 bytes';
+            const fileSize = 'File size: 12,345,678\u00a0bytes';
             await browser.wait(`${nodeItems(hy)}.innerText.includes(${JSON.stringify(fileSize)})`);
             for (const width of [390, 1440]) {
                 await browser.send('browsingContext.setViewport', { context: browser.context,

@@ -224,6 +224,28 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
                     visible: item.checkVisibility() && rect.left >= 0 && rect.right <= innerWidth && item.scrollWidth <= item.clientWidth };
             })()`);
             assert.deepEqual(info, { width, background: 'rgb(10, 10, 11)', visible: true }, `${kind} ${lang} ${width} dark`);
+            if (width === 390 && kind.endsWith('-size')) {
+                const number = new Intl.NumberFormat(lang).format(transfer.fileBytes);
+                const unit = { en: 'bytes', ru: 'Б', 'zh-CN': '字节' }[lang];
+                const size = `${number}\u00a0${unit}`;
+                const layout = await browser.evaluate(`(() => {
+                    const size = ${JSON.stringify(size)};
+                    for (const row of document.querySelector(${JSON.stringify(selector)}).children) {
+                        const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+                        for (let text; (text = walker.nextNode());) {
+                            const start = text.data.indexOf(size);
+                            if (start < 0) continue;
+                            const range = new Range();
+                            range.setStart(text, start);
+                            range.setEnd(text, start + size.length);
+                            const rects = [...range.getClientRects()].filter(rect => rect.width > 0);
+                            return { lines: new Set(rects.map(rect => rect.top)).size, width: innerWidth };
+                        }
+                    }
+                    return null;
+                })()`);
+                assert.deepEqual(layout, { lines: 1, width }, `${kind} ${lang}: size must use NBSP and fit on one line`);
+            }
             const output = process.env.C3_OPERATOR_WINDOW_SCREENSHOTS;
             if (output) {
                 const { data } = await browser.send('browsingContext.captureScreenshot', { context: browser.context });
