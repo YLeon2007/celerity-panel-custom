@@ -4013,24 +4013,33 @@ def chap_user_rows(users: Any, pool):
     return rows, logins
 
 
-def chap_parts(record, backup):
-    bad = 'ROLLBACK_DRIFT'
-    need(record is not None and (record['mode'], record['gid'], record.get('uid', 0)) == (0o600, 0, 0), bad)
-    data = raw(record)
+def chap_markers(data):
     markers, offset = [], 0
     for line in data.split(b'\n'):
         if line.strip(b' \t\r\v\f') in (CHAP_BEGIN, CHAP_END):
             markers.append((line, offset))
         offset += len(line) + 1
+    return markers
+
+
+def chap_parts(record, backup):
+    bad = 'ROLLBACK_DRIFT'
+    need(record is not None and (record['mode'], record['gid'], record.get('uid', 0)) == (0o600, 0, 0), bad)
+    original = backup['before']['files'].get('chap')
+    need(original is not None, bad)
+    preimage = raw(original)
+    old_markers = chap_markers(preimage)
+    data = raw(record)
+    markers = chap_markers(data)
     marker_lines = [line for line, _ in markers]
     pair = [CHAP_BEGIN, CHAP_END]
-    legacy = marker_lines == pair * 2
+    legacy = bool(old_markers)
     if legacy:
-        # Install appended LF + working block. An earlier pair is not ours:
-        # accept it only in the exact saved preimage, with no active rows.
-        original = backup['before']['files'].get('chap')
-        need(original is not None and data[:markers[2][1]] == raw(original) + b'\n', bad)
-        body = data[markers[0][1] + len(CHAP_BEGIN) + 1:markers[1][1]]
+        # Only the Install preimage selects this layout. A surviving pair
+        # alone cannot prove which block went missing, even for empty rows.
+        need([line for line, _ in old_markers] == pair and marker_lines == pair * 2
+             and data[:markers[2][1]] == preimage + b'\n', bad)
+        body = preimage[old_markers[0][1] + len(CHAP_BEGIN) + 1:old_markers[1][1]]
         for line in body.split(b'\n'):
             line = line.removesuffix(b'\r').lstrip(b' \t')
             need(not line or line.startswith(b'#'), bad)

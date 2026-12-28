@@ -1373,6 +1373,9 @@ const accountProfileReceivers = new Map([
     // DIRECT with exact legacy runtime completion acknowledgement.
     ['88e5b0f5d150caae6e53ce871545cab3c70a82fe302f14b6c1bbf201fd8096b9',
         '9f2b2deed7bf6f7d5e336980c0adf35017a191e9042f26d847696311af33ce35'],
+    // DIRECT with the Install-receipt-bound CHAP layout.
+    ['40133e47a1771c3f048abd9b641a6c3ac60514647814197683b876b15017fd22',
+        'b266a68cfb98f6ee69cf2f6f624265fd7ab88cd89cd270bc5bc663d4b28c9b5e'],
 ]);
 function supportsAccountProfileApply() {
     try {

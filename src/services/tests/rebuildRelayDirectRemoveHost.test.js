@@ -62,8 +62,9 @@ import contextlib, copy, ctypes, errno, io, json, os, pathlib, random, runpy, sh
 from pathlib import Path
 source, tmp, scenario = sys.argv[1:]
 joined_epoch = scenario.startswith('epoch-remove-')
-kernel_census = joined_epoch or scenario == 'chap-preexisting-census'
 preexisting_chap = scenario.removeprefix('chap-preexisting-') if scenario.startswith('chap-preexisting-') else ''
+layout_regression = preexisting_chap in ('old-markers-missing', 'old-pair-missing', 'working-pair-missing', 'working-empty')
+kernel_census = joined_epoch or preexisting_chap == 'census' or layout_regression
 xray_account = joined_epoch or scenario in ('legacy-account-drift-during-remove', 'xtls-rollback')
 network_fixture = runpy.run_path(str(Path(source).parent / 'tests/helpers/rebuildRelayNetworkFixture.py'))
 f = json.loads(sys.stdin.readline()) if scenario == 'retire-active' or joined_epoch else json.load(sys.stdin)
@@ -111,7 +112,7 @@ begin = b'# BEGIN CELERITY MANAGED L2TP USERS\n'
 end = b'# END CELERITY MANAGED L2TP USERS\n'
 old_row = b'"alice" l2tpd "test-old" 10.255.1.10\n'
 new_row = b'"bob" l2tpd "test-new" 10.255.1.11\n'
-retired_body = b' \t\n \t# retired fixture block \xff\r\n'
+retired_body = b'' if preexisting_chap == 'working-pair-missing' else b' \t\n \t# retired fixture block \xff\r\n'
 retired_block = begin + retired_body + end
 if preexisting_chap:
     retired = {
@@ -244,6 +245,9 @@ if kernel_census:
         if path in ('/proc/net/udp', '/proc/net/udp6'): return open_fixture(path, *args, **kw)
         if path == '/proc/sys/kernel/random/boot_id': return io.StringIO(epoch + '\n')
         if path == '/proc/devices': return io.BytesIO(b'Character devices:\n108 ppp\n\nBlock devices:\n')
+        if layout_regression and path == '/proc/modules':
+            # No active-retirement observer; the real idle fallback must census CHAP.
+            return io.StringIO('l2tp_ppp 16384 0 - Live 0x00000000\n')
         if path == '/proc/net/dev': return io.StringIO('Inter-| Receive | Transmit\n face |bytes\n lo: 0\n')
         if path.startswith('/proc/') and path.endswith('/stat'):
             pid = path.split('/')[2]
@@ -647,6 +651,62 @@ if preexisting_chap:
         code, stdout, stderr = wire(action, **kw)
         assert code == 0 and not stderr, (action, code, stderr)
         return json.loads(stdout)
+
+    if layout_regression:
+        starts[units[XL]['MainPID']] = 101
+        (group / 'cgroup.procs').write_text(units[XL]['MainPID'] + '\n')
+        if preexisting_chap.startswith('working-'):
+            # A legitimate empty projection still has a distinct working pair.
+            assert chap_ack('sync-chap', currentUsers=current, desiredUsers=[])['changed']
+            assert chap.read_bytes() == stock_chap + begin + end
+            current = []
+        projected = dict(currentUsers=current, desiredUsers=current)
+        prior = snapshot()
+        assert chap_ack('inspect-chap', **projected)['projection'] == 'both'
+        count = chap_ack('session-count', currentUsers=current)
+        assert count['activeSessions'] == count['activeIpsec'] == 0 and len(count['census']) == 64, count
+        assert chap_ack('retirement-count', currentUsers=current) == {**count, 'activeClients': 0}
+        assert snapshot() == prior and not changes and not intent.exists()
+        if preexisting_chap == 'working-empty':
+            assert chap_ack('fence-chap', generation=None, **projected)['fenced']
+            assert chap.read_bytes() == stock_chap + begin + end
+            count = chap_ack('session-count', currentUsers=current)
+        removal = dict(currentUsers=current, expectedCensus=count['census'])
+        proof = chap_ack('prepare-remove', currentUsers=current)
+        assert chap_ack('prepare-remove', retirement=True, **removal) == proof
+        if preexisting_chap == 'working-empty':
+            assert chap_ack('remove', baseline=proof['baseline'], **removal)['removed']
+            assert chap.read_bytes() == stock_chap and intent.is_file()
+            assert not any(policy.values())
+        else:
+            # Model foreign drift after the admitted preimage. The product must
+            # neither treat the surviving pair as ours nor repair either pair.
+            chap.write_bytes({
+                'old-markers-missing': b'# initial\n' + retired_body + b'\n' + installed_block,
+                'old-pair-missing': b'# initial\n\n' + installed_block,
+                'working-pair-missing': stock_chap,
+            }[preexisting_chap])
+            drifted = snapshot()
+            results = {action: wire(action, **projected) for action in ('check-chap', 'sync-chap', 'inspect-chap')}
+            for action in ('session-count', 'retirement-count'):
+                results[action] = chap_ack(action, currentUsers=current)
+            results['prepare-remove'] = wire('prepare-remove', currentUsers=current)
+            results['retirement-prepare'] = wire('prepare-remove', retirement=True, **removal)
+            results['remove'] = wire('remove', baseline=proof['baseline'], **removal)
+            results['fence-chap'] = wire('fence-chap', generation=None, **projected)
+            unknown = dict(activeSessions=None, activeIpsec=0, census=None)
+            assert results == {
+                **dict.fromkeys(('check-chap', 'sync-chap', 'fence-chap'), (70, '', 'DIRECT_CHAP_REFUSED\n')),
+                'inspect-chap': (70, '', 'DIRECT_INSPECT_CHAP_PROJECTION_UNPROVED\n'),
+                'session-count': unknown,
+                'retirement-count': {**unknown, 'activeClients': None},
+                'prepare-remove': (70, '', 'DIRECT_ROLLBACK_DRIFT\n'),
+                'retirement-prepare': (70, '', 'DIRECT_REMOVE_PREVIEW_CHANGED\n'),
+                'remove': (70, '', 'DIRECT_REMOVE_REFUSED\n'),
+            }, results
+            assert snapshot() == drifted and not changes and not intent.exists()
+        print('ok')
+        sys.exit(0)
 
     if preexisting_chap == 'sync':
         changed = dict(ok=True, backupId=token, changed=True)
@@ -1683,7 +1743,8 @@ for (const scenario of ['normal', 'legacy-account-drift-during-remove', 'xtls-ap
     'chap-unterminated-clean', 'chap-unterminated-legacy-suffix', 'chap-unterminated-list-suffix', 'chap-unterminated-separated',
     'chap-terminated-suffix',
     ...['sync', 'census', 'remove', 'remove-projected', 'late-suffix', 'wrong-prefix', 'active', 'nested',
-        'reversed', 'padded', 'padded-working', 'three-pairs', 'legacy-appended', 'suffix', 'missing-receipt-chap']
+        'reversed', 'padded', 'padded-working', 'three-pairs', 'legacy-appended', 'suffix', 'missing-receipt-chap',
+        'old-markers-missing', 'old-pair-missing', 'working-pair-missing', 'working-empty']
         .map(mode => `chap-preexisting-${mode}`),
     'foreign-drop', 'foreign-dep', 'foreign-ike', 'foreign-rule', 'foreign-listener', 'ambiguous', 'ambiguous-shared',
     'duplicate-json', 'nft-drift', 'foreign-network-witness', 'invalid-candidate', 'active-ppp', 'wrong-network', 'wrong-machine', 'wrong-node',

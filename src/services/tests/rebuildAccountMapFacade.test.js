@@ -126,6 +126,23 @@ packedTest('exact receiver source pin enables the scoped account protocol', () =
     assert.equal(direct.supportsAccountProfileApply(), true);
 });
 
+packedTest('historical and current DIRECT pins cannot be cross-paired', () => {
+    const previousSource = '88e5b0f5d150caae6e53ce871545cab3c70a82fe302f14b6c1bbf201fd8096b9';
+    const previousPrefix = '9f2b2deed7bf6f7d5e336980c0adf35017a191e9042f26d847696311af33ce35';
+    assert.notEqual(manifest.sources.at(-1).sha256, previousSource);
+    assert.notEqual(manifest.sha256, previousPrefix);
+    const withSource = sha256 => ({ ...manifest, sources: [...manifest.sources.slice(0, -1),
+        { ...manifest.sources.at(-1), sha256 }] });
+    for (const mixed of [withSource(previousSource), { ...manifest, sha256: previousPrefix }]) {
+        let reads = 0;
+        const candidate = loadDirect(mixed, path => { reads++; return readPackedSource(path); });
+        assert.equal(candidate.supportsAccountProfileApply(), false);
+        // A late hash/length rejection alone would also return false. Require
+        // the exact-pair gate to refuse before even reading any bundle bytes.
+        assert.equal(reads, 0);
+    }
+});
+
 packedTest('changed DIRECT bytes cannot advertise account support, even with a matching manifest digest', () => {
     const changed = readPackedSource(payloadPath);
     changed[0] ^= 1;

@@ -22,12 +22,12 @@
     },
     {
       "path": "rebuildRelayDirectHost.py",
-      "size": 521115,
-      "sha256": "ff6c4e201df465cc4a43185f6e7542c1c6e14116a149bb0175b1bfa0c3d9d611"
+      "size": 521357,
+      "sha256": "40133e47a1771c3f048abd9b641a6c3ac60514647814197683b876b15017fd22"
     }
   ],
-  "sha256": "8a5af87ddd338f790139320366fc7ccfe6306f729dcf8624420da13f0e88a386",
-  "directSize": 126440,
+  "sha256": "b266a68cfb98f6ee69cf2f6f624265fd7ab88cd89cd270bc5bc663d4b28c9b5e",
+  "directSize": 126536,
   "main": {
     "sources": [
       {
