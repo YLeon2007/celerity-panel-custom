@@ -13,6 +13,9 @@ PRIMARY_PAIRS = {frozenset(('R1', other)) for other in ('P', 'A', 'B')}
 # Dedicated test tunnel range; stock management/store/HTTPS control listeners
 # must be kept out of it by the enrolling runner.
 TEST_TUNNEL_PORTS = range(25000, 25200)
+INSERT_TAIL_PORT, INSERT_MIDDLE_PORT = 25104, 25105
+INSERT_CARRIERS = {INSERT_TAIL_PORT: ('B', 'R2'), INSERT_MIDDLE_PORT: ('R2', 'R1')}
+_INSERT_WIRES = {25101: ('R1','P'), 25102: ('B','R1'), 25103: ('A','R1'), **INSERT_CARRIERS}
 MAX_CUT_SECONDS = scaled(90)
 
 
@@ -34,7 +37,8 @@ def mac(role):
 
 
 class Fabric:
-    def __init__(self):
+    def __init__(self, *, exercise=None):
+        self._insert = exercise == 'five-insert'
         self._ports, self._guest = {}, {}
         self._mac = {r: bytes.fromhex(mac(r).replace(':', '')) for r in l.ROLES}
         self._by_mac = {m: r for r, m in self._mac.items()}
@@ -93,7 +97,8 @@ class Fabric:
         not Xray failover, TCP payload, PPP, or production state.
         """
         pair = frozenset((dialer, listener))
-        l.need(pair in PRIMARY_PAIRS and type(port) is int and port in TEST_TUNNEL_PORTS and
+        # Insertion is an ordinary Apply/DELETE exercise, never a fault lane.
+        l.need(not self._insert and pair in PRIMARY_PAIRS and type(port) is int and port in TEST_TUNNEL_PORTS and
                type(seconds) in (int, float) and 0.01 <= seconds <= MAX_CUT_SECONDS, 'FABRIC_CUT_SCOPE')
         with self._lock:
             self._check_switch()
@@ -153,6 +158,9 @@ class Fabric:
             self._counts[src]['rx'] += 1
             targets = (r for r in self._ports if r != src) if dst == b'\xff'*6 else (self._by_mac[dst],)
             for role in targets:
+                if self._insert and not self._insert_packet(src, role, packet):
+                    self._counts[src]['rejected'] += 1
+                    continue
                 if dst != b'\xff'*6 and self._cut_packet(src, role, packet):
                     continue
                 ike = self._ike_counter(src, role, packet) if dst != b'\xff'*6 else None
@@ -166,6 +174,24 @@ class Fabric:
                     self._counts[role]['tx'] += 1
                     if ike is not None:
                         ike['forwarded'] += 1
+
+    def _insert_packet(self, src, dst, packet):
+        if packet[12:14] != b'\x08\x00':
+            return True  # ARP still uses stock forwarding.
+        ip = packet[14:]
+        if (len(ip) < 20 or ip[0] >> 4 != 4 or ip[12:20] != self._ip[src]+self._ip[dst]
+                or int.from_bytes(ip[6:8], 'big') & 0x3fff):
+            return False  # no off-fabric IPv4 or unclassifiable fragments
+        if ip[9] != 6:
+            return ip[9] == 1  # no UDP (including IKE) on the insertion fabric
+        start = (ip[0] & 15)*4
+        if not 20 <= start <= int.from_bytes(ip[2:4], 'big')-20 <= len(ip)-20:
+            return False
+        sport = int.from_bytes(ip[start:start+2], 'big')
+        dport = int.from_bytes(ip[start+2:start+4], 'big')
+        if dport in TEST_TUNNEL_PORTS or sport in TEST_TUNNEL_PORTS:
+            return (_INSERT_WIRES.get(dport)==(src,dst) or _INSERT_WIRES.get(sport)==(dst,src))
+        return True
 
     def _ike_counter(self, src, dst, packet):
         counters = self._ike.get(f'{src}>{dst}')

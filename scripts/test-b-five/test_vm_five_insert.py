@@ -1,0 +1,296 @@
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
+import json
+from queue import Queue
+import socket
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+import topology_window as stock
+import vm_fabric as fabric
+import vm_five_insert as insert
+import vm_fork_traffic as traffic
+
+
+class InsertPath(unittest.TestCase):
+    def test_only_insert_accepts_exact_three_edge_attribution(self):
+        roles = ('P', 'R1', 'R2', 'B')
+        marks = {r: dict(epoch=[i+10, '1'], out=[], **{'in': [], 'owners': {}})
+                 for i, r in enumerate(traffic.sf.ROLES)}
+        for i, (listener, dialer) in enumerate(zip(roles, roles[1:]), 1):
+            port = 25100+i
+            marks[listener]['in'].append([port, f'rebuild-rp-egress-{i:08x}', '0.0.0.0'])
+            marks[listener]['owners'][str(port)] = ['0.0.0.0']
+            marks[dialer]['out'].append([traffic.ADDRESSES[listener],port,f'rebuild-rp-ingress-{i:08x}'])
+        access = dict.fromkeys(traffic.sf.ROLES, [])
+        for i, r in enumerate(roles):
+            access[r] = [('peer', 'target', 'vless-in' if not i else f'rebuild-rp-ingress-{i:08x}',
+                          f'rebuild-rp-egress-{i+1:08x}' if i < 3 else 'freedom')]
+        origin = traffic.sf.OriginReceipt('0'*32, 'default.fixture.invalid', ('192.0.0.53', 30000),
+                                           ('192.0.0.53', 40000), 'B', marks['B']['epoch'][0])
+        self.assertEqual(traffic.attributed(marks, access, origin, exercise='five-insert'), roles)
+        with self.assertRaises(traffic.Refused):
+            traffic.attributed(marks, access, origin)
+        access['R2'] = [('peer', 'target', 'rebuild-rp-ingress-00000002', 'freedom')]
+        with self.assertRaises(traffic.Refused):
+            traffic.attributed(marks, access, origin, exercise='five-insert')
+
+
+class FabricScope(unittest.TestCase):
+    def test_only_insert_ports_and_underlay(self):
+        f = fabric.Fabric(exercise='five-insert')
+
+        def packet(src,dst,sport,dport,*,outer=None):
+            tcp = sport.to_bytes(2,'big')+dport.to_bytes(2,'big')+bytes(16)
+            ip = b'\x45\0\0\x28'+bytes(4)+b'\x40\x06\0\0'+f._ip[src]+(outer or f._ip[dst])
+            return f._mac[dst]+f._mac[src]+b'\x08\x00'+ip+tcp
+
+        self.assertEqual(set(fabric.INSERT_CARRIERS.values()),{('B','R2'),('R2','R1')})
+        self.assertTrue(f._insert_packet('R2','R1',packet('R2','R1',37001,25105)))
+        self.assertTrue(f._insert_packet('R1','R2',packet('R1','R2',25105,37001)))
+        self.assertTrue(f._insert_packet('B','R2',packet('B','R2',37001,25104)))
+        self.assertFalse(f._insert_packet('B','R1',packet('B','R1',37001,25105)))
+        self.assertFalse(f._insert_packet('R2','R1',packet('R2','R1',37001,25104)))
+        self.assertFalse(f._insert_packet('P','B',packet('P','B',37001,443,outer=bytes((192,0,0,53)))))
+        self.assertFalse(fabric.Fabric()._insert)
+        self.assertNotIn(frozenset(('R1','R2')),fabric.PRIMARY_PAIRS)
+        self.assertTrue(traffic.insert_wires([['R1','R2',25105,'1'*8]]))
+        self.assertFalse(traffic.insert_wires([['R1','R2',25104,'1'*8]]))
+
+
+class InventoryScope(unittest.TestCase):
+    def test_deleted_reference_and_surviving_listener_are_both_refused(self):
+        wire = ['R1','R2',25105,'1'*8]
+        cfg = {'inbounds':[],'outbounds':[], 'routing':{'rules':[{'outboundTag':'rebuild-rp-egress-'+'1'*8}]}}
+        with self.assertRaisesRegex(traffic.Refused,'INSERT_PROFILE_REFS'):
+            traffic.insert_refs(cfg,'R1',[])
+        self.assertEqual(traffic.insert_refs({'tags':['rebuild-rp-conn-'+'1'*8,'rebuild-rp-egress-'+'1'*8]},'R1',[wire]),
+                         ['rebuild-rp-conn-'+'1'*8,'rebuild-rp-egress-'+'1'*8])
+
+        deadline = time.monotonic()+3
+        with patch.object(traffic,'service',return_value={'ActiveState':'inactive','MainPID':'0'}), \
+             patch.object(traffic,'readfile',side_effect=FileNotFoundError), \
+             patch.object(traffic.os.path,'lexists',return_value=False):
+            self.assertEqual(set(traffic.insert_inventory('R1',[],deadline)),{'main','bridge'})
+            with socket.socket() as leaked:
+                leaked.bind(('127.0.0.1',25105))
+                leaked.listen()
+                with self.assertRaisesRegex(traffic.Refused,'INSERT_LISTENERS'):
+                    traffic.insert_inventory('R1',[],deadline)
+
+
+class PanelModel:
+    """Local HTTP framing exercise; no app/DB/Xray or fabricated native result."""
+
+    def __init__(self, *, lost=False, refused=False):
+        self.cards = dict(zip(traffic.sf.ROLES,(f'{n:024x}' for n in range(1,6))))
+        self.opening = {(a,b):stock.Edge(f'{i:024x}',self.cards[a],self.cards[b],port,100 if b=='A' else 50)
+                        for i,(a,b,port) in enumerate(insert.baseline.EDGES,11)}
+        self.edges = {e.id:(e,'1'*32) for e in self.opening.values()}
+        self.calls, self.journal, self.tickets = [], {}, {}
+        self.lost, self.refused = lost, refused
+
+    def observe(self, _expected, _deadline):
+        rows = {lid:(e,epoch,hashlib.sha256(repr((e,epoch)).encode()).hexdigest()) for lid,(e,epoch) in self.edges.items()}
+        return insert.State(tuple(self.cards.values()),rows,{r:r for r in self.cards},'a'*64)
+
+    def component(self,lid):
+        edge,_ = self.edges[lid]
+        nodes = {edge.source,edge.target}
+        for _ in self.edges:
+            for e,_ in self.edges.values():
+                if nodes.intersection((e.source,e.target)):
+                    nodes.update((e.source,e.target))
+        return [e for e,_ in self.edges.values() if e.source in nodes]
+
+    def request(self,method,path,body,op):
+        self.calls.append((method,path,body,op))
+        if path.startswith(stock.OPERATIONS):
+            oid = path.split('/')[-2]
+            return dict(operationId=oid,kind=self.journal[oid],status='succeeded')
+        if path.startswith(stock.PRECHECK):
+            lid = path.split('/')[-1]
+            rows = self.component(lid)
+            order, pending = [], rows.copy()
+            while pending:
+                tail, = [e for e in pending if all(n.source!=e.target for n in pending)]
+                order.append(tail)
+                pending.remove(tail)
+            return dict(version=1,coverage='complete',target=dict(id=lid,kind='link',presence='present'),
+                        blockers=['exit-in-use'] if self.refused else [],
+                        actions=dict(standard=len(rows)==1,chain=len(rows)>1),
+                        links=[dict(id=e.id,source=e.source,target=e.target) for e in rows],
+                        chain=dict(state='none' if len(rows)==1 else 'ordered',
+                                   steps=[] if len(rows)==1 else [e.id for e in order]))
+        if path==stock.PREVIEW:
+            lid = body['linkId']
+            ticket = hashlib.sha256(op.encode()).hexdigest()
+            rows = self.component(lid)
+            profiles = [dict(profile=p,change='unchanged',protectedChanged=False) for p in ('main','bridge')]
+            self.tickets[lid] = ticket
+            self.journal[op] = 'preview'
+            report = dict(allowed=True,previewId=ticket,nodes=[dict(nodeId=n,profiles=profiles)
+                          for n in {p for e in rows for p in (e.source,e.target)}])
+            if body.get('remove') is True:
+                report.update(removal=True,previewGraph=dict(version=1,kind='remove-link',edges=[
+                    dict(id=e.id,source=e.source,target=e.target,state='removed' if e.id==lid else 'retained') for e in rows]))
+            return report
+        if method=='PUT' or path==stock.LINKS:
+            if method=='PUT':
+                lid = path.split('/')[-1]
+                e,epoch = self.edges[lid]
+                self.edges[lid] = (insert.replace(e,priority=body['priority']),epoch)
+            else:
+                lid = f'{len(self.edges)+21:024x}'
+                self.edges[lid] = (stock.Edge(lid,body['portalNodeId'],body['bridgeNodeId'],body['tunnelPort'],body['priority']),None)
+            self.journal[op] = 'link-draft'
+            return dict(executionMode='rebuild',desiredSaved=True,status='saved',linkId=lid)
+        lid = path.split('/')[-1 if method=='DELETE' else -2]
+        ticket = self.tickets.pop(lid)
+        assert body=={'expectedPreview':ticket}
+        result = dict(allowed=True,operationId=op,previewId=ticket,executionMode='rebuild')
+        if method=='DELETE':
+            del self.edges[lid]
+            self.journal[op] = 'delete'
+            return None if self.lost else dict(result,kind='delete',deleted=lid,deleteOutcome='applied')
+        e,_ = self.edges[lid]
+        self.edges[lid] = (e,uuid4().hex)
+        self.journal[op] = 'apply'
+        return dict(result,status='succeeded')
+
+    @contextmanager
+    def serve(self):
+        model = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self,*_):
+                pass
+
+            def handle_request(self):
+                raw = self.rfile.read(int(self.headers.get('Content-Length',0)))
+                reply = model.request(self.command,self.path,json.loads(raw) if raw else None,
+                                      self.headers.get('X-Rebuild-Operation-Id'))
+                body = b'{"allowed":' if reply is None else json.dumps(reply).encode()
+                self.send_response(200)
+                self.send_header('Content-Type','application/json')
+                self.send_header('Content-Length',str(len(body)+(100 if reply is None else 0)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.close_connection = True
+
+            do_GET = do_POST = do_PUT = do_DELETE = handle_request
+
+        with ThreadingHTTPServer(('127.0.0.1',0),Handler) as server:
+            worker = threading.Thread(target=server.serve_forever,kwargs={'poll_interval':.005})
+            worker.start()
+            try:
+                with patch.dict(stock.panel_wire.PORTS,panel=server.server_port):
+                    yield
+            finally:
+                server.shutdown()
+                worker.join()
+
+
+class WindowTest(unittest.TestCase):
+    def exercise(self, model, wrong=False, no_recovery=False):
+        session = SimpleNamespace(check=lambda:3, _unknown=False, _spent=set(), _operations=set(),
+                                  _setup_identity=False,_onboarding_wizard=False,_broadcast_wire=None,
+                                  _cookie='offline-session',_csrf='offline-csrf')
+        events = []
+        stream = Queue()
+
+        def push(paths,*,miss=False):
+            for lane,path in paths.items():
+                status = 'miss' if miss else 'ok' if path else 'withdrawn'
+                stream.put((lane,time.monotonic(),insert.Sample(uuid4().hex,() if miss else path,status,'2'*64)))
+
+        def sample(phase,before,after,write,deadline):
+            @contextmanager
+            def open_samples(_phase,_deadline):
+                push(before)
+                yield stream
+
+            # The queued offline observations model one transient miss per lane.
+            # Supply settled samples no earlier than the writer's final clock read.
+            joined = insert.ProbeWindow(open_samples,events.append)
+            original_get = stream.get
+            post = False
+
+            def get(*a,**kw):
+                nonlocal post
+                if post and stream.empty():
+                    if not no_recovery:
+                        push(dict(after,default=('P','B')) if wrong else after)
+                    post = False
+                return original_get(*a,**kw)
+
+            def observed_write():
+                nonlocal post
+                write()
+                if phase=='apply-middle':
+                    push(before,miss=True)
+                post = True
+
+            with patch.object(stream,'get',get):
+                joined(phase,before,after,observed_write,deadline)
+
+        return insert.Window(session,read=model.observe,probes=sample,retain=events.append,
+                             timeout=.35 if no_recovery else 3), events
+
+    def test_http_sequence_and_actual_precheck(self):
+        with (m := PanelModel()).serve():
+            w, events = self.exercise(m)
+            result = w.run(m.cards,m.opening)
+        self.assertEqual(len(result['operations']),8)
+        self.assertEqual({r['lane'] for r in events if r['kind']=='insert-interruption' and r['boundsNs']},
+                         {'default','geo'})
+        self.assertEqual(m.edges,{})
+        self.assertEqual(len([r for r in m.calls if r[1].startswith(stock.PRECHECK)]),3)
+        self.assertFalse(w.session._unknown)
+
+    def test_server_commits_delete_but_ack_is_truncated(self):
+        with (m := PanelModel(lost=True)).serve():
+            w, events = self.exercise(m)
+            with self.assertRaisesRegex(stock.Hold,'HTTP_FRAMING'):
+                w.run(m.cards,m.opening)
+            self.assertTrue(w.session._unknown)
+            self.assertEqual(m.calls[-1][0],'DELETE')
+            self.assertNotIn(m.calls[-1][1].split('/')[-1],m.edges)
+            count = len(m.calls)
+            with self.assertRaises(insert.Hold):
+                w.run(m.cards,m.opening)
+            self.assertEqual(len(m.calls),count)
+        self.assertFalse(any(r.get('phase')=='delete-old' and r['kind']=='ack' for r in events))
+
+    def test_wrong_path_stops_before_next_http(self):
+        with (m := PanelModel()).serve():
+            w,_ = self.exercise(m,wrong=True)
+            with self.assertRaisesRegex(insert.Hold,'FLOW_WRONG_PATH'):
+                w.run(m.cards,m.opening)
+        self.assertTrue(w.session._unknown)
+        self.assertEqual(len([r for r in m.calls if r[0]=='POST' and r[1].endswith('/deploy')]),1)
+
+    def test_no_positive_recovery_never_advances(self):
+        with (m := PanelModel()).serve():
+            w,_ = self.exercise(m,no_recovery=True)
+            with self.assertRaisesRegex(insert.Hold,'FLOW_NOT_RESTORED'):
+                w.run(m.cards,m.opening)
+        self.assertTrue(w.session._unknown)
+        self.assertEqual(len([r for r in m.calls if r[0]=='POST' and r[1].endswith('/deploy')]),1)
+
+    def test_precheck_refusal_does_not_substitute_an_expected_order(self):
+        with (m := PanelModel(refused=True)).serve():
+            w,_ = self.exercise(m)
+            with self.assertRaisesRegex(insert.Hold,'PRECHECK_REFUSED'):
+                w.run(m.cards,m.opening)
+        self.assertEqual(len([r for r in m.calls if r[0]=='DELETE']),2)
+        self.assertTrue(m.calls[-1][1].startswith(stock.PRECHECK))
+
+    def test_no_native_sampler_means_no_activation(self):
+        with self.assertRaisesRegex(insert.Hold,'NATIVE_SAMPLER_NOT_QUALIFIED'):
+            insert.activate(None,None)

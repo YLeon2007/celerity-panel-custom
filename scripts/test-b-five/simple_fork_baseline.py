@@ -712,7 +712,7 @@ def prepare_reserve(session, captured, readback, *, timeout, reserve_observe, pr
 _READ_MAJORITY = r'''
 const { MongoClient } = require('mongodb');
 const { createHash } = require('node:crypto');
-const { uri, name, replica, member, wiresOnly } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const { uri, name, replica, member, wiresOnly, insert } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 const client = new MongoClient(uri, { retryReads: false, readPreference: 'primary',
     readConcern: { level: 'majority' }, maxPoolSize: 2, serverSelectionTimeoutMS: 2500 * Number(process.env.TCG_SLOWDOWN || 1) });
 const pick = (object, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(object, key))
@@ -749,7 +749,7 @@ const pick = (object, keys) => Object.fromEntries(keys.filter(key => Object.hasO
                             .map(([k,v]) => [k,String(v)]))}));
             } else {
             const cards = await find('hynodes', 6, cols('_id name ip cascadeRole active machineId sshHostKeySha256 ssh.port ssh.username'));
-            const links = await find('cascadelinks', 4);
+            const links = await find('cascadelinks', insert ? 6 : 4);
             const { linkSnapshotBytes } = require('./src/services/rebuildLinkSnapshot');
             const locks = await find('c3_rebuild_locks', 1, { _id: 1 });
             const snapshots = await find('c3_rebuild_applied_profile_snapshots', 2, cols('nodes links profiles.nodeId profiles.profile profiles.sha256 profiles.installBaseMainSha256'));
@@ -770,6 +770,17 @@ const pick = (object, keys) => Object.fromEntries(keys.filter(key => Object.hasO
                 profileSnapshots: snapshots.map(r => ({nodeIds: r.nodes.map(([id]) => id),
                     linkIds: r.links.map(([id]) => id), profiles: r.profiles})),
             };
+            if (insert) {
+                const forbidden = ['relayl2tpstates', 'l2tpusers', 'l2tpoperations', 'nodeoperationlocks'];
+                const counts = [];
+                for (const c of forbidden) counts.push((await find(c, 1, {_id: 1})).length);
+                out.insert = {
+                    forbidden: counts,
+                    // Do not expose node credentials. Pin all durable card fields, excluding timestamps.
+                    cardPins: (await find('hynodes', 6, {createdAt: 0, updatedAt: 0, __v: 0}))
+                        .map(r => [String(r._id), createHash('sha256').update(linkSnapshotBytes(r)).digest('hex')]),
+                };
+            }
             }
             await session.commitTransaction();
         } finally { await session.endSession(); }
@@ -780,7 +791,7 @@ const pick = (object, keys) => Object.fromEntries(keys.filter(key => Object.hasO
 '''
 
 
-def majority_reader(runtime, app, env, uid, *, uri, db, replica, verify, wires_only=False):
+def majority_reader(runtime, app, env, uid, *, uri, db, replica, verify, wires_only=False, insert=False):
     """Bind the read-only observer to vm_panel's original probe identity.
 
     Use original bootstrap uri/db/replica and an owner callback checking the
@@ -790,8 +801,9 @@ def majority_reader(runtime, app, env, uid, *, uri, db, replica, verify, wires_o
     member = f'{vm_panel.LO}:{vm_panel.PORTS["mongo"]}'
     need(matches(r'c3_testb_[a-f0-9]{24}', db) and scenario.hexstr(replica, 24) and callable(verify)
          and uri == f'mongodb://{member}/{db}?replicaSet=testb_{db.rsplit("_",1)[1]}&w=majority', 'MONGO_BINDING')
+    need(type(insert) is bool and not (insert and wires_only), 'MONGO_READER_SCOPE')
     wire = json.dumps({'uri': uri, 'name': db, 'replica': replica, 'member': member,
-                       'wiresOnly': wires_only}).encode()
+                       'wiresOnly': wires_only, 'insert': insert}).encode()
 
     def readback(timeout):
         verify()

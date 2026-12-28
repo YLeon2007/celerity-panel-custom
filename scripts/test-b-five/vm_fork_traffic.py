@@ -413,11 +413,20 @@ def guest(row, end, *, tproxy=None):
                              lambda:decode(run([*ip,'rule','show'],end).stdout),tproxy=tproxy)
 
 
-def service(unit, end):
+def service(unit, end, *, missing=False):
     fields = ('ActiveState','SubState','MainPID','InvocationID','NeedDaemonReload','ControlPID','Job')
-    raw = run(['/usr/bin/systemctl','show','--all',*('-p'+k for k in fields),'--',unit], end).stdout
+    if missing:
+        fields += ('LoadState',)
+    reply = run(['/usr/bin/systemctl','show','--all',*('-p'+k for k in fields),'--',unit], end, check=not missing)
+    raw = reply.stdout
     lines = [line.split('=', 1) for line in raw.decode('ascii').splitlines()]
     result = dict(lines)
+    if missing and result.get('LoadState')=='not-found':
+        need(reply.returncode in (0,1,4) and result.get('ActiveState')=='inactive' and
+             result.get('SubState')=='dead' and result.get('MainPID','0')=='0' and
+             result.get('ControlPID','0')=='0' and result.get('Job','0') in ('','0'), 'UNIT_ABSENCE')
+        return {'LoadState':'not-found','ActiveState':'inactive','MainPID':'0'}
+    need(reply.returncode==0, 'UNIT_QUERY')
     need(len(lines) == len(fields) and result.keys() == set(fields) and result['ControlPID'] == '0' and
          result['Job'] in ('', '0') and result['NeedDaemonReload'] == 'no' and
          matches(r'0|[1-9][0-9]{0,9}', result['MainPID']), 'UNIT_STATE')
@@ -611,7 +620,7 @@ def sockets(pid):
     return result
 
 
-def listeners(pid, ports):
+def listener_rows(ports):
     hits = {p: [] for p in ports}
     for table in ('tcp','tcp6'):
         for row in Path('/proc/net',table).read_text().splitlines()[1:]:
@@ -624,6 +633,11 @@ def listeners(pid, ports):
             import ipaddress
             addr = ipaddress.ip_address(packed)
             hits[port].append([str(getattr(addr,'ipv4_mapped',None) or addr),int(f[9])])
+    return hits
+
+
+def listeners(pid, ports):
+    hits = listener_rows(ports)
     own = sockets(pid)
     need(all(len(rows) == 1 and rows[0][1] in own for rows in hits.values()), 'LISTENER_OWNER')
     return {str(k): rows[0] for k, rows in hits.items()}
@@ -705,6 +719,80 @@ def valid_wires(wires):
             valid_port(row[2]) and matches(r'[0-9a-f]{8}',row[3]) for row in wires) and
             len({(r[0],r[1]) for r in wires}) == len({(r[0],r[2]) for r in wires}) ==
             len({r[3] for r in wires}) == len(wires))
+
+
+def insert_wires(wires):
+    # Kept script-local: the remote worker receives only this module and sf.
+    ports = {('P','R1'):25101,('R1','B'):25102,('R1','A'):25103,('R2','B'):25104,('R1','R2'):25105}
+    return valid_wires(wires) and all(ports.get((a,b))==p for a,b,p,_ in wires)
+
+
+def insert_refs(config, role, wires):
+    permitted = {f'rebuild-rp-{kind}-{suffix}' for a,b,_,suffix in wires
+                 for kind in (('conn','egress') if a==role else ('dial','ingress') if b==role else ())}
+
+    def walk(value):
+        if type(value) is dict:
+            for v in value.values():
+                yield from walk(v)
+        elif type(value) is list:
+            for v in value:
+                yield from walk(v)
+        elif type(value) is str and (value.startswith(('rebuild-rp-','v6-rebuild-rp-','fwd-hop-')) or
+                                      matches(r'fwd-[a-f0-9]{8}',value)):
+            yield value
+
+    seen = set(walk(config))
+    need(seen==permitted, 'INSERT_PROFILE_REFS')
+    return sorted(seen)
+
+
+def insert_inventory(role, wires, end):
+    """Both stock profile slots and all TEST carrier sockets, even after DELETE."""
+    need(insert_wires(wires), 'INSERT_WIRES')
+    rows = {}
+    owned = set()
+    for slot, unit in (('main','xray'),('bridge','xray-bridge')):
+        path = Path('/usr/local/etc')/unit/'config.json'
+        state = service(unit+'.service',end,missing=True)
+        pid = int(state['MainPID'])
+        want = wires if slot.upper()==role_profile(role) else []
+        try:
+            raw, meta = readfile(path, 4*1024*1024)
+        except FileNotFoundError:
+            raw = meta = None
+        config = decode(raw) if raw is not None else {'inbounds':[],'outbounds':[]}
+        incoming, outgoing = project_profile(config, role, want)
+        refs = insert_refs(config,role,want)
+        ports = {row[0] for row in incoming}
+        need(not ports.intersection(owned), 'INSERT_LISTENER_DUPLICATE')
+        owned.update(ports)
+        owners, epoch = {}, None
+        if state['ActiveState']=='active':
+            need(pid>1 and state['SubState']=='running' and raw is not None and
+                 matches(sf.NONCE,state['InvocationID']) and state['InvocationID']!='0'*32, 'INSERT_UNIT')
+            epoch = proc_epoch(pid)
+            binary(pid)
+            need(Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0') ==
+                 [XRAY.encode(),b'run',b'-config',os.fsencode(path),b''], 'INSERT_ARGV')
+            owners = listeners(pid, ports)
+            need(proc_epoch(pid)==epoch, 'INSERT_EPOCH')
+        else:
+            need(state['ActiveState']=='inactive' and pid==0 and not incoming and not outgoing, 'INSERT_UNIT')
+        if raw is not None:
+            _verify_read(path,meta,raw,4*1024*1024)
+        else:
+            need(not os.path.lexists(path), 'INSERT_PROFILE_RACE')
+        need(service(unit+'.service',end,missing=True)==state, 'INSERT_UNIT_RACE')
+        rows[slot] = {'profile':None if raw is None else digest(raw),'epoch':epoch,'unit':state,
+                      'in':incoming,'out':outgoing,'refs':refs,'owners':owners}
+    bound = listener_rows(set(range(25000,25200)))
+    expected = {int(k):[v] for slot in rows.values() for k,v in slot['owners'].items()}
+    need({p:owners for p,owners in bound.items() if owners} == expected, 'INSERT_LISTENERS')
+    need(all(service(('xray' if slot=='main' else 'xray-bridge')+'.service',end,missing=True)==row['unit'] and
+             (row['epoch'] is None or proc_epoch(row['epoch'][0])==row['epoch']) for slot,row in rows.items()),
+         'INSERT_INVENTORY_EPOCH')
+    return rows
 
 
 def project_profile(config, role, wires):
@@ -1168,7 +1256,9 @@ def remote(frame):
     role = row['role']
     fields = {'boot','lease','nonce','materials'}
     managed = frame.get('managed_updates',False)
-    need(set(frame) in (fields, fields | {'managed_updates'}) and type(managed) is bool and role in REMOTE and
+    insert = frame.get('exercise') == 'five-insert'
+    need(set(frame) in (fields, fields | {'managed_updates'}, fields | {'exercise'}) and
+         ('exercise' not in frame or insert) and type(managed) is bool and role in REMOTE and
          type(lease) is int and 1<=lease<=scaled(800) and matches(sf.NONCE,nonce), 'REMOTE_FRAME')
     def stop(*_):
         raise Refused('SIMPLE_FORK_TRAFFIC_GUEST_LEASE')
@@ -1200,7 +1290,10 @@ def remote(frame):
                          request.keys() == {'op','ms','wires','tproxy'} | ({'phase'} if managed else set()), 'TPROXY_WIRE')
                     tproxy = TproxyPolicy.from_wire(request.pop('tproxy'))
                 guest(row,end,tproxy=tproxy)
-                if managed and role == 'R2' and opening is None and op == 'agent-store' and request.keys() == {'op','ms'}:
+                if insert and op == 'insert-inventory' and request.keys()=={'op','ms','wires'}:
+                    result = insert_inventory(role, request['wires'], end)
+                    guest(row,end)
+                elif managed and role == 'R2' and opening is None and op == 'agent-store' and request.keys() == {'op','ms'}:
                     result = {'state': managed_agent_store(role)}
                     guest(row,end)
                 elif role in ('R1','R2') and op == 'reserve-profile' and request.keys() == {'op','ms','stage'}:
@@ -1332,7 +1425,10 @@ def link_id_ok(leg,expected_port,link_id):
     return leg is not None and leg==(expected_port,'rebuild-rp-egress-'+link_id[-8:],'rebuild-rp-ingress-'+link_id[-8:])
 
 
-def attributed(marks,access,accepted):
+def attributed(marks,access,accepted,*,exercise=None):
+    need(exercise in (None,'five-insert'), 'FLOW_EXERCISE')
+    if exercise == 'five-insert':
+        return _insert_attributed(marks,access,accepted)
     need(set(access)==set(sf.ROLES) and all(len(v)<=1 for v in access.values()) and
          sum(bool(access[k]) for k in ('R1','R2'))<=1 and sum(bool(access[k]) for k in EXIT_ROLES)<=1 and
          accepted.gateway in EXIT_ROLES and accepted.pid==marks[accepted.gateway]['epoch'][0], 'FLOW_AMBIGUOUS')
@@ -1353,6 +1449,25 @@ def attributed(marks,access,accepted):
         if access[role]:
             need(access[role][0][0]==peer and access[role][0][2:]==tags,'FLOW_TAG_PEER')
     return ('P',relay,exit_role) if access[relay] and access[exit_role] else None
+
+
+def _insert_attributed(marks,access,accepted):
+    # Nothing else is admitted for this exercise, including the reserve path.
+    need(set(access)==set(sf.ROLES) and all(len(v)<=1 for v in access.values()) and
+         accepted.gateway in EXIT_ROLES and accepted.pid==marks[accepted.gateway]['epoch'][0], 'FLOW_AMBIGUOUS')
+    candidates = (('P','R1','A'),) if accepted.gateway=='A' else (('P','R1','B'),('P','R1','R2','B'))
+    matched = []
+    for path in candidates:
+        legs = [edge(marks,b,a) for a,b in zip(path,path[1:])]
+        if not all(legs) or any(rows for role,rows in access.items() if role not in path):
+            continue
+        ins = ['vless-in',*(leg[2] for leg in legs)]
+        outs = [*(leg[1] for leg in legs),'freedom']
+        if all(not access[r] or access[r][0][2:]==(i,o) for r,i,o in zip(path,ins,outs)):
+            matched.append(path)
+    peers = {row[0][0] for row in access.values() if row}
+    need(bool(matched) and len(peers)<=1,'FLOW_TAG_PEER')
+    return next((p for p in matched if all(access[r] for r in p)),None)
 
 
 def valid_reserve_probes(probes):
@@ -1504,7 +1619,8 @@ class Witness:
     def _batch(self,roles,op,end,**fields):
         request=dict(op=op,ms=min(scaled(20000),max(1,int(left(end)*1000))),**fields)
         for role in roles:
-            wire_request = dict(request,tproxy=asdict(self.tproxy)) if role=='R1' and op=='mark' and not self.enrolled else request
+            wire_request = (dict(request,tproxy=asdict(self.tproxy)) if role=='R1' and op=='mark'
+                            and not self.enrolled and self.tproxy is not None else request)
             self.f.wires[role].send(wire_request,end)
         result={}
         for role in roles:
@@ -1810,7 +1926,7 @@ class Witness:
                         raise hold('row-ambiguous',role=r,exc=exc) from None
                     raise
             try:
-                path=attributed(marks,evidence,accepted)
+                path=attributed(marks,evidence,accepted,exercise=getattr(self.f,'exercise',None))
             except Refused as exc:
                 if probe_role:
                     raise hold('path-unproved',exc=exc) from None
@@ -1853,6 +1969,50 @@ class Fixture:
     def deadline(self,timeout):
         need(type(timeout) in (int,float) and 0<timeout<=scaled(20),'CALLER_DEADLINE')
         return min(self.end,time.monotonic()+min(timeout,self.gate()))
+
+    def insertion_inventory(self,wires,deadline):
+        need(getattr(self,'exercise',None)=='five-insert' and insert_wires(wires), 'INSERT_INVENTORY_SCOPE')
+        end = min(deadline,self.end,time.monotonic()+self.gate())
+        req = dict(op='insert-inventory',ms=min(scaled(20000),max(1,int(left(end)*1000))),wires=wires)
+        for role in REMOTE:
+            self.wires[role].send(req,end)
+        guest(self.rows['P'],end)
+        result = {'P':insert_inventory('P',wires,end)}
+        guest(self.rows['P'],end)
+        for role in REMOTE:
+            reply = self.wires[role].receive(end)
+            need(type(reply) is dict and reply.keys()=={'result'}, 'INSERT_INVENTORY_REPLY')
+            result[role] = reply['result']
+        return result
+
+    def insertion_probe(self, captured, login):
+        """Positive samples at an independently joined wire set.
+
+        Runs on the fixture's owner; an independent sampler needs its own
+        ownership/gate. A refusal is not a miss or proof of blocked egress.
+        """
+        from simple_fork_baseline import Baseline
+        need(getattr(self,'exercise',None)=='five-insert' and type(captured) is Baseline and
+             captured.snapshot_verified and type(login) is Login and not self.bound, 'INSERT_SUBSCRIBER_SCOPE')
+        self.bound = True
+        w = Witness(self,captured,login,tproxy=None,wires=[],read_wires=None)
+        owner = threading.get_ident()
+
+        def sample(wires,lane,nonce,deadline):
+            need(threading.get_ident()==owner and insert_wires(wires) and lane in LANES and matches(sf.NONCE,nonce)
+                 and nonce not in w.spent and w.next in sf.ORIGIN_PORTS, 'INSERT_SUBSCRIBER_PROBE')
+            w.spent.add(nonce)
+            end = min(deadline,self.end,time.monotonic()+self.gate())
+            w.wires = wires
+            marks = w._read_marks(end)
+            dest = w._destination(lane,self.targets[lane])
+            observed = w._observe_subscriber(lane,marks,dest,nonce,end,opening=marks)
+            observed.pop('windows')
+            proof = {'kind':'five-insert-subscriber','lane':lane,'nonce':nonce,**observed,
+                     'epoch':{r:(self.rows[r]['boot'],marks[r]) for r in sf.ROLES}}
+            return observed['path'],self.keep(proof,end)
+
+        return sample
 
     def keep(self,proof,end,repeat=False):
         self.gate(); left(end)
@@ -1911,7 +2071,7 @@ class Fixture:
 
 @contextmanager
 @clean
-def provision(boot_rows,*,gate,retain,controller_source,timeout=350,managed_updates=False):
+def provision(boot_rows,*,gate,retain,controller_source,timeout=350,managed_updates=False,exercise=None):
     """Caller supplies the original checked serial boot rows and evidence sink.
 
     Use before baseline.prepare *within* the original P callback. Preconfigure
@@ -1924,7 +2084,8 @@ def provision(boot_rows,*,gate,retain,controller_source,timeout=350,managed_upda
     from fcntl import LOCK_EX,LOCK_NB,flock
     from math import ceil
     need(type(boot_rows) is dict and set(boot_rows)==set(sf.ROLES) and callable(gate) and callable(retain) and
-         type(timeout) in (int,float) and 1<=timeout<=scaled(790) and type(managed_updates) is bool,'PROVISION_INPUT')
+         type(timeout) in (int,float) and 1<=timeout<=scaled(790) and type(managed_updates) is bool and
+         exercise in (None,'five-insert') and not (managed_updates and exercise), 'PROVISION_INPUT')
     rows={}
     for role,row in boot_rows.items():
         mac='52:54:00:77:57:%02x'%int(ADDRESSES[role].split('.')[-1])
@@ -1949,12 +2110,14 @@ def provision(boot_rows,*,gate,retain,controller_source,timeout=350,managed_upda
         trust,materials=certificates(temp,setup)
         stack.enter_context(temporary_bytes(CA_BUNDLE,lambda old: old.rstrip(b'\n')+b'\n'+trust.encode('ascii')))
         f=Fixture(rows,gate,retain,rt,trust,materials,end,managed_updates=managed_updates)
+        f.exercise=exercise
         source=Path(__file__).read_bytes(); subscriber=Path(sf.__file__).read_bytes()
         for role in REMOTE:
             wire=Wire(role,gate); stack.callback(wire.close,nonce); f.wires[role]=wire
             wire.send({'vm_fork_traffic':b64(source),'subscriber_flow':b64(subscriber),
                        'boot':rows[role],'nonce':nonce,'lease':ceil(left(end)),
                        **({'managed_updates':True} if managed_updates else {}),
+                       **({'exercise':exercise} if exercise else {}),
                        'materials':materials if role in EXIT_ROLES else None},setup)
         for role,wire in f.wires.items():
             observed=wire.receive(setup)
