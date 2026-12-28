@@ -4013,7 +4013,7 @@ def chap_user_rows(users: Any, pool):
     return rows, logins
 
 
-def chap_parts(record):
+def chap_parts(record, backup):
     bad = 'ROLLBACK_DRIFT'
     need(record is not None and (record['mode'], record['gid'], record.get('uid', 0)) == (0o600, 0, 0), bad)
     data = raw(record)
@@ -4022,9 +4022,23 @@ def chap_parts(record):
         if line.strip(b' \t\r\v\f') in (CHAP_BEGIN, CHAP_END):
             markers.append((line, offset))
         offset += len(line) + 1
-    need([line for line, _ in markers] == [CHAP_BEGIN, CHAP_END], bad)
+    marker_lines = [line for line, _ in markers]
+    pair = [CHAP_BEGIN, CHAP_END]
+    legacy = marker_lines == pair * 2
+    if legacy:
+        # Install appended LF + working block. An earlier pair is not ours:
+        # accept it only in the exact saved preimage, with no active rows.
+        original = backup['before']['files'].get('chap')
+        need(original is not None and data[:markers[2][1]] == raw(original) + b'\n', bad)
+        body = data[markers[0][1] + len(CHAP_BEGIN) + 1:markers[1][1]]
+        for line in body.split(b'\n'):
+            line = line.removesuffix(b'\r').lstrip(b' \t')
+            need(not line or line.startswith(b'#'), bad)
+        markers = markers[2:]
+    else:
+        need(marker_lines == pair, bad)
     start, end = markers[0][1], markers[1][1] + len(CHAP_END) + 1
-    need(data[end-1:end] == b'\n', bad)
+    need(data[end-1:end] == b'\n' and (not legacy or end == len(data)), bad)
     block = data[start:end]
     lines = block.split(b'\n')[1:-2]
     need(len(lines) <= 2048, bad)
@@ -4069,7 +4083,7 @@ def check_chap_neighbors(data, logins):
 
 
 def owned_chap(record, backup, expected=None):
-    prefix, block, suffix, rows = chap_parts(record)
+    prefix, block, suffix, rows = chap_parts(record, backup)
     if expected is None:
         # Released Install appended LF + managed block to the saved preimage.
         # Authenticate against that install receipt, never the current prefix.
@@ -4101,9 +4115,10 @@ def remove_chap(record, backup, expected):
     # Install added one LF. The exact saved prefix proves which byte it owns;
     # never trim an edited prefix. Keep that LF if dropping it would join the
     # original unterminated line to an independently appended suffix.
+    # The proved two-pair layout keeps its whole prefix, including that LF.
     original = backup['before']['files']['chap']
     original_bytes = raw(original) if original is not None else None
-    if original_bytes is not None and prefix == original_bytes + b'\n':
+    if original_bytes is not None and prefix == original_bytes + b'\n' and CHAP_BEGIN not in prefix.split(b'\n'):
         if not suffix:
             return original, chap_rows_digest(rows)
         if not original_bytes or original_bytes.endswith(b'\n') or suffix.startswith(b'\n'):
@@ -7063,8 +7078,8 @@ def sync_chap(request, *, write_changes):
     return reply
 
 
-def chap_projection(record, current_rows, desired_rows, logins):
-    prefix, _, suffix, rows = chap_parts(record)
+def chap_projection(record, backup, current_rows, desired_rows, logins):
+    prefix, _, suffix, rows = chap_parts(record, backup)
     original, desired = rows == current_rows, rows == desired_rows
     need(original or desired, 'ROLLBACK_DRIFT')
     check_chap_neighbors(prefix, logins)
@@ -7081,7 +7096,7 @@ def fence_chap(request):
     target = NAMES['chap']
     generation = remove_generation(target)
     record = read(target)
-    chap_projection(record, current_rows, desired_rows, logins)
+    chap_projection(record, backup, current_rows, desired_rows, logins)
     no_jobs(UNITS)
     need(unit(XL) == xl and directory_absent(intent) and generation is not None
          and read(target) == record and remove_generation(target) == generation, bad)
@@ -7131,7 +7146,7 @@ def inspect_chap(request):
         need(xl['ActiveState'] != 'failed', bad)
         generation = remove_generation(target)
         record = read(target)
-        original, desired = chap_projection(record, current_rows, desired_rows, logins)
+        original, desired = chap_projection(record, backup, current_rows, desired_rows, logins)
 
     def unchanged():
         no_jobs(UNITS)

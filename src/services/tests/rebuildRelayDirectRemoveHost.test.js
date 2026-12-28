@@ -62,6 +62,8 @@ import contextlib, copy, ctypes, errno, io, json, os, pathlib, random, runpy, sh
 from pathlib import Path
 source, tmp, scenario = sys.argv[1:]
 joined_epoch = scenario.startswith('epoch-remove-')
+kernel_census = joined_epoch or scenario == 'chap-preexisting-census'
+preexisting_chap = scenario.removeprefix('chap-preexisting-') if scenario.startswith('chap-preexisting-') else ''
 xray_account = joined_epoch or scenario in ('legacy-account-drift-during-remove', 'xtls-rollback')
 network_fixture = runpy.run_path(str(Path(source).parent / 'tests/helpers/rebuildRelayNetworkFixture.py'))
 f = json.loads(sys.stdin.readline()) if scenario == 'retire-active' or joined_epoch else json.load(sys.stdin)
@@ -105,6 +107,20 @@ Path(h['XRAY']).write_text('modeled executable')
 Path(h['BRIDGE']).parent.mkdir(parents=True)
 for k, data in dict(main=f['old'], starter='# initial\n', lns='# stock\n', secrets='# initial\n', chap='# initial\n').items():
     Path(P[k]).write_text(data)
+begin = b'# BEGIN CELERITY MANAGED L2TP USERS\n'
+end = b'# END CELERITY MANAGED L2TP USERS\n'
+old_row = b'"alice" l2tpd "test-old" 10.255.1.10\n'
+new_row = b'"bob" l2tpd "test-new" 10.255.1.11\n'
+retired_body = b' \t\n \t# retired fixture block \xff\r\n'
+retired_block = begin + retired_body + end
+if preexisting_chap:
+    retired = {
+        'nested': begin + begin + retired_body,
+        'reversed': end + retired_body + begin,
+        'padded': b' ' + begin + retired_body + end,
+        'three-pairs': retired_block * 2,
+    }.get(preexisting_chap, retired_block)
+    Path(P['chap']).write_bytes(b'# initial\n' + retired)
 if scenario.startswith('chap-unterminated-'):
     Path(P['chap']).write_bytes(b'# original comment with opaque byte \xff')
 
@@ -157,7 +173,7 @@ h['preflight'] = preflight
 h['observe_ppp_preparation'] = lambda *, fresh=False: dict(missing=[], persist=False, builtin=[], policy='fixture')
 h['apply_ppp_preparation'] = lambda expected: h['need'](expected == h['observe_ppp_preparation'](), 'BASELINE_CHANGED')
 h['require_network_observers'] = lambda: None
-if not joined_epoch:
+if not kernel_census:
     h['boot'] = lambda: 'fixture-boot'
     h['ppp_empty'] = lambda: not (testing and scenario == 'active-ppp')
 h['in_cgroup'] = lambda pid, info: pid == info['MainPID']
@@ -179,12 +195,12 @@ for n in (X, B, XL, IKE, NET):
 for n in h['FRESH_VPN_UNITS']:
     units.setdefault(n, dict(units[NET]))
 units[XL]['ExecStart'] = '{ path=/usr/sbin/xl2tpd ; argv[]=/usr/sbin/xl2tpd -D ; }'
-if scenario == 'chap-inspect-active' or joined_epoch:
+if scenario == 'chap-inspect-active' or kernel_census:
     fragment = Path(h['SYSTEM'], XL)
     unit_helper = Path(source).parent.parent / 'modules/relay-l2tp/node-artifacts/l2tp/ensure-xl2tpd-unit.py'
-    fragment.write_bytes(runpy.run_path(str(unit_helper))['UNIT'] if joined_epoch else b'modeled native unit')
+    fragment.write_bytes(runpy.run_path(str(unit_helper))['UNIT'] if kernel_census else b'modeled native unit')
     fragment.chmod(0o644)
-    if not joined_epoch: h['NATIVE_XL_SHA'] = h['digest'](fragment.read_bytes())
+    if not kernel_census: h['NATIVE_XL_SHA'] = h['digest'](fragment.read_bytes())
     units[XL].update(FragmentPath=str(fragment), ControlGroup=h['SESSION_GROUP'])
     h['SESSION_GLOBAL'] = {}
     h['session_binary'] = lambda path: (path, 'modeled stock binary generation')
@@ -197,7 +213,7 @@ if scenario == 'chap-inspect-active' or joined_epoch:
     @contextlib.contextmanager
     def session_directory(path, private=False):
         projected = (path in ('/etc/ppp', '/root') or path.startswith('/etc/ppp/') or
-                     joined_epoch and path in ('/etc/ipsec.d', '/proc', '/sys/fs/cgroup' + h['SESSION_GROUP']))
+                     kernel_census and path in ('/etc/ipsec.d', '/proc', '/sys/fs/cgroup' + h['SESSION_GROUP']))
         with directory(str(root) + path if projected else path, private) as fd:
             yield fd
     h['directory'] = session_directory
@@ -208,7 +224,7 @@ if xray_account:
     h.update(pwd=types.SimpleNamespace(getpwnam=lambda user: {'xray': types.SimpleNamespace(pw_uid=987, pw_gid=987)}[user],
                                       getpwuid=h['pwd'].getpwuid),
              grp=types.SimpleNamespace(getgrnam=lambda group: {'xray': types.SimpleNamespace(gr_gid=986)}[group]))
-if joined_epoch:
+if kernel_census:
     epoch = '12345678-1234-1234-1234-123456789abc'
     group_path = '/sys/fs/cgroup' + h['SESSION_GROUP']
     group = root / group_path[1:]
@@ -312,7 +328,7 @@ def sc(*args):
     elif cmd == 'start' and rest == [XL]:
         for n, pid, sub in [(XL,'11','running'), (IKE,'12','running'), (NET,'0','exited')]:
             units[n].update(ActiveState='active', SubState=sub, MainPID=pid,
-                            InvocationID=({XL:'b', IKE:'c', NET:'d'}[n] * 32 if joined_epoch else
+                            InvocationID=({XL:'b', IKE:'c', NET:'d'}[n] * 32 if kernel_census else
                                           '1'*32 if n == XL and scenario == 'chap-inspect-active' else n + '-installed'))
         policy.update(nft=True, rule=True, route=True)
     elif args == ('restart', X):
@@ -323,6 +339,8 @@ def sc(*args):
             raise Refusal('COMMAND_FAILED')
         if args == ('stop', XL) and scenario == 'chap-sync-remove':
             chap.write_bytes(chap.read_bytes() + b'\n# appended during Remove\r\n')
+        if args == ('stop', XL) and preexisting_chap == 'late-suffix':
+            chap.write_bytes(chap.read_bytes() + b'# appended during Remove\n')
         if args == ('stop', XL) and scenario == 'chap-unterminated-list-suffix':
             chap.write_bytes(chap.read_bytes() + suffix)
         name = rest[0]
@@ -499,17 +517,13 @@ if xray_account or scenario in ('normal', 'census-idle'):
 if scenario == 'apply-quiescent-dependent': before['transit'] = []
 h['observe'] = lambda m,d,transit,**kw: before
 req = {k: f[k] for k in ('network','backupId','machineId')}
-begin = b'# BEGIN CELERITY MANAGED L2TP USERS\n'
-end = b'# END CELERITY MANAGED L2TP USERS\n'
-old_row = b'"alice" l2tpd "test-old" 10.255.1.10\n'
-new_row = b'"bob" l2tpd "test-new" 10.255.1.11\n'
 foreign = b'elsewhere other "foreign # value" *\r\n# opaque \xff'
 retirement_test = f.get('retirement', '')
 cohort = retirement_test.startswith('cohort-')
 nat = retirement_test in ('cohort-nat', 'cohort-two-nat', 'cohort-nat-drift', 'cohort-wrong-encap')
-files = dict(main=f['installed'], nft=nft, chap=(begin + old_row + (new_row if cohort else b'') + end).decode(),
+files = dict(main=f['installed'], nft=nft, chap=(begin + old_row + (new_row if cohort or preexisting_chap else b'') + end).decode(),
              lns='ip range = 10.255.1.10-10.255.1.19\n', **{k: 'secret-fixture-only' for k in ('ike','options','secrets')})
-if scenario == 'chap-inspect-active' or joined_epoch:
+if scenario == 'chap-inspect-active' or kernel_census:
     files['lns'] = ('[global]\nport = 1701\n\n[lns default]\n' + files['lns'] + 'local ip = 10.255.1.1\n'
                     'require authentication = yes\npppoptfile = /etc/ppp/options.xl2tpd\nlength bit = yes\n')
     files['options'] = ('auth\nrefuse-pap\nrefuse-chap\nrefuse-mschap\nrequire-mschap-v2\nrefuse-eap\nname l2tpd\n'
@@ -556,7 +570,7 @@ changes.clear()
 testing = True
 req['nodeId'] = f['nodeId']
 suffix = b''
-if scenario.endswith('-suffix') or scenario == 'chap-unterminated-separated':
+if not preexisting_chap and (scenario.endswith('-suffix') or scenario == 'chap-unterminated-separated'):
     # Preserve an actual unmanaged row, with its original EOF and CRLF bytes.
     suffix = (b'\n' if scenario == 'chap-unterminated-separated' else b'') + foreign
     if scenario == 'chap-unterminated-list-suffix':
@@ -619,6 +633,97 @@ def wire(action, *, stdin=None, helper=h, **kw):
 def snapshot():
     return sorted((str(p.relative_to(root)), p.lstat().st_ino, p.lstat().st_ctime_ns,
                    p.read_bytes() if p.is_file() else None) for p in root.rglob('*'))
+
+if preexisting_chap:
+    installed_block = begin + old_row + new_row + end
+    assert chap.read_bytes() == stock_chap + installed_block
+    receipt = json.loads(manifest.read_bytes())
+    assert h['raw'](receipt['before']['files']['chap']) == chap_preimage
+    assert h['after_match'](R(P['chap']), receipt['after']['chap'])
+    current = old_users + new_users[:1]
+    params = dict(currentUsers=current, desiredUsers=new_users)
+
+    def chap_ack(action, **kw):
+        code, stdout, stderr = wire(action, **kw)
+        assert code == 0 and not stderr, (action, code, stderr)
+        return json.loads(stdout)
+
+    if preexisting_chap == 'sync':
+        changed = dict(ok=True, backupId=token, changed=True)
+        assert chap_ack('sync-chap', **params) == changed
+        assert chap.read_bytes() == stock_chap + begin + new_row + end
+        prior = snapshot()
+        restore = dict(currentUsers=new_users, desiredUsers=current)
+        assert chap_ack('check-chap', **restore) == changed
+        assert chap_ack('inspect-chap', **restore) == dict(ok=True, backupId=token, projection='original', activeTargetSessions=0)
+        assert chap_ack('inspect-chap', **params) == dict(ok=True, backupId=token, projection='desired', activeTargetSessions=0)
+        assert snapshot() == prior
+        assert chap_ack('fence-chap', generation=None, **params) == dict(ok=True, backupId=token, fenced=True)
+        generation = chap_ack('read-chap-generation')['generation']
+        assert wire('sync-chap', **restore) == (70, '', 'DIRECT_CHAP_REFUSED\n')
+        assert chap.read_bytes() == stock_chap + begin + new_row + end
+        assert chap_ack('sync-chap', generation=generation, **restore) == changed
+        assert chap.read_bytes() == stock_chap + installed_block
+        assert chap_ack('inspect-chap', **restore) == dict(ok=True, backupId=token, projection='desired',
+                                                          activeTargetSessions=0, generation=generation)
+        final = json.loads(manifest.read_bytes())
+        assert final['before'] == receipt['before'] and final['after'] == receipt['after']
+        assert final['currentChap'] == h['file_pin'](R(P['chap']), h['remove_generation'](P['chap']))
+        assert not changes and not intent.exists()
+        print('ok')
+        sys.exit(0)
+    if preexisting_chap == 'census':
+        starts[units[XL]['MainPID']] = 101
+        (group / 'cgroup.procs').write_text(units[XL]['MainPID'] + '\n')
+        prior = snapshot()
+        count = chap_ack('session-count', currentUsers=current)
+        if count['activeSessions'] is None:
+            # Expose the underlying refusal without relay_session_census's redaction.
+            with directory(h['SYSTEM']) as lock:
+                h['fcntl'].flock(lock, h['fcntl'].LOCK_SH | h['fcntl'].LOCK_NB)
+                h['session_census'](dict(req, currentUsers=current))
+        assert count['activeSessions'] == count['activeIpsec'] == 0 and len(count['census']) == 64, count
+        assert chap_ack('session-count', currentUsers=current) == count
+        assert chap_ack('session-count', currentUsers=old_users) == dict(activeSessions=None, activeIpsec=0, census=None)
+        assert snapshot() == prior and not changes and not intent.exists()
+        print('ok')
+        sys.exit(0)
+    if preexisting_chap == 'remove-projected':
+        # A newer roster on disk must be checked against DB rows, not the old Install block.
+        chap.write_bytes(stock_chap + begin + new_row + end)
+        assert wire('prepare-remove') == (70, '', 'DIRECT_ROLLBACK_DRIFT\n')
+        req['currentUsers'] = new_users
+    elif preexisting_chap not in ('remove', 'late-suffix'):
+        edits = {
+            'wrong-prefix': (stock_chap + installed_block).replace(b'retired', b'Retired', 1),
+            'nested': stock_chap + end + old_row + new_row + end,
+            'padded-working': stock_chap + b' ' + installed_block,
+            'legacy-appended': b'# initial\n\n' + installed_block + retired_block,
+            'suffix': stock_chap + installed_block + b'# independently appended\n',
+        }
+        if preexisting_chap in edits:
+            chap.write_bytes(edits[preexisting_chap])
+        if preexisting_chap == 'active':
+            # Model an inherited receipt that includes a real legacy row, even
+            # though current Install may refuse it before it can mint one.
+            active = chap_preimage.replace(retired_body, b'elsewhere other "unused test secret" *\n')
+            chap.write_bytes(active + b'\n' + installed_block)
+            receipt['before']['files']['chap'] = h['entry'](active)
+            receipt['after']['chap'], receipt['runtime']['files']['chap'] = h['file_pin'](
+                R(P['chap']), h['remove_generation'](P['chap']))
+            manifest.write_bytes(h['encode'](receipt))
+        if preexisting_chap == 'missing-receipt-chap':
+            del receipt['before']['files']['chap']
+            manifest.write_bytes(h['encode'](receipt))
+        prior = snapshot()
+        for action in ('check-chap', 'sync-chap', 'fence-chap'):
+            generation = {'generation': None} if action == 'fence-chap' else {}
+            assert wire(action, **params, **generation) == (70, '', 'DIRECT_CHAP_REFUSED\n'), action
+        assert wire('inspect-chap', **params) == (70, '', 'DIRECT_INSPECT_CHAP_PROJECTION_UNPROVED\n')
+        assert wire('prepare-remove', currentUsers=current) == (70, '', 'DIRECT_ROLLBACK_DRIFT\n')
+        assert snapshot() == prior and not changes and not intent.exists()
+        print('ok')
+        sys.exit(0)
 
 if joined_epoch:
     req['currentUsers'] = old_users
@@ -1528,6 +1633,10 @@ else:
         assert b == (75,'','') and intent.is_file(), b
         assert policy['route'] and policy['nft']
         assert wire('prepare-remove')[0] != 0
+    elif preexisting_chap == 'late-suffix':
+        assert b == (75, '', '') and intent.is_file(), b
+        assert chap.read_bytes() == stock_chap + installed_block + b'# appended during Remove\n'
+        assert ('restart', X) not in changes and all(policy.values())
     elif scenario == 'legacy-account-drift-during-remove':
         assert b == (75, '', '') and intent.is_file(), b
         assert ('restart', X) not in changes and all(policy.values()), changes
@@ -1546,7 +1655,9 @@ else:
         preserved = b'# later prefix\r\n' + stock_chap + foreign + b'\n# appended during Remove\r\n'
         # Without foreign edits the separator disappears with the block. The
         # edited prefix above no longer matches the preimage; preserve it whole.
-        if suffix:
+        if preexisting_chap:
+            preserved = stock_chap
+        elif suffix:
             separator = b'\n' if scenario in ('chap-unterminated-legacy-suffix', 'chap-unterminated-list-suffix') else b''
             preserved = chap_preimage + separator + suffix
         elif scenario != 'chap-sync-remove':
@@ -1571,6 +1682,9 @@ for (const scenario of ['normal', 'legacy-account-drift-during-remove', 'xtls-ap
     'chap-legacy-replaced', 'chap-sync-remove', 'chap-sync-drift', 'chap-sync-guards', 'chap-sync-unknown', 'chap-sync-revoke',
     'chap-unterminated-clean', 'chap-unterminated-legacy-suffix', 'chap-unterminated-list-suffix', 'chap-unterminated-separated',
     'chap-terminated-suffix',
+    ...['sync', 'census', 'remove', 'remove-projected', 'late-suffix', 'wrong-prefix', 'active', 'nested',
+        'reversed', 'padded', 'padded-working', 'three-pairs', 'legacy-appended', 'suffix', 'missing-receipt-chap']
+        .map(mode => `chap-preexisting-${mode}`),
     'foreign-drop', 'foreign-dep', 'foreign-ike', 'foreign-rule', 'foreign-listener', 'ambiguous', 'ambiguous-shared',
     'duplicate-json', 'nft-drift', 'foreign-network-witness', 'invalid-candidate', 'active-ppp', 'wrong-network', 'wrong-machine', 'wrong-node',
     'missing-manifest', 'dynamic-user', 'unknown-stop', 'lingering-listener', 'lingering-route',
