@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -14,14 +15,22 @@ import (
 	"time"
 )
 
-const Version = "1.6.2"
+// Source-only preparation; not the published 1.6.2 agent. Release builds
+// require an explicit agent tag and a matching numeric version.
+const Version = "dev-writer-off.16105"
 
 var startTime = time.Now()
 
 func main() {
 	configPath := flag.String("config", "/etc/cc-agent/config.json", "Path to config file")
 	showVersion := flag.Bool("version", false, "Print version and exit")
+	showMainWriter := flag.Bool("main-writer-protocol", false, "Print protected MAIN writer protocol and exit")
 	flag.Parse()
+
+	if *showMainWriter {
+		fmt.Println("c3-main-writer 1")
+		return
+	}
 
 	if *showVersion {
 		log.Printf("cc-agent %s", Version)
@@ -155,13 +164,25 @@ func main() {
 
 	// Close user mutation admission before the config persister's final
 	// snapshot, so both files reflect the same accepted user state.
+	if stopAgentPersistence(userStore, persister) {
+		os.Exit(1)
+	}
+	log.Printf("[main] Shutdown complete")
+}
+
+// Legacy keeps its historical exit status. A protected STOP cannot certify
+// quiescence to another MAIN writer if either final snapshot failed.
+func stopAgentPersistence(userStore *UserStore, persister *ConfigPersister) bool {
+	failed := false
 	if err := userStore.Stop(); err != nil {
 		log.Printf("[store] Final save: %v", err)
+		failed = true
 	}
 	if err := persister.Stop(); err != nil {
 		log.Printf("[config] Final flush: %v", err)
+		failed = true
 	}
-	log.Printf("[main] Shutdown complete")
+	return failed && persister.mainLockDir != ""
 }
 
 type startupReconcileDeps struct {

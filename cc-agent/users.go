@@ -3,11 +3,15 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/xtls/xray-core/common/uuid"
 )
 
 // User represents a VLESS user managed by the agent
@@ -24,18 +28,20 @@ type persistedData struct {
 
 // UserStore holds users in memory and persists them to disk
 type UserStore struct {
-	mu           sync.RWMutex
-	users        map[string]*User // keyed by email
-	filePath     string
-	lastSync     time.Time
-	awaitingSync bool // guarded by mu; only an authoritative /sync can release recovery
-	stopped      bool
-	stopDone     chan struct{}
-	stopErr      error
-	pending      sync.WaitGroup             // admitted Save calls, including unscheduled async calls
-	mutations    sync.WaitGroup             // HTTP mutations admitted before Stop's fence
-	writeMu      sync.Mutex                 // serialize snapshots and disk writes together
-	writeFile    func(string, []byte) error // test seam at the actual disk write
+	mu               sync.RWMutex
+	users            map[string]*User // keyed by email
+	filePath         string
+	lastSync         time.Time
+	awaitingSync     bool // guarded by mu; only an authoritative /sync can release recovery
+	stopped          bool
+	stopDone         chan struct{}
+	stopErr          error
+	pending          sync.WaitGroup             // admitted Save calls, including unscheduled async calls
+	mutations        sync.WaitGroup             // HTTP mutations admitted before Stop's fence
+	writeMu          sync.Mutex                 // serialize snapshots and disk writes together
+	writeFile        func(string, []byte) error // test seam at the actual disk write
+	protectedMain    bool                       // immutable startup mode
+	panelEmptyOnDisk bool                       // protected publisher marker; guarded by writeMu
 
 	// Order the empty-startup checks and writes across both files with /sync's
 	// commit. Acquire startupMu before mu; snapshot writers release mu before I/O.
@@ -86,6 +92,21 @@ func (m *mutationLease) Remove(email string) {
 	delete(m.store.users, email)
 }
 
+func (m *mutationLease) removeIfUUID(email string, expected uuid.UUID) bool {
+	m.store.mu.Lock()
+	defer m.store.mu.Unlock()
+	user := m.store.users[email]
+	if user == nil {
+		return false
+	}
+	id, err := uuid.ParseString(user.ID)
+	if err != nil || id != expected {
+		return false
+	}
+	delete(m.store.users, email)
+	return true
+}
+
 func (m *mutationLease) Sync(users []*User) {
 	m.store.startupMu.Lock()
 	defer m.store.startupMu.Unlock()
@@ -102,14 +123,17 @@ func (m *mutationLease) Sync(users []*User) {
 
 func NewUserStore(cfg *Config) *UserStore {
 	return &UserStore{
-		users:     make(map[string]*User),
-		filePath:  filepath.Join(cfg.DataDir, "users.json"),
-		stopDone:  make(chan struct{}),
-		writeFile: func(path string, data []byte) error { return atomicWriteMode(path, data, 0600) },
+		users:         make(map[string]*User),
+		filePath:      filepath.Join(cfg.DataDir, "users.json"),
+		stopDone:      make(chan struct{}),
+		writeFile:     func(path string, data []byte) error { return atomicWriteMode(path, data, 0600) },
+		protectedMain: protectedMainEnabled(),
 	}
 }
 
 func (s *UserStore) Load(checkEmpty func() error) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.startupMu.Lock()
 	defer s.startupMu.Unlock()
 	s.mu.Lock()
@@ -121,6 +145,7 @@ func (s *UserStore) Load(checkEmpty func() error) error {
 	// No local snapshot is authoritative until the entire load and the empty-store check succeed.
 	s.awaitingSync = true
 	s.startupCheck = nil
+	s.panelEmptyOnDisk = false
 	data, err := os.ReadFile(s.filePath)
 	if err != nil {
 		return err
@@ -131,11 +156,20 @@ func (s *UserStore) Load(checkEmpty func() error) error {
 		return err
 	}
 
-	byEmail, err := indexSnapshot(pd.Users)
+	byEmail, err := indexSnapshot(pd.Users, s.protectedMain)
 	if err != nil {
 		return err
 	}
-	if len(byEmail) == 0 {
+	if s.protectedMain && len(byEmail) == 0 {
+		// Use the exact key and JSON boolean; other types and spellings are
+		// ignored. The marker is never part of a saved snapshot.
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(data, &fields); err != nil {
+			return err
+		}
+		s.panelEmptyOnDisk = string(fields["panelConfirmedEmpty"]) == "true"
+	}
+	if len(byEmail) == 0 && !s.panelEmptyOnDisk {
 		if err := checkEmpty(); err != nil {
 			return err
 		}
@@ -150,18 +184,53 @@ func (s *UserStore) Load(checkEmpty func() error) error {
 }
 
 // Distinguish an explicit empty list from a missing, null or partial snapshot.
-func indexSnapshot(users []*User) (map[string]*User, error) {
+func indexSnapshot(users []*User, protected bool) (map[string]*User, error) {
 	if users == nil {
 		return nil, errors.New("users array required")
 	}
 	out := make(map[string]*User, len(users))
+	var names map[string]string
+	if protected {
+		names = make(map[string]string, len(users))
+	}
 	for _, u := range users {
-		if u == nil || u.ID == "" || u.Email == "" || out[u.Email] != nil {
+		if u == nil || u.ID == "" || u.Email == "" || !protected && out[u.Email] != nil {
 			return nil, errors.New("incomplete or duplicate user in snapshot")
+		}
+		if protected {
+			if err := indexProtectedName(names, u.Email); err != nil {
+				return nil, err
+			}
 		}
 		out[u.Email] = u
 	}
 	return out, nil
+}
+
+func protectedNameConflict(email, other string) error {
+	return fmt.Errorf("conflicting user names %q and %q", email, other)
+}
+
+func indexProtectedName(names map[string]string, email string) error {
+	key := strings.ToLower(email)
+	if other, exists := names[key]; exists {
+		return protectedNameConflict(email, other)
+	}
+	names[key] = email
+	return nil
+}
+
+// Only protected HTTP mutations use this, while holding their operation lock.
+func (s *UserStore) foldedSibling(email string) string {
+	key := strings.ToLower(email)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for other := range s.users {
+		if other != email && strings.ToLower(other) == key {
+			return other
+		}
+	}
+	return ""
 }
 
 func (s *UserStore) Save() error {
@@ -251,6 +320,22 @@ func (s *UserStore) checkStartupConflict(err error) error {
 func (s *UserStore) saveSnapshot() error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	return s.saveSnapshotLocked()
+}
+
+// After successful protected MAIN persistence, remove the input-only marker
+// unless a concurrent ordinary save already did so. A failed rewrite remains
+// pending for a later flush or save.
+func (s *UserStore) consumePanelConfirmedEmpty() error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if !s.panelEmptyOnDisk {
+		return nil
+	}
+	return s.saveSnapshotLocked()
+}
+
+func (s *UserStore) saveSnapshotLocked() error {
 	pd, ok, check, done := s.persistenceSnapshot()
 	defer done()
 	if !ok {
@@ -271,7 +356,11 @@ func (s *UserStore) saveSnapshot() error {
 		return err
 	}
 
-	return s.writeFile(s.filePath, data)
+	if err := s.writeFile(s.filePath, data); err != nil {
+		return err
+	}
+	s.panelEmptyOnDisk = false
+	return nil
 }
 
 func (s *UserStore) Add(u *User) bool {

@@ -126,6 +126,21 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("http_mutation_policy must be \"deny\" when present")
 	}
 
+	// Do not infer the writer's authority from an unlocked MAIN read. Protected
+	// nodes need an explicit per-inbound contract; Legacy keeps its old probe.
+	if protectedMainEnabled() {
+		if len(cfg.Inbounds) == 0 {
+			return nil, fmt.Errorf("protected MAIN requires explicit inbounds")
+		}
+		seen := make(map[string]bool, len(cfg.Inbounds))
+		for _, inbound := range cfg.Inbounds {
+			if inbound.Tag == "" || seen[inbound.Tag] {
+				return nil, fmt.Errorf("protected MAIN requires unique nonempty inbound tags")
+			}
+			seen[inbound.Tag] = true
+		}
+	}
+
 	// Backward compatibility: if the new Inbounds array is missing but the
 	// legacy InboundTag is present, synthesize a single entry. Flow is
 	// resolved from the running Xray config (best-effort) so XTLS-Vision
