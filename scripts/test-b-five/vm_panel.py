@@ -415,6 +415,13 @@ def _unique_l2tp_object(pairs):
     return obj
 
 
+def _five_json(raw):
+    def invalid_constant(_):
+        raise ValueError('PANEL_JSON_CONSTANT')
+
+    return json.loads(raw, object_pairs_hook=_unique_l2tp_object, parse_constant=invalid_constant)
+
+
 def _http_request(method, path, timeout, headers, body=None, *, wizard=False, complete=False, fixed=False):
     framed = fixed or complete or _l2tp_write(method, path)
     conn = http.client.HTTPConnection(LO, PORTS['panel'], timeout=timeout)
@@ -642,8 +649,11 @@ class PanelSession:
             self.check()
             exercise_need(status == expect, 'HTTP_STATUS')
             if broadcast is None:
-                payload = json.loads(raw, object_pairs_hook=_unique_l2tp_object if
-                                     self._five_fixed or _l2tp_write(method, path) else None) if raw else None
+                if self._five_fixed:
+                    payload = _five_json(raw) if raw else None
+                else:
+                    payload = json.loads(raw, object_pairs_hook=_unique_l2tp_object if
+                                         _l2tp_write(method, path) else None) if raw else None
             else:
                 payload = json.loads(raw, object_pairs_hook=broadcast.unique_object)
                 broadcast.accept(payload)

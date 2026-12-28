@@ -125,6 +125,11 @@ class ClientTests(unittest.TestCase):
                 (f'Content-Length: {len(payload)+9}',payload,False),
                 ('Transfer-Encoding: chunked',f'{len(payload):x}\r\n'.encode()+payload+b'\r\n0\r\n',False),
                 ('Content-Length: 13',b'{"x":1,"x":2}',False),
+                *((f'Content-Length: {len(body)}', body, False) for body in (
+                    b'{"status":"succeeded","extra":NaN}',
+                    b'{"status":"succeeded","extra":[Infinity]}',
+                    b'{"status":"succeeded","extra":{"value":-Infinity}}',
+                )),
             ):
                 with self.subTest(baseline=use_book,framing=framing):
                     client,peer=socket.socketpair()
@@ -149,7 +154,10 @@ class ClientTests(unittest.TestCase):
                                 with self.assertRaises(RuntimeError): send()
                                 self.assertTrue(session._unknown)
                                 with self.assertRaisesRegex(RuntimeError,'APPLY_WIRE' if use_book else 'WRITE_UNKNOWN'):
-                                    send()
+                                    if use_book:
+                                        book._wire('apply','POST',scenario.DEPLOY,body={'linkId':'f'*24},operation=BOOT)
+                                    else:
+                                        session.request('POST',path,expect=200,json_body={'decision':'confirm','ticket':'d'*64})
                             connect.assert_called_once()
 
 
