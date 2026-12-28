@@ -199,6 +199,16 @@ app.use(compression({
     level: 6,
 }));
 
+const { wizardIpv6Path, noStore: wizardIpv6NoStore, createWizardIpv6Ingress } =
+    rebuildEnabled ? require('./src/routes/rebuildWizardIpv6') : {};
+let rebuildWizardIpv6Ingress;
+if (rebuildEnabled) app.use((req, res, next) => {
+    if (req.path !== wizardIpv6Path) return next();
+    if (rebuildWizardIpv6Ingress) return rebuildWizardIpv6Ingress(req, res);
+    wizardIpv6NoStore(res);
+    return res.sendStatus(503);
+});
+
 if (rebuildEnabled) {
     // Rebuild L2TP reveal/reconcile requests get a bounded parser and no-store before the
     // CORS preflight or general body parser can complete the response.
@@ -256,6 +266,8 @@ function initSessionMiddleware() {
         cookie: buildSessionCookieOptions()
     });
     updateSessionProbe = panelAdminSessions.createUpdateSessionProbe(store, config.SESSION_SECRET, () => redis.status === 'ready');
+    if (rebuildEnabled) rebuildWizardIpv6Ingress = createWizardIpv6Ingress({ store, secret: config.SESSION_SECRET,
+        sessions: panelAdminSessions, redisReady: () => redis.status === 'ready' });
     if (rebuildEnabled) rebuildChainCheckSession = chainCheckSession({ store, secret: config.SESSION_SECRET,
         sessions: panelAdminSessions, redisReady: () => redis.status === 'ready' });
 }

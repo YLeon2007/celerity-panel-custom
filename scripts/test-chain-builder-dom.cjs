@@ -338,8 +338,8 @@ async function livePortFixture(t) {
     global.fetch = (url, options) => new Promise((resolve, reject) => {
         const body = JSON.parse(options.body);
         const forward = body.mode === 'forward';
-        const receipt = { listenerId: forward ? body.targetId : body.sourceId, protocol: body.tunnelTransport === 'kcp' ? 'udp' : 'tcp',
-            tunnelPort: body.tunnelPort, state: 'occupied', suggestedPort: body.candidates[0] };
+        const receipt = body.candidates ? { listenerId: forward ? body.targetId : body.sourceId, protocol: body.tunnelTransport === 'kcp' ? 'udp' : 'tcp',
+            tunnelPort: body.tunnelPort, state: 'occupied', suggestedPort: body.candidates[0] } : {};
         calls.push({ url, options, body, reject, reply(overrides = {}) {
             resolve({ url, ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }),
                 json: async () => ({ ...receipt, ...overrides }) });
@@ -353,6 +353,51 @@ async function livePortFixture(t) {
 }
 
 const portCopy = (key, port) => (words[key] ?? `map.chainBuilder.${key}`).replace('{port}', port);
+
+test('wizard IPv6 checks are manual, selection-bound and never edit the tunnel settings', async t => {
+    const ui = await livePortFixture(t);
+    const { row } = ui;
+    const check = ui.pick(row, 'ipv6-check');
+    assert.ok(check?.hidden);
+    assert.equal(check.textContent, words.ipv6CheckAction);
+    assert.deepEqual(ui.calls, []);
+    await ui.set('ipVersion', '6', row);
+    assert.equal(check.hidden, false);
+    assert.deepEqual(ui.calls, []);
+    const port = ui.port(row);
+    const first = check.fire('click');
+    await check.fire('click');
+    const [call] = ui.calls;
+    assert.equal(ui.calls.length, 1);
+    assert.equal(call.url, `${ui.origin}/api/cascade/rebuild/chain-ipv6/check`);
+    assert.deepEqual(call.body, { sourceId: P, targetId: G, mode: 'reverse' });
+    assert.equal(call.options.headers['x-csrf-token'], ui.token);
+    assert.equal(ui.read(row, 'ipv6-live'), words.ipv6CheckPending);
+    await ui.set('mode', 'forward', row);
+    call.reply({ ...call.body, state: 'address-reachable' });
+    await first;
+    assert.ok(call.options.signal.aborted);
+    assert.equal(ui.read(row, 'ipv6-live'), '');
+    for (const [state, peer, copy] of [['address-reachable', P, 'ipv6CheckUnknown'],
+        ['not-checked', G, 'ipv6CheckUnknown'], ['address-reachable', G, 'ipv6CheckReachable']]) {
+        const pending = check.fire('click');
+        const next = ui.calls.at(-1);
+        assert.deepEqual(next.body, { sourceId: P, targetId: G, mode: 'forward' });
+        next.reply({ ...next.body, targetId: peer, state });
+        await pending;
+        assert.equal(ui.read(row, 'ipv6-live'), words[copy]);
+    }
+    assert.equal(ui.port(row), port);
+    assert.equal(ui.control('ipVersion', row).value, '6');
+    assert.deepEqual(ui.sent, []);
+    const closing = check.fire('click');
+    const late = ui.calls.at(-1);
+    ui.root.find(el => el.tagName === 'dialog').close();
+    late.reply({ ...late.body, state: 'address-reachable' });
+    await closing;
+    assert.ok(late.options.signal.aborted);
+    assert.equal(ui.read(row, 'ipv6-live'), '');
+});
 
 test('live chain port suggestion requires a separate explicit click and avoids saved and sibling draft ports', async t => {
     const ui = await livePortFixture(t);

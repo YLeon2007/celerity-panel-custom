@@ -270,9 +270,12 @@ class NodeSSH {
 
     // A single stdin-free observation under one budget: queue, connect,
     // exec acknowledgement and output. Require a pinned socket; don't touch the pool.
-    async execObserverOnce(command, { timeout, maxOutputBytes }) {
+    async execObserverOnce(command, { timeout, maxOutputBytes, allow, verify }) {
         if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 5000
-            || !Number.isSafeInteger(maxOutputBytes) || maxOutputBytes < 1) throw new Error('Invalid SSH observation limits');
+            || !Number.isSafeInteger(maxOutputBytes) || maxOutputBytes < 1
+            || (allow !== undefined && typeof allow !== 'function') || (verify !== undefined && typeof verify !== 'function')) {
+            throw new Error('Invalid SSH observation limits');
+        }
         if (this.#pendingDirect || this.directClient) throw new Error('SSH observation requires a fresh client');
         const deadline = performance.now() + timeout;
         const remaining = () => {
@@ -281,13 +284,19 @@ class NodeSSH {
             return ms;
         };
         this.usePool = false;
-        const exec = await this.#connectDirectOnce(remaining(), true, undefined, false);
+        const exec = await this.#connectDirectOnce(remaining(), true, allow && (() => allow() === true), false);
         const client = this.directClient;
+        let timer;
         try {
+            if (verify && await Promise.race([verify(), new Promise(resolve => { timer = setTimeout(resolve, remaining(), false); })]) !== true) {
+                throw new Error('SSH observation is no longer admitted');
+            }
+            if (allow && allow() !== true) throw new Error('SSH observation is no longer admitted');
             const result = await exec(command, { timeout: remaining(), maxOutputBytes });
             if (performance.now() >= deadline) throw new Error('SSH observation timed out');
             return result;
         } finally {
+            clearTimeout(timer);
             this.#oneShotExec = null;
             this.#verifiedDirectClient = this.directClient = null;
             discardPendingClient(client);
