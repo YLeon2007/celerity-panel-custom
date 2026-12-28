@@ -34,6 +34,7 @@ SOURCE_PREFIX = 'exercise-'
 SETUP_SOURCE = 'exercise-vm_setup_identity.py'
 WIZARD_SOURCE = 'exercise-vm_onboarding_wizard.py'
 MANAGED_SOURCE = 'exercise-vm_fork_managed.py'
+FIVE_SOURCES = frozenset(SOURCE_PREFIX + name for name in ('vm_five_client.py','vm_five_relay.py','acceptance_170.py'))
 MANAGED_R2_UNIT = 'managed_r2_unit'
 # The boot worker cannot import from the exercise directory before verifying it.
 MANAGED_SOURCES = {SOURCE_PREFIX + name + '.py' for name in (
@@ -161,6 +162,7 @@ def seed_destinations(role, files):
         need(role == 'P' and 'panel_worker' in files and WIZARD_SOURCE not in sources and SOURCE_PREFIX+'vm_fork_entry.py' in sources and
              len(sources) <= 15 and all(re.fullmatch(r'exercise-[a-z0-9_]{1,48}\.py', k) for k in sources),
              'SEED_EXERCISE_ROSTER')
+        need(not FIVE_SOURCES.intersection(sources) or FIVE_SOURCES.issubset(sources), 'SEED_FIVE_ROSTER')
     targets.update({k: (str(EXERCISE_ROOT/k.removeprefix(SOURCE_PREFIX)), 0o400) for k in sources})
     if 'lac_debs' in files:
         need(role == 'P' and sources, 'SEED_LAC_ROLE')
@@ -644,7 +646,8 @@ def activation_args(line, manifest, ssh_challenge=None):
     continuation = type(data) is dict and 'l2tpInstallContinuation' in data
     fields = {'nonce', 'budget', 'roles', 'seeds', 'sshChallenge', 'relay', 'hostBoot'}
     need(type(data) is dict and data.keys() == fields | ({'l2tpInstallContinuation'} if continuation else set()) and
-         (not continuation or (data['l2tpInstallContinuation'] is True and not identity and MANAGED_SOURCE not in manifest['files'])) and
+         (not continuation or (data['l2tpInstallContinuation'] is True and not identity and MANAGED_SOURCE not in manifest['files']
+                               and not FIVE_SOURCES.intersection(manifest['files']))) and
          literal(NONCE, data['nonce']) and literal(NONCE, data['sshChallenge']) and data['nonce'] != data['sshChallenge'] and
          (ssh_challenge is None or data['sshChallenge'] == ssh_challenge) and
          literal(BOOT_ID, data['hostBoot']) and
@@ -907,6 +910,18 @@ def case_summary(receipt, context, *, managed=False):
                      for row in events if row.get('kind') == 'fault-settled']}
 
 
+def five_case(case):
+    need(type(case) is dict and case.keys() == {'operationId','batchId','relayNodeId','flows','ppp','chap','l2tpRemove'} and
+         literal(BOOT_ID, case['operationId']) and literal(BOOT_ID, case['batchId']) and
+         literal(r'[a-f0-9]{24}', case['relayNodeId']) and
+         case['operationId'] != case['batchId'] and type(case['ppp']) in (tuple, list) and
+         tuple(case['ppp']) == (0, 1) and all(type(n) is int for n in case['ppp']) and
+         type(case['flows']) is dict and case['flows'].keys() == {'main','geo'} and
+         all(literal(SHA, pin) for pin in case['flows'].values()) and len(set(case['flows'].values())) == 2 and
+         case['chap'] == case['l2tpRemove'] == 'verified', 'PANEL_ACTIVATION_FIVE_CASE')
+    return case
+
+
 def run_activation(panel, data, manifest, session, rpc, emit):
     context = ActivationContext(data, manifest, session, rpc, emit)
     for name in manifest['files']:
@@ -922,7 +937,14 @@ def run_activation(panel, data, manifest, session, rpc, emit):
     entry = importlib.import_module('vm_fork_entry')
     need(callable(getattr(entry, 'run', None)), 'PANEL_ACTIVATION_ENTRY')
     managed = SOURCE_PREFIX+'vm_fork_managed.py' in manifest['files']
-    case = case_summary(entry.run(session, context), context, managed=managed)
+    five = FIVE_SOURCES.intersection(manifest['files'])
+    if five:
+        need(five == FIVE_SOURCES and not managed and not context.l2tp_install_continuation,
+             'PANEL_ACTIVATION_FIVE_SOURCE')
+        case = five_case(entry.run_ordinary(session, context))
+        need(not context._spent and context._carriers is None, 'PANEL_ACTIVATION_FIVE_FAULT')
+    else:
+        case = case_summary(entry.run(session, context), context, managed=managed)
     emit(serial_frame('PANEL_CASE', {'nonce': data['nonce'], 'case': case}))
 
 

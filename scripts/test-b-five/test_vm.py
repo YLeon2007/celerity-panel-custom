@@ -1,6 +1,7 @@
 """Offline lifecycle and guard regressions; simulated QEMU replies are not evidence."""
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,78 @@ import vm
 import vm_guest as guest
 import vm_panel as panel
 from vm_fabric import mac
+
+
+class FiveDraftTests(unittest.TestCase):
+    def test_never_enters_launcher_with_the_draft_exercise(self):
+        with patch.object(l.timing, 'host_accel') as accel:
+            with self.assertRaisesRegex(l.Hold, 'FIVE_DRAFT_NOT_AUTHORIZED'):
+                l.launch('0'*40, '0'*40, 'test-b', 'vm', exercise=l.VM_FIVE_ORDINARY)
+            accel.assert_not_called()
+
+    def test_host_join_checks_original_origin_shape_and_progress_digests(self):
+        from vm_fork_traffic import LANES, encode
+
+        roles = {r: {'boot': str(uuid.uuid4())} for r in l.ROLES}
+        ledger = {'carriers': [], 'restores': [], 'unwound': False}
+        op, batch, node = str(uuid.uuid4()), str(uuid.uuid4()), 'e'*24
+        case = {'operationId': op, 'batchId': batch, 'relayNodeId': node, 'ppp': [0, 1],
+                'chap': 'verified', 'l2tpRemove': 'verified', 'flows': {}}
+        events = [('fork-ppp-panel-intent', phase) for phase in ('probe', 'verify', 'confirm')]
+        events += [('fork-ppp-grant-verified', None), ('fork-ppp-r1-units-before-install', None),
+                   ('fork-ppp-install-path', 'existing-grant'), ('fork-ppp-panel-intent', 'install'),
+                   ('fork-ppp-install-verified', None), ('fork-ppp-panel-intent', 'account'),
+                   ('fork-ppp-account-verified', None), ('fork-ppp-panel-intent', 'psk'),
+                   ('fork-ppp-r1-opening-verified', None)]
+        progress = [{'kind': kind, 'phase': phase} for kind, phase in events]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def save(row):
+                raw = encode(row)
+                pin = hashlib.sha256(raw).hexdigest()
+                (root/(pin+'.json')).write_bytes(raw)
+                return pin
+
+            def flow(lane, gateway, nonce):
+                host, ip = LANES[lane]
+                tls = 'f'*64
+                return {'kind': 'subscriber', 'request': {'phase': 'baseline', 'lane': lane,
+                        'target': {'host': host, 'tls_sha256': tls}, 'nonce': nonce},
+                        'origin': {'gateway': gateway, 'host': host, 'nonce': nonce, 'local': [ip, 24000],
+                                   'peer': [ip, 40000], 'pid': 123},
+                        'tlsSha256': tls, 'path': ['P', 'R1', gateway], 'target': [ip, 24000],
+                        'epoch': {r: [identity['boot'], {'epoch': [123, '1']}] for r, identity in roles.items()},
+                        'access': {}, 'rawWindowSha256': {}}
+
+            main = flow('default', 'B', 'a'*32)
+            geo = flow('geo', 'A', 'b'*32)
+            case['flows'].update(main=save(main), geo=save(geo))
+            chap = {'kind': 'five-chap-install-preimage-joined', 'nodeId': node}
+            ppp = [{'kind': 'five-ppp-census', 'phase': phase, 'nodeId': node,
+                    'boot': roles['R1']['boot'], 'activeSessions': n}
+                   for n, phase in enumerate(('zero', 'one'))]
+            sub = {'kind': 'five-ordinary-subscription', 'operationId': op,
+                   'batchId': batch, 'flows': case['flows']}
+            done = {'kind': 'five-chap-complete', 'nodeId': node, 'inactivePrefixPreserved': True,
+                    'workingBlockChanged': True, 'workingBlockRemoved': True}
+            for row in (chap, *ppp, sub, done):
+                raw = json.dumps(row, sort_keys=True, separators=(',', ':')).encode()
+                progress.append({k: row[k] for k in ('kind', 'phase', 'operationId') if k in row} |
+                                {'sha256': hashlib.sha256(raw).hexdigest()})
+
+            vm.check_five_case(json.loads(guest.serial_frame('PANEL_CASE', {'case': case}).split(b' ',1)[1])['case'],
+                               ledger, root, progress, roles)
+            bad_progress = [*progress[:-1], {**progress[-1], 'sha256': '0'*64}]
+            with self.assertRaisesRegex(l.Hold, 'VM_FIVE_PROGRESS'):
+                vm.check_five_case(case, ledger, root, bad_progress, roles)
+            with self.assertRaisesRegex(l.Hold, 'VM_FIVE_UNEXPECTED_CUT'):
+                vm.check_five_case(case, {**ledger, 'carriers': ['unexpected']}, root, progress, roles)
+            main['origin']['gateway'] = 'A'
+            case['flows']['main'] = save(main)
+            raw = json.dumps(sub, sort_keys=True, separators=(',', ':')).encode()
+            progress[-2]['sha256'] = hashlib.sha256(raw).hexdigest()
+            with self.assertRaisesRegex(l.Hold, 'VM_FIVE_TRAFFIC_BINDING'):
+                vm.check_five_case(case, ledger, root, progress, roles)
 
 
 class VMTests(unittest.TestCase):

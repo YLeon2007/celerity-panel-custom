@@ -56,16 +56,18 @@ VM_HARNESS = ('launcher.py', 'vm_timing.py', 'native.py', 'vm.py', 'vm_fabric.py
 VM_EXERCISE = 'simple-fork'
 VM_FORK_CONTINUATION = 'simple-fork-continuation'
 VM_SIMPLE_FORKS = (VM_EXERCISE, VM_FORK_CONTINUATION)
+VM_FIVE_ORDINARY = 'five-ordinary'
 VM_MANAGED_FORK = 'managed-fork'
 VM_SETUP_IDENTITY = 'setup-identity'
 VM_ONBOARDING = 'onboarding-wizard'
 VM_IDENTITY_EXERCISES = (VM_SETUP_IDENTITY, VM_ONBOARDING)
-VM_EXERCISES = (*VM_SIMPLE_FORKS, VM_MANAGED_FORK, *VM_IDENTITY_EXERCISES)
+VM_EXERCISES = (*VM_SIMPLE_FORKS, VM_FIVE_ORDINARY, VM_MANAGED_FORK, *VM_IDENTITY_EXERCISES)
 VM_SETUP_MODULE = 'vm_setup_identity.py'
 VM_WIZARD_MODULE = 'vm_onboarding_wizard.py'
 VM_EXERCISE_MODULES = ('vm_fork_entry.py', 'simple_fork_baseline.py', 'simple_fork_scenario.py',
                        'subscriber_flow.py', 'r1_ppp.py', 'r1_ppp_runner.py', 'r1_ppp_provision.py',
                        'vm_fork_ppp.py', 'vm_fork_traffic.py')
+VM_FIVE_MODULES = (*VM_EXERCISE_MODULES, 'vm_five_client.py', 'vm_five_relay.py', 'acceptance_170.py')
 VM_MANAGED_MODULE = 'vm_fork_managed.py'
 VM_MANAGED_MODULES = (*VM_EXERCISE_MODULES, VM_MANAGED_MODULE, 'vm_fork_snapshot.py',
                       'vm_fork_broadcast.py', 'vm_fork_release.py')
@@ -235,6 +237,9 @@ def room(path):
 
 
 def exercise_modules(harness, exercise=VM_EXERCISE):
+    if exercise == VM_FIVE_ORDINARY:
+        need(set(harness) <= {*VM_HARNESS, *VM_FIVE_MODULES}, 'VM_FIVE_ROSTER')
+        return VM_FIVE_MODULES
     if exercise in VM_IDENTITY_EXERCISES:
         names = (VM_SETUP_MODULE, VM_WIZARD_MODULE) if exercise == VM_ONBOARDING else (VM_SETUP_MODULE,)
         need(set(harness) <= {*VM_HARNESS, *names}, 'VM_EXERCISE_ROSTER')
@@ -340,6 +345,9 @@ def scope_command(work, name, mode, backend, exercise=None, *, factor=None, cap=
 
 
 def launch(commit, tree, mode, backend='oci', *, exercise=None, pins=None):
+    # Source preparation only. A distinct authorized entry must bind the final
+    # native inputs and operator decision before dispatch; a draft is not a gate.
+    need(exercise != VM_FIVE_ORDINARY, 'FIVE_DRAFT_NOT_AUTHORIZED')
     started = time.monotonic()
     accel = timing.host_accel() if backend == 'vm' else None
     factor = timing.host_factor(accel=accel) if accel is not None else 1

@@ -23,7 +23,7 @@ import launcher as l
 from vm_timing import KVM, environment as timing_env, kvm_rw, scaled
 from vm_fabric import Fabric, MAX_CUT_SECONDS, TEST_TUNNEL_PORTS, mac
 from vm_guest import (EVIDENCE_COUNT, LOG_CHUNK, MAX_ACTIVATION_SECONDS, MAX_PANEL_SECONDS, SERIAL_LIMIT, SEED_SERVICE,
-                      check_evidence, evidence_bytes, r1_baseline_fields, serial_frame, timing_fields)
+                       check_evidence, evidence_bytes, five_case, r1_baseline_fields, serial_frame, timing_fields)
 import vm_panel as panel_runtime
 import vm_panel_seed as panel_seed
 import vm_prepare as prep
@@ -391,14 +391,20 @@ def scope_run(work, owner, cg):
             progress = [json.loads(line) for line in progress_path.read_text().splitlines()]
             errors = [json.loads(line) for line in (output/'panel-http-errors.jsonl').read_text().splitlines()]
             managed = 'vm_fork_managed.py' in source['harness']
-            check_case(joined['case'], ledger, output/'native-evidence', progress, errors, roles=runtime['ssh'], managed=managed)
-            result.update(caseSha256=joined['case']['caseSha256'], r2PreparationSha256=joined['case']['r2PreparationSha256'])
-            if managed:
-                result.update(exercise=l.VM_MANAGED_FORK)
+            if exercise == l.VM_FIVE_ORDINARY:
+                check_five_case(joined['case'], ledger, output/'native-evidence', progress, runtime['ssh'])
+                case_path = output/'five-ordinary-case.json'
+                l.save(case_path, joined['case'])
+                result.update(exercise=exercise, caseSha256=l.digest(case_path), progressSha256=l.digest(progress_path))
             else:
-                mode = 'continuation' if exercise == l.VM_FORK_CONTINUATION else 'existing-grant'
-                check_l2tp_install_progress(progress, mode)
-                result.update(exercise=exercise, l2tpInstallPath=mode, progressSha256=l.digest(progress_path))
+                check_case(joined['case'], ledger, output/'native-evidence', progress, errors, roles=runtime['ssh'], managed=managed)
+                result.update(caseSha256=joined['case']['caseSha256'], r2PreparationSha256=joined['case']['r2PreparationSha256'])
+                if managed:
+                    result.update(exercise=l.VM_MANAGED_FORK)
+                else:
+                    mode = 'continuation' if exercise == l.VM_FORK_CONTINUATION else 'existing-grant'
+                    check_l2tp_install_progress(progress, mode)
+                    result.update(exercise=exercise, l2tpInstallPath=mode, progressSha256=l.digest(progress_path))
         l.save(work/'vm-joined.json', result)
         return
     raise l.Hold(admission['reason'])
@@ -719,11 +725,12 @@ def same_carrier(carrier, row):
 class FaultBridge:
     """Serial RPC server for one existing Fabric and one original owner."""
 
-    def __init__(self, fabric, nonce, deadline, record=lambda _: None):
+    def __init__(self, fabric, nonce, deadline, record=lambda _: None, *, allow_cuts=True):
         self.fabric, self.nonce, self.deadline, self.record = fabric, nonce, deadline, record
         self.roster = carrier_roster()
         self.current, self.seq, self.snapshots = None, 0, 0
         self.spent, self.receipts, self.unwound = [], [], False
+        self.allow_cuts = allow_cuts
 
     def __enter__(self):
         return self
@@ -756,7 +763,7 @@ class FaultBridge:
             self.snapshots += 1
             result = self.fabric.snapshot()
         else:
-            l.need(op in ('cut', 'observe', 'restore') and row.keys() == keys | {'carrier'} |
+            l.need(self.allow_cuts and op in ('cut', 'observe', 'restore') and row.keys() == keys | {'carrier'} |
                    ({'seconds'} if op == 'cut' else set()), 'VM_FAULT_COMMAND')
             carrier = row['carrier']
             l.need(type(carrier) is dict and carrier.keys() == {'dialer','listener','port','linkId','listenerProofSha256'} and
@@ -798,6 +805,49 @@ def read_evidence(root, pin, kind):
     row = l.load(path)
     l.need(type(row) is dict and row.get('kind') == kind, 'VM_NATIVE_EVIDENCE_KIND')
     return row
+
+
+def check_five_case(case, ledger, evidence_root, progress, roles):
+    from subscriber_flow import ORIGIN_PORTS
+    from vm_fork_traffic import LANES
+
+    five_case(case)
+    l.need(ledger['carriers'] == ledger['restores'] == [] and ledger['unwound'] is False, 'VM_FIVE_UNEXPECTED_CUT')
+    check_l2tp_install_progress(progress, 'existing-grant')
+    node = case['relayNodeId']
+    expected = [{'kind':'five-chap-install-preimage-joined', 'nodeId':node},
+                *({'kind':'five-ppp-census', 'phase':phase, 'nodeId':node, 'boot':roles['R1']['boot'], 'activeSessions':n}
+                  for n,phase in enumerate(('zero','one'))),
+                {'kind':'five-ordinary-subscription', **{k:case[k] for k in ('operationId','batchId','flows')}},
+                {'kind':'five-chap-complete', 'nodeId':node, 'inactivePrefixPreserved':True,
+                 'workingBlockChanged':True, 'workingBlockRemoved':True}]
+    def event_fields(row):
+        return tuple(row.get(k) for k in ('kind','phase','operationId','sha256'))
+    l.need([event_fields(row) for row in progress if row.get('kind','').startswith('five-')] == [
+        event_fields({**row, 'sha256':hashlib.sha256(json.dumps(row,sort_keys=True,separators=(',',':')).encode()).hexdigest()})
+        for row in expected], 'VM_FIVE_PROGRESS')
+    branches = {'main':('default','B'), 'geo':('geo','A')}
+    nonces = set()
+    for label, (lane, exit_role) in branches.items():
+        try:
+            row = read_evidence(evidence_root, case['flows'][label], 'subscriber')
+            req, origin, epoch = (row[k] for k in ('request','origin','epoch'))
+            nonce, (host, addr) = req['nonce'], LANES[lane]
+            target = row['target']
+            l.need(req == {'phase':'baseline', 'lane':lane, 'nonce':nonce,
+                           'target':{'host':host, 'tls_sha256':row['tlsSha256']}} and
+                   re.fullmatch(r'[a-f0-9]{32}', nonce) and nonce not in nonces and
+                   re.fullmatch(r'[a-f0-9]{64}', row['tlsSha256']) and type(target) is list and
+                   len(target) == 2 and target[0] == addr and type(target[1]) is int and target[1] in ORIGIN_PORTS and
+                   origin.keys() == {'gateway','host','nonce','local','peer','pid'} and
+                   (origin['gateway'],origin['host'],origin['nonce'],origin['local']) == (exit_role,host,nonce,target) and
+                   type(origin['pid']) is int and origin['pid'] > 1 and
+                   origin['pid'] == epoch[exit_role][1]['epoch'][0] and row['path'] == ['P','R1',exit_role] and
+                   epoch.keys() == roles.keys() and all(epoch[r][0] == spec['boot'] for r,spec in roles.items()),
+                   'VM_FIVE_TRAFFIC_BINDING')
+        except (AttributeError, IndexError, OSError, ValueError, KeyError, TypeError):
+            raise l.Hold('VM_FIVE_TRAFFIC_BINDING') from None
+        nonces.add(nonce)
 
 
 def check_listener_evidence(carrier, root):
@@ -1406,7 +1456,8 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel, exer
     l.need(not activation or re.fullmatch(r'[a-f0-9]{32}', nonce), 'VM_ACTIVATION_NONCE')
     l.need(not identity or activation, 'VM_SETUP_IDENTITY_ACTIVATION')
     seeded_mode = (l.VM_ONBOARDING if l.VM_WIZARD_MODULE in harness else
-                   l.VM_SETUP_IDENTITY if identity else l.VM_MANAGED_FORK if managed else l.VM_EXERCISE)
+                   l.VM_SETUP_IDENTITY if identity else l.VM_MANAGED_FORK if managed else
+                   l.VM_FIVE_ORDINARY if 'vm_five_client.py' in harness else l.VM_EXERCISE)
     l.need(exercise is None if not activation else (exercise == seeded_mode or
            (exercise == l.VM_FORK_CONTINUATION and seeded_mode == l.VM_EXERCISE)), 'VM_EXERCISE_MODE')
     check_harness(harness, activation, exercise or l.VM_EXERCISE)
@@ -1488,7 +1539,8 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel, exer
                             log.write(json.dumps({'nonce': nonce, 'atNs': time.monotonic_ns(), **event})+'\n')
                             log.flush()
                             os.fsync(log.fileno())
-                        bridge = FaultBridge(fabric, nonce, panel_deadline, record=record)
+                        bridge = FaultBridge(fabric, nonce, panel_deadline, record=record,
+                                             allow_cuts=exercise != l.VM_FIVE_ORDINARY)
                         try:
                             with bridge:
                                 panel = qualify_panel(vms, rows, plan, panel_deadline,

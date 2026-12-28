@@ -262,7 +262,8 @@ def _run(session, context, *, ordinary):
                 return _reserve_scenario(session,context,captured,fixture,native,link,readback,limits,managed,
                                          observer,observer_sha)
         # Reached only after known LAC close, stock Remove and its postimage.
-        return {'operationId':captured.apply_operation_id,'batchId':captured.batch_id,'flows':flows,
+        return {'operationId':captured.apply_operation_id,'batchId':captured.batch_id,
+                'relayNodeId':captured.plan.primary,'flows':flows,
                 'ppp':(0,1),'chap':'verified','l2tpRemove':'verified'}
 
 

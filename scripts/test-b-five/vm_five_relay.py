@@ -234,7 +234,7 @@ class Lifecycle:
         ppp.need(chap_rows(self.old,self.before)==self.enabled,'FIVE_CHAP_ACCOUNT_CREATED')
         _five_census(self.session,self.owner,self.prep.r_boot,lambda:self.target('zero'),0,timeout=self.left(30))
         self.stage='zero'
-        self.record({'kind':'five-ppp-census','nodeId':self.node,'boot':self.prep.r_boot,'activeSessions':0})
+        self.record({'kind':'five-ppp-census','phase':'zero','nodeId':self.node,'boot':self.prep.r_boot,'activeSessions':0})
 
     def one(self,window,check):
         ppp.need(self.stage=='zero','FIVE_CENSUS_STAGE')
@@ -248,7 +248,7 @@ class Lifecycle:
             return frame['boot'],(row,)
         _five_census(self.session,self.owner,self.prep.r_boot,sample,1,timeout=self.left(30))
         self.stage='one'
-        self.record({'kind':'five-ppp-census','nodeId':self.node,'boot':self.prep.r_boot,'activeSessions':1})
+        self.record({'kind':'five-ppp-census','phase':'one','nodeId':self.node,'boot':self.prep.r_boot,'activeSessions':1})
 
     def finish(self,password,local):
         ppp.need(self.stage=='one','FIVE_REMOVE_STAGE')
