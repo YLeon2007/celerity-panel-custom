@@ -1,4 +1,4 @@
-import { createRebuildClient, isObjectId, isPreviewId, linkIdOf, RebuildRequestError, SessionChanged } from './api.js';
+import { createRebuildClient, isBatchId, isObjectId, isPreviewId, linkIdOf, RebuildRequestError, SessionChanged } from './api.js';
 import { runChainDraft } from './chain-draft.js';
 import { editPatch, InvalidEditFields } from './edit-fields.js';
 import { t } from './i18n.js';
@@ -109,6 +109,37 @@ async function showRefusal(message, title) {
 }
 
 const draftResult = (status, linkId = null) => ({ status, desiredSaved: linkId !== null, linkId });
+
+async function readChainChecks(client, batchId, operationId) {
+    if (!isBatchId(batchId) || !isBatchId(operationId)) return;
+    try {
+        client.assertSession();
+        const url = new URL(`/api/cascade/rebuild/chain-drafts/${batchId}/checks/${operationId}`, window.location.origin);
+        const response = await fetch(url.href, { method: 'GET', mode: 'same-origin', credentials: 'same-origin',
+            redirect: 'error', cache: 'no-store', headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(6500) });
+        if (response.status !== 200 || response.redirected || response.url !== url.href ||
+            !/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') || '')) return;
+        const result = await response.json();
+        client.assertSession();
+        if (result?.batchId === batchId && result.operationId === operationId && !Object.hasOwn(result, 'error') &&
+            result.applied === 'settled' && result.subscription === 'unverified' && result.traffic?.main === 'unverified' &&
+            ['unverified', 'not-applicable'].includes(result.traffic.geo)) return result.traffic.geo;
+    } catch (_) { /* Advisory only: never retry or reclassify Apply. */ }
+}
+
+function chainCheckDetail(geo) {
+    return [geo ? 'settled' : 'settlementUnverified', 'mainUnverified',
+        geo === 'not-applicable' ? 'geoNotApplicable' : 'geoUnverified', 'subscriptionUnverified']
+        .map(key => t(`map.chainBuilder.checks.${key}`)).join(' ');
+}
+
+function matchesChainApplyNodes(body, nodes) {
+    if (!Array.isArray(body.relayIds) || !Array.isArray(body.gatewayIds) || !Array.isArray(nodes)) return false;
+    const planned = [body.portalId, ...body.relayIds, ...body.gatewayIds];
+    const applied = new Set(nodes.map(node => node?.nodeId));
+    return planned.length === nodes.length && applied.size === nodes.length && new Set(planned).size === planned.length &&
+        planned.every(id => isObjectId(id) && applied.has(id));
+}
 
 /** Rebuild-only controller. Callers own the buttons and form; construction is idle. */
 export function createActions(store) {
@@ -295,7 +326,11 @@ export function createActions(store) {
                 ({ value, error }) => matches(value) ? 'succeeded' : error instanceof SessionChanged || error?.csrfRejected ||
                     (removing ? deleteRefused(error) : error && dialog.applyRefused(error.status, error.body, operationId)) ? 'failed' : undefined);
             if (!tracked?.recovered && tracked?.error) throw tracked.error;
-            if (!tracked?.recovered && !matches(tracked ? tracked.value : await send())) throw new Error('Unconfirmed Rebuild write');
+            if (!tracked?.recovered) {
+                const reply = tracked ? tracked.value : await send();
+                if (!matches(reply)) throw new Error('Unconfirmed Rebuild write');
+                chain?.acknowledged(operationId, reply);
+            }
         } catch (err) {
             const confirmedDeleteRefusal = removing && operationId && deleteRefused(err);
             const info = confirmedDeleteRefusal && dialog.describeRemovalFailure?.(err.status, err.body, lookupNode) || refusalInfo(err);
@@ -422,10 +457,11 @@ export function createActions(store) {
             let client;
             try { client = createRebuildClient(); } catch (_) { return { status: 'notSaved' }; }
             markWrite();
-            let error;
+            let error, applyId;
             const result = await runChainDraft(client, body, async (linkId, canCancel) => {
                 let outcome = 'retained';
-                const chain = { ...(canCancel && { cancel: () => { outcome = 'cancelled'; } }), unknown: () => { outcome = 'applyUnknown'; } };
+                const chain = { ...(canCancel && { cancel: () => { outcome = 'cancelled'; } }), unknown: () => { outcome = 'applyUnknown'; },
+                    acknowledged: (id, reply) => { if (matchesChainApplyNodes(body, reply.nodes)) applyId = id; } };
                 if (await previewAndWrite(client, linkId, 'deploy', markWrite, refuse, null, null, chain)) return 'applied';
                 return outcome;
             }, err => { error = err; });
@@ -434,6 +470,9 @@ export function createActions(store) {
             }
             if (['saveUnknown', 'cancelUnknown'].includes(result.status)) {
                 uncertainChain = { ...result, batchId: body.batchId };
+            }
+            if (result.status === 'applied') {
+                result.detail = chainCheckDetail(await readChainChecks(client, result.receipt.batchId, applyId));
             }
             if (result.status === 'applied' && result.receipt.reserveRelayId) {
                 const intent = { relayId: body.relayIds[0], gatewayId: body.gatewayIds[0], linkId: result.receipt.linkId,

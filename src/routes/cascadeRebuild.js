@@ -55,6 +55,7 @@ const {INVALID_KCP_LINK_SETTINGS}=require('../services/cascadeDraftTransport');
 const {saveRebuildDraft}=require('../services/rebuildDraftLink');
 const {saveRebuildChainDraft,readRebuildChainDraft,cancelRebuildChainDraft,chainDraftCodes}=require('../services/rebuildChainDraft');
 const {checkChainPort,parseChainPortCheck}=require('../services/rebuildChainPortCheck');
+const {chainApplyWitness,mountRebuildChainSubscriptionCheck}=require('./rebuildChainSubscriptionCheck');
 const publicChainDraftCodes=new Set([...Object.values(chainDraftCodes),'REBUILD_INVALID_REQUEST','REBUILD_INVALID_GEO']);
 const {readPublicationDraft,savePublicationDraft,INVALID:publicationInvalid,
     UNSUPPORTED:publicationUnsupported,STALE:publicationStale}=require('../services/rebuildPublicationDraft');
@@ -662,6 +663,8 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     // Unlike generic link CRUD, batches are private to their panel session
     // and actor. An API-key scope cannot substitute for that ownership.
     const chainSession=(req,res,next)=>applySession(req)?next():res.sendStatus(403);
+    router.chainCheckRouter=express.Router({caseSensitive:true,strict:true});
+    mountRebuildChainSubscriptionCheck(router.chainCheckRouter,{Link,read,chainSession,lockNoStore,draftOrigin,applyStatuses,journalBinding});
     const chainRoute=fn=>wrap((req,outcome)=>{
         outcome.chainDraft=true;
         return fn(req,journalBinding(req),outcome);
@@ -1026,7 +1029,9 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         typeof service.resolveMembershipOperation==='function'){
         outcome.membershipRecovery={id:id??randomUUID(),binding:journalBinding(req)||null};
     }
+    const chainApplyStartedAt=p==='/links/:id/deploy'&&outcome.applyRow?Date.now():undefined;
     const result=await timed(outcome,()=>run(req,false,false,p==='/topology/deploy',true,outcome));
+    const chainApplyConfirmedAt=chainApplyStartedAt===undefined?undefined:Date.now();
     // Also outside the owning callback for unscoped Apply.
     const markRefusal=mainMarkRefusalAfterHandback(result,outcome.applyInput);
     if(markRefusal)throw markRefusal;
@@ -1049,7 +1054,11 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         &&typeof reply.previewId==='string'&&reply.previewId===req.body?.expectedPreview&&!Object.hasOwn(reply,'error');
     outcome.uncertain=!applied;
     if(outcome.applyRow){
-        if(applied)outcome.applyRow.status='succeeded';
+        if(applied){
+            outcome.applyRow.status='succeeded';
+            if(chainApplyStartedAt!==undefined)outcome.applyRow.chainCheck=chainApplyWitness(
+                outcome.applyInput?.linkId,reply.nodes,chainApplyStartedAt,chainApplyConfirmedAt,req.session);
+        }
         reply.operationId=id;
     }
     record(outcome,outcome.applyRow?.status==='succeeded'?'succeeded':'unknown');

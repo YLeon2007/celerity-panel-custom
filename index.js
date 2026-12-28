@@ -238,8 +238,11 @@ app.use(express.json());
 app.use(require('./src/middleware/mcpJsonLimitError'));
 app.use(express.urlencoded({ extended: true }));
 
+const { isChainCheckPath, chainCheckSession } = require('./src/routes/rebuildChainSubscriptionCheck');
 let sessionMiddleware = null;
 let updateSessionProbe = null;
+let rebuildCascadeRouter = null;
+let rebuildChainCheckSession = null;
 
 function initSessionMiddleware() {
     const redis = cacheService.redis;
@@ -253,8 +256,19 @@ function initSessionMiddleware() {
         cookie: buildSessionCookieOptions()
     });
     updateSessionProbe = panelAdminSessions.createUpdateSessionProbe(store, config.SESSION_SECRET, () => redis.status === 'ready');
+    if (rebuildEnabled) rebuildChainCheckSession = chainCheckSession({ store, secret: config.SESSION_SECRET,
+        sessions: panelAdminSessions, redisReady: () => redis.status === 'ready' });
 }
 
+if (rebuildEnabled) app.use('/api/cascade', (req, res, next) => {
+    if (!isChainCheckPath(req.path)) return next();
+    const unavailable = () => {
+        res.removeHeader('Access-Control-Allow-Origin');
+        return res.set('Cache-Control', 'no-store').sendStatus(503);
+    };
+    if (!rebuildChainCheckSession || !rebuildCascadeRouter?.chainCheckRouter) return unavailable();
+    return rebuildChainCheckSession(req, res, () => rebuildCascadeRouter.chainCheckRouter(req, res, unavailable));
+});
 app.use((req, res, next) => {
     if (panelAdminSessions.isUpdateSessionProbe(req)) {
         if (!updateSessionProbe) return res.set('Cache-Control', 'private, no-store').status(503).end();
@@ -530,7 +544,10 @@ app.use(marzbanCompat);
 
 app.use('/api/users', requireAuth, usersRoutes);
 app.use('/api/nodes', requireAuth, nodesRoutes);
-if (rebuildEnabled) app.use('/api/cascade', requireAuth, require('./src/routes/cascadeRebuild').routerForRebuild());
+if (rebuildEnabled) {
+    rebuildCascadeRouter = require('./src/routes/cascadeRebuild').routerForRebuild();
+    app.use('/api/cascade', requireAuth, rebuildCascadeRouter);
+}
 app.use('/api/cascade/route-groups', requireAuth, cascadeRouteGroupsRoutes);
 app.use('/api/cascade/topology-transfer-drafts', topologyTransferDraftsRoutes);
 app.use('/api/cascade/topology', cascadeTopologyDeployRoutes);

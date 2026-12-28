@@ -3302,6 +3302,14 @@
         "portCheckOccupied": "Port {port} was in use on the node at the time of the check.",
         "portCheckFree": "No listener was found on port {port} at the time of the check. The port is not reserved.",
         "portCheckUse": "Use checked port {port}",
+        "checks": {
+          "settled": "The chain’s applied state was confirmed in storage.",
+          "settlementUnverified": "The chain’s applied state could not be confirmed in storage.",
+          "mainUnverified": "Traffic on the main route was not verified.",
+          "geoUnverified": "Traffic on the Geo route was not verified.",
+          "geoNotApplicable": "This chain has no Geo route.",
+          "subscriptionUnverified": "It was not verified that the subscription serves the applied configuration."
+        },
         "portHintConflict": "This port conflicts with local data. The chosen port was kept.",
         "portHintExhausted": "No port suggested from 10086 to 65535. Enter one in Advanced settings.",
         "portHintEnter": "Enter a port from 1 to 65535 in Advanced settings.",

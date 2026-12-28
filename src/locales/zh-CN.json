@@ -3398,6 +3398,14 @@
         "portCheckOccupied": "检查时节点上的端口 {port} 已被占用。",
         "portCheckFree": "检查时未发现节点上有监听端口 {port} 的服务。该端口未被预留。",
         "portCheckUse": "使用已检查的端口 {port}",
+        "checks": {
+          "settled": "已确认保存的链路应用状态。",
+          "settlementUnverified": "无法确认保存的链路应用状态。",
+          "mainUnverified": "未验证主路由流量。",
+          "geoUnverified": "未验证 Geo 路由流量。",
+          "geoNotApplicable": "此链路没有 Geo 路由。",
+          "subscriptionUnverified": "未验证订阅是否提供已应用的配置。"
+        },
         "portHintConflict": "面板数据提示端口冲突，已选端口未更改。",
         "portHintExhausted": "在 10086 至 65535 之间没有建议端口。请在高级设置中输入端口。",
         "portHintEnter": "请在高级设置中输入 1 至 65535 之间的端口。",
