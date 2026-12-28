@@ -23,6 +23,26 @@ from vm_fabric import mac
 
 
 class FiveDraftTests(unittest.TestCase):
+    def test_ordinary_count_hold_crosses_stock_event_projection_without_reply_fields(self):
+        frames = []
+        context = guest.ActivationContext(dict(nonce='a'*32, roles={}, seeds={}, relay={}, hostBoot='',
+            sshChallenge=''), {}, SimpleNamespace(check=lambda: 5), None, frames.append)
+        context.record({'kind':'five-ppp-count-hold','phase':'one-count-mismatch-o0-e1'})
+        _, payload = frames.pop().split(maxsplit=1)
+        row = json.loads(payload)
+        self.assertEqual(vm.five_hold_fields(row, l.VM_FIVE_ORDINARY),
+            {'check':'one','reason':'count-mismatch','observed':0,'expected':1})
+        self.assertEqual(vm.five_hold_fields(dict(row,phase='drain-ack-unreadable-onull-e0'), l.VM_FIVE_ORDINARY),
+            {'check':'drain','reason':'ack-unreadable','observed':None,'expected':0})
+        for phase in ('one-count-mismatch-o2049-e1','one-count-mismatch-o00-e1','one-count-mismatch-o0-e0',
+                      'one-count-unavailable-o1-e1','one-count-mismatch-onull-e1','one-count-mismatch-o1-e1',
+                      'sensitive-field-goes-here'):
+            with self.assertRaisesRegex(l.Hold, 'VM_FIVE_HOLD_EVENT'):
+                vm.five_hold_fields(dict(row,phase=phase),l.VM_FIVE_ORDINARY)
+        with self.assertRaisesRegex(l.Hold, 'VM_FIVE_HOLD_EVENT'):
+            vm.five_hold_fields(row,l.VM_EXERCISE)
+        self.assertEqual(vm.five_hold_fields({'kind':'five-ppp-census'},l.VM_EXERCISE),{})
+
     def test_insert_cannot_spend_even_when_a_modelled_main_matches(self):
         import five_admission
         with patch.object(l, '_launch') as start, patch.object(five_admission, 'read_main'):

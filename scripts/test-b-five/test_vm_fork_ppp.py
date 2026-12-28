@@ -9,10 +9,11 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import vm_fork_ppp as ppp
 import simple_fork_baseline as baseline
@@ -587,6 +588,231 @@ class BaselineMainTest(unittest.TestCase):
         self.observe_gate(self.relay, 'FORK_PPP_R1_BASELINE_MAIN', self.links[:2], expect_receipt=False)
 
 
+    def ordinary(self, *, zero_count=0, active_count=1, drain_count=0, remove_html=True, write_fault=None,
+                 lac_close_fault=False, window_fault=False, roster_fault=False, read_fault=None,
+                 caller_read_fault=False, bad_disable_count=None):
+        # Real active(), lifecycle, PanelSession and exact application verbs;
+        # only native helpers, database/HTTP replies and stock setup prefix are modeled.
+        import vm_five_relay as relay
+        self.events, self.records = events, records = [], []
+        self.session = session = vm_panel.PanelSession(lambda: 180, 'synthetic-session', 'z'*43)
+        book = baseline.Baseline(self.plan, self.links, self.preview, self.apply, self.batch,
+                                 settled_read_unix_ns=self.times[:2])
+        session._simple_fork_baseline_ack = book
+        session.start_five()
+        session.bind_five(book)
+        boot = '34528a77-d06b-47eb-94b8-227c481ad2a4'
+        prep = ppp.PreparedLac({}, 'host-boot', 'a'*64, 'p-boot', 'p-dmi', boot, 'r-dmi', (1, 2))
+        old, (begin, end) = relay.FIVE_CHAP_OLD, relay.FIVE_CHAP_MARKERS
+        local, default, password = '10.255.40.11', '10.255.40.10', 'a'*32
+        user = f'"{ppp.LOGIN}" l2tpd "{password}" {local}\n'.encode()
+        first = f'"relay-bootstrap" l2tpd "synthetic-chap-value" {default}\n'.encode()
+        meta = (0o600, 0, 0)
+        block = lambda b: (old+b'\n'+begin+b'\n'+b+end+b'\n', meta)
+        node = book.plan.primary
+        binding = dict(nodeId=node, host=ppp.R1, port=22, username='root',
+                       sshHostKeySha256='c'*64, machineId='b'*32)
+        state = dict(node=node, status='installed')
+        rb = dict(node=node, login='relay-bootstrap', ip=default, enabled=True, synced=True)
+        lac = dict(rb, login=ppp.LOGIN, ip=local)
+        read_count = 0
+        def readback(_):
+            nonlocal read_count
+            read_count += 1
+            events.append('majority')
+            if read_count == read_fault:
+                raise RuntimeError('synthetic-private-reply')
+            accounts = ([rb], [rb, lac], [rb, dict(lac, enabled=False)], [])[read_count-1]
+            return dict(cards=[binding], grants=[binding], states=[state], accounts=accounts, locks=0,
+                        pending=0, installPin='d'*32 if read_count < 4 else None, retired=read_count == 4)
+        def setup(_session, _readback, _binding, _deadline, _gate, _native, _record, _password,
+                  *, before_install, after_install, continuation, observe_install):
+            self.assertEqual(_password, password)
+            before_install()
+            after_install(state, default)
+            return local, default, 'b'*32, None
+        def target(_prep, _deadline, _gate, _binding, kind, **kwargs):
+            events.append('native-'+kind)
+            if kind == 'zero':
+                return boot, ()
+            if kind == 'ppp-links':
+                return 9 if roster_fault else 8
+            if kind == 'seed':
+                return old, meta
+            if kind == 'installed':
+                return block(first), old
+            if read_count == 0:
+                return old, meta
+            if read_count < 3:
+                return block(first+user)
+            return block(first) if read_count == 3 else (old+b'\n', meta)
+        @contextmanager
+        def dial(*args):
+            events.append('owned-lac-open')
+            try:
+                yield lambda: events.append('owned-lac-check')
+            finally:
+                events.append('owned-lac-close')
+            if lac_close_fault:
+                raise ppp.Hold('FORK_PPP_UNIT_OWNER_LOST')
+        @contextmanager
+        def window(*args, **kwargs):
+            if window_fault:
+                raise ppp.observer.Hold('PPP_OBSERVER_READ')
+            w = Mock()
+            def checkpoint(label):
+                events.append(label)
+                return {'boot':boot,'identity':{'ifindex':8,'l2tp':{'ids':[9,10,11,12]}}}
+            w.checkpoint.side_effect = checkpoint
+            w.receipt.return_value = {}
+            yield w
+            events.append('observer-joined')
+        counts = iter((zero_count, drain_count) if window_fault else (zero_count, active_count, drain_count))
+        self.remove = ppp.RELAY_ROUTE.format(node=node)+'/remove'
+        ticket = 'e'*64
+        def wire(method, path, timeout, headers, body, **options):
+            self.assertEqual(options, {'fixed':True,'complete':True, **({'wizard':True} if path.endswith('session-census') or method=='GET' else {})})
+            if path.endswith('session-census'):
+                events.append('panel-census')
+                count = next(counts)
+                if count == 'unreadable':
+                    raise TimeoutError('synthetic-private-reply')
+                return 200, {'content-type':'application/json','cache-control':'no-store'}, json.dumps(
+                    {'nodeId':node,'activeSessions':count}).encode()
+            if method == 'GET':
+                events.append('remove-preview')
+                form = (f'<form method="POST" action="{self.remove}" data-l2tp-remove data-node-id="{node}">'
+                        f'<input type="hidden" name="ticket" value="{ticket}"></form>').encode()
+                return 200, {'content-type':'text/html','cache-control':'no-store'}, form if remove_html else b'<html></html>'
+            phase = path.rsplit('/',1)[1]
+            events.append(phase)
+            if path == baseline.SNAPSHOT and write_fault == 'capture':
+                raise TimeoutError('synthetic-private-reply')
+            if phase == write_fault:
+                return 200, {}, b'{"error":{"outcome":"unknown","message":"synthetic-private-reply"}}'
+            if path == vm_panel.FIVE_DISABLE:
+                dto = dict(executionMode='rebuild',status='disabled',login=ppp.LOGIN,relayCount=1,
+                           sessionsTerminated=0 if bad_disable_count is None else bad_disable_count)
+            elif path == self.remove:
+                dto = dict(executionMode='rebuild',status='not_installed',nodeId=node)
+            else:
+                self.fail('unexpected application write')
+            return 200, {}, json.dumps(dto).encode()
+        with (patch.object(ppp.stock, 'guest_identity'), patch.object(ppp, '_claim_identity', return_value=prep.claim),
+              patch.object(ppp, '_r1_receipt'), patch.object(ppp, '_host_pin', return_value='c'*64),
+              patch.object(ppp, '_r1_unit_snapshot'), patch.object(ppp.secrets, 'token_urlsafe', return_value=password),
+              patch.object(ppp, '_r1_read', side_effect=lambda *a, **kw: {'main':self.relay,'machine':'b'*32}),
+              patch.object(ppp, '_stock_calls', side_effect=setup), patch.object(relay, 'r1', side_effect=target),
+              patch.object(ppp, '_dial', side_effect=dial), patch.object(ppp.runner, 'window_from_substrate', side_effect=window),
+              patch.object(vm_panel, '_http_request', side_effect=wire)):
+            try:
+                with ppp.active(session, book, prep, {}, readback=readback, r1_source=b'x',
+                                r1_source_sha256=ppp.stock.sha(b'x'), deadline=time.monotonic()+160,
+                                record=records.append, retain=self.fail, ordinary=True):
+                    events.append('caller-independent')
+                    if write_fault == 'capture':
+                        baseline.capture_snapshot(session,book,self.fail,record=records.append)
+                    if caller_read_fault:
+                        raise RuntimeError('synthetic-private-reply')
+            finally:
+                if write_fault or bad_disable_count is not None:
+                    # A distinct otherwise-allowlisted application write must not reach transport.
+                    with self.assertRaisesRegex(RuntimeError, 'WRITE_UNKNOWN'):
+                        session.request('POST', '/api/nodes', expect=201, json_body={'name':'sentinel'})
+
+    def test_ordinary_count_hold_reaches_independent_reads_without_cleanup_writes(self):
+        for value, safe in ((0, '0'), (None, 'null'), ('unreadable', 'null'),
+                            (True, 'null'), (2049, 'null'), ('synthetic-private-reply', 'null')):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ppp.Hold, 'FORK_PPP_FIVE_READ_HOLD'):
+                    self.ordinary(active_count=value)
+                self.assertEqual(self.events[-8:], ['caller-independent','owned-lac-close','native-zero',
+                    'native-zero','panel-census','native-zero','majority','native-chap'])
+                self.assertNotIn('disable', self.events)
+                self.assertNotIn('remove-preview', self.events)
+                hold, = [r for r in self.records if r['kind']=='five-ppp-count-hold']
+                self.assertRegex(hold['phase'], rf'^one-[a-z-]+-o{safe}-e1$')
+                self.assertNotIn('synthetic-private-reply', json.dumps(self.records))
+
+    def test_ordinary_bad_disable_count_is_bounded_and_cannot_start_remove(self):
+        for value, label in ((1,'count-mismatch-o1'), (2048,'count-mismatch-o2048'),
+                             (2049,'ack-unreadable-onull'), ('synthetic-private-reply','ack-unreadable-onull')):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ppp.Hold, '^FORK_PPP_FIVE_DISABLE_UNKNOWN$'):
+                    self.ordinary(bad_disable_count=value)
+                self.assertEqual(self.events[-1],'disable')
+                self.assertNotIn('remove-preview',self.events)
+                hold, = [r for r in self.records if r['kind']=='five-ppp-count-hold']
+                self.assertEqual(hold['phase'],f'disable-{label}-e0')
+                self.assertNotIn('synthetic-private-reply',json.dumps(self.records))
+
+    def test_ordinary_zero_or_remove_eligibility_never_grants_cleanup(self):
+        with self.assertRaisesRegex(ppp.Hold, 'FORK_PPP_FIVE_READ_HOLD'):
+            self.ordinary(zero_count=None)
+        self.assertNotIn('owned-lac-open', self.events)
+        self.assertEqual(self.events.count('panel-census'),1)
+        with self.assertRaisesRegex(ppp.Hold, 'FORK_PPP_FIVE_READ_HOLD'):
+            self.ordinary(drain_count=1)
+        self.assertEqual(self.events[-2:], ['majority','native-chap'])
+        self.assertNotIn('disable', self.events)
+        with self.assertRaisesRegex(ppp.Hold, 'FORK_PPP_FIVE_READ_HOLD'):
+            self.ordinary(remove_html=False)
+        self.assertEqual(self.events[-4:], ['disable','majority','native-chap','remove-preview'])
+        self.assertNotIn('remove', self.events)
+
+    def test_ordinary_unproved_native_window_or_roster_blocks_dependent_caller(self):
+        for fault in ('window_fault','roster_fault'):
+            with self.subTest(fault=fault):
+                with self.assertRaisesRegex(ppp.Hold, 'FORK_PPP_FIVE_READ_HOLD'):
+                    self.ordinary(**{fault:True})
+                self.assertNotIn('caller-independent', self.events)
+                self.assertEqual(self.events[-2:], ['majority','native-chap'])
+                self.assertNotIn('disable', self.events)
+
+    def test_ordinary_separate_postimages_are_sampled_after_failed_majority(self):
+        with self.assertRaisesRegex(ppp.Hold, 'FORK_PPP_FIVE_READ_HOLD'):
+            self.ordinary(read_fault=3)
+        self.assertEqual(self.events[-3:], ['disable','majority','native-chap'])
+        self.assertNotIn('remove-preview', self.events)
+        with self.assertRaisesRegex(ppp.Hold, 'FORK_PPP_FIVE_READ_HOLD'):
+            self.ordinary(read_fault=4)
+        self.assertEqual(self.events[-3:], ['remove','majority','native-chap'])
+        self.assertNotIn('synthetic-private-reply', json.dumps(self.records))
+
+    def test_ordinary_caller_read_hold_does_not_block_proved_independent_cleanup(self):
+        with self.assertRaisesRegex(ppp.Hold, 'FORK_PPP_FIVE_READ_HOLD'):
+            self.ordinary(caller_read_fault=True)
+        self.assertEqual(self.events.count('disable'),1)
+        self.assertEqual(self.events.count('remove'),1)
+
+    def test_ordinary_unknown_capture_only_closes_owned_lac(self):
+        for count in (0,1):
+            with self.subTest(active_count=count):
+                with self.assertRaisesRegex(baseline.Hold, 'SIMPLE_FORK_BASELINE_PROFILE_SNAPSHOT_WIRE'):
+                    self.ordinary(active_count=count,write_fault='capture')
+                self.assertEqual(self.events[-3:], ['caller-independent',baseline.SNAPSHOT.rsplit('/',1)[1],'owned-lac-close'])
+                self.assertNotIn('disable', self.events)
+
+    def test_ordinary_does_not_run_panel_cleanup_after_unproved_lac_close(self):
+        with self.assertRaisesRegex(ppp.Hold, 'FORK_PPP_UNIT_OWNER_LOST'):
+            self.ordinary(lac_close_fault=True)
+        self.assertEqual(self.events[-2:], ['caller-independent','owned-lac-close'])
+
+    def test_ordinary_unknown_disable_or_remove_stops_without_replay(self):
+        for phase in ('disable', 'remove'):
+            with self.subTest(phase=phase):
+                with self.assertRaisesRegex(ppp.Hold, 'FORK_PPP_FIVE_'+phase.upper()+'_UNKNOWN'):
+                    self.ordinary(write_fault=phase)
+                self.assertEqual(self.events[-1], phase)
+                self.assertEqual(self.events.count(phase), 1)
+                self.assertEqual(self.events.count('remove-preview'), int(phase=='remove'))
+
+    def test_ordinary_complete_lifecycle_keeps_stock_order(self):
+        self.ordinary()
+        self.assertEqual(self.events[-7:], ['disable','majority','native-chap','remove-preview','remove',
+                                          'majority','native-chap'])
+        self.assertFalse(self.session._unknown)
+
 class UnitSnapshotTest(unittest.TestCase):
     def test_stock_pending_predicates_and_private_projection(self):
         root = Path(__file__).resolve().parents[2]
@@ -681,12 +907,16 @@ class WireTest(unittest.TestCase):
         ]
         self.session = vm_panel.PanelSession(lambda: 180, 'synthetic-session', 'z'*43)
 
-    def stock(self, *, drops=None, continuation=False):
+    def stock(self, *, drops=None, continuation=False, verify_latched=False, observe_install=None):
         existing = vm_panel.EXERCISE_ROUTES
         post = dict(existing,POST=tuple(existing['POST'])+ppp.EXERCISE_ROUTES['POST'])
         todo = iter(self.calls)
         reads = iter(self.reads)
-        def wire(method,path,timeout,headers,body):
+        def wire(method,path,timeout,headers,body,**options):
+            self.assertEqual(options, {'fixed':True,'complete':True} if self.session._five_fixed else {})
+            if path == '/api/nodes':
+                self.events.append('unexpected-write')
+                self.fail('a new application write reached the connection')
             expected, payload, code, response = next(todo)
             self.assertEqual((method,path,json.loads(body)), ('POST',expected,payload))
             self.assertEqual(headers['X-CSRF-Token'], 'z'*43)
@@ -705,9 +935,15 @@ class WireTest(unittest.TestCase):
             self.events.append('native-r1')
             return {'machine':self.binding['machineId'],'main':'9'*64}
         with patch.object(vm_panel,'EXERCISE_ROUTES',post), patch.object(vm_panel,'_http_request',wire):
-            return ppp._stock_calls(self.session,read,self.binding,time.monotonic()+180,lambda:None,native,
-                                    self.intents.append,self.password, before_install=lambda: self.events.append('unit-snapshot'),
-                                    **({'continuation': True} if continuation else {}))
+            try:
+                return ppp._stock_calls(self.session,read,self.binding,time.monotonic()+180,lambda:None,native,
+                                        self.intents.append,self.password, before_install=lambda: self.events.append('unit-snapshot'),
+                                        **({'continuation': True} if continuation else {}),
+                                        **({'observe_install':observe_install} if observe_install is not None else {}))
+            finally:
+                if verify_latched:
+                    with self.assertRaisesRegex(RuntimeError, 'WRITE_UNKNOWN'):
+                        self.session.request('POST','/api/nodes',expect=201,json_body={'name':'sentinel'})
 
     def continued(self):
         # Modeled public DTOs: the real serializer, guards and one-shot fixture
@@ -803,6 +1039,16 @@ class WireTest(unittest.TestCase):
             self.stock()
         self.assertNotIn(ppp.ACCOUNT,self.events)
 
+    def test_ordinary_install_majority_refusal_still_reads_native_without_creating_account(self):
+        del self.reads[2]['states'][0]['fwmark']
+        self.session.start_five()
+        five = ppp._FiveOrdinary(SimpleNamespace(gate=self.session.check, record=self.intents.append))
+        with self.assertRaisesRegex(ppp.Hold, '^FORK_PPP_FIVE_READ_HOLD$'):
+            self.stock(observe_install=five.observe)
+        self.assertEqual(self.events[-3:], [self.base+'/install','majority','native-r1'])
+        self.assertNotIn(ppp.ACCOUNT,self.events)
+        self.assertEqual(self.intents[-1], {'kind':'five-read-hold','phase':'install-majority'})
+
     def test_policy_change_after_install_blocks_reveal(self):
         self.reads[3]['states'] = [dict(self.reads[2]['states'][0],routeTable=145)]
         with self.assertRaisesRegex(ppp.Hold,'ACCOUNT_ROSTER'):
@@ -817,6 +1063,20 @@ class WireTest(unittest.TestCase):
         self.assertEqual(self.events.count(install), 1)
         self.assertNotIn(ppp.ACCOUNT,self.events)
         self.assertTrue(self.session._unknown)
+
+    def test_ordinary_unreadable_or_wrong_install_ack_fences_other_writes(self):
+        for fault in ('transport','wrong-node'):
+            with self.subTest(fault=fault):
+                self.setUp()
+                self.session.start_five()
+                install = self.base+'/install'
+                if fault == 'wrong-node':
+                    self.calls[3][3]['nodeId'] = 'f'*24
+                with self.assertRaisesRegex(ppp.Hold, '^FORK_PPP_INSTALL_'+('NO_ACK' if fault=='transport' else 'ACK')+'$'):
+                    self.stock(drops=install if fault=='transport' else None,verify_latched=True)
+                self.assertEqual(self.events[-3:], ['unit-snapshot',install,'majority'])
+                self.assertEqual(self.events.count(install),1)
+                self.assertNotIn(ppp.ACCOUNT,self.events)
 
     def test_wrong_account_witness_never_reveals(self):
         self.reads[3]['accounts'][1]['synced'] = False

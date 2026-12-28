@@ -1463,8 +1463,9 @@ def _account(row, login, binding, network):
 
 
 def _stock_calls(session, readback, binding, deadline, gate, native, record, password, *, before_install,
-                 continuation=False, after_install=None):
+                 continuation=False, after_install=None, observe_install=None):
     """Execute stock wire and compare independently read opening/grant/install/account stages."""
+    need(observe_install is None or session._five_fixed and not continuation, 'FIVE_INSTALL_SCOPE')
     base = RELAY_ROUTE.format(node=binding['nodeId'])
     discovery = {k:v for k,v in binding.items() if k != 'machineId'}
     def read():
@@ -1546,17 +1547,30 @@ def _stock_calls(session, readback, binding, deadline, gate, native, record, pas
         exact(post('install', base+'/install', install_body, cap=150),
               {'executionMode':'rebuild','status':'installed','nodeId':node}, 'INSTALL')
     del install_body
-    installed = read()
-    need(installed['grants'] == [binding] and len(installed['states']) == len(installed['accounts']) == 1, 'INSTALL_ROSTER')
-    owner = installed['states'][0]
-    network = _state_view(owner, binding)
-    try:
-        tproxy = TproxyPolicy(owner['cidr'], owner['fwmark'], owner['routeTable'])
-    except TrafficRefused:
-        raise Hold('FORK_PPP_INSTALL_POLICY') from None
-    default = _account(installed['accounts'][0], 'relay-bootstrap', binding, network)
-    target = native()
-    need(target['machine'] == binding['machineId'], 'R1_INSTALL_IDENTITY')
+    def installed_majority():
+        installed = read()
+        need(installed['grants'] == [binding] and len(installed['states']) == len(installed['accounts']) == 1, 'INSTALL_ROSTER')
+        owner = installed['states'][0]
+        network = _state_view(owner, binding)
+        try:
+            tproxy = TproxyPolicy(owner['cidr'], owner['fwmark'], owner['routeTable'])
+        except TrafficRefused:
+            raise Hold('FORK_PPP_INSTALL_POLICY') from None
+        default = _account(installed['accounts'][0], 'relay-bootstrap', binding, network)
+        return owner, network, tproxy, default
+    def installed_native():
+        target = native()
+        need(target['machine'] == binding['machineId'], 'R1_INSTALL_IDENTITY')
+        return target
+    if observe_install is None:
+        majority, target = installed_majority(), installed_native()
+    else:
+        # Both readers have the exact Install ACK and original R1 binding;
+        # neither remaining proof is a substitute for the other.
+        majority = observe_install(installed_majority,'install-majority')
+        target = observe_install(installed_native,'install-native')
+        need(majority is not None and target is not None, 'FIVE_READ_HOLD')
+    owner, network, tproxy, default = majority
     record({'kind': 'fork-ppp-install-verified', 'nodeId': node, 'mainSha256': target['main'],
             'network': asdict(tproxy)})
     if after_install is not None:
@@ -1574,6 +1588,208 @@ def _stock_calls(session, readback, binding, deadline, gate, native, record, pas
     reveal = post('psk', base+'/psk/reveal', {})
     need(reveal.keys() == {'secret'} and stock.literal(SECRET, reveal['secret']), 'PSK_ACK')
     return local, owner['local'], reveal['secret'], tproxy
+
+
+class _FiveOrdinary:
+    """Keep failed observations separate from write uncertainty and cleanup authority.
+
+    Reuse the stock five-relay seed, Install join and native/CHAP readers. The
+    continuation policy lives here, where the original LAC lifetime is owned.
+    """
+    def __init__(self, wire):
+        self.wire = wire
+        self.held = False
+        self.active_native_verified = False
+        self.active_verified = False
+
+    def fail(self, phase, *, kind='five-read-hold'):
+        self.held = True
+        self.wire.record({'kind':kind,'phase':phase})
+
+    def observe(self, operation, phase=None):
+        self.wire.gate()
+        try:
+            result = operation()
+        except (RuntimeError, OSError, ValueError, TypeError, KeyError, sp.SubprocessError):
+            # An observer refusal isn't a loss of the enclosing live gate.
+            # Recheck it rather than treating all errors as permission to proceed.
+            self.wire.gate()
+            if phase is not None:
+                self.fail(phase)
+            return None
+        self.wire.gate()
+        return result
+
+    def require_clean(self):
+        need(not self.held, 'FIVE_READ_HOLD')
+
+    @staticmethod
+    def bounded_count(value):
+        return value if type(value) is int and 0 <= value <= 2048 else None
+
+    def count_hold(self, phase, reason, observed, expected):
+        value = self.bounded_count(observed)
+        # PANEL_EVENT projects closed labels only. vm.py validates this
+        # vocabulary and reconstructs the typed fields in the durable log.
+        self.fail(f'{phase}-{reason}-o{"null" if value is None else value}-e{expected}',kind='five-ppp-count-hold')
+
+    def census(self, phase, sample, expected):
+        from acceptance_170 import check_ppp_reply
+        wire = self.wire
+        boot = wire.prep.r_boot
+        observed = None
+        try:
+            first = sample()
+            reply = self.observe(lambda: wire.session.five_read(wire.owner,'census',timeout=wire.left(30)))
+            bound = type(reply) is dict and reply.keys() == {'nodeId','activeSessions'} and reply['nodeId'] == wire.node
+            if bound:
+                observed = reply['activeSessions']
+            last = sample()
+        except Exception:
+            self.count_hold(phase,'native-unproved',observed,expected)
+            raise  # a failed held checkpoint poisons its particular window
+        # Samples come from exact native readers: zero supplies the empty
+        # tuple, and one supplies a validated checkpoint plus roster match.
+        native = first is not None and first == last and first[0] == boot and len(first[1]) == expected
+        if phase == 'one':
+            self.active_native_verified = native
+        if not bound or (observed is not None and self.bounded_count(observed) is None):
+            reason = 'ack-unreadable'
+        elif observed is None:
+            reason = 'count-unavailable'
+        elif observed != expected:
+            reason = 'count-mismatch'
+        else:
+            if native and self.observe(lambda: check_ppp_reply(wire.node,first,last,reply) == expected):
+                return True
+            if phase == 'one':
+                self.active_native_verified = False
+            reason = 'native-unproved'
+        self.count_hold(phase,reason,observed,expected)
+        return False
+
+    def census_ok(self, phase, expected):
+        wire = self.wire
+        wire.record({'kind':'five-ppp-census','phase':phase,'nodeId':wire.node,
+                     'boot':wire.prep.r_boot,'activeSessions':expected})
+
+    def before_dial(self, password, local):
+        from vm_five_relay import chap_rows
+        wire = self.wire
+        need(wire.stage == 'installed', 'FIVE_DIAL_STAGE')
+        wire.stage = 'dial-check-spent'
+        login = LOGIN.encode()
+        wire.enabled = {**wire.bootstrap,login:(f'"{LOGIN}" l2tpd "{password}" {local}\n'.encode(),local.encode())}
+        def chap():
+            sample = wire.target('chap')
+            need(chap_rows(wire.old,sample) == wire.enabled, 'FIVE_CHAP_ACCOUNT_CREATED')
+            return sample
+        wire.before = self.observe(chap,'dial-chap')
+        zero = self.census('zero',lambda: self.observe(lambda: wire.target('zero')),0)
+        self.require_clean()  # no dial without the original zero and CHAP proofs
+        need(zero and wire.before is not None, 'FIVE_DIAL_STAGE')
+        wire.stage = 'zero'
+        self.census_ok('zero',0)
+
+    def one(self, window, check):
+        wire = self.wire
+        need(wire.stage == 'zero', 'FIVE_CENSUS_STAGE')
+        wire.stage = 'one-check-spent'
+        names = iter(('census-before','census-after'))
+        def sample():
+            check()
+            frame = window.checkpoint(next(names))
+            identity = frame['identity']
+            if self.observe(lambda: wire.target('ppp-links')) != identity['ifindex']:
+                return None
+            return frame['boot'], ((identity['ifindex'],*identity['l2tp']['ids'][:2]),)
+        self.active_verified = self.census('one',sample,1)
+        if self.active_verified:
+            self.census_ok('one',1)
+
+    def write(self, phase, path, body, ack, *, cap):
+        wire = self.wire
+        timeout = wire.left(cap)
+        need(not wire.session._unknown, 'FIVE_WRITE_FENCED')
+        reply = None
+        try:
+            reply = wire.session.request('POST',path,expect=200,json_body=body,timeout=timeout)
+            need(not wire.session._unknown and type(reply) is dict and reply == ack and
+                 all(type(reply[k]) is type(v) for k,v in ack.items()), 'FIVE_WRITE_ACK')
+        except Exception:
+            wire.session._unknown = True
+            if phase == 'disable':
+                # Don't project data from an unrelated or malformed envelope.
+                bound = type(reply) is dict and reply.keys() == ack.keys() and all(
+                    type(reply[k]) is type(v) and reply[k] == v for k,v in ack.items() if k != 'sessionsTerminated')
+                count = self.bounded_count(reply['sessionsTerminated']) if bound else None
+                self.count_hold('disable','count-mismatch' if count else 'ack-unreadable',count or None,0)
+            self.fail(phase,kind='five-write-unknown')
+            raise Hold('FORK_PPP_FIVE_'+phase.upper()+'_UNKNOWN') from None
+
+    def finish(self, password, local):
+        from vm_five_relay import _five_chap_join, _five_remove_ticket, chap_rows, r1
+        wire = self.wire
+        need(wire.stage in ('zero','one-check-spent') and not wire.session._unknown, 'FIVE_REMOVE_STAGE')
+        wire.stage = 'finish-spent'
+        # Only after the original P LAC's positively checked close. The R1
+        # reads below aren't cleanup and do not grant it on partial proof.
+        cutoff = min(wire.deadline,time.monotonic()+scaled(24))
+        def drain():
+            sample = _wait(cutoff,wire.gate,lambda: r1(wire.prep,cutoff,wire.gate,wire.binding,'zero'),bool)
+            need(sample == (wire.prep.r_boot,()),'FIVE_DRAIN_IDENTITY')
+            return True
+        drained = self.observe(drain,'drain-native')
+        zero = self.census('drain',lambda: self.observe(lambda: wire.target('zero')),0)
+        def roster(data):
+            need(data['grants'] == [wire.binding] and data['states'] == [wire.state] and
+                 data['installPin'] == wire.pin and data['retired'] is False and len(data['accounts']) == 2,
+                 'FIVE_DISABLE_ROSTER')
+            for row in data['accounts']:
+                need(row['synced'] is True and type(row['enabled']) is bool,'FIVE_DISABLE_ROSTER')
+            return {row['login']:row for row in data['accounts']}
+        def before_accounts():
+            accounts = roster(wire.read())
+            need(accounts == {login:{'node':wire.node,'login':login,'ip':ip,'enabled':True,'synced':True}
+                              for login,ip in (('relay-bootstrap',wire.default),(LOGIN,local))},'FIVE_DISABLE_ACCOUNTS')
+            return accounts
+        def chap(expected):
+            sample = wire.target('chap')
+            need(chap_rows(wire.old,sample) == expected, 'FIVE_DISABLE_CHAP')
+            return sample
+        enabled = self.observe(before_accounts,'disable-majority-preimage')
+        before = self.observe(lambda: chap(wire.enabled),'disable-chap-preimage')
+        if not (self.active_verified and drained and zero and enabled is not None and before is not None):
+            return
+        disabled = {**enabled,LOGIN:{**enabled[LOGIN],'enabled':False}}
+        self.write('disable',PREFIX+'/l2tp/accounts/disable',{'login':LOGIN},
+                   {'executionMode':'rebuild','status':'disabled','login':LOGIN,'relayCount':1,'sessionsTerminated':0},cap=75)
+        def after_accounts():
+            need(roster(wire.read()) == disabled,'FIVE_DISABLE_POSTIMAGE')
+            return True
+        projected = self.observe(after_accounts,'disable-majority-postimage')
+        after = self.observe(lambda: chap(wire.bootstrap),'disable-chap-postimage')
+        if not projected or after is None:
+            return
+        ticket = self.observe(lambda: _five_remove_ticket(
+            wire.session.five_read(wire.owner,'remove-preview',timeout=wire.left(30)),wire.node),'remove-eligibility')
+        if ticket is None:
+            return
+        self.write('remove',RELAY_ROUTE.format(node=wire.node)+'/remove',{'decision':'confirm','ticket':ticket},
+                   {'executionMode':'rebuild','status':'not_installed','nodeId':wire.node},cap=150)
+        del ticket
+        def gone():
+            data = wire.read()
+            need(data['retired'] is True and data['grants'] == [wire.binding] and data['installPin'] is None and
+                 data['accounts'] == [] and len(data['states']) == 1 and data['states'][0]['node'] == wire.node,
+                 'FIVE_REMOVE_MAJORITY')
+            return True
+        removed = self.observe(gone,'remove-majority')
+        proof = self.observe(lambda: _five_chap_join(wire.old,wire.before,after,wire.target('chap'),
+                                                    password,local,wire.default),'remove-chap')
+        native = self.observe(lambda: _r1_read(wire.prep,wire.deadline,installed=False),'remove-native')
+        if removed and proof is not None and native is not None:
+            wire.record({'kind':'five-chap-complete','nodeId':wire.node,**proof})
 
 
 @contextmanager
@@ -1628,10 +1844,11 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
         binding = {'nodeId':node, 'host':R1, 'port':22, 'username':'root',
                    'sshHostKeySha256':_host_pin(), 'machineId':opening['machine']}
         password = secrets.token_urlsafe(24)
-        lifecycle = None
+        lifecycle = five = None
         if ordinary:
             from vm_five_relay import Lifecycle
             lifecycle = Lifecycle(session,baseline,prep,binding,deadline,gate,readback,record)
+            five = _FiveOrdinary(lifecycle)
         def preinstall():
             _r1_unit_snapshot(prep,deadline,binding,retain,record)
             if lifecycle is not None:
@@ -1641,30 +1858,44 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
                                                 lambda: _r1_read(prep, deadline, installed=True), record, password,
                                                 before_install=preinstall,
                                                 after_install=None if lifecycle is None else lifecycle.installed,
-                                                continuation=continuation)
-        if lifecycle is not None:
-            lifecycle.before_dial(password,local)
+                                                continuation=continuation,
+                                                **({'observe_install':five.observe} if five is not None else {}))
+        if five is not None:
+            five.before_dial(password,local)
         with ExitStack() as cleanup:
             check = cleanup.enter_context(_dial(prep, gate, deadline, password, psk, local, peer, record, retain))
             del psk
             # Separate R1 read-only process: validate stock xl2tpd/pppd and the
             # kernel socket+interface+IPV4 PASS link. Never infer it from P.
-            with runner.window_from_substrate(gate, r1_source, r1_source_sha256, prep.runtime,
-                                              labels=('lac-bound',) if lifecycle is None else ('census-before','census-after'),
-                                              seconds=int(_remaining(deadline, 45 if lifecycle is None else 70))) as r1:
-                check()
-                if lifecycle is None:
-                    r1.checkpoint('lac-bound')
-                else:
-                    lifecycle.one(r1,check)
-            record({'kind':'fork-ppp-r1-opening-verified', 'nodeId':node, 'observation':r1.receipt()})
-            try:
-                yield check, tproxy
-            except Exception as exc:
-                caller_failure = exc
-                raise
-        if lifecycle is not None:
-            lifecycle.finish(password,local)
+            def opening_receipt():
+                with runner.window_from_substrate(gate, r1_source, r1_source_sha256, prep.runtime,
+                                                  labels=('lac-bound',) if five is None else ('census-before','census-after'),
+                                                  seconds=int(_remaining(deadline,45 if five is None else 70))) as r1:
+                    check()
+                    if five is None:
+                        r1.checkpoint('lac-bound')
+                    else:
+                        five.one(r1,check)
+                return r1.receipt()
+            receipt = opening_receipt() if five is None else five.observe(opening_receipt,'active-window')
+            # An HTTP count refusal doesn't invalidate a joined native R1/P
+            # window. A missing native proof still fences the caller's Capture.
+            if receipt is not None and (five is None or five.active_native_verified):
+                record({'kind':'fork-ppp-r1-opening-verified','nodeId':node,'observation':receipt})
+                try:
+                    yield check, tproxy
+                except Exception as exc:
+                    # The ordinary caller includes a stock snapshot POST. It
+                    # latches unknown itself; don't treat that failure as a read.
+                    if five is None or session._unknown:
+                        caller_failure = exc
+                        raise
+                    five.fail('caller-observation')
+            elif five is not None:
+                five.active_verified = False
+        if five is not None:
+            five.finish(password,local)
+            five.require_clean()
     except Hold:
         session._unknown = True
         raise

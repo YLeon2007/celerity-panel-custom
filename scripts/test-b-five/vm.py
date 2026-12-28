@@ -939,6 +939,36 @@ def read_evidence(root, pin, kind):
     return row
 
 
+def five_hold_fields(row, exercise):
+    """Decode the ordinary worker's closed diagnostic labels, never a panel DTO."""
+    kind, phase = row.get('kind'), row.get('phase')
+    if kind not in ('five-ppp-count-hold','five-read-hold','five-write-unknown'):
+        return {}
+    l.need(exercise == l.VM_FIVE_ORDINARY and type(phase) is str and
+           row.keys() == {'nonce','seq','sha256','kind','phase'}, 'VM_FIVE_HOLD_EVENT')
+    if kind == 'five-write-unknown':
+        l.need(phase in ('disable','remove'), 'VM_FIVE_HOLD_EVENT')
+        return {'check':phase,'reason':'write-unknown'}
+    if kind == 'five-read-hold':
+        l.need(phase in ('install-majority','install-native','dial-chap','active-window','caller-observation','drain-native',
+                         'disable-majority-preimage','disable-chap-preimage','disable-majority-postimage',
+                         'disable-chap-postimage','remove-eligibility','remove-majority','remove-chap','remove-native'),
+               'VM_FIVE_HOLD_EVENT')
+        return {'check':phase,'reason':'read-unproved'}
+    match = re.fullmatch(r'(zero|one|drain|disable)-(ack-unreadable|count-unavailable|count-mismatch|native-unproved)'
+                         r'-o(null|0|[1-9][0-9]{0,3})-e([01])', phase)
+    l.need(match is not None, 'VM_FIVE_HOLD_EVENT')
+    check, reason, value, expected = match.groups()
+    expected = int(expected)
+    observed = None if value == 'null' else int(value)
+    l.need(expected == int(check == 'one') and (observed is None or observed <= 2048) and
+           (check != 'disable' or reason in ('ack-unreadable','count-mismatch')) and
+           (reason != 'count-unavailable' or observed is None) and
+           (reason != 'count-mismatch' or observed is not None and observed != expected) and
+           (reason != 'ack-unreadable' or observed is None), 'VM_FIVE_HOLD_EVENT')
+    return {'check':check,'reason':reason,'observed':observed,'expected':expected}
+
+
 def check_five_case(case, ledger, evidence_root, progress, roles):
     from subscriber_flow import ORIGIN_PORTS
     from vm_fork_traffic import LANES
@@ -1358,7 +1388,8 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
                     l.need(row.keys() == {'nonce', 'seq', 'sha256', 'kind', 'phase', 'operationId'} and
                            row['kind'] == 'setup-identity-intent' and events <= len(OPERATIONS) and
                            row['phase'] == OPERATIONS[events-1][1], 'VM_SETUP_IDENTITY_INTENT')
-                event_log.write(json.dumps({**row, 'atNs': time.monotonic_ns()})+'\n')
+                fields = five_hold_fields(row, getattr(bridge,'exercise',None))
+                event_log.write(json.dumps({**row, **fields, 'atNs': time.monotonic_ns()})+'\n')
                 event_log.flush()
                 os.fsync(event_log.fileno())
             elif tag == 'PANEL_CASE':
