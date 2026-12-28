@@ -61,6 +61,8 @@ class FabricScope(unittest.TestCase):
         self.assertTrue(f._insert_packet('B','R2',packet('B','R2',37001,25104)))
         self.assertFalse(f._insert_packet('B','R1',packet('B','R1',37001,25105)))
         self.assertFalse(f._insert_packet('R2','R1',packet('R2','R1',37001,25104)))
+        self.assertFalse(f._insert_packet('R2','R1',packet('R2','R1',25104,25105)))
+        self.assertFalse(f._insert_packet('R1','R2',packet('R1','R2',25105,25104)))
         self.assertFalse(f._insert_packet('P','B',packet('P','B',37001,443,outer=bytes((192,0,0,53)))))
         self.assertFalse(fabric.Fabric()._insert)
         self.assertNotIn(frozenset(('R1','R2')),fabric.PRIMARY_PAIRS)
@@ -92,13 +94,14 @@ class InventoryScope(unittest.TestCase):
 class PanelModel:
     """Local HTTP framing exercise; no app/DB/Xray or fabricated native result."""
 
-    def __init__(self, *, lost=False, refused=False):
+    def __init__(self, *, lost=False, refused=False, preview_fault=None):
         self.cards = dict(zip(traffic.sf.ROLES,(f'{n:024x}' for n in range(1,6))))
         self.opening = {(a,b):stock.Edge(f'{i:024x}',self.cards[a],self.cards[b],port,100 if b=='A' else 50)
                         for i,(a,b,port) in enumerate(insert.baseline.EDGES,11)}
         self.edges = {e.id:(e,'1'*32) for e in self.opening.values()}
         self.calls, self.journal, self.tickets = [], {}, {}
         self.lost, self.refused = lost, refused
+        self.preview_fault = preview_fault
 
     def observe(self, _expected, _deadline):
         rows = {lid:(e,epoch,hashlib.sha256(repr((e,epoch)).encode()).hexdigest()) for lid,(e,epoch) in self.edges.items()}
@@ -142,6 +145,16 @@ class PanelModel:
             self.journal[op] = 'preview'
             report = dict(allowed=True,previewId=ticket,nodes=[dict(nodeId=n,profiles=profiles)
                           for n in {p for e in rows for p in (e.source,e.target)}])
+            if self.preview_fault=='noChanges':
+                report['noChanges'] = True
+            if not body.get('remove') and self.edges[lid][0].port==25105:
+                portal = next(n for n in report['nodes'] if n['nodeId']==self.cards['P'])
+                old = self.opening['R1','B'].id
+                tail = next(e.id for e,_ in self.edges.values() if e.port==25104)
+                if self.preview_fault=='wrongExit':
+                    tail = old
+                portal['portalExitChange'] = dict(before=dict(nodeId=self.cards['B'],linkId=old),
+                                                 after=dict(nodeId=self.cards['B'],linkId=tail))
             if body.get('remove') is True:
                 report.update(removal=True,previewGraph=dict(version=1,kind='remove-link',edges=[
                     dict(id=e.id,source=e.source,target=e.target,state='removed' if e.id==lid else 'retained') for e in rows]))
@@ -285,6 +298,17 @@ class WindowTest(unittest.TestCase):
                 w.run(m.cards,m.opening)
         self.assertTrue(w.session._unknown)
         self.assertEqual(len([r for r in m.calls if r[0]=='POST' and r[1].endswith('/deploy')]),1)
+
+    def test_preview_refusal_precedes_confirmation(self):
+        for fault, reason, earlier_applies in (('noChanges','PREVIEW_REFUSED',0),('wrongExit','PREVIEW_WRONG_EXIT',2)):
+            with self.subTest(fault=fault), (m := PanelModel(preview_fault=fault)).serve():
+                w,_ = self.exercise(m)
+                with self.assertRaisesRegex(insert.Hold,reason):
+                    w.run(m.cards,m.opening)
+                self.assertTrue(w.session._unknown)
+                self.assertEqual(m.calls[-1][1],stock.PREVIEW)
+                self.assertEqual(sum(method=='POST' and route.endswith('/deploy') for method,route,*_ in m.calls),
+                                 earlier_applies)
 
     def test_no_positive_recovery_never_advances(self):
         with (m := PanelModel()).serve():

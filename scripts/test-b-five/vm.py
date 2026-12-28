@@ -1725,7 +1725,8 @@ def controller(work, mode):
         import five_admission as admission
         try:
             five_pin = admission.require_controller(owner, source, is_creator_ancestor=
-                                                    lambda pid: proc_descends(os.getpid(), pid))
+                                                    lambda pid: proc_descends(os.getpid(), pid), receive=
+                                                    lambda pid: admission.receive_creator(work, pid))
         except admission.Refusal as exc:
             raise l.Hold(str(exc)) from exc
         l.need(owner['exercise'] != l.VM_FIVE_INSERT, 'FIVE_INSERT_NATIVE_SAMPLER_NOT_QUALIFIED')

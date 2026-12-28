@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import stat
 import struct
 
@@ -34,6 +35,9 @@ DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 FIELDS = {'version', 'commit', 'tree', 'exercise', 'backend', 'inputs'}
 SOURCE_FIELDS = ('commit', 'tree', 'exercise', 'backend')
+CREATOR_SOCKET = 'five-creator.sock'
+CREATOR_WAIT = 5
+HANDOFF_BYTES = 4096
 
 
 class Refusal(RuntimeError):
@@ -220,10 +224,71 @@ def claim(approval, owner):
                 os.close(fd)
     except OSError as exc:
         raise Refusal('FIVE_SPENT_IO') from exc
-    return receipt
+    return receipt, _mark(saved)
 
 
-def require_controller(owner, source, *, is_creator_ancestor):
+def creator_packet(claimed, approval, source):
+    receipt, marker = claimed
+    return _encode({'claim': receipt, 'marker': marker, 'main': approval.metadata,
+                    'sourceSha256': _sha(_encode(source))})
+
+
+def peer(sock):
+    return struct.unpack('3i', sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))
+
+
+class CreatorHandoff:
+    """One packet, only from the live stock launcher to its scope descendant."""
+    def __init__(self, work, packet):
+        _need(0 < len(packet) < HANDOFF_BYTES, 'FIVE_CREATOR_PACKET')
+        self.path, self.packet = work/CREATOR_SOCKET, packet
+        self.socket = None
+
+    def __enter__(self):
+        self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        try:
+            self.socket.bind(str(self.path))
+            self.socket.listen(2)
+            self.socket.setblocking(False)
+        except BaseException:
+            self.socket.close()
+            raise
+        return self
+
+    def __exit__(self, *_):
+        self.socket.close()
+
+    def offer(self, is_scope_descendant):
+        try:
+            conn, _ = self.socket.accept()
+        except BlockingIOError:
+            return
+        with conn:
+            pid, uid, _ = peer(conn)
+            if self.packet is not None and uid == RUN_UID and pid > 1 and is_scope_descendant(pid):
+                raw, self.packet = self.packet, None  # A failed send is not reusable.
+                conn.settimeout(1)
+                try:
+                    _need(conn.send(raw) == len(raw), 'FIVE_CREATOR_PACKET')
+                except OSError as exc:
+                    raise Refusal('FIVE_CREATOR_PACKET') from exc
+
+
+def receive_creator(work, creator_pid):
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as conn:
+            conn.settimeout(CREATOR_WAIT)
+            conn.connect(str(work/CREATOR_SOCKET))
+            pid, uid, _ = peer(conn)
+            _need((pid, uid) == (creator_pid, RUN_UID), 'FIVE_CREATOR_PEER')
+            raw = conn.recv(HANDOFF_BYTES)
+            _need(0 < len(raw) < HANDOFF_BYTES, 'FIVE_CREATOR_PACKET')
+            return raw
+    except OSError as exc:
+        raise Refusal('FIVE_CREATOR_PACKET') from exc
+
+
+def require_controller(owner, source, *, is_creator_ancestor, receive):
     """For the host VM controller, before fence/setup or any effects.
 
     `is_creator_ancestor(pid)` must observe the actual controller's procfs
@@ -243,8 +308,13 @@ def require_controller(owner, source, *, is_creator_ancestor):
         raise Refusal('FIVE_CONTROLLER_CLAIM') from exc
     try:
         with _directory(SPENT_DIR, spent=True) as directory:
-            raw, _ = _read(directory, exercises[0] + '.used', uid=RUN_UID)
+            raw, marker = _read(directory, exercises[0] + '.used', uid=RUN_UID)
     except OSError as exc:
         raise Refusal('FIVE_CONTROLLER_CLAIM') from exc
     _need(raw == _encode(expected) + b'\n', 'FIVE_CONTROLLER_CLAIM')
+    # A writable projection and the on-disk slot alone are not authority.
+    # Live peer delivery binds the original spend metadata and the creator's
+    # Git-derived staging manifest to the controller's local projection.
+    packet = receive(owner['pid'])
+    _need(packet == creator_packet((expected, marker), launch, source), 'FIVE_CREATOR_BINDING')
     return expected['inputsSha256']

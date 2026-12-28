@@ -304,7 +304,8 @@ class Window(TopologyWindow):
         report = self.request('POST',PREVIEW,body={'linkId':edge.id,**({'remove':True} if remove else {})},
                               op=preview,cap=scaled(30))
         ticket, nodes = report.get('previewId'), report.get('nodes')
-        need(report.get('allowed') is True and (hexstr(ticket,64) or hexstr(ticket,128)) and ticket not in self.tickets and
+        need(report.get('allowed') is True and report.get('noChanges') is not True and
+             (hexstr(ticket,64) or hexstr(ticket,128)) and ticket not in self.tickets and
              type(nodes) is list and len(nodes)==len(component) and
              all(type(n) is dict and type(n.get('profiles')) is list and len(n['profiles'])==2 and
                  all(type(p) is dict and p.get('change') in ('create','replace','unchanged') and
@@ -322,13 +323,20 @@ class Window(TopologyWindow):
         p = next((n for n in nodes if n['nodeId']==self.portal),None)
         if p is not None and sampling:
             need(p.get('exitImpact') not in ('lost','blocked'), 'PREVIEW_EXIT_DRIFT')
+            edges_by_pair = {(e.source,e.target):e.id for e,_ in expected.values()}
             if before_paths==after_paths and before_paths['geo']:
                 # A scoped multi-hop DTO may show the same path on both sides.
                 need(not {'exitImpact','portalExitGeoPaths','portalExitChange',
                           'portalExitGeoChange'}.intersection(p), 'PREVIEW_EXIT_DRIFT')
+            else:
+                change = p.get('portalExitChange')
+                need(type(change) is dict and change.keys()=={'before','after'} and all(
+                    type(change[k]) is dict and (change[k].get('nodeId'),change[k].get('linkId')) ==
+                    (self.cards[path[-1]],edges_by_pair[(self.cards[path[-2]],self.cards[path[-1]])])
+                    for k,path in (('before',before_paths['default']),('after',after_paths['default']))),
+                    'PREVIEW_WRONG_EXIT')
             if 'portalExitPath' in p:
                 dto = p['portalExitPath']
-                edges_by_pair = {(e.source,e.target):e.id for e,_ in expected.values()}
 
                 def check_path(name, path):
                     actual = dto.get(name)

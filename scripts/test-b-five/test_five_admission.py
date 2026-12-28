@@ -7,7 +7,10 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
+import sys
 import tempfile
+import time
 from threading import Barrier
 import unittest
 from unittest.mock import patch
@@ -220,7 +223,7 @@ class AdmissionTests(unittest.TestCase):
         def race(pid):
             barrier.wait(timeout=5)
             try:
-                return a.claim(approval, {**OWNER, 'pid': pid})['pid']
+                return a.claim(approval, {**OWNER, 'pid': pid})[0]['pid']
             except a.Refusal as exc:
                 return str(exc)
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -278,21 +281,70 @@ class AdmissionTests(unittest.TestCase):
     def test_controller_guard_rejects_direct_pid_wrong_claim_and_cross_mode(self):
         exercise = 'five-ordinary'
         owner = {**OWNER, 'exercise': exercise}
-        source = {key: self.document()[key] for key in a.SOURCE_FIELDS} | {'harnessOverlay': {}}
+        source = {key: self.document()[key] for key in a.SOURCE_FIELDS} | {
+            'harnessOverlay': {}, 'archiveSha256': '1'*64, 'harness': {'vm.py': '2'*64}}
         ancestor = lambda pid: pid == OWNER['pid']
+        def no_packet(_):
+            self.fail('read live packet for invalid claim')
         with self.assertRaisesRegex(a.Refusal, '^FIVE_CONTROLLER_CREATOR$'):
-            a.require_controller(owner, source, is_creator_ancestor=lambda _: False)
+            a.require_controller(owner, source, is_creator_ancestor=lambda _: False, receive=no_packet)
         self.publish()
         with self.assertRaisesRegex(a.Refusal, '^FIVE_CONTROLLER_CLAIM$'):
-            a.require_controller(owner, source, is_creator_ancestor=ancestor)
-        a.claim(self.read(), OWNER)
-        self.assertTrue(a.require_controller(owner, source, is_creator_ancestor=ancestor))
+            a.require_controller(owner, source, is_creator_ancestor=ancestor, receive=no_packet)
+        approval = self.read()
+        claimed = a.claim(approval, OWNER)
+        packet = a.creator_packet(claimed, approval, source)
+        def verify(s=source, raw=packet):
+            return a.require_controller(owner, s, is_creator_ancestor=ancestor, receive=lambda _:raw)
+        self.assertEqual(verify(), claimed[0]['inputsSha256'])
+        for replacement in ({'archiveSha256':'3'*64}, {'harness':{'vm.py':'4'*64}}):
+            with self.assertRaisesRegex(a.Refusal, '^FIVE_CREATOR_BINDING$'):
+                verify({**source,**replacement})
+        with self.assertRaisesRegex(a.Refusal, '^FIVE_CREATOR_BINDING$'):
+            verify(raw=b'')
         for key, value in (('boot', 'foreign'), ('start', 'other'), ('nonce', '0'*32)):
             with self.subTest(key=key), self.assertRaisesRegex(a.Refusal, '^FIVE_CONTROLLER_CLAIM$'):
-                a.require_controller({**owner, key: value}, source, is_creator_ancestor=ancestor)
+                a.require_controller({**owner, key: value}, source, is_creator_ancestor=ancestor, receive=no_packet)
         with self.assertRaisesRegex(a.Refusal, '^FIVE_CONTROLLER_CREATOR$'):
-            a.require_controller(owner, {**source, 'exercise': 'five-insert'}, is_creator_ancestor=ancestor)
+            a.require_controller(owner, {**source, 'exercise': 'five-insert'}, is_creator_ancestor=ancestor, receive=no_packet)
         with self.assertRaisesRegex(a.Refusal, '^FIVE_CONTROLLER_CREATOR$'):
-            a.require_controller({'exercise': 'simple-fork'}, source, is_creator_ancestor=ancestor)
+            a.require_controller({'exercise': 'simple-fork'}, source, is_creator_ancestor=ancestor, receive=no_packet)
         self.assertFalse(a.require_controller({'exercise': 'simple-fork'}, {'exercise': 'simple-fork'},
-                                              is_creator_ancestor=lambda _: self.fail('legacy ancestry lookup')))
+                                              is_creator_ancestor=lambda _: self.fail('legacy ancestry lookup'),
+                                              receive=no_packet))
+        marker = self.spent/(exercise+'.used')
+        original = marker.read_bytes()
+        marker.chmod(0o600)
+        marker.write_bytes(original)
+        marker.chmod(0o400)
+        with self.assertRaisesRegex(a.Refusal, '^FIVE_CREATOR_BINDING$'):
+            verify()
+
+    def test_live_creator_handoff_rejects_foreign_peer_and_replay(self):
+        with self.assertRaisesRegex(a.Refusal, '^FIVE_CREATOR_PACKET$'):
+            a.receive_creator(self.root, os.getpid())
+        code = ('import os,sys; from pathlib import Path; import five_admission as a; '
+                'a.RUN_UID=os.getuid(); print(a.receive_creator(Path(sys.argv[1]),int(sys.argv[2])).decode())')
+        with a.CreatorHandoff(self.root,b'owned-packet') as creator:
+            def exchange(creator_pid, authorize):
+                with subprocess.Popen([sys.executable,'-B','-c',code,str(self.root),str(creator_pid)],
+                                      stdout=subprocess.PIPE,stderr=subprocess.PIPE) as child:
+                    deadline = time.monotonic()+3
+                    while child.poll() is None and time.monotonic()<deadline:
+                        creator.offer(lambda pid: authorize and pid==child.pid and vm.proc_descends(pid,os.getpid()))
+                        time.sleep(.01)
+                    if child.poll() is None:
+                        child.kill()
+                        self.fail('creator socket did not finish')
+                    return child.returncode, child.communicate(timeout=1)
+            rc, (_, err) = exchange(os.getpid(),False)
+            self.assertNotEqual(rc,0)
+            self.assertIn(b'FIVE_CREATOR_PACKET',err)
+            rc, (out, err) = exchange(os.getpid(),True)
+            self.assertEqual((rc,out,err),(0,b'owned-packet\n',b''))
+            rc, (_, err) = exchange(os.getpid(),True)
+            self.assertNotEqual(rc,0)
+            self.assertIn(b'FIVE_CREATOR_PACKET',err)
+            rc, (_, err) = exchange(os.getpid()+1,False)
+            self.assertNotEqual(rc,0)
+            self.assertIn(b'FIVE_CREATOR_PEER',err)

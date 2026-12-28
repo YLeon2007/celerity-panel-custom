@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Creator, boundary fences and input enrollment for the five-role TEST B fixture."""
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
 import ipaddress
@@ -321,10 +321,13 @@ def bind_source(run, commit, tree, backend='oci', *, exercise=None, pins=None, f
     with archive.open('xb') as out:
         sp.run([*GIT, 'archive', '--format=tar', commit], env=GIT_ENV, stdout=out, timeout=45 * factor, check=True)
     archive.chmod(0o400)
-    save(run/'source.json', {'commit': commit, 'tree': tree, 'archiveSha256': digest(archive), 'backend': backend,
-                            'exercise': exercise, 'harnessOverlay': pins,
-                            'harness': {p.name: digest(p) for p in sorted(staged.iterdir())},
-                            'inputs': {k: [str(path), sha] for k, (path, sha) in INPUTS.items()} if backend == 'oci' else {}})
+    harness = ({name: hashlib.sha256(blob).hexdigest() for name, blob in _five_blobs.items()}
+               if _five_blobs is not None else {p.name: digest(p) for p in sorted(staged.iterdir())})
+    source = {'commit': commit, 'tree': tree, 'archiveSha256': digest(archive), 'backend': backend,
+              'exercise': exercise, 'harnessOverlay': pins, 'harness': harness,
+              'inputs': {k: [str(path), sha] for k, (path, sha) in INPUTS.items()} if backend == 'oci' else {}}
+    save(run/'source.json', source)
+    return source
 
 
 def scope_state(name):
@@ -431,7 +434,7 @@ def _launch(commit, tree, mode, backend, *, exercise, pins=None, five=None):
             pid = os.getpid()
             owner_epoch = {'pid': pid, 'start': start(pid), 'boot': boot(), 'nonce': os.urandom(16).hex()}
             need(ident(os.fstat(fd)) == LOCK_ID == ident(LOCK.lstat()) and not LOCK.is_symlink(), 'SHARED_LOCK_CHANGED')
-            admission.claim(opening, owner_epoch)
+            claimed = admission.claim(opening, owner_epoch)
         run = Path(tempfile.mkdtemp(prefix='test-b-five-', dir=SCRATCH))
         print('Evidence:', run, flush=True)
         name = 'hermes-testb-five-' + os.urandom(8).hex() + '.scope'
@@ -444,7 +447,7 @@ def _launch(commit, tree, mode, backend, *, exercise, pins=None, five=None):
                 owner.update(owner_epoch if five is not None else {'nonce': os.urandom(16).hex()})
         save(run/'owner.json', owner)
         save(run/'host-before.json', {'watch': watch, 'lock': LOCK_ID, 'gateway': before})
-        bind_source(run, commit, tree, backend, exercise=exercise, pins=pins, factor=factor, _five_blobs=five_blobs)
+        source = bind_source(run, commit, tree, backend, exercise=exercise, pins=pins, factor=factor, _five_blobs=five_blobs)
         if exercise == VM_MANAGED_FORK:
             from vm_panel_seed import build_managed_release
             verify(*VM_OLD_XRAY)
@@ -471,7 +474,16 @@ def _launch(commit, tree, mode, backend, *, exercise, pins=None, five=None):
         originals = {s: signal.signal(s, interrupt) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
         stop = None
         try:
-            with (run/'native.log').open('xb') as out:
+            with ExitStack() as stack:
+                creator = None
+                if five is not None:
+                    from vm import proc_descends
+                    packet = admission.creator_packet(claimed, opening, source)
+                    for module, pin in source['harness'].items():
+                        verify(run/'harness'/module, pin)
+                    verify(run/'candidate.tar', source['archiveSha256'])
+                    creator = stack.enter_context(admission.CreatorHandoff(run, packet))
+                out = stack.enter_context((run/'native.log').open('xb'))
                 proc = sp.Popen(argv, env=env, cwd=run, stdin=sp.DEVNULL, stdout=out, stderr=sp.STDOUT)
                 while proc.poll() is None:
                     if stop is None:
@@ -481,6 +493,11 @@ def _launch(commit, tree, mode, backend, *, exercise, pins=None, five=None):
                             need(ident(os.fstat(fd)) == LOCK_ID == ident(LOCK.lstat()) and not LOCK.is_symlink(), 'SHARED_LOCK_CHANGED')
                             room(run)
                             pulse(run)
+                            if creator is not None:
+                                try:
+                                    creator.offer(lambda pid: proc_descends(pid, proc.pid))
+                                except admission.Refusal as exc:
+                                    raise Hold(str(exc)) from exc
                         except (Hold, OSError) as exc:
                             stop = str(exc) if isinstance(exc, Hold) else type(exc).__name__
                             if not os.path.lexists(run/'stop'):

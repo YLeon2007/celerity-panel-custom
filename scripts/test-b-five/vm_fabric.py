@@ -189,8 +189,10 @@ class Fabric:
             return False
         sport = int.from_bytes(ip[start:start+2], 'big')
         dport = int.from_bytes(ip[start+2:start+4], 'big')
-        if dport in TEST_TUNNEL_PORTS or sport in TEST_TUNNEL_PORTS:
-            return (_INSERT_WIRES.get(dport)==(src,dst) or _INSERT_WIRES.get(sport)==(dst,src))
+        source_carrier, target_carrier = sport in TEST_TUNNEL_PORTS, dport in TEST_TUNNEL_PORTS
+        if source_carrier or target_carrier:
+            return (source_carrier != target_carrier and
+                    (_INSERT_WIRES.get(dport)==(src,dst) if target_carrier else _INSERT_WIRES.get(sport)==(dst,src)))
         return True
 
     def _ike_counter(self, src, dst, packet):
