@@ -16,6 +16,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 import base64
+import ctypes
 import errno
 import fcntl
 import hashlib
@@ -27,6 +28,7 @@ import re
 import secrets
 import shlex
 import stat
+import struct
 import subprocess as sp
 import time
 import traceback
@@ -980,8 +982,49 @@ def _stop_lac_unit_impl(unit, identity, retain, private, pool):
         publish(None,after_stop,sigterm=sigterm,stopped=stopped,observed=observed)
 
 
+@dataclass(frozen=True, slots=True)
+class LacEpoch:
+    pid: int
+    start_ticks: int
+    ifindex: int
+    socket_inode: int
+    ids: tuple[int, int, int, int]  # local tunnel/session, peer tunnel/session
+
+
+def _lac_epoch(xl, pp, pidfd, process, index):
+    """P-side complement to the stock R1 LNS reader, using the owned pppd FD."""
+    p = observer.PROC/str(pp)
+    with (p/'cmdline').open('rb') as f:
+        args = f.read(4097)
+    match = re.match(rb'/usr/sbin/pppd\0plugin\0pppol2tp\.so\0pppol2tp\0([1-9][0-9]{0,8})\0', args)
+    need(len(args) <= 4096 and match is not None, 'P_KERNEL_LAC_REQUIRED')
+    libc = ctypes.CDLL(None, use_errno=True)
+    number = int(match[1])
+    abi = '=HIii16sHHHH'  # the same packed Linux L2TPv2 IPv4 ABI as R1
+    with observer.borrowed_fd(libc, pidfd, number) as fd:
+        st = os.fstat(fd)
+        addr = ctypes.create_string_buffer(128)
+        length = ctypes.c_uint(len(addr))
+        need(stat.S_ISSOCK(st.st_mode) and os.readlink(p/'fd'/str(number)) == f'socket:[{st.st_ino}]' and
+             libc.getsockname(fd, ctypes.byref(addr), ctypes.byref(length)) == 0 and
+             length.value == struct.calcsize(abi), 'P_L2TP_SOCKET')
+        family, proto, owner, udp, address, *ids = struct.unpack_from(abi, addr)
+        need((family, proto, owner) == (24, 1, xl) and udp >= 0 and
+             address[:2] == b'\x02\x00' and all(ids), 'P_L2TP_SOCKET_OWNER')
+    with (observer.PROC/'self/net/pppol2tp').open('rb') as f:
+        raw = f.read(65537)
+    rows = re.findall(rb"(?m)^  SESSION '[^'\n]*' [0-9A-F]{8}/[0-9]+ "
+                      rb'([0-9A-F]{4})/([0-9A-F]{4}) -> ([0-9A-F]{4})/([0-9A-F]{4}) 3 Y\n'
+                      rb'   [^\n]*\n   [^\n]*\n   interface ([^\n]+)\n', raw)
+    need(len(raw) <= 65536 and raw.startswith(b'PPPoL2TP driver info, V2.0\n') and
+         [iface for *fields,iface in rows if [int(k,16) for k in fields] == ids] == [b'ppp0'],
+         'P_L2TP_INTERFACE_OWNER')
+    observer.check_ipv4_mode(libc, p, pidfd)
+    return LacEpoch(pp, process['startTicks'], index, st.st_ino, tuple(ids))
+
+
 @contextmanager
-def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None):
+def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None, *, insertion=False):
     gate()
     stock.guest_identity('P', prep.p_boot, prep.p_dmi)
     _p_device(deadline)
@@ -1008,7 +1051,7 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None)
 
     with _memconfigs(password, psk, stage=lambda cfg: ipsec_files.update(_stage_lac_ipsec(cfg))) as paths:
         del password, psk
-        with _lac_unwind(stop, primary_snapshot, _lac_stop_state, retain) as own:
+        with _lac_unwind(stop, primary_snapshot, _lac_stop_state, retain) as own, ExitStack() as pins:
             def diagnose(unit, fault):
                 if retain is not None:
                     try:
@@ -1069,14 +1112,23 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None)
             pp = observer.ppp_pid('ppp0')
             netns = os.stat('/proc/self/ns/net').st_ino
             ppp_proc = observer.process(pp, observer.PPP, xp[2], netns, parent=xp[1])
-            def check():
+            if insertion:
+                events = pins.enter_context(observer.link_monitor())
+                pidfd = pins.enter_context(observer.pin_process(pp))
+                epoch = _lac_epoch(xp[1],pp,pidfd,ppp_proc,link[0])
+
+            def check(end=deadline):
                 gate()
+                end = min(end, deadline)
+                if insertion:
+                    observer.drain(events, link[0], 'ppp0')
+                    observer.process_live(pidfd)
                 need(observer.link('ppp0') == link and observer.ppp_pid('ppp0') == pp and
                      observer.process(pp, observer.PPP, xp[2], netns, parent=xp[1]) == ppp_proc and
-                     all(_invocation(_service(deadline, name), name) == owner for name,owner in owned.items()) and
-                     _ipsec_ready(deadline), 'P_SESSION_CHANGED')
+                     all(_invocation(_service(end, name), name) == owner for name,owner in owned.items()) and
+                     _ipsec_ready(end), 'P_SESSION_CHANGED')
                 try:
-                    _p_active_routes(before, _p_routes(deadline), local, peer)
+                    _p_active_routes(before, _p_routes(end), local, peer)
                 except FabricChanged as fault:
                     if retain is not None:
                         try:
@@ -1086,8 +1138,13 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None)
                         except (RuntimeError,OSError,ValueError):
                             record({'kind':'fork-ppp-fabric-diagnostic-unavailable'})
                     raise
+                if insertion:
+                    need(_lac_epoch(xp[1],pp,pidfd,ppp_proc,link[0]) == epoch, 'P_SESSION_CHANGED')
+                    observer.drain(events, link[0], 'ppp0')
+                    observer.process_live(pidfd)
+                    _remaining(end, 1)
             check()
-            yield check
+            yield (check,epoch) if insertion else check
             check()
     # Known local teardown only. Any missing start ACK or lost ownership is a
     # HOLD and leaves the original VM owner responsible for disposal.
@@ -1792,20 +1849,46 @@ class _FiveOrdinary:
             wire.record({'kind':'five-chap-complete','nodeId':wire.node,**proof})
 
 
+class _InsertionWatch:
+    """Owner-thread fences only. Neither the panel nor the R1 pipe is lent to a sampler."""
+    def __init__(self, check, epoch, r1, wire, end, accounts):
+        self.check, self.epoch, self.r1, self.wire = check, epoch, r1, wire
+        self.end, self.accounts = end, accounts
+
+    def checkpoint(self, label, deadline):
+        end = min(deadline, self.end)
+        self.check(end)
+        ids = self.r1.checkpoint(label)['identity']['l2tp']['ids']
+        need(tuple(ids) == self.epoch.ids[2:] + self.epoch.ids[:2], 'INSERT_RECIPROCAL_L2TP')
+        self.check(end)
+
+    def inventory(self, deadline):
+        end = min(deadline,self.end)
+        data = self.wire.read(_remaining(end,8))
+        need(data['grants'] == [self.wire.binding] and data['states'] == [self.wire.state] and
+             data['installPin'] == self.wire.pin and data['retired'] is False and
+             {r['login']:r for r in data['accounts']} == self.accounts and len(data['accounts']) == 2,
+             'INSERT_RELAY_DRIFT')
+        _remaining(end,1)
+
+
 @contextmanager
 def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_source_sha256, deadline, record, retain,
-           continuation=False, ordinary=False):
+           continuation=False, ordinary=False, insertion=False):
     """Use the same acknowledged baseline session; hold LAC across the caller's work.
 
     readback must be the independent majority_reader below (separate original
     mongod owner gate). Yield the LAC checker and the frozen R1 install policy.
+    Insertion instead yields the original two-ended watch through Capture and
+    the insert windows, then holds before any unqualified teardown writes.
     Caller's reaction to failure is HOLD + guest disposal.
     Secrets stay in local process memory, stock HTTPS/HTTP loopback request or
     guest-only IPC; the R1 installer has its own stock credential store.
     """
     from simple_fork_baseline import Baseline
     from vm_panel import PanelSession
-    need(type(continuation) is bool and type(ordinary) is bool and isinstance(session, PanelSession) and
+    need(type(continuation) is bool and type(ordinary) is bool and type(insertion) is bool and
+         (not insertion or ordinary) and isinstance(session, PanelSession) and
          (not ordinary or getattr(session,'_five_owner',None) is baseline and not continuation) and
          type(baseline) is Baseline and type(prep) is PreparedLac and
          getattr(session, '_simple_fork_baseline_ack', None) is baseline and not baseline.snapshot_verified and
@@ -1863,8 +1946,37 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
         if five is not None:
             five.before_dial(password,local)
         with ExitStack() as cleanup:
-            check = cleanup.enter_context(_dial(prep, gate, deadline, password, psk, local, peer, record, retain))
+            dial = cleanup.enter_context(_dial(prep, gate, deadline, password, psk, local, peer, record, retain,
+                                               **({'insertion':True} if insertion else {})))
             del psk
+            if insertion:
+                check, epoch = dial
+                phases = ('apply-priority','apply-tail','apply-middle','delete-old')
+                labels = ('census-before','census-after','before-capture','after-capture',
+                          *(prefix+phase for phase in phases for prefix in ('before-','after-')), 'verified')
+                seconds = runner.bounded_window_seconds(deadline-time.monotonic())
+                watch_end = time.monotonic()+seconds
+                with runner.window_from_substrate(gate, r1_source, r1_source_sha256, prep.runtime,
+                                                  labels=labels, seconds=seconds) as r1:
+                    five.one(r1,lambda: check(watch_end))
+                    five.require_clean()
+                    need(five.active_verified, 'INSERT_CENSUS')
+                    accounts = {login:{'node':node,'login':login,'ip':ip,'enabled':True,'synced':True}
+                                for login,ip in (('relay-bootstrap',lifecycle.default),(LOGIN,local))}
+                    watch = _InsertionWatch(check,epoch,r1,lifecycle,watch_end,accounts)
+                    watch.inventory(watch_end)
+                    try:
+                        yield watch, tproxy
+                    except BaseException as exc:
+                        session._unknown = True
+                        caller_failure = exc
+                        raise
+                    watch.checkpoint('verified', watch_end)
+                record({'kind':'fork-ppp-r1-opening-verified','nodeId':node,'observation':r1.receipt()})
+                # This source slice ends after the insertion's old-link DELETE.
+                # No native positive block proof for the remaining chain teardown.
+                raise Hold('FORK_PPP_INSERT_TEARDOWN_NOT_QUALIFIED')
+            check = dial
             # Separate R1 read-only process: validate stock xl2tpd/pppd and the
             # kernel socket+interface+IPV4 PASS link. Never infer it from P.
             def opening_receipt():

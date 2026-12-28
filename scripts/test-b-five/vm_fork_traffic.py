@@ -1288,13 +1288,14 @@ def remote(frame):
                 if 'tproxy' in request:
                     # This authenticated boot-bound pipe was opened before
                     # Install. Arm once, with the initial R1 observation only.
-                    need(role == 'R1' and op == 'mark' and opening is None and tproxy is None and
+                    need(role == 'R1' and (op == 'mark' or insert and op == 'insert-inventory') and
+                         opening is None and tproxy is None and
                          request.keys() == {'op','ms','wires','tproxy'} | ({'phase'} if managed else set()), 'TPROXY_WIRE')
                     tproxy = TproxyPolicy.from_wire(request.pop('tproxy'))
                 guest(row,end,tproxy=tproxy)
                 if insert and op == 'insert-inventory' and request.keys()=={'op','ms','wires'}:
                     result = insert_inventory(role, request['wires'], end)
-                    guest(row,end)
+                    guest(row,end,tproxy=tproxy)
                 elif managed and role == 'R2' and opening is None and op == 'agent-store' and request.keys() == {'op','ms'}:
                     result = {'state': managed_agent_store(role)}
                     guest(row,end)
@@ -1974,12 +1975,16 @@ class Fixture:
         need(type(timeout) in (int,float) and 0<timeout<=scaled(20),'CALLER_DEADLINE')
         return min(self.end,time.monotonic()+min(timeout,self.gate()))
 
-    def insertion_inventory(self,wires,deadline):
+    def insertion_inventory(self,wires,deadline,*,tproxy):
         need(getattr(self,'exercise',None)=='five-insert' and insert_wires(wires), 'INSERT_INVENTORY_SCOPE')
+        need(type(tproxy) is TproxyPolicy, 'INSERT_TPROXY_SCOPE')
+        previous = getattr(self,'_insert_tproxy',None)
+        need(previous is None or previous == tproxy, 'INSERT_TPROXY_SCOPE')
         end = min(deadline,self.end,time.monotonic()+self.gate())
         req = dict(op='insert-inventory',ms=min(scaled(20000),max(1,int(left(end)*1000))),wires=wires)
+        self._insert_tproxy = tproxy  # never re-arm this once-only R1 wire
         for role in REMOTE:
-            self.wires[role].send(req,end)
+            self.wires[role].send(dict(req,tproxy=asdict(tproxy)) if role=='R1' and previous is None else req,end)
         guest(self.rows['P'],end)
         result = {'P':insert_inventory('P',wires,end)}
         guest(self.rows['P'],end)
@@ -2003,7 +2008,8 @@ class Fixture:
         owner = threading.get_ident()
 
         def sample(wires,lane,nonce,deadline):
-            need(threading.get_ident()==owner and insert_wires(wires) and lane in LANES and matches(sf.NONCE,nonce)
+            need(threading.get_ident()==owner and type(getattr(self,'_insert_tproxy',None)) is TproxyPolicy and
+                 insert_wires(wires) and lane in LANES and matches(sf.NONCE,nonce)
                  and nonce not in w.spent and w.next in sf.ORIGIN_PORTS, 'INSERT_SUBSCRIBER_PROBE')
             w.spent.add(nonce)
             end = min(deadline,self.end,time.monotonic()+self.gate())

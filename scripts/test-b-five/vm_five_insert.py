@@ -1,5 +1,5 @@
 """One-shot TEST B insertion on the ordinary, already applied five-role fork."""
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from queue import Empty
 import time
@@ -8,6 +8,7 @@ from uuid import uuid4
 import simple_fork_baseline as baseline
 from topology_window import Edge, LINKS, PRECHECK, PREVIEW, TopologyWindow, _StockWire, hexstr
 from vm_fabric import INSERT_TAIL_PORT, INSERT_MIDDLE_PORT
+import vm_fork_ppp as ppp
 import vm_fork_traffic as traffic
 from vm_timing import scaled
 
@@ -41,26 +42,35 @@ class Sample:
     path: tuple            # actual roles, never the scheduled path
     status: str            # ok or miss (completed on the owned wire)
     digest: str
+    ppp_epoch: ppp.LacEpoch | None = None  # private join; not a published row field
 
 
 class NativeRead:
     """Join the pinned majority view with both native profile slots and listeners."""
 
-    def __init__(self, session, fixture, captured, retain):
+    def __init__(self, session, fixture, captured, retain, *, owner, watch, tproxy):
         self.read = session.bind_observer(baseline.majority_reader,insert=True)
         self.fixture, self.retain = fixture, retain
+        self.watch, self.tproxy = watch, tproxy
         self.plan = captured.plan
         p = self.plan
         self.cards = dict(zip(baseline.ROLES,(p.portal,p.primary,p.reserve,p.geo,p.default)))
         self.initial = {(a,b):Edge(lid,self.cards[a],self.cards[b],port,100 if b=='A' else 50)
                         for b,a,port,lid,_ in captured.links}
+        original = {row[:4]:row[4] for row in owner.links if row[1]=='R1'}
+        self.install_transition = {row[3]:(original[row[:4]],row[4]) for row in captured.links if row[1]=='R1'}
+        self.install_main, = {after for _,after in self.install_transition.values()}
+        self.r1_advanced = False
         self.retained = set()
 
     def __call__(self, expected, deadline):
         def read():
             return self.read(traffic.left(deadline))
+        self.watch.inventory(deadline)
         data = read()
-        need(data.get('locks')==0 and data.get('insert',{}).get('forbidden')==[0]*4, 'MAJORITY_SCOPE')
+        # These are capped existence bits. The separate owned PPP read checks
+        # the exact Install, grant and both accounts on either side.
+        need(data.get('locks')==0 and data.get('insert',{}).get('forbidden')==[1,1,0,0], 'MAJORITY_SCOPE')
         role_ids = self.cards
         cards = {r['id']:r for r in data['cards']}
         card_pins = dict(data['insert']['cardPins'])
@@ -94,17 +104,29 @@ class NativeRead:
             else:
                 need(r.get('status')=='pending' and all(r.get(k) is None for k in ('applied','epoch','mainSha256')), 'LINK_DRAFT')
             rows[lid] = (e,r.get('epoch'),r.get('businessSha256'))
-        native = self.fixture.insertion_inventory(wires,deadline)
-        need(all(native[a]['main']['profile']==observed[lid]['mainSha256']
-                 for lid,(e,applied) in expected.items() if applied for a in (roles[e.source],)), 'LIVE_MAIN_PIN')
+        native = self.fixture.insertion_inventory(wires,deadline,tproxy=self.tproxy)
+        self.r1_advanced |= native['R1']['main']['profile'] != self.install_main
+        for lid,(edge,applied) in expected.items():
+            if not applied:
+                continue
+            stored = observed[lid]['mainSha256']
+            live = native[roles[edge.source]]['main']['profile']
+            # Install can change MAIN before any subsequent Apply refreshes
+            # the original links. Only the already verified Capture's exact
+            # pre/post pair for those original R1 links can bridge the gap.
+            need(stored == live or not self.r1_advanced and self.install_transition.get(lid) == (stored,live),
+                 'LIVE_MAIN_PIN')
         follow = read()
 
         def projection(raw):
             return (raw['insert'],raw['cards'],raw['locks'],raw['profileSnapshots'],
                     {r['id']:{k:v for k,v in r.items() if k!='status'} for r in raw['links']})
         need(projection(data)==projection(follow), 'MAJORITY_DRIFT')
+        self.watch.inventory(deadline)
+        self.watch.check(deadline)
         proof = dict(kind='five-insert-inventory', cards=card_pins, native=native,
-                     links={lid:{'sha256':r[2],'epoch':r[1]} for lid,r in rows.items()})
+                     links={lid:{'sha256':r[2],'epoch':r[1]} for lid,r in rows.items()},
+                     pppIdentity=asdict(self.watch.epoch))
         raw = traffic.encode(proof)
         pin = traffic.digest(raw)
         if pin not in self.retained:
@@ -119,10 +141,13 @@ class ProbeWindow:
     open_samples(phase, deadline) enters a bounded context yielding a queue of
     (lane, observation_monotonic, Sample) or a producer exception. The producers
     run while the P owner is in HTTP; they never use the owner's PanelSession.
+    For a native window, successful context exit must join the original producer.
     """
 
-    def __init__(self, open_samples, record):
+    def __init__(self, open_samples, record, *, ppp_epoch=None):
         self.open_samples, self.record = open_samples, record
+        need(ppp_epoch is None or type(ppp_epoch) is ppp.LacEpoch, 'PPP_SCOPE')
+        self.ppp_epoch = ppp_epoch
         self.nonces = set()
 
     def __call__(self, phase, before, after, write, deadline):
@@ -132,11 +157,11 @@ class ProbeWindow:
         last_ok, interruptions, stamps, switched = {}, {}, {}, set()
         opening = time.monotonic()
         with self.open_samples(phase,deadline) as receipts:
-            def next_one(writing=None, settled=None):
+            def next_one(writing=None, settled=None, *, ready_only=False):
                 left = deadline-time.monotonic()
                 need(left>0, 'FLOW_NOT_RESTORED')
                 try:
-                    item = receipts.get(timeout=min(.25,left))
+                    item = receipts.get(timeout=0 if ready_only else min(.25,left))
                 except Empty:
                     return
                 if isinstance(item,BaseException):
@@ -145,6 +170,10 @@ class ProbeWindow:
                 need(lane in lanes and type(at) in (int,float) and opening<=at<=time.monotonic() and
                      at>stamps.get(lane,0) and type(s) is Sample and hexstr(s.nonce,32) and
                      s.nonce not in self.nonces and hexstr(s.digest,64), 'FLOW_RECEIPT')
+                # An observer/generation loss is a STOP, even if the payload
+                # producer also reports a completed miss on the old socket.
+                epoch = self.ppp_epoch if lane == 'ppp' else None
+                need(type(s.ppp_epoch) is type(epoch) and s.ppp_epoch == epoch, 'PPP_SESSION_CHANGED')
                 self.nonces.add(s.nonce)
                 stamps[lane] = at
                 b,a = before[lane],after[lane]
@@ -183,15 +212,42 @@ class ProbeWindow:
                             ready.discard(lane)
 
             collect()
-            writing = time.monotonic()
-            write()
-            settled = time.monotonic()
+            writing = settled = None
+
+            def dispatch():
+                nonlocal writing
+                if self.ppp_epoch is not None:
+                    # The original R1/P fence can take time. Do not submit
+                    # while an already delivered sampler failure is pending.
+                    for _ in range(64):
+                        if next_one(ready_only=True) is None:
+                            break
+                    else:
+                        raise Hold('FIVE_INSERT_FLOW_BACKLOG')
+                need(writing is None and time.monotonic() < deadline, 'FLOW_DISPATCH')
+                writing = time.monotonic()
+
+            def reply():
+                nonlocal settled
+                need(writing is not None and settled is None and time.monotonic() < deadline, 'FLOW_REPLY')
+                settled = time.monotonic()
+
+            if self.ppp_epoch is None:
+                dispatch()
+                write()
+                reply()
+            else:
+                write(on_dispatch=dispatch, on_reply=reply)
+                need(settled is not None, 'FLOW_REPLY')
             collect(writing,settled)
-            for lane in lanes:
-                # Bounds for each observed interruption, not inferred downtime or SLA.
-                self.record(dict(kind='insert-interruption',phase=phase,lane=lane,
-                                 boundsNs=[[None if t is None else round(t*1e9) for t in row]
-                                           for row in interruptions.get(lane,[])]))
+        # Keep the raw samples, but no window totals if original producer
+        # disposal/identity failed. These are bounds, not inferred downtime.
+        if self.ppp_epoch is not None:
+            need(time.monotonic() < deadline, 'FLOW_NOT_RESTORED')
+        for lane in lanes:
+            self.record(dict(kind='insert-interruption',phase=phase,lane=lane,
+                             boundsNs=[[None if t is None else round(t*1e9) for t in row]
+                                       for row in interruptions.get(lane,[])]))
 
 
 def choose(report, anchor, edges, *, single=False):
@@ -236,13 +292,16 @@ def choose(report, anchor, edges, *, single=False):
 
 class Window(TopologyWindow):
     """Stock sequential HTTP wire, with a fork-specific state and sample join."""
-    def __init__(self, session, *, read, probes, retain, timeout):
+    def __init__(self, session, *, read, probes, retain, timeout, ppp_fence=None, deadline=None):
         super().__init__(session)
         self.observe, self.probes, self.retain = read, probes, retain
         self.end = time.monotonic()+min(timeout, session.check())
+        if deadline is not None:
+            self.end = min(self.end, deadline)
         self.window, self.ids, self.tickets = str(uuid4()), set(), set()
         self.read_cap, self.change_cap = scaled(18), scaled(120)
         self.panel = _StockWire(session)
+        self.ppp_fence = ppp_fence
         self.current = None
         self.operations = []
 
@@ -364,10 +423,15 @@ class Window(TopologyWindow):
         from threading import get_ident
         owner = get_ident()
 
-        def write():
+        def write(*, on_dispatch=None, on_reply=None):
             nonlocal attempted, settled
             need(not attempted and active and get_ident()==owner, 'NO_REPLAY')
+            if self.ppp_fence is not None:
+                need(callable(on_dispatch) and callable(on_reply), 'FLOW_WIRE_SCOPE')
+                self.ppp_fence('before-'+phase, self.end)
             attempted = True
+            if on_dispatch is not None:
+                on_dispatch()
             ack = self.request('DELETE' if remove else 'POST',path,body={'expectedPreview':ticket},
                                op=operation,cap=self.change_cap)
             need(ack.get('allowed') is True and ack.get('operationId')==operation and ack.get('previewId')==ticket and
@@ -377,6 +441,10 @@ class Window(TopologyWindow):
                  ((ack.get('kind'),ack.get('deleted'),ack.get('deleteOutcome'))==('delete',edge.id,'applied')
                   and ack.get('status') in (None,'applied','succeeded')
                   if remove else ack.get('status')=='succeeded'), 'EFFECT_ACK')
+            if on_reply is not None:
+                on_reply()
+            if self.ppp_fence is not None:
+                self.ppp_fence('after-'+phase, self.end)
             self.record(kind='ack',phase=phase,linkId=edge.id,operationId=operation,status='applied')
             self.journal(operation,'delete' if remove else 'apply')
             if remove:
@@ -428,6 +496,10 @@ class Window(TopologyWindow):
             self.change(middle,expected,'apply-middle',before_paths=stock,after_paths=inserted)
             self.precheck(old.id,{lid:e for lid,(e,_) in expected.items()},single=True)
             self.change(old,expected,'delete-old',before_paths=inserted,after_paths=inserted,remove=True)
+            if self.ppp_fence is not None:
+                # The native scope joins only this prefix; active() closes
+                # the original witness and refuses the unqualified teardown.
+                return
             self.precheck(geo.id,{lid:e for lid,(e,_) in expected.items()},single=True)
             self.change(geo,expected,'delete-geo',remove=True)
             remaining = {e.id:e for e in (anchor,middle,tail)}
@@ -448,15 +520,16 @@ class Window(TopologyWindow):
 def activate(session, context, *, sampler=None, inventory_sink=None):
     """Native P activation seam; never fall back to an offline or sequential probe.
 
-    sampler(session, context, fixture, captured, login) must return a qualified
-    open_samples for ProbeWindow. inventory_sink(pin, raw) retains only the new
-    inventory evidence schema (no subscription or credentials).
+    sampler(session, context, fixture, captured, login, ppp_epoch=...) must
+    return a qualified open_samples for ProbeWindow. The epoch is an expected
+    identity, not sampled evidence. No built-in producer qualifies. The sink
+    retains insertion evidence only (no subscription or credentials).
     """
     need(callable(sampler) and callable(inventory_sink), 'NATIVE_SAMPLER_NOT_QUALIFIED')
     need(set(context.roles)==set(baseline.ROLES) and not context.l2tp_install_continuation, 'ACTIVATION_SCOPE')
     from vm_fork_entry import identify, subscriber, RESERVE_LIMITS
     from vm_five_client import issue
-    from r1_ppp_provision import read_owned
+    from r1_ppp_provision import provision_from_substrate, read_owned
     from vm_guest import RUN
 
     gate, record = context.remaining, context.record
@@ -466,16 +539,28 @@ def activate(session, context, *, sampler=None, inventory_sink=None):
         need(value>=1, 'BUDGET')
         return value
 
+    def deadline(cap):
+        return time.monotonic()+budget(cap)
+
     session.start_five()
     try:
         context.source('vm_five_insert.py')
         context.source('topology_window.py')
         context.source('vm_five_client.py')
+        context.source('vm_five_relay.py')
+        actor, actor_sha = context.source('r1_ppp_provision.py')
+        observer, observer_sha = context.source('r1_ppp.py')
         controller, _ = context.source('vm_fork_controller.py')
         read = session.bind_observer(baseline.majority_reader)
         opening = session.bind_observer(baseline.majority_reader,insert=True)(budget(12))
         need(opening.get('insert')=={'forbidden':[0]*4,'cardPins':[]} and opening.get('locks')==0 and
              not opening.get('links') and not opening.get('cards'), 'ACTIVATION_OPENING')
+        archive = context.relay['archiveSha256']
+        r1 = provision_from_substrate(gate,actor,actor_sha,context.substrate,
+            host_boot=context.host_boot,relay_archive_sha256=archive,deadline=deadline(155),
+            record=record,retain=context.retain)
+        lac = ppp.prepare_lac(context.substrate,host_boot=context.host_boot,archive_sha256=archive,
+                              gate=gate,deadline=deadline(145),record=record)
         with traffic.provision(context.roles,gate=gate,retain=inventory_sink,controller_source=controller,
                                timeout=budget(790),exercise=EXERCISE) as fixture:
             assignments = []
@@ -486,15 +571,23 @@ def activate(session, context, *, sampler=None, inventory_sink=None):
                                      before_setup=lambda portal,timeout:assignments.append(
                                          subscriber(session,portal,timeout,ordinary=True)))
             session.bind_five(owner)
-            captured = baseline.capture_snapshot(session,owner,read,timeout=budget(110),record=record)
-            assignment, = assignments
-            login = issue(session,owner,captured,assignment,context)
-            observe = NativeRead(session,fixture,captured,inventory_sink)
-            open_samples = sampler(session,context,fixture,captured,login)
-            need(callable(open_samples), 'NATIVE_SAMPLER_NOT_QUALIFIED')
-            window = Window(session,read=observe,probes=ProbeWindow(open_samples,record),retain=record,
-                            timeout=min(budget(790),traffic.left(fixture.end)))
-            return window.run(observe.cards,observe.initial)
+            relay_read = session.bind_observer(ppp.majority_reader,node_id=owner.plan.primary,ordinary=True)
+            with ppp.active(session,owner,lac,r1,readback=relay_read,r1_source=observer,
+                            r1_source_sha256=observer_sha,deadline=min(fixture.end,deadline(790)),
+                            record=record,retain=context.retain,ordinary=True,insertion=True) as (watch,tproxy):
+                watch.checkpoint('before-capture',watch.end)
+                captured = baseline.capture_snapshot(session,owner,read,
+                    timeout=min(budget(110),traffic.left(watch.end)),record=record)
+                watch.checkpoint('after-capture',watch.end)
+                assignment, = assignments
+                login = issue(session,owner,captured,assignment,context)
+                observe = NativeRead(session,fixture,captured,inventory_sink,owner=owner,watch=watch,tproxy=tproxy)
+                open_samples = sampler(session,context,fixture,captured,login,ppp_epoch=watch.epoch)
+                need(callable(open_samples), 'NATIVE_SAMPLER_NOT_QUALIFIED')
+                window = Window(session,read=observe,probes=ProbeWindow(open_samples,record,ppp_epoch=watch.epoch),
+                                retain=record,timeout=min(budget(790),traffic.left(watch.end)),
+                                ppp_fence=watch.checkpoint,deadline=watch.end)
+                window.run(observe.cards,observe.initial)
     except BaseException:
         session._unknown = True
         raise
