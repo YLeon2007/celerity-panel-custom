@@ -24,8 +24,8 @@ P.add_argument('--retained', type=Path, help='Read the exact retained trial (sto
 P.add_argument('--continuation', action='store_true')
 P.add_argument('--managed-controls', action='store_true', help='Also sample the non-ordinary optional agent status/Sync calls')
 args = P.parse_args()
-if args.retained and (args.mode != 'stock' or args.continuation or args.managed_controls):
-    P.error('--retained requires stock ordinary mode')
+if args.retained and (args.mode == 'fixed-red' or args.continuation or args.managed_controls):
+    P.error('--retained requires stock or fixed ordinary mode')
 root = args.app.resolve()
 sys.path.insert(0, str(args.reader or root/'scripts/test-b-five'))
 import vm_panel as panel
@@ -217,8 +217,11 @@ def req(label, method, path, status=200, body=None, *, typ='application/json', v
             row['dtoProvenance']='stock-route-or-renderer-over-modeled-input'
         return value
     except Exception as e:
-        if (host and label=='census-head-denied' and str(e)=='PANEL_HTTP_FRAMING' and observation.get('status')==405
-                and observation.get('bodyReadCalls')==0 and validator(b'')):
+        # HEAD is a deliberate non-lifecycle negative control. Its advertised
+        # length describes the GET representation, not bytes sent on this wire.
+        head_refusal = 'PANEL_HTTP_TRUNCATED' if args.mode == 'fixed' else 'PANEL_HTTP_FRAMING'
+        if (host and label=='census-head-denied' and str(e)==head_refusal and observation.get('status')==405
+                and observation.get('bodyReadCalls',0)==0 and validator(b'')):
             row.update(parser='head-framing-refusal-verified',dto='not-applicable')
             return None
         row['error']=str(e) if re.fullmatch(r'[A-Z_]{3,72}',str(e)) else type(e).__name__
@@ -485,7 +488,7 @@ if server.returncode!=0:
 if args.mode=='fixed-red' and red!=expected_red:
     errors.append('WRONG_RED_ROSTER')
 expected_stock=expected_red[:4]+['delete-precheck-exact-absence']+expected_red[4:] if host else expected_red
-if args.mode=='stock' and [r['case'] for r in rows if r.get('chunked')] != expected_stock:
+if args.mode in ('stock','fixed') and [r['case'] for r in rows if r.get('chunked')] != expected_stock:
     errors.append('WRONG_STOCK_CHUNKED_ROSTER')
 summary={'nodeVersion':ready['nodeVersion'],'mode':args.mode,'cases':len(rows),'serverExit':server.returncode,
     'dto':dict(Counter(r.get('dto','not-sent') for r in rows)),

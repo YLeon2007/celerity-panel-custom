@@ -66,6 +66,18 @@ class ClientTests(unittest.TestCase):
         with self.assertRaises(five.Hold):
             five.main_geo_obs(b,lambda q,t: replace(flow(q,t),path=('P','R1','R2')),remaining=lambda: 7)
 
+    def test_failed_ordinary_main_still_checks_geo_and_reports_hold(self):
+        b, attempted = fixture(), []
+        def flow(request, timeout):
+            attempted.append(request.lane)
+            if request.lane == 'default':
+                raise five.Hold('FIVE_CLIENT_FLOW_BINDING')
+            return scenario.Flow(request.nonce, request.target.host, request.target.tls_sha256,
+                                 ('P', 'R1', 'A'), 'b' * 64)
+        with self.assertRaises(five.Hold):
+            five.main_geo_obs(b, flow, remaining=lambda: 7)
+        self.assertEqual(attempted, ['default', 'geo'])
+
     def test_narrow_read_wire_uses_no_cookie_for_subscription_and_counts_can_repeat(self):
         b=fixture(); s=PanelSession(lambda:100,'test-cookie','test-csrf'); s._simple_fork_baseline_ack=b
         with patch('vm_panel._http_request') as http:

@@ -253,7 +253,8 @@ def _run(session, context, *, ordinary):
                     row=native.flow(request,min(timeout,left()))
                     main_pin()
                     return row
-                flows=five.main_geo_obs(captured,flow,remaining=left)
+                flows=five.main_geo_obs(captured,flow,remaining=left,
+                    on_hold=lambda lane: record({'kind':'five-ordinary-flow-hold','lane':lane}))
                 link()
                 record({'kind':'five-ordinary-subscription','operationId':captured.apply_operation_id,
                         'batchId':captured.batch_id,'flows':flows})

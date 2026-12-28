@@ -57,9 +57,9 @@ above (adjust `archive` in the script path to your clone's name):
 --retained /home/leon/c3-14-writer-design/ab-archive/170-testb/03-five-ordinary-retry
 ```
 
-Use `MODE=stock`. Run separately with
+Use `MODE=fixed` to exercise the exact ordinary reader or `MODE=stock` for comparison. Run separately with
 `/home/leon/c3-tools/node-v20.20.2/bin/node` and `/home/leon/.hermes/node/bin/node`
-in fresh output directories/namespaces. `--retained` excludes strict,
+in fresh output directories/namespaces. `--retained` excludes historical `fixed-red`,
 continuation and managed modes. The Python and Node halves both verify private
 loopback-only networking. No real runtime effects are permitted; the Node
 fixture rejects and counts outbound connects and application subprocesses.

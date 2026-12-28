@@ -168,20 +168,25 @@ def issue(session, owner, captured, assignment, context):
         raise Hold('FIVE_CLIENT_ISSUE') from None
 
 
-def main_geo_obs(captured, flow, *, remaining):
+def main_geo_obs(captured, flow, *, remaining, on_hold=lambda _lane: None):
     """Require native attributed traffic from both destinations on distinct nonces."""
     plan=captured.plan
     need(type(captured) is baseline.Baseline and captured.snapshot_verified and
          plan.default_target.host!=plan.geo_target.host,'FLOW_SCOPE')
     choices={'main':('default',plan.default_target,'B'),'geo':('geo',plan.geo_target,'A')}
-    flows={}
+    flows, refused = {}, False
     for kind,(lane,destination,gateway) in choices.items():
-        nonce=uuid4().hex
-        cap=remaining()
-        need(type(cap) in (int,float) and 0<cap<=plan.limits.read,'FLOW_BUDGET')
-        row=flow(FlowRequest('baseline',lane,destination,nonce),cap)
-        need(remaining()>0 and type(row) is Flow and row.nonce==nonce and
-             (row.host,row.tls_sha256,row.path)==(destination.host,destination.tls_sha256,('P','R1',gateway)) and
-             hexstr(row.evidence_sha256,64) and row.evidence_sha256 not in flows.values(),'FLOW_BINDING')
-        flows[kind]=row.evidence_sha256
+        try:
+            nonce=uuid4().hex
+            cap=remaining()
+            need(type(cap) in (int,float) and 0<cap<=plan.limits.read,'FLOW_BUDGET')
+            row=flow(FlowRequest('baseline',lane,destination,nonce),cap)
+            need(remaining()>0 and type(row) is Flow and row.nonce==nonce and
+                 (row.host,row.tls_sha256,row.path)==(destination.host,destination.tls_sha256,('P','R1',gateway)) and
+                 hexstr(row.evidence_sha256,64) and row.evidence_sha256 not in flows.values(),'FLOW_BINDING')
+            flows[kind]=row.evidence_sha256
+        except Exception:
+            refused = True
+            on_hold(kind)
+    need(not refused,'FLOW_READ_HOLD')
     return flows
