@@ -374,7 +374,7 @@ def scope_command(work, name, mode, backend, exercise=None, *, factor=None, cap=
             '-p', 'OOMPolicy=stop', *(arg for limit in limits for arg in ('-p', limit)),
             '--', '/usr/bin/nice', '-n', '10', '/usr/bin/timeout', '--foreground', timeout, *isolation,
             '/usr/bin/env', '-i', *(f'{k}={v}' for k,v in {**ENV, **scoped_env, 'HOME': str(work/'home'), 'TMPDIR': str(work/'tmp')}.items()),
-            '/usr/bin/python3', '-Bs', entry, work, mode]
+            '/usr/bin/python3', '-Bs', entry, work, mode, *([exercise] if exercise in VM_FIVE_EXERCISES else [])]
 
 
 def _five_preflight(commit, tree, exercise, factor, admission, opening):

@@ -1715,13 +1715,15 @@ def failure_receipt(work, code, frames):
     return {'error':primary['code'],'frames':[primary['frame']],'primary':primary,'cleanup':cleanup}
 
 
-def controller(work, mode):
+def controller(work, mode, launch_exercise=None):
     l.need(mode == 'test-b', 'VM_TEST_B_ONLY')
     l.need(work.parent == l.SCRATCH and work.resolve() == work and re.fullmatch(r'test-b-five-[a-z0-9_]{8}', work.name), 'WORK_PATH')
     owner = l.load(work/'owner.json')
     source = l.load(work/'source.json')
     five_pin = None
-    if any(record.get('exercise') in l.VM_FIVE_EXERCISES for record in (owner, source)):
+    modes = (launch_exercise, owner.get('exercise'), source.get('exercise'))
+    if launch_exercise is not None or any(which in l.VM_FIVE_EXERCISES for which in modes):
+        l.need(launch_exercise in l.VM_FIVE_EXERCISES and modes==(launch_exercise,)*3, 'VM_FIVE_CONTROLLER_MODE')
         import five_admission as admission
         try:
             five_pin = admission.require_controller(owner, source, is_creator_ancestor=
@@ -1754,7 +1756,8 @@ if __name__ == '__main__':
               None if sys.argv[7] == '-' else sys.argv[7], sys.argv[8], None if sys.argv[9] == '-' else sys.argv[9])
     else:
         try:
-            sys.exit(controller(Path(sys.argv[1]), sys.argv[2]))
+            l.need(len(sys.argv) in (3,4), 'VM_CONTROLLER_ARGS')
+            sys.exit(controller(Path(sys.argv[1]), *sys.argv[2:]))
         except (l.Hold, OSError) as exc:
             print('HOLD', exc, flush=True)
             sys.exit(78)

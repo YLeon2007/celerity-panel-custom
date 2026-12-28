@@ -155,6 +155,9 @@ class PanelModel:
                     tail = old
                 portal['portalExitChange'] = dict(before=dict(nodeId=self.cards['B'],linkId=old),
                                                  after=dict(nodeId=self.cards['B'],linkId=tail))
+                if self.preview_fault=='geoChanged':
+                    portal['portalExitGeoChange'] = dict(before=[dict(nodeId=self.cards['A'])],
+                                                        after=[None])
             if body.get('remove') is True:
                 report.update(removal=True,previewGraph=dict(version=1,kind='remove-link',edges=[
                     dict(id=e.id,source=e.source,target=e.target,state='removed' if e.id==lid else 'retained') for e in rows]))
@@ -323,7 +326,8 @@ class WindowTest(unittest.TestCase):
         self.assertFalse(any(method=='DELETE' for method,*_ in m.calls))
 
     def test_preview_refusal_precedes_confirmation(self):
-        for fault, reason, earlier_applies in (('noChanges','PREVIEW_REFUSED',0),('wrongExit','PREVIEW_WRONG_EXIT',2)):
+        for fault, reason, earlier_applies in (('noChanges','PREVIEW_REFUSED',0),('wrongExit','PREVIEW_WRONG_EXIT',2),
+                                              ('geoChanged','PREVIEW_EXIT_DRIFT',2)):
             with self.subTest(fault=fault), (m := PanelModel(preview_fault=fault)).serve():
                 w,_ = self.exercise(m)
                 with self.assertRaisesRegex(insert.Hold,reason):

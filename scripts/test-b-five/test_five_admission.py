@@ -323,6 +323,20 @@ class AdmissionTests(unittest.TestCase):
         with self.assertRaisesRegex(a.Refusal, '^FIVE_CREATOR_BINDING$'):
             verify()
 
+    def test_scope_launch_keeps_five_mode_independent_of_json(self):
+        exercise = l.VM_FIVE_ORDINARY
+        work = l.SCRATCH/'test-b-five-aaaabbbb'
+        argv = l.scope_command(work, 'hermes-testb-five-'+'f'*16, 'test-b', 'vm', exercise, factor=1)
+        self.assertEqual(argv[-3:], [work, 'test-b', exercise])
+        with patch.object(l,'load',return_value={'exercise':l.VM_EXERCISE}), \
+             patch.object(vm,'fence',side_effect=AssertionError('fence called for wrong mode')):
+            with self.assertRaisesRegex(l.Hold,'^VM_FIVE_CONTROLLER_MODE$'):
+                vm.controller(work, 'test-b', exercise)
+        with patch.object(l,'load',return_value={'exercise':exercise}), \
+             patch.object(vm,'fence',side_effect=AssertionError('fence called without mode')):
+            with self.assertRaisesRegex(l.Hold,'^VM_FIVE_CONTROLLER_MODE$'):
+                vm.controller(work, 'test-b')
+
     def test_live_creator_handoff_rejects_foreign_peer_and_replay(self):
         with self.assertRaisesRegex(a.Refusal, '^FIVE_CREATOR_PACKET$'):
             a.receive_creator(self.root, os.getpid())

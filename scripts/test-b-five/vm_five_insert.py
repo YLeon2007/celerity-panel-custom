@@ -323,12 +323,12 @@ class Window(TopologyWindow):
             self.graph(g.get('edges'),[e for e,_ in expected.values() if e.source in component],edge.id)
         p = next((n for n in nodes if n['nodeId']==self.portal),None)
         if p is not None and sampling:
-            need(p.get('exitImpact') not in ('lost','blocked'), 'PREVIEW_EXIT_DRIFT')
+            need(p.get('exitImpact') not in ('lost','blocked','default-lost') and
+                 not {'portalExitGeoPaths','portalExitGeoChange'}.intersection(p), 'PREVIEW_EXIT_DRIFT')
             edges_by_pair = {(e.source,e.target):e.id for e,_ in expected.values()}
             if before_paths==after_paths and before_paths['geo']:
                 # A scoped multi-hop DTO may show the same path on both sides.
-                need(not {'exitImpact','portalExitGeoPaths','portalExitChange',
-                          'portalExitGeoChange'}.intersection(p), 'PREVIEW_EXIT_DRIFT')
+                need(not {'exitImpact','portalExitChange'}.intersection(p), 'PREVIEW_EXIT_DRIFT')
             else:
                 change = p.get('portalExitChange')
                 need(type(change) is dict and change.keys()=={'before','after'} and all(
