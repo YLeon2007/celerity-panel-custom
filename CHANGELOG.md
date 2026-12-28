@@ -4,20 +4,20 @@
 
 ### RU
 
-- В мастере цепочки можно проверить TCP- или UDP-порт на слушающем узле до сохранения. Если порт занят, мастер предлагает альтернативу из того же снимка сокетов. Введённое значение меняется только по кнопке.
-- После Apply мастер показывает отдельно сохранённое состояние цепочки, проверку трафика основного и Geo-маршрутов и проверку подписки. Подтверждение Apply не подтверждает трафик или выдачу подписки.
+- До сохранения цепочки в мастере можно по кнопке проверить TCP- или UDP-порт на слушающем узле. Если порт занят, мастер предлагает альтернативу из того же снимка сокетов. Введённое значение меняется только по кнопке.
+- Панель показывает, когда применение цепочки подтверждено. Трафик основного и Geo-маршрутов и выдачу подписки панель пока не проверяет.
 - На странице L2TP по кнопке можно узнать число активных PPP-сессий релея. Ноль считается нормальным результатом; активные сессии не подтверждают нужный выход.
 
 ### EN
 
-- Before saving a chain, the wizard can check the TCP or UDP port on the listening node. If the port is occupied, the wizard offers an alternative from the same socket snapshot and only changes the entered value when requested.
-- After Apply, the wizard shows the chain's stored state, main and Geo traffic verification, and subscription verification separately. A successful Apply does not verify traffic or subscription delivery.
+- Before saving a chain, click the port check button in the wizard to check the TCP or UDP port on the listening node. If the port is occupied, the wizard offers an alternative from the same socket snapshot and only changes the entered value when requested.
+- The panel shows when the chain has been confirmed as applied. It does not yet verify main or Geo route traffic or subscription delivery.
 - The L2TP page can count active relay PPP sessions on demand. Zero is a valid result. Active sessions do not verify the expected egress.
 
 ### zh-CN
 
-- 保存链路前，可在向导中检查监听节点上的 TCP 或 UDP 端口。若端口被占用，向导会根据同一份套接字快照提供备选端口；只有手动确认才会更改输入值。
-- 应用后，向导会分别显示链路的已保存状态、主路由和 Geo 路由的流量验证结果，以及订阅验证结果。应用成功并不代表流量或订阅下发已通过验证。
+- 保存链路前，可点击向导中的检查按钮，检查监听节点上的 TCP 或 UDP 端口。若端口被占用，向导会根据同一份套接字快照提供备选端口；只有手动确认才会更改输入值。
+- 链路应用获确认后，面板会显示确认状态。面板暂不验证主路由或 Geo 路由的流量，也不验证订阅下发。
 - L2TP 页面可按需查询中继的活动 PPP 会话数。零是正常结果，有活动会话也不能证明流量经过预期出口。
 
 ## v1.6.105 · Размер файла в журнале автонастройки / File size in the Auto Setup log
