@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.6.105 · Размер файла в журнале автонастройки / File size in the Auto Setup log
+
+### RU
+
+- В журнале автонастройки число и единица размера файла больше не разрываются при переносе строки в русской, английской и китайской локалях.
+- В панель перенесён код защиты записи MAIN для Setup. Защита выключена (OFF), штатная автонастройка не меняется. Исходники агента обновлены, поставляемые бинарные файлы агента остались прежними (1.6.2).
+
+### EN
+
+- The file size and its unit stay together on one line in the Auto Setup log in Russian, English, and Simplified Chinese.
+- The panel includes MAIN writer protection code for Setup. Protection is OFF, and regular Auto Setup is unchanged. The agent source was updated, but the shipped agent binaries remain the same (1.6.2).
+
+### zh-CN
+
+- 自动设置日志中的文件大小数值与单位不会因换行而分开，适用于俄语、英语和简体中文。
+- 面板加入了 Setup 的 MAIN 写入保护代码。保护保持关闭（OFF），常规自动设置不变。代理源代码已更新，随版本发布的代理二进制文件仍为原来的 1.6.2。
+
 ## v1.6.104 · Статус L2TP и размер файла агента / L2TP status and agent file size
 
 ### RU
