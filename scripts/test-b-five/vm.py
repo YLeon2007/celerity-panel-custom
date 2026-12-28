@@ -23,8 +23,9 @@ import uuid
 import launcher as l
 from vm_timing import KVM, environment as timing_env, kvm_rw, scaled
 from vm_fabric import Fabric, MAX_CUT_SECONDS, TEST_TUNNEL_PORTS, mac
-from vm_guest import (EVIDENCE_COUNT, LOG_CHUNK, MAX_ACTIVATION_SECONDS, MAX_PANEL_SECONDS, SERIAL_LIMIT, SEED_SERVICE,
-                       check_evidence, evidence_bytes, five_case, r1_baseline_fields, serial_frame, timing_fields)
+from vm_guest import (ACTIVATION_EVENT_LIMIT, EVIDENCE_COUNT, INSERT_TIMING_KINDS, LOG_CHUNK,
+                       MAX_ACTIVATION_SECONDS, MAX_PANEL_SECONDS, SERIAL_LIMIT, SEED_SERVICE, check_evidence,
+                       check_insert_timing, evidence_bytes, five_case, r1_baseline_fields, serial_frame, timing_fields)
 import vm_panel as panel_runtime
 import vm_panel_seed as panel_seed
 import vm_prepare as prep
@@ -763,9 +764,15 @@ def decode_panel(line):
     return reply
 
 
-def decode_frame(line, tag):
+def decode_frame(line, tag, *, unique_keys=False):
+    def unique(pairs):
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            raise ValueError('duplicate frame key')
+        return value
+
     try:
-        row = json.loads(line[len(tag)+1:])
+        row = json.loads(line[len(tag)+1:], object_pairs_hook=unique if unique_keys else None)
     except (ValueError, RecursionError):
         raise l.Hold('VM_ACTIVATION_JSON') from None
     l.need(type(row) is dict, 'VM_ACTIVATION_JSON')
@@ -1245,6 +1252,7 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
     catalogue = PANEL_PHASES
     joined = {'nonce': nonce, 'case': None, 'reason': None}
     identity = isinstance(bridge, SetupIdentityBridge)
+    insert = getattr(bridge, 'exercise', None) == l.VM_FIVE_INSERT
     l.need(not managed or (activation is not None and not identity), 'VM_MANAGED_MODE')
     l.need(not continuation or (activation is not None and not identity and not managed), 'VM_L2TP_INSTALL_PATH')
     if activation is not None:
@@ -1341,7 +1349,7 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
             tag = line.partition(' ')[0]
             l.need(not identity or tag in ('FABRIC_REQUEST', 'PANEL_CASE', 'PANEL_CASE_HOLD', 'PANEL_EVENT'),
                    'VM_SETUP_IDENTITY_FRAME')
-            row = decode_frame(line, tag)
+            row = decode_frame(line, tag, unique_keys=True) if insert and tag == 'PANEL_EVENT' else decode_frame(line, tag)
             if tag == 'FABRIC_REQUEST':
                 assert bridge is not None
                 if not identity and row.get('op') == 'cut':
@@ -1367,24 +1375,35 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
             elif tag == 'PANEL_EVENT':
                 assert event_log is not None
                 events += 1
-                allowed = {'nonce','seq','sha256','kind','phase','operationId'} | timing_fields(row).keys() | r1_baseline_fields(row).keys()
-                terminal = row.get('kind') == 'managed-terminal'
-                if terminal:
-                    l.need(managed, 'VM_ACTIVATION_MANAGED_EVENT')
-                    from vm_fork_broadcast import Hold as BroadcastHold, terminal_fields
+                envelope = {'nonce','seq','sha256'}
+                if row.get('kind') in INSERT_TIMING_KINDS:
+                    l.need(insert and not (identity or managed or continuation), 'VM_ACTIVATION_INSERT_SCOPE')
+                    body = {k:v for k,v in row.items() if k not in envelope}
                     try:
-                        allowed.update(terminal_fields(row))
-                    except BroadcastHold:
-                        raise l.Hold('VM_ACTIVATION_MANAGED_EVENT') from None
-                if row.get('kind') == 'managed-progress' or 'r2Runtime' in row:
-                    l.need(managed, 'VM_ACTIVATION_MANAGED_EVENT')
-                    from vm_fork_managed import r2_runtime_fields
-                    try:
-                        allowed.update(r2_runtime_fields(row))
+                        check_insert_timing(body, path_type=list)
                     except RuntimeError:
-                        raise l.Hold('VM_MANAGED_R2_PROGRESS') from None
-                l.need({'nonce','seq','sha256'} <= row.keys() <= allowed and
-                       row['nonce'] == nonce and type(row['seq']) is int and row['seq'] == events <= 384 and
+                        raise l.Hold('VM_ACTIVATION_INSERT_TIMING') from None
+                    raw = json.dumps(body, sort_keys=True, separators=(',', ':')).encode()
+                    l.need(row.get('sha256') == hashlib.sha256(raw).hexdigest(), 'VM_ACTIVATION_INSERT_DIGEST')
+                    allowed = envelope | body.keys()
+                else:
+                    allowed = envelope | {'kind','phase','operationId'} | timing_fields(row).keys() | r1_baseline_fields(row).keys()
+                    if row.get('kind') == 'managed-terminal':
+                        l.need(managed, 'VM_ACTIVATION_MANAGED_EVENT')
+                        from vm_fork_broadcast import Hold as BroadcastHold, terminal_fields
+                        try:
+                            allowed.update(terminal_fields(row))
+                        except BroadcastHold:
+                            raise l.Hold('VM_ACTIVATION_MANAGED_EVENT') from None
+                    if row.get('kind') == 'managed-progress' or 'r2Runtime' in row:
+                        l.need(managed, 'VM_ACTIVATION_MANAGED_EVENT')
+                        from vm_fork_managed import r2_runtime_fields
+                        try:
+                            allowed.update(r2_runtime_fields(row))
+                        except RuntimeError:
+                            raise l.Hold('VM_MANAGED_R2_PROGRESS') from None
+                l.need(envelope <= row.keys() <= allowed and row['nonce'] == nonce and
+                       type(row['seq']) is int and row['seq'] == events <= ACTIVATION_EVENT_LIMIT and
                        all(type(row[k]) is str and re.fullmatch(pattern, row[k]) for k,pattern in
                            (('sha256', r'[a-f0-9]{64}'), ('kind', r'[a-z][a-z0-9-]{0,62}'),
                             ('phase', r'[a-z][a-z0-9-]{0,62}'), ('operationId', panel_runtime.OPERATION_ID)) if k in row),

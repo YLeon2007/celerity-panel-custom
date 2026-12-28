@@ -35,6 +35,7 @@ SETUP_SOURCE = 'exercise-vm_setup_identity.py'
 WIZARD_SOURCE = 'exercise-vm_onboarding_wizard.py'
 MANAGED_SOURCE = 'exercise-vm_fork_managed.py'
 FIVE_SOURCES = frozenset(SOURCE_PREFIX + name for name in ('vm_five_client.py','vm_five_relay.py','acceptance_170.py'))
+INSERT_SOURCES = frozenset(SOURCE_PREFIX + name for name in ('vm_five_insert.py','topology_window.py'))
 MANAGED_R2_UNIT = 'managed_r2_unit'
 # The boot worker cannot import from the exercise directory before verifying it.
 MANAGED_SOURCES = {SOURCE_PREFIX + name + '.py' for name in (
@@ -55,6 +56,9 @@ MAX_ACTIVATION_SECONDS = 1610
 AGENT_KIT_ROOT = Path('/var/lib/c3-testb-agent')
 AGENT_KIT_FILES = {'agent_manifest': 'SHA256SUMS', 'agent_amd64': 'cc-agent-linux-amd64', 'agent_arm64': 'cc-agent-linux-arm64'}
 SERIAL_LIMIT = 3899
+# Shared with all activation events. Window.run itself uses 94 non-timing
+# rows plus 12 summaries, leaving at most 278 sample rows before setup costs.
+ACTIVATION_EVENT_LIMIT = 384
 LOG_CHUNK = 2048
 RPC_WAIT_SECONDS = 5
 EVIDENCE_MAX = 32*1024
@@ -678,6 +682,52 @@ TIMING_LIMITS = {'elapsedMs', 'sampleGapMs', 'budgetMs', 'dwellMs', 'switchAfter
                  'timeoutMs', 'guestMs', 'timedOut', 'exit'}
 
 
+INSERT_TIMING_KINDS = ('insert-flow', 'insert-interruption')
+INSERT_TIMING_PHASES = ('apply-priority', 'apply-tail', 'apply-middle', 'delete-old')
+INSERT_TIMING_PATHS = {'default': (('P','R1','B'), ('P','R1','R2','B')),
+                       'geo': (('P','R1','A'), ('P','R1','A')),
+                       'ppp': (('R1','B'), ('R1','R2','B'))}
+# One summary per lane per window, never paged or truncated. At 19 digits
+# per stamp the largest frame is 3835 bytes at 44 episodes; 45 can exceed 3899.
+INSERT_EPISODE_LIMIT = 44
+
+
+def check_insert_timing(row, *, path_type):
+    """Closed ProbeWindow timing row. Its sample pin does not admit an evidence body."""
+    code = 'PANEL_ACTIVATION_INSERT_TIMING'
+    kind, phase, lane = (row.get(k) for k in ('kind','phase','lane'))
+    need(type(kind) is str and kind in INSERT_TIMING_KINDS and
+         type(phase) is str and phase in INSERT_TIMING_PHASES and
+         type(lane) is str and lane in INSERT_TIMING_PATHS, code)
+    keys = {'kind','phase','lane'}
+
+    def ns(value):
+        return type(value) is int and 0 < value < 2**63
+
+    if kind == 'insert-flow':
+        need(row.keys() == keys | {'status','path','evidenceSha256','observedNs'}, code)
+        status, path = row['status'], row['path']
+        need(type(status) is str and type(path) is path_type and len(path) <= 4 and
+             all(type(role) is str for role in path) and
+             literal(SHA, row['evidenceSha256']) and ns(row['observedNs']), code)
+        old, new = INSERT_TIMING_PATHS[lane]
+        paths = (old, new) if phase == 'apply-middle' else (new,) if phase == 'delete-old' else (old,)
+        need((status == 'ok' and tuple(path) in paths) or (status == 'miss' and not path), code)
+        return
+
+    need(row.keys() == keys | {'boundsNs'}, code)
+    bounds = row['boundsNs']
+    need(type(bounds) is list and len(bounds) <= INSERT_EPISODE_LIMIT, code)
+    previous = 0
+    for episode in bounds:
+        # Opening/settled success on every lane means neither endpoint can be
+        # null at emission. Rounded stamps may coincide; do not invent a gap.
+        need(type(episode) is list and len(episode) == 4 and all(ns(t) for t in episode), code)
+        before, first, last, after = episode
+        need(previous <= before <= first <= last <= after, code)
+        previous = after
+
+
 def timing_fields(row):
     if row.get('kind') == 'reserve-change-timing':
         phase = row.get('phase')
@@ -747,23 +797,35 @@ class ActivationContext:
     def record(self, row):
         # Export only a digest, closed labels and typed proof fields.
         self.remaining()
-        need(type(row) is dict and self._record_count < 384, 'PANEL_ACTIVATION_EVENT_BOUND')
+        need(type(row) is dict and self._record_count < ACTIVATION_EVENT_LIMIT, 'PANEL_ACTIVATION_EVENT_BOUND')
+        insert_timing = row.get('kind') in INSERT_TIMING_KINDS
+        if insert_timing:
+            files = self._manifest['files']
+            need(self._manifest['role'] == 'P' and INSERT_SOURCES.issubset(files) and
+                 not (FIVE_SOURCES - {SOURCE_PREFIX+'vm_five_client.py'}).intersection(files) and
+                 SETUP_SOURCE not in files and MANAGED_SOURCE not in files and
+                 not self.l2tp_install_continuation, 'PANEL_ACTIVATION_INSERT_SCOPE')
+            # Check before encoding (including very large integers and nested values).
+            check_insert_timing(row, path_type=tuple)
         raw = json.dumps(row, sort_keys=True, separators=(',', ':')).encode()
         need(len(raw) <= 65536, 'PANEL_ACTIVATION_EVENT_BOUND')
         self._record_count += 1
-        public = {k: row[k] for k in ('kind', 'phase') if literal(r'[a-z][a-z0-9-]{0,62}', row.get(k))}
-        public.update(timing_fields(row))
-        public.update(r1_baseline_fields(row))
-        if row.get('kind') == 'managed-terminal':
-            need(MANAGED_SOURCE in self._manifest['files'], 'PANEL_ACTIVATION_MANAGED_EVENT')
-            from vm_fork_broadcast import terminal_fields
-            public.update(terminal_fields(row))
-        if row.get('kind') == 'managed-progress' or 'r2Runtime' in row:
-            need(MANAGED_SOURCE in self._manifest['files'], 'PANEL_ACTIVATION_MANAGED_EVENT')
-            from vm_fork_managed import r2_runtime_fields
-            public.update(r2_runtime_fields(row))
-        if literal(BOOT_ID, row.get('operationId')):
-            public['operationId'] = row['operationId']
+        if insert_timing:
+            public = row  # The exact checked projection is the original row.
+        else:
+            public = {k: row[k] for k in ('kind', 'phase') if literal(r'[a-z][a-z0-9-]{0,62}', row.get(k))}
+            public.update(timing_fields(row))
+            public.update(r1_baseline_fields(row))
+            if row.get('kind') == 'managed-terminal':
+                need(MANAGED_SOURCE in self._manifest['files'], 'PANEL_ACTIVATION_MANAGED_EVENT')
+                from vm_fork_broadcast import terminal_fields
+                public.update(terminal_fields(row))
+            if row.get('kind') == 'managed-progress' or 'r2Runtime' in row:
+                need(MANAGED_SOURCE in self._manifest['files'], 'PANEL_ACTIVATION_MANAGED_EVENT')
+                from vm_fork_managed import r2_runtime_fields
+                public.update(r2_runtime_fields(row))
+            if literal(BOOT_ID, row.get('operationId')):
+                public['operationId'] = row['operationId']
         self._emit(serial_frame('PANEL_EVENT', {'nonce': self.nonce, 'seq': self._record_count, **public,
                                                 'sha256': hashlib.sha256(raw).hexdigest()}))
 
