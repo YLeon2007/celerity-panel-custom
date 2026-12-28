@@ -56,6 +56,7 @@ class SessionCount(unittest.TestCase):
         self.owner = ('boot', 'invocation', 500, [1, 2, 3], 'manifest-digest', {}, {}, self.pool)
         self.pids = [500, 501, 502]
         self.peers = {501: '10.255.1.10', 502: '10.255.1.11'}
+        self.offers = {501: '10.255.1.12', 502: '10.255.1.13'}
         self.foreign = inventory(3193, 2, 30, 4, 40, 'ppp19')
         self.data: bytes | None = (self.g['SESSION_L2TP_HEADER'] + tunnel(1)
                      + inventory(1701, 1, 21, 4, 41, 'ppp1') + inventory(1701, 1, 22, 4, 42, 'ppp2')
@@ -66,7 +67,7 @@ class SessionCount(unittest.TestCase):
     @contextlib.contextmanager
     def proc(self, _proc, pid, main, _binaries, watch):
         watch()
-        buf = b'/usr/sbin/xl2tpd\0-D\0' if pid == main else argv(1, pid - 480, self.peers[pid])
+        buf = b'/usr/sbin/xl2tpd\0-D\0' if pid == main else argv(1, pid - 480, self.offers[pid])
         yield pid, pid + 10, buf
 
     def ppp(self, _libc, task, pfd, l2fd, main, tid, sid):
@@ -95,6 +96,32 @@ class SessionCount(unittest.TestCase):
         start, rows = self.sample()
         self.assertEqual(start, 510)
         self.assertEqual([row[3] for row in rows], [501, 502])
+        self.assertEqual([row[2] for row in rows], list(self.peers.values()))
+
+    def test_ordinary_census_counts_assigned_address_from_retry_capture(self):
+        # R1, TEST B five-ordinary-retry on 5542a606, 28.12.2026.
+        # Original argv, /proc/net/pppol2tp and IPv4/ifindex; the ownership,
+        # pid stamp, ioctl result and upper pool bound are modeled.
+        local, offered, assigned = '10.255.226.1', '10.255.226.10', '10.255.226.11'
+        args = argv(59261, 58564, offered, fd=7).replace(b'10.255.1.1:', local.encode() + b':')
+        self.pids = [2064, 2338]
+        self.owner = ('boot', 'invocation', 2064, [1, 2, 3], 'manifest-digest', {}, {},
+                      tuple(map(ipaddress.IPv4Address, (local, offered, '10.255.226.250'))))
+        self.data = (self.g['SESSION_L2TP_HEADER'] + b"\nTUNNEL 'tunl 59261', Y 3\n 00000000 9/270/0 8/239/0\n"
+                     b"  SESSION 'sess 59261/58564' 0A4D3903/1701 E77D/E4C4 -> 338F/D8A9 3 Y\n"
+                     b'   0/0/-/-/LNS 00000000 0\n   0/0 9/270/0 8/239/0\n   interface ppp0\n')
+        self.links = [link('ppp0', 4, assigned)]
+        self.links[0]['addr_info'][0]['local'] = local
+
+        def process(_proc, pid, main, _binaries, watch):
+            return contextlib.nullcontext((pid, pid + 10, b'/usr/sbin/xl2tpd\0-D\0' if pid == main else args))
+
+        def kernel(_libc, task, pfd, l2fd, main, tid, sid):
+            self.assertEqual((task, pfd, l2fd, main, tid, sid), (2338, 2338, 7, 2064, 59261, 58564))
+            return 0, (tid, sid, 0x338F, 0xD8A9), 99
+
+        self.assertEqual(self.sample(session_process=process, session_kernel=kernel),
+                         (2074, [((59261, 58564, 0x338F, 0xD8A9), local, assigned, 2338, 2348, 99, 4, [1, 2338, 2])]))
 
     def test_positive_sample_uses_real_named_ip_json(self):
         parent = os.environ.get('C3_TEST_SESSION_PARENT_NETNS')
@@ -169,18 +196,17 @@ class SessionCount(unittest.TestCase):
         selected, = [link for link in observed if link['ifname'] == 'ppp1']
         self.assertEqual((selected['link_type'], selected['addr_info'][0]['scope']), ('ppp', 'global'))
 
-    def test_revoke_uses_live_ipcp_peer_not_xl2tpd_offered_pool_slot(self):
+    def test_counts_two_sessions_sharing_one_account_address_for_census_and_revoke(self):
         # pppd changed the IPCP peer address after CHAP; both sessions now
         # share one account address while keeping separate kernel identities.
         self.links[2] = link('ppp2', 2, self.peers[501])
-        with self.assertRaises(self.refusal):
-            self.sample()
+        expected = (510, [(self.peers[501], 501, 1), (self.peers[501], 502, 2)])
+        start, rows = self.sample()
+        self.assertEqual((start, [(row[2], row[3], row[6]) for row in rows]), expected)
         sample = self.sample_fn
         self.sample_fn = lambda *args: sample(*args, revoke=True)
         start, rows = self.sample()
-        self.assertEqual(start, 510)
-        self.assertEqual([(row[2], row[3], row[6]) for row in rows], [
-            (self.peers[501], 501, 1), (self.peers[501], 502, 2)])
+        self.assertEqual((start, [(row[2], row[3], row[6]) for row in rows]), expected)
 
     def test_zero_with_control_socket_and_foreign(self):
         self.pids = [500]
@@ -217,7 +243,7 @@ class SessionCount(unittest.TestCase):
         self.links[1]['flags'].remove('UP')
         with self.assertRaises(self.refusal):
             self.sample()
-        self.links[1] = link('ppp1', 1, '10.255.1.18')
+        self.links[1] = link('ppp1', 1, '10.255.1.20')  # outside the pool despite a valid argv offer
         with self.assertRaises(self.refusal):
             self.sample()
 

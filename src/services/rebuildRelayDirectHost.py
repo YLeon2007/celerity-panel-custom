@@ -7923,12 +7923,12 @@ def session_sample(libc, proc, group, owner, held, watch, *, revoke=False):
                 session_need(argv == b'/usr/sbin/xl2tpd\0-D\0')
                 main_start = start
             else:
-                l2fd, tid, sid, local, peer = session_ppp_argv(argv, pool)
+                l2fd, tid, sid, local, offered = session_ppp_argv(argv, pool)
                 number, key, inode = session_kernel(libc, task, pfd, l2fd, main, tid, sid)
                 name = 'ppp' + str(number)
                 generation = session_pid_stamp(name, pid)
                 session_need(key not in sample)
-                sample[key] = pid, start, inode, name, local, peer, generation
+                sample[key] = pid, start, inode, name, local, offered, generation
     # No LNS/debug command; read even for zero to distinguish missing inventory.
     native = session_l2tp_interfaces(session_read(proc, 'self/net/pppol2tp', 2**20), set(sample))
     result = []
@@ -7936,19 +7936,17 @@ def session_sample(libc, proc, group, owner, held, watch, *, revoke=False):
         # session_links needs named link types and scopes; the RPDB ip()
         # deliberately uses -N. Keep this dump separate and refuse warnings.
         links = json.loads(command('/usr/sbin/ip', '-j', '-4', '-details', 'addr', 'show', quiet=True))
-        seen_names, seen_peers, seen_inodes = set(), set(), set()
-        for key, (pid, start, inode, name, local, peer, generation) in sample.items():
-            session_need(native[key] == name and name not in seen_names and (revoke or peer not in seen_peers) and inode not in seen_inodes)
+        seen_names, seen_offers, seen_inodes = set(), set(), set()
+        for key, (pid, start, inode, name, local, offered, generation) in sample.items():
+            session_need(native[key] == name and name not in seen_names
+                         and (revoke or offered not in seen_offers) and inode not in seen_inodes)
             seen_names.add(name)
-            seen_peers.add(peer)
+            seen_offers.add(offered)
             seen_inodes.add(inode)
-            if revoke:
-                # xl2tpd offers its next free pool slot. CHAP may replace it
-                # at IPCP; multiple calls from one login may share the latter.
-                ifindex, peer = session_links(links, name, local, None)
-                session_need(pool[1] <= ipaddress.IPv4Address(peer) <= pool[2])
-            else:
-                ifindex = session_links(links, name, local, peer)
+            # The argv slot attests the stock xl2tpd launch, not the IPCP
+            # address after CHAP. Count proven calls, not distinct addresses.
+            ifindex, peer = session_links(links, name, local, None)
+            session_need(pool[1] <= ipaddress.IPv4Address(peer) <= pool[2])
             result.append((key, local, peer, pid, start, inode, ifindex, generation))
     session_need(pids == session_cgroup(group))
     watch()

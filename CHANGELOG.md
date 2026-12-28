@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.6.108 · Подсчёт PPP-сессий / PPP session count
+
+### RU
+
+- Панель считает активные PPP-сессии по адресу, назначенному после CHAP, даже если `xl2tpd` предложил другой адрес. Две подтверждённые сессии одной учётной записи считаются отдельно. Если подсчёт не подтверждён, панель не показывает ноль.
+
+### EN
+
+- The panel counts active PPP sessions using the address assigned after CHAP, even when `xl2tpd` offered a different address. Two verified sessions for the same account are counted separately. An unverified count is not displayed as zero.
+
+### zh-CN
+
+- 面板使用 CHAP 认证后分配的地址统计活动 PPP 会话，即使 `xl2tpd` 提议的地址不同。同一账号的两个已确认会话分别计数。无法确认数量时，面板不会显示为零。
+
 ## v1.6.107 · Порты и PPP / Ports and PPP
 
 ### RU
