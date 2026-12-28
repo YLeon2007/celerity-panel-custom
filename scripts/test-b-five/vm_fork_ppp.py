@@ -1463,7 +1463,7 @@ def _account(row, login, binding, network):
 
 
 def _stock_calls(session, readback, binding, deadline, gate, native, record, password, *, before_install,
-                 continuation=False):
+                 continuation=False, after_install=None):
     """Execute stock wire and compare independently read opening/grant/install/account stages."""
     base = RELAY_ROUTE.format(node=binding['nodeId'])
     discovery = {k:v for k,v in binding.items() if k != 'machineId'}
@@ -1559,6 +1559,8 @@ def _stock_calls(session, readback, binding, deadline, gate, native, record, pas
     need(target['machine'] == binding['machineId'], 'R1_INSTALL_IDENTITY')
     record({'kind': 'fork-ppp-install-verified', 'nodeId': node, 'mainSha256': target['main'],
             'network': asdict(tproxy)})
+    if after_install is not None:
+        after_install(owner, default)
     need(post('account', ACCOUNT, {'login': LOGIN, 'password': password}, status=201, cap=70) ==
          {'executionMode':'rebuild','status':'created','login':LOGIN,'relayCount':1}, 'ACCOUNT_ACK')
     accounts = read()
@@ -1576,7 +1578,7 @@ def _stock_calls(session, readback, binding, deadline, gate, native, record, pas
 
 @contextmanager
 def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_source_sha256, deadline, record, retain,
-           continuation=False):
+           continuation=False, ordinary=False):
     """Use the same acknowledged baseline session; hold LAC across the caller's work.
 
     readback must be the independent majority_reader below (separate original
@@ -1587,7 +1589,9 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
     """
     from simple_fork_baseline import Baseline
     from vm_panel import PanelSession
-    need(type(continuation) is bool and isinstance(session, PanelSession) and type(baseline) is Baseline and type(prep) is PreparedLac and
+    need(type(continuation) is bool and type(ordinary) is bool and isinstance(session, PanelSession) and
+         (not ordinary or getattr(session,'_five_owner',None) is baseline and not continuation) and
+         type(baseline) is Baseline and type(prep) is PreparedLac and
          getattr(session, '_simple_fork_baseline_ack', None) is baseline and not baseline.snapshot_verified and
          not getattr(session, '_fork_ppp_spent', False) and not session._unknown and
          type(r1_source) is bytes and 0 < len(r1_source) <= 32768 and stock.literal(HEX64, r1_source_sha256) and
@@ -1624,25 +1628,43 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
         binding = {'nodeId':node, 'host':R1, 'port':22, 'username':'root',
                    'sshHostKeySha256':_host_pin(), 'machineId':opening['machine']}
         password = secrets.token_urlsafe(24)
-        local, peer, psk, tproxy = _stock_calls(session, readback, binding, deadline, gate,
+        lifecycle = None
+        if ordinary:
+            from vm_five_relay import Lifecycle
+            lifecycle = Lifecycle(session,baseline,prep,binding,deadline,gate,readback,record)
+        def preinstall():
+            _r1_unit_snapshot(prep,deadline,binding,retain,record)
+            if lifecycle is not None:
+                lifecycle.seed()
+        local, peer, psk, tproxy = _stock_calls(session, readback if lifecycle is None else lifecycle.standard_read,
+                                                binding, deadline, gate,
                                                 lambda: _r1_read(prep, deadline, installed=True), record, password,
-                                                before_install=lambda: _r1_unit_snapshot(prep, deadline, binding, retain, record),
+                                                before_install=preinstall,
+                                                after_install=None if lifecycle is None else lifecycle.installed,
                                                 continuation=continuation)
+        if lifecycle is not None:
+            lifecycle.before_dial(password,local)
         with ExitStack() as cleanup:
             check = cleanup.enter_context(_dial(prep, gate, deadline, password, psk, local, peer, record, retain))
-            del password, psk
+            del psk
             # Separate R1 read-only process: validate stock xl2tpd/pppd and the
             # kernel socket+interface+IPV4 PASS link. Never infer it from P.
             with runner.window_from_substrate(gate, r1_source, r1_source_sha256, prep.runtime,
-                                              labels=('lac-bound',), seconds=int(_remaining(deadline, 45))) as r1:
+                                              labels=('lac-bound',) if lifecycle is None else ('census-before','census-after'),
+                                              seconds=int(_remaining(deadline, 45 if lifecycle is None else 70))) as r1:
                 check()
-                r1.checkpoint('lac-bound')
+                if lifecycle is None:
+                    r1.checkpoint('lac-bound')
+                else:
+                    lifecycle.one(r1,check)
             record({'kind':'fork-ppp-r1-opening-verified', 'nodeId':node, 'observation':r1.receipt()})
             try:
                 yield check, tproxy
             except Exception as exc:
                 caller_failure = exc
                 raise
+        if lifecycle is not None:
+            lifecycle.finish(password,local)
     except Hold:
         session._unknown = True
         raise
@@ -1662,7 +1684,7 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
 # on both sides of one majority-committed snapshot. No writer service calls.
 _READ_MAJORITY = r'''
 const { MongoClient, ObjectId } = require('mongodb');
-const { uri, name, replica, member, node } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const { uri, name, replica, member, node, ordinary } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 const client = new MongoClient(uri, { retryReads: false, readPreference: 'primary',
     readConcern: { level:'majority' }, maxPoolSize: 2, serverSelectionTimeoutMS: 2500 * Number(process.env.TCG_SLOWDOWN || 1) });
 const project = cols => Object.fromEntries(cols.split(' ').map(k => [k, 1]));
@@ -1696,9 +1718,13 @@ const generation = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f
             const locks = await find('c3_rebuild_locks','_id',1);
             const pending = await find('c3_rebuild_relay_accounts','_id',1,{_id:'pending'});
             const directory = await find('c3_rebuild_relay_accounts','version generation accounts.login accounts.enabled',1,{_id:'directory'});
-            if (directory.length !== (users.length ? 1 : 0) || directory.some(d => d.version !== 1 ||
-                !hex(d.generation,generation) || !Array.isArray(d.accounts) || d.accounts.length !== users.length ||
-                users.some(u => d.accounts.filter(a => a.login === u.login && a.enabled === true).length !== 1))) throw Error();
+            const retired = ordinary && states.length === 1 && states[0].status === 'not_installed' &&
+                states[0].desiredState === 'absent' && states[0].backupId == null && states[0].rebuildInstallToken == null &&
+                states[0].rebuildMachineId == null;
+            const expected = retired ? [{login:'relay-bootstrap',enabled:true},{login:'testb-fork-lac',enabled:false}] : users;
+            if (directory.length !== (expected.length ? 1 : 0) || directory.some(d => d.version !== 1 ||
+                !hex(d.generation,generation) || !Array.isArray(d.accounts) || d.accounts.length !== expected.length ||
+                expected.some(u => d.accounts.filter(a => a.login === u.login && a.enabled === (ordinary ? u.enabled : true)).length !== 1))) throw Error();
             out = {
                 cards: cards.map(r => binding({...r,nodeId:String(r._id),host:r.ip,port:r.ssh?.port,username:r.ssh?.username})),
                 grants: grants.map(r => hex(r.generation,generation) ? binding(r) : null),
@@ -1711,6 +1737,8 @@ const generation = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f
                     synced:r.syncStatus === 'synced' && Number.isInteger(r.appliedRevision) && r.appliedRevision > 0 &&
                         r.appliedRevision === r.desiredRevision && r.rebuildExit == null})),
                 locks:locks.length,pending:pending.length,
+                ...(ordinary && {installPin: states.length === 1 && hex(states[0].backupId,/^[a-f0-9]{32}$/) ? states[0].backupId : null,
+                                 retired: Boolean(retired)}),
             };
             await session.commitTransaction();
         } finally { await session.endSession(); }
@@ -1721,14 +1749,14 @@ const generation = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f
 '''
 
 
-def majority_reader(runtime, app, env, uid, *, uri, db, replica, node_id, verify):
+def majority_reader(runtime, app, env, uid, *, uri, db, replica, node_id, verify, ordinary=False):
     """Return readback(timeout) bound to the original panel worker's Mongo child."""
     from vm_panel import LO, PORTS
     member = f'{LO}:{PORTS["mongo"]}'
     need(stock.literal(r'c3_testb_[a-f0-9]{24}', db) and stock.literal(OID, replica)
-         and stock.literal(OID, node_id) and callable(verify) and
+         and stock.literal(OID, node_id) and callable(verify) and type(ordinary) is bool and
          uri == f'mongodb://{member}/{db}?replicaSet=testb_{db.rsplit("_",1)[1]}&w=majority', 'MONGO_BINDING')
-    payload = json.dumps({'uri':uri, 'name':db, 'replica':replica, 'member':member, 'node':node_id}).encode()
+    payload = json.dumps({'uri':uri, 'name':db, 'replica':replica, 'member':member, 'node':node_id, 'ordinary':ordinary}).encode()
     def readback(timeout):
         verify()
         try:

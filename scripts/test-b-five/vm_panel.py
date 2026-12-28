@@ -116,6 +116,10 @@ L2TP_RELAY = f'/panel/rebuild/relays/{OBJECT_ID}/l2tp'
 L2TP_CONFIRM = L2TP_RELAY+'/admission/confirm'
 L2TP_WRITES = (L2TP_RELAY+r'/(?:admission/(?:probe|verify|confirm)|install|psk/reveal)',
                '/panel/rebuild/relays/l2tp/accounts/create')
+FIVE_DISABLE = '/panel/rebuild/relays/l2tp/accounts/disable'
+FIVE_WRITES = (L2TP_RELAY+'/remove', FIVE_DISABLE)
+# Same anonymous stock file route as vm_onboarding_wizard, not its install mode.
+FIVE_SUB_TOKEN = r'[a-f0-9]{16}'
 OPERATION_ID = r'[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}'
 CASCADE = '/api/cascade'
 LINK = f'{CASCADE}/links/{OBJECT_ID}'
@@ -402,7 +406,7 @@ def capture_http_error(method, path, headers, status, raw, *, incomplete=False):
 
 
 def _l2tp_write(method, path):
-    return method == 'POST' and any(re.fullmatch(route, path) for route in L2TP_WRITES)
+    return method == 'POST' and any(re.fullmatch(route, path) for route in (*L2TP_WRITES,*FIVE_WRITES))
 
 
 def _unique_l2tp_object(pairs):
@@ -478,11 +482,13 @@ class PanelSession:
         self._wizard_wire = None
         # Only the trusted TEST exercise can bind a finite Broadcast plan.
         self._broadcast_owner = self._broadcast_wire = None
+        self._five_owner = None
 
     def _close(self):
         self._verify = self._cookie = self._csrf = self._observer = None
         self._wizard_wire = None
         self._broadcast_owner = self._broadcast_wire = None
+        self._five_owner = None
 
     def bind_observer(self, factory, **scope):
         self.check()
@@ -497,6 +503,57 @@ class PanelSession:
             raise _ExerciseRefusal('PANEL_EXERCISE_CLOSED')
         return verify()
 
+    def bind_five(self, owner):
+        from simple_fork_baseline import Baseline, oid
+        self.check()
+        exercise_need(not self._unknown and not self._setup_identity and not self._onboarding_wizard and
+                      self._broadcast_wire is None and self._five_owner is None and type(owner) is Baseline and
+                      getattr(self,'_simple_fork_baseline_ack',None) is owner and oid(owner.plan.primary) and
+                      all(type(s) is str and re.fullmatch(OPERATION_ID,s) for s in
+                          (owner.batch_id,owner.apply_operation_id)), 'FIVE_OWNER')
+        self._five_owner = owner
+
+    def five_read(self, owner, kind, *, token=None, timeout=None):
+        """Three private reads and stock read-only census POST; never enter the write ledger."""
+        budget = self.check()
+        exercise_need(owner is not None and owner is self._five_owner and not self._unknown and
+                      self._broadcast_wire is None, 'FIVE_OWNER')
+        headers = {'Connection':'close', 'Sec-Fetch-Site':'same-origin', 'Accept':'application/json',
+                   'Origin':f'http://{LO}:{PORTS["panel"]}'}
+        relay = L2TP_RELAY.replace(OBJECT_ID,owner.plan.primary)
+        method, body, content = 'GET', None, 'application/json'
+        if kind == 'subscription':
+            exercise_need(type(token) is str and re.fullmatch(FIVE_SUB_TOKEN,token), 'FIVE_TOKEN')
+            path = '/api/files/'+token+'?format=raw'
+            headers = {'Connection':'close','Accept':'text/plain','User-Agent':'C3-TestB-Five/1'}
+            content = 'text/plain'
+        else:
+            exercise_need(token is None, 'FIVE_READ')
+            headers['Cookie'] = self._cookie
+            if kind == 'chain':
+                path = f'{CASCADE}/rebuild/chain-drafts/{owner.batch_id}/checks/{owner.apply_operation_id}'
+            elif kind == 'census':
+                path, method, body = relay+'/session-census', 'POST', b'{}'
+                headers.update({'Content-Type':'application/json','X-CSRF-Token':self._csrf})
+            elif kind == 'remove-preview':
+                path = '/panel/nodes/'+owner.plan.primary
+                content = headers['Accept'] = 'text/html'
+            else:
+                raise _ExerciseRefusal('PANEL_EXERCISE_FIVE_READ')
+        cap = scaled(8 if kind in ('chain','subscription') else 30)
+        timeout = cap if timeout is None else timeout
+        exercise_need(type(timeout) in (int,float) and 0<timeout<=cap, 'FIVE_BUDGET')
+        try:
+            status, meta, raw = _http_request(method,path,min(timeout,budget),headers,body,wizard=True,complete=True)
+            self.check()
+            actual=(meta.get('content-type') or '').partition(';')[0].strip().lower()
+            directives=(meta.get('cache-control') or '').lower().split(',')
+            exercise_need(status==200 and actual==content and
+                          (kind=='subscription' or 'no-store' in {value.strip() for value in directives}), 'FIVE_READ_REPLY')
+            return json.loads(raw,object_pairs_hook=_unique_l2tp_object) if content=='application/json' else raw
+        except Exception:
+            raise _ExerciseRefusal('PANEL_EXERCISE_FIVE_READ_REPLY') from None
+
     def request(self, method, path, *, expect, json_body=None, operation_id=None, timeout=None, if_match=None,
                 install_continuation=False):
         """No redirects or retries. Caller must check exact product reply and independent readback."""
@@ -505,12 +562,19 @@ class PanelSession:
         timeout = scaled(8) if timeout is None else timeout
         exercise_need(type(method) is str and type(path) is str and len(path) <= 180, 'ROUTE')
         broadcast = self._broadcast_wire
+        narrow = False
         setup = self._setup_identity and method == 'POST' and re.fullmatch(r'/panel/nodes/[a-f0-9]{24}/setup', path)
         if self._setup_identity:
             exercise_need(setup or method == 'POST' and path == '/api/nodes' or
                           method == 'GET' and re.fullmatch(r'/panel/nodes/[a-f0-9]{24}/setup-identity', path), 'ROUTE')
         elif broadcast is None:
-            exercise_need(any(re.fullmatch(p, path) for p in EXERCISE_ROUTES.get(method, ())), 'ROUTE')
+            five = self._five_owner
+            narrow = five is not None and method == 'POST' and (
+                (path == FIVE_DISABLE and json_body == {'login':'testb-fork-lac'}) or
+                (path == L2TP_RELAY.replace(OBJECT_ID,five.plan.primary)+'/remove' and type(json_body) is dict and
+                 json_body.keys()=={'decision','ticket'} and json_body['decision']=='confirm' and
+                 type(json_body['ticket']) is str and re.fullmatch('[a-f0-9]{64}',json_body['ticket'])))
+            exercise_need(narrow or any(re.fullmatch(p, path) for p in EXERCISE_ROUTES.get(method, ())), 'ROUTE')
         else:
             exercise_need(broadcast.route(method, path), 'BROADCAST_ROUTE')
         exercise_need(type(if_match) is str and re.fullmatch(r'"[a-f0-9]{64}"', if_match) if setup
@@ -551,6 +615,8 @@ class PanelSession:
             if setup:
                 sent += (if_match,)
             exercise_need(sent not in self._spent and operation_id not in self._operations, 'REPLAY')
+            if narrow:
+                exercise_need(not any(old[:2]==sent[:2] for old in self._spent),'FIVE_REPLAY')
         if broadcast is not None:
             broadcast.admit(method, path, expect, body)
         if write:
@@ -562,7 +628,8 @@ class PanelSession:
         # permits another mutation on this session; read-only checks may follow.
         try:
             if broadcast is None:
-                status, _, raw = _http_request(method, path, budget, headers, body)
+                # Do not retain untrusted error text from the five-only writes.
+                status, _, raw = _http_request(method, path, budget, headers, body, **({'complete':True} if narrow else {}))
             else:
                 status, _, raw = _http_request(method, path, budget, headers, body, complete=True)
             self.check()

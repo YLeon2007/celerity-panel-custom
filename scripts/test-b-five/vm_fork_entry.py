@@ -71,7 +71,7 @@ def identify(context, challenge, timeout):
     return identities
 
 
-def subscriber(session, portal_id, timeout):
+def subscriber(session, portal_id, timeout, *, ordinary=False):
     need(baseline.oid(portal_id), 'SUBSCRIBER_PORTAL')
     deadline = time.monotonic()+min(timeout, session.check())
 
@@ -92,6 +92,11 @@ def subscriber(session, portal_id, timeout):
     user = send('POST','/api/users',201,{'userId':email,'groups':[group],'enabled':True})
     need(user.get('userId') == email and user.get('enabled') is True and user.get('groups') == [group]
          and match(baseline.BOOT,user.get('xrayUuid')), 'SUBSCRIBER_CREATE')
+    if ordinary:
+        from vm_five_client import Assignment
+        token=user.get('subscriptionToken')
+        need(match(r'[a-f0-9]{16}',token),'SUBSCRIBER_TOKEN')
+        return Assignment(portal_id,group,email,user['xrayUuid'],token)
     return traffic.Login(user['xrayUuid'],email)
 
 
@@ -162,14 +167,31 @@ def settled_wires(captured, phase, rows):
 
 def run(session, context):
     """A missing native prerequisite stops before reserve Apply, without replay."""
+    return _run(session,context,ordinary=False)
+
+
+def run_ordinary(session, context):
+    """Explicit native exercise, no topology Add/Delete or automatic dispatch."""
+    need(not context.l2tp_install_continuation,'ORDINARY_INSTALL_SCOPE')
+    try:
+        return _run(session,context,ordinary=True)
+    except Exception:
+        session._unknown=True
+        raise
+
+
+def _run(session, context, *, ordinary):
     need(set(context.roles) == set(baseline.ROLES), 'ROSTER')
     gate, record = context.remaining, context.record
     need(gate() >= scaled(700), 'BUDGET')
     marker = 'vm_fork_managed.py'
-    managed = guest.SOURCE_PREFIX + marker in getattr(context, '_manifest', {}).get('files', {})
+    managed = not ordinary and guest.SOURCE_PREFIX + marker in getattr(context, '_manifest', {}).get('files', {})
+    if ordinary:
+        for name in ('vm_five_client.py','vm_five_relay.py','acceptance_170.py'):
+            context.source(name)
+        import vm_five_client as five
     if managed:
         context.source(marker)
-        import vm_fork_managed
     readback = session.bind_observer(baseline.majority_reader)
     read_wires = session.bind_observer(baseline.majority_reader,wires_only=True)
     actor, actor_sha = context.source('r1_ppp_provision.py')
@@ -194,7 +216,7 @@ def run(session, context):
                            **({'managed_updates': True} if managed else {})) as fixture:
         clients = []
         def before_setup(portal_id, timeout):
-            clients.append(subscriber(session,portal_id,timeout))
+            clients.append(subscriber(session,portal_id,timeout,ordinary=ordinary))
         key = provision.read_owned(guest.RUN/'client',0o600,16384).decode('ascii')
         settled = baseline.prepare(session,lambda nonce,timeout: identify(context,nonce,timeout),key,readback,
             geo_target=fixture.geo_target,default_target=fixture.default_target,portal_restart=managed,limits=limits,
@@ -202,23 +224,62 @@ def run(session, context):
             **({'managed_agent_store': fixture.agent_store} if managed else {}))
         del key
         need(len(clients) == 1, 'SUBSCRIBER_ROSTER')
-        relay_readback = session.bind_observer(ppp.majority_reader,node_id=settled.plan.primary)
+        if ordinary:
+            session.bind_five(settled)
+            # An old/foreign apply authority must stop before touching R1 CHAP.
+            five.need(session.five_read(settled,'chain')==five.chain_reply(settled),'CHAIN_APPLY')
+        five_options={'ordinary':True} if ordinary else {}
+        relay_readback = session.bind_observer(ppp.majority_reader,node_id=settled.plan.primary,**five_options)
         with ppp.active(session,settled,lac,r1,readback=relay_readback,r1_source=observer,
                         r1_source_sha256=observer_sha,deadline=deadline(780 if managed else 650),
-                        record=record,retain=context.retain,continuation=context.l2tp_install_continuation) as (link,tproxy):
+                        record=record,retain=context.retain,continuation=context.l2tp_install_continuation,
+                        **five_options) as (link,tproxy):
             captured = baseline.capture_snapshot(session,settled,readback,timeout=min(scaled(110),gate()-scaled(15)),record=record)
-            witness = EnrolledWitness(fixture.bind(captured,clients[0],tproxy=tproxy,
-                read_wires=lambda phase,timeout: settled_wires(captured,phase,read_wires(timeout))),context,link)
-            def prepare_add():
-                baseline.prepare_reserve(session,captured,readback,
-                    timeout=min(scaled(baseline.RESERVE_PREPARE_SECONDS), gate()-limits.remaining_after_baseline),
-                    reserve_observe=fixture.reserve_profile,
-                    primary_observe=lambda stage,timeout: fixture.reserve_profile(stage,timeout,role='R1'),
-                    retain=context.retain,record=record)
-            if managed:
-                return vm_fork_managed.run(session,captured,witness=witness,faults=context.faults,
-                    ppp=scenario.PppInput(substrate=context.substrate,source=observer,digest=observer_sha),
-                    prepare_add=prepare_add,context=context)
-            return scenario.run(session,captured.plan,witness=witness,faults=context.faults,
-                                ppp=scenario.PppInput(substrate=context.substrate,source=observer,digest=observer_sha),
-                                prepare_add=prepare_add,record=record)
+            login = five.issue(session,settled,captured,clients.pop(),context) if ordinary else clients[0]
+            native = fixture.bind(captured,login,tproxy=tproxy,
+                read_wires=lambda phase,timeout: settled_wires(captured,phase,read_wires(timeout)))
+            if ordinary:
+                # The fixture owns the native witnesses; context.arm is reserved
+                # for the old scenario's fault plan and is deliberately unused.
+                def left():
+                    return min(captured.plan.limits.read,gate(),session.check())
+                p_pin, = (pin for _,listener,_,_,pin in captured.links if listener=='P')
+                def main_pin():
+                    five.need(sha256(five.native_main(context,session)).hexdigest()==p_pin,'FLOW_MAIN_PIN')
+                link()
+                native.enroll(captured.plan,uuid4().hex,left())
+                def flow(request,timeout):
+                    link()
+                    main_pin()
+                    row=native.flow(request,min(timeout,left()))
+                    main_pin()
+                    return row
+                flows=five.main_geo_obs(captured,flow,remaining=left)
+                link()
+                record({'kind':'five-ordinary-subscription','operationId':captured.apply_operation_id,
+                        'batchId':captured.batch_id,'flows':flows})
+            else:
+                return _reserve_scenario(session,context,captured,fixture,native,link,readback,limits,managed,
+                                         observer,observer_sha)
+        # Reached only after known LAC close, stock Remove and its postimage.
+        return {'operationId':captured.apply_operation_id,'batchId':captured.batch_id,'flows':flows,
+                'ppp':(0,1),'chap':'verified','l2tpRemove':'verified'}
+
+
+def _reserve_scenario(session,context,captured,fixture,native,link,readback,limits,managed,observer,observer_sha):
+    gate,record=context.remaining,context.record
+    witness = EnrolledWitness(native,context,link)
+    def prepare_add():
+        baseline.prepare_reserve(session,captured,readback,
+            timeout=min(scaled(baseline.RESERVE_PREPARE_SECONDS), gate()-limits.remaining_after_baseline),
+            reserve_observe=fixture.reserve_profile,
+            primary_observe=lambda stage,timeout: fixture.reserve_profile(stage,timeout,role='R1'),
+            retain=context.retain,record=record)
+    if managed:
+        import vm_fork_managed
+        return vm_fork_managed.run(session,captured,witness=witness,faults=context.faults,
+            ppp=scenario.PppInput(substrate=context.substrate,source=observer,digest=observer_sha),
+            prepare_add=prepare_add,context=context)
+    return scenario.run(session,captured.plan,witness=witness,faults=context.faults,
+                        ppp=scenario.PppInput(substrate=context.substrate,source=observer,digest=observer_sha),
+                        prepare_add=prepare_add,record=record)
