@@ -12,12 +12,21 @@ const product = createRequire(path.join(root, 'index.js'));
 const get = id => product('./' + id);
 const node = 'a'.repeat(24), adminId = 'e'.repeat(24), link = '9'.repeat(24);
 const stage = process.env.FIVE_STATE;
+const hostCounts = process.env.FIVE_HOST_COUNTS ? JSON.parse(process.env.FIVE_HOST_COUNTS) : null;
+if (hostCounts) {
+    assert.deepEqual(Object.keys(hostCounts).sort(),['active','after','before','ipsecBusy','ipsecIdle','unavailable']);
+    assert.ok(Object.entries(hostCounts).every(([phase,count])=>phase==='unavailable' ? count===null : Number.isSafeInteger(count) && count>=0));
+    assert.notEqual(process.env.FIVE_DIAGNOSTICS,'1','retained output must stay value-free');
+}
 assert.ok(stage && fs.statSync(stage).isDirectory(), 'private FIVE_STATE required');
 assert.notEqual(fs.readlinkSync('/proc/self/ns/net'), process.env.FIVE_OUTER_NET);
 assert.ok(process.env.FIVE_OUTER_NET && /^net:\[\d+\]$/.test(process.env.FIVE_OUTER_NET));
 assert.deepEqual(Object.keys(require('node:os').networkInterfaces()), ['lo']);
-assert.equal(spawnSync('ip', ['route', 'show', 'default'], { encoding: 'utf8' }).stdout, '');
-assert.equal(spawnSync('ip', ['-6', 'route', 'show', 'default'], { encoding: 'utf8' }).stdout, '');
+for (const family of ['-4','-6']) {
+    const result = spawnSync('ip', [family, 'route', 'show'], { encoding: 'utf8' });
+    assert.equal(result.status, 0);
+    assert.equal(result.stdout, '');
+}
 assert.equal(fs.realpathSync(path.join(root,'node_modules')), '/home/leon/c3-1677-fork-simple/node_modules');
 assert.match(process.version, /^v(?:20|22)\./);
 Object.assign(process.env, { NODE_ENV: 'production', C3_REBUILD_ENABLED: 'true', C3_REBUILD_RELAY_RESERVE: '1',
@@ -53,9 +62,17 @@ inject('src/services/uaStatsService', { track: noop });
 const replica = new Map(), groups = new Map(), subscribers = new Map(), links = new Map(), batches = new Map();
 const settings = { deployment: { completed: true }, subscription: {}, loadBalancing: { hideOffline: false } };
 const same = (a,b) => a == null || b == null ? a == null && b == null : String(a) === String(b);
+const { isDeepStrictEqual } = require('node:util');
 const matches = (value, filter) => Object.entries(filter).every(([key,x]) => {
     if (key === '$or') return x.some(f => matches(value,f));
+    if (key === '$expr') {
+        assert.deepEqual(x.$eq?.[0], '$$ROOT');
+        return isDeepStrictEqual(value,x.$eq[1].$literal);
+    }
     const v = key.split('.').reduce((cur,k)=>cur?.[k],value);
+    if (x && Object.hasOwn(x,'$exists') && (v !== undefined) !== x.$exists) return false;
+    if (x && Object.hasOwn(x,'$eq')) return isDeepStrictEqual(v,x.$eq);
+    if (x && Object.hasOwn(x,'$exists')) return true;
     if (x && Object.hasOwn(x,'$ne')) return !same(v,x.$ne);
     if (x && Object.hasOwn(x,'$in')) return x.$in.some(item=>same(v,item));
     return same(v,x);
@@ -136,7 +153,7 @@ Link.prototype.save = async function () {
 const { BSON }=mongoose.mongo;
 function records(map,filter,{ raw }={}) {
     let max=Infinity;
-    const cursor={ limit(n){max=n;return cursor;}, async toArray(){
+    const cursor={ limit(n){max=n;return cursor;}, async *[Symbol.asyncIterator](){ yield* await cursor.toArray(); }, async toArray(){
         return find(map,filter).slice(0,max).map(doc=>{
             const value=doc.toObject({transform:false}); return raw?BSON.serialize(value):value;
         });
@@ -151,8 +168,32 @@ const batchCollection = {
     async findOne(filter) { return find(batches,filter)[0] ?? null; },
     async insertOne(row) { assert.ok(!batches.has(row._id)); batches.set(row._id,row); return { acknowledged:true, insertedId:row._id }; },
 };
+const accountCollectionName = get('src/services/rebuildRelayDirectory').collectionName;
+const noOwner = {
+    async findOne(filter, options) {
+        if (filter._id === 'directory') {
+            if (!options.session) assert.equal(options.readConcern.level,'majority');
+            else assert.ok(options.session.inTransaction());
+            return structuredClone(directory);
+        }
+        assert.ok(['apply','pending'].includes(filter._id));
+        assert.equal(options.readPreference, 'primary'); assert.equal(options.readConcern.level, 'majority');
+        return null;
+    },
+};
+const deleteLocks = { async findOne(filter, options) {
+    if (filter._id === 'apply') return noOwner.findOne(filter,options);
+    assert.deepEqual(filter, { $expr: { $ne: [{ $ifNull: ['$healthOnly', false] }, true] } });
+    assert.equal(options.readPreference, 'primary'); assert.equal(options.readConcern.level, 'majority');
+    hit('delete-precheck:modeled-lock-read');
+    return null;
+} };
 db.db = { collection(name) {
     if (name==='c3_rebuild_chain_drafts') return batchCollection;
+    if (hostCounts && name===accountCollectionName) return noOwner;
+    if (hostCounts && name==='c3_rebuild_locks') return deleteLocks;
+    if (hostCounts && name==='hynodes') return Node.collection;
+    if (hostCounts && name==='cascadelinks') return Link.collection;
     throw unavailable();
 } };
 db.startSession = async () => {
@@ -162,7 +203,8 @@ db.startSession = async () => {
         transaction:{ transition(next){assert.equal(next,'TRANSACTION_COMMITTED');active=false;} } };
 };
 db.getClient = () => ({ db(name){ assert.equal(name,'admin'); return { async command(command,{session}){
-    assert.equal(command.commitTransaction,1); assert.ok(session.inTransaction()); hit('chain:modeled-commit'); return {ok:1};
+    assert.equal(command.commitTransaction,1); assert.ok(session.inTransaction());
+    hit(installed && disabled ? 'remove:modeled-commit' : 'chain:modeled-commit'); return {ok:1};
 } }; } });
 // Model only the lock and seal effects for the stock draft planner/transaction.
 const fakeRetain = () => { throw unavailable(); };
@@ -189,7 +231,29 @@ sync.finishXraySetup = async card => {
     return { success: true, logs: [], xray_status: 'online' };
 };
 const xray = get('src/services/xrayNodeAutoSetup');
-xray.setupXrayForRole = async () => { hit('setup:modeled-exec'); return { success: true, logs: [] }; };
+const setupMains = new Map();
+if (hostCounts) {
+    const nodeSetup = get('src/services/nodeSetup');
+    const { generateXrayConfigWithApi } = get('src/services/configGenerator');
+    const bridgeSeed = get('src/services/xraySetupRuntime').seedBridgeMainCommand;
+    const seeds = [...bridgeSeed.matchAll(/\{"inbounds":\[\],"outbounds":\[\{"tag":"block","protocol":"blackhole"\}\],"routing":\{"rules":\[\]\}\}/g)];
+    assert.equal(seeds.length,1);
+    const setupRail = (card, options, bridge) => {
+        assert.equal(xray.isXrayBridge(card), bridge);
+        assert.equal(options.restartService, !bridge);
+        assert.equal(options.exitOnly === true, bridge);
+        if (!bridge) {
+            const users = card.name === 'P' ? find(subscribers, { enabled:true }) : [];
+            setupMains.set(String(card._id), JSON.parse(generateXrayConfigWithApi(card, users)));
+        } else setupMains.set(String(card._id), JSON.parse(seeds[0][0]));
+        hit(bridge ? 'setup:stock-role/modeled-host-exit-only' : 'setup:stock-role/generated-main/modeled-host');
+        return { success:true, logs:[] };
+    };
+    nodeSetup.setupXrayNode = async (card, options) => setupRail(card, options, true);
+    nodeSetup.setupXrayNodeWithAgent = async (card, options) => setupRail(card, options, false);
+} else {
+    xray.setupXrayForRole = async () => { hit('setup:modeled-exec'); return { success: true, logs: [] }; };
+}
 const setupId = get('src/services/nodeSetupIdentity');
 setupId.withSetupIdentity = async (_card, fn) => fn();
 setupId.verifySetupIdentity = async () => {};
@@ -227,34 +291,277 @@ const admission = {
     },
     consumeInstallContinuation(value) { assert.equal(value.continuationTicket, continuation); hit('continuation:modeled'); return { modeled:true }; },
 };
+const installedState = { _id:'7'.repeat(24), node, status:'installed', desiredState:'installed', routingMode:'follow-relay',
+    routingVersion:1, secretRevision:1, backupId:'6'.repeat(32), rebuildMachineId:machineId,
+    rebuildInstallToken:'77777777-1111-4111-8111-000000000001', installedAt:new Date('2026-01-01T00:00:00Z'),
+    clientCidr:'10.253.64.0/24', tproxyPort:25080, fwmark:410, routeTable:411,
+    localAddress:'10.253.64.1',poolStart:'10.253.64.10',poolEnd:'10.253.64.250',pskEncrypted:'fixture-psk-envelope' };
 const estimate = { nodeId:node, confirmable:true, activeSessions:0, activeIpsec:0, accountCount:1 };
 State.findOne = () => query(() => installed ? { status:'installed', desiredState:'installed' } : null);
 State.find = () => query(() => []);
 const census = get('src/routes/panel/rebuildL2tpSessionCensus');
-let censusCount = 0;
-census.observeRelaySessions = async (id, checkSession) => {
-    assert.equal(id,node); assert.ok(installed && account && await checkSession());
-    assert.ok(censusCount < 4);
-    hit('census:modeled-host-count'); return [0, 1, 0, null][censusCount++];
-};
+const L2tpUser = get('src/modules/relay-l2tp/models/l2tpUserModel');
+const relayUsers = new Map();
+let directory, censusCount = 0, removal, accounts;
+function modelAccount(name, password, offset) {
+    const passwordEncrypted=get('src/modules/relay-l2tp/services/secretBoxService').encrypt(password,process.env.ENCRYPTION_KEY);
+    const row={_id:String(offset).padStart(24,'0'), relayNode:node, login:name, ip:`10.253.64.${offset}`,
+        enabled:true, passwordEncrypted, desiredRevision:1, appliedRevision:1, syncStatus:'synced'};
+    relayUsers.set(row._id,row);
+    directory.accounts.push(get('src/services/rebuildRelayDirectory').logicalAccount(row));
+}
+if (hostCounts) {
+    // Keep stock observer, authority validator, stable rereads and count decoder.
+    // The bounded remote ACK and registry backing are modeled; no DIRECT host writes.
+    const registry = get('src/services/rebuildRelayGrantStore');
+    registry.createRelayGrantStore = ({db:connection,env}) => {
+        assert.equal(connection,db);
+        return {async snapshot({nodeIds}={}) {
+            if (nodeIds) assert.deepEqual(nodeIds,[node]);
+            const { ip:host, ssh:{port,username} }=replica.get(node);
+            const binding={nodeId:node,host,port,username,machineId,sshHostKeySha256:pin};
+            return {env:{...env,C3_REBUILD_L2TP_INSTALL_ENABLED:'true',C3_REBUILD_L2TP_RELAYS_JSON:JSON.stringify([binding])},
+                sourceFor:id=>id===node&&granted?'env':null};
+        }};
+    };
+    get('src/services/rebuildRelayDirect').createRelayDirect = ({fence}) => ({
+        async readSessionCount(input, verify) {
+            assert.equal(verify, undefined, 'census must not acquire a writer');
+            assert.equal(input.nodeId,node); assert.equal(input.backupId,installedState.backupId);
+            assert.ok(installed && account && !disabled);
+            assert.equal(input.currentUsers.length,2);
+            await fence.check();
+            const phases=['before','active','after','unavailable'];
+            const phase=phases[censusCount++];
+            assert.ok(phase);
+            hit('census:host-parser/modeled-ssh-'+phase);
+            const activeSessions=hostCounts[phase], activeIpsec=hostCounts[phase==='active'?'ipsecBusy':'ipsecIdle'];
+            return {activeSessions,activeIpsec,census:activeSessions===null?null:'5'.repeat(64)};
+        },
+        async close(){hit('census:modeled-close');},
+    });
+    State.findOne = filter => query(() => installed && matches(installedState,filter) ? structuredClone(installedState) : null);
+    State.find = filter => query(() => installed && matches(installedState,filter) ? [structuredClone(installedState)] : []);
+    State.collection.findOne = async (filter, options) => {
+        assert.ok(options.session?.inTransaction() || options.readConcern.level === 'majority');
+        assert.ok(filter.node.$in.some(id=>String(id)===node));
+        assert.ok(!Object.hasOwn(installedState,get('src/services/rebuildAccountExitGuard').APPLIED_ACCOUNT_MAP));
+        return null;
+    };
+    L2tpUser.collection.findOne = async (filter, options) => {
+        assert.ok(options.session?.inTransaction() || options.readConcern.level === 'majority');
+        assert.ok(filter.relayNode.$in.some(id=>String(id)===node));
+        assert.ok([...relayUsers.values()].every(row=>row.rebuildExit==null));
+        return null;
+    };
+    L2tpUser.find = filter => query(() => structuredClone(find(relayUsers,filter)));
+    L2tpUser.countDocuments = filter => query(() => find(relayUsers,filter).length);
+    L2tpUser.deleteMany = async (filter,{session}) => {
+        assert.ok(session.inTransaction());
+        const rows=find(relayUsers,filter);
+        assert.equal(rows.length,1);
+        relayUsers.delete(rows[0]._id); hit('remove:modeled-account-delete');
+        return {acknowledged:true, deletedCount:1};
+    };
+    State.updateMany = async (filter, update, {session}) => {
+        assert.ok(session.inTransaction());
+        assert.ok(matches(installedState,filter));
+        Object.assign(installedState,update.$set);
+        for (const key of Object.keys(update.$unset ?? {})) delete installedState[key];
+        hit('remove:modeled-state-cas');
+        return {acknowledged:true, matchedCount:1};
+    };
+    const relayGrantStore=registry.createRelayGrantStore({db,env:process.env});
+    const locks={async run(fn){return fn(async()=>true,fakeRetain);}};
+    let pending=null;
+    accounts=get('src/services/rebuildRelayAccounts').createRebuildRelayAccounts({Link,Node,State,L2tpUser,
+        env:process.env,relayGrantStore,locks,resolveRelayBinding:get('src/services/rebuildRelayAuthorization').resolveRelayBinding,
+        store:{
+            async pending(){return structuredClone(pending);},
+            async assertNoPending(){assert.equal(pending,null);},
+            async states(_session,includeApplied){
+                assert.ok(installed); const states=[structuredClone(installedState)];
+                return includeApplied?{states,appliedAccountIps:new Set()}:states;
+            },
+            async inventory(ids, target){
+                assert.deepEqual(ids,[node]); assert.equal(target,login);
+                return {nodes:[replica.get(node).toObject({transform:false})],
+                    users:structuredClone([...relayUsers.values()]),directory:structuredClone(directory)};
+            },
+            async begin(intent){
+                assert.equal(pending,null); assert.equal(intent.login,login);
+                pending=structuredClone({_id:'pending',...intent}); hit('accounts:modeled-intent');
+            },
+            async verifyIntent(id,intent){assert.ok(id===pending?.intentId && isDeepStrictEqual(intent,pending));},
+            async publish({intentId,intent,action,changes,recheck,verifyAuthority,directory:before}){
+                await recheck(); await verifyAuthority();
+                assert.ok(intentId===pending?.intentId && isDeepStrictEqual(intent,pending) && isDeepStrictEqual(before,directory));
+                assert.equal(changes.length,1);
+                const [{before:prior,after}]=changes;
+                const id=prior?._id ?? '11'.padStart(24,'0');
+                const logical=get('src/services/rebuildRelayDirectory').logicalAccount;
+                if (action==='create') {
+                    assert.ok(!relayUsers.has(id) && after.login===login && after.relayNode===node && after.enabled && !account);
+                    account=true;
+                } else {
+                    assert.equal(action,'disable');
+                    assert.ok(isDeepStrictEqual(relayUsers.get(id),prior) && prior.login===login && prior.relayNode===node && !after.enabled && !disabled);
+                    disabled=true;
+                }
+                const row={_id:id,...prior,...after};
+                relayUsers.set(id,row);
+                directory.accounts=[...relayUsers.values()].map(logical);
+                pending=null; hit(`accounts:stock-${action}/modeled-publish`);
+            },
+        },
+        async createRelayDirect({fence}) {
+            const check = async (installation,current,desired,verify,revoke) => {
+                assert.equal(installation.nodeId,node); assert.equal(installation.backupId,installedState.backupId);
+                assert.equal(current.length,account?2:1); assert.equal(desired.length,2);
+                assert.equal(revoke,account?login:undefined);
+                assert.equal(desired.find(row=>row.login===login)?.enabled,!account);
+                await fence.check(); await verify();
+            };
+            return {
+                async checkChap(...args){await check(...args); hit('accounts:modeled-ssh-check'); return {changed:true};},
+                async syncChap(...args){await check(...args); hit('accounts:modeled-ssh-sync');
+                    return account?{changed:true,complete:true,sessionsTerminated:hostCounts.after}:{changed:true};},
+                async close(){hit('accounts:modeled-ssh-close');},
+            };
+        },
+    });
+    removal=get('src/services/rebuildRelayRemove').createRebuildRelayRemove({Link,Node,State,L2tpUser,
+        env:process.env,relayGrantStore,locks,
+        async createRelayDirect({fence}) {
+            const plan=Object.freeze({fixture:true});
+            const verifyInput = input => {
+                assert.equal(input.nodeId,node); assert.equal(input.backupId,installedState.backupId);
+                assert.equal(input.transit.length,2);
+                assert.deepEqual(input.currentUsers.map(row=>[row.login,row.enabled]),[['relay-bootstrap',true],[login,!disabled]]);
+            };
+            return {
+                async readSessionCount(input, verify){
+                    verifyInput(input); await fence.check(); await verify(); hit('remove:modeled-ssh-census');
+                    const busy=!disabled;
+                    return {activeSessions:hostCounts[busy?'active':'after'], activeIpsec:hostCounts[busy?'ipsecBusy':'ipsecIdle'], census:'5'.repeat(64)};
+                },
+                async prepareRemove(input, verify){
+                    assert.ok(disabled); verifyInput(input); assert.equal(input.expectedCensus,'5'.repeat(64));
+                    await verify(); hit('remove:stock-planner/modeled-ssh-prepare'); return plan;
+                },
+                async remove(input, verify){
+                    assert.equal(input,plan); assert.equal(installedState.status,'removing');
+                    await verify(); hit('remove:modeled-ssh-effect'); return true;
+                },
+                async close(){hit('remove:modeled-ssh-close');},
+            };
+        },
+    });
+} else {
+    census.observeRelaySessions = async (id, checkSession) => {
+        assert.equal(id,node); assert.ok(installed && account && await checkSession());
+        assert.ok(censusCount < 4);
+        hit('census:modeled-host-count'); return [0, 1, 0, null][censusCount++];
+    };
+}
+let composed;
+async function aboutProfiles(ids) {
+    const { compileRebuildGraph } = get('src/modules/relay-l2tp/domain/rebuildTopologyCompiler');
+    const { composeRebuildProfiles, egressTag } = get('src/modules/relay-l2tp/services/rebuildTopologyComposer');
+    const { profilePreview } = get('src/services/rebuildCoordinator');
+    const { prepareLinks } = get('src/services/rebuildLinkKeys');
+    const cards=ids.map(id=>replica.get(id).toObject({transform:false}));
+    const roster=[...links.values()].map(row=>row.toObject({transform:false}));
+    const graph=compileRebuildGraph({nodes:cards,links:roster,affectedNodeIds:ids,refuseAmbiguousDefault:true});
+    const p=graph.byNodeId.get(roles.get('P')), r=graph.byNodeId.get(node);
+    assert.equal(p.defaultLink.target,node);
+    assert.equal(r.defaultLink.target,roles.get('B'));
+    assert.equal(r.geoLinks.length,1);
+    assert.equal(r.geoLinks[0].target,roles.get('A'));
+    assert.deepEqual(r.geoLinks[0].domains,['full:geo.example.invalid']);
+    const users=[...subscribers.values()].map(row=>row.toObject({transform:false}));
+    const prepared=await prepareLinks(Link, roster);
+    const profiles=composeRebuildProfiles({nodes:cards,links:prepared,affectedNodeIds:ids,
+        usersByNode:{[roles.get('P')]:users}});
+    const image=(id,profile)=>profiles.find(row=>row.nodeId===id&&row.profile===profile).config;
+    const main=image(roles.get('P'),'main');
+    assert.ok(main.inbounds.some(inbound=>inbound.port===443 && inbound.settings?.clients?.some(c=>c.id===users[0].xrayUuid)));
+    assert.equal(main.routing.rules.find(rule=>rule.ruleTag==='rebuild-policy-default')?.outboundTag,egressTag(p.defaultLink));
+    const relay=image(node,'main');
+    const selectors=relay.routing.rules.filter(rule=>['rebuild-policy-geo-0-domain','rebuild-policy-default'].includes(rule.ruleTag));
+    assert.deepEqual(selectors.map(rule=>rule.ruleTag),['rebuild-policy-geo-0-domain','rebuild-policy-default']);
+    assert.deepEqual(selectors.map(rule=>rule.outboundTag),[egressTag(r.geoLinks[0]),egressTag(r.defaultLink)]);
+    assert.deepEqual(selectors[0].domain,['full:geo.example.invalid']);
+    assert.equal(image(roles.get('A'),'bridge').outbounds.some(out=>out.protocol==='freedom'),true);
+    assert.equal(image(roles.get('B'),'bridge').outbounds.some(out=>out.protocol==='freedom'),true);
+    hit('fork:stock-compiler-composer-main-geo');
+    return ids.map(nodeId=>({nodeId, profiles:['main','bridge'].map(profile=>profilePreview(
+        profile==='main'?setupMains.get(nodeId)??null:null,image(nodeId,profile),profile))}));
+}
 const service = {
     locks:{ async run(fn) { return fn(async()=>{},fakeRetain); } },
     async installRelay(id, options) {
         assert.equal(id,node); assert.equal(options?.actor,'fixture-admin'); assert.ok(granted && !installed);
-        installed=true; hit('install:modeled'); return { nodeId:id,status:'installed',privateSentinel };
+        installed=true;
+        if (hostCounts) {
+            directory={_id:'directory', version:1, generation:'11111111-1111-4111-8111-000000000001',accounts:[]};
+            modelAccount('relay-bootstrap','fixture-bootstrap-password',10);
+        }
+        hit('install:modeled'); return { nodeId:id,status:'installed',privateSentinel };
     },
-    async createRelayAccount(input) { assert.equal(input.login,login); assert.ok(installed && !account); account=true; hit('account-create:modeled');
+    async createRelayAccount(input) {
+        if (accounts) return accounts.create(input);
+        assert.equal(input.login,login); assert.ok(installed && !account); account=true; hit('account-create:modeled');
         return { executionMode:'rebuild',status:'created',login,relayCount:1,privateSentinel }; },
-    async disableRelayAccount(input) { assert.equal(input.login,login); assert.ok(account && !disabled); disabled=true; hit('account-disable:modeled');
+    async disableRelayAccount(input) {
+        if (accounts) return accounts.disable(input);
+        assert.equal(input.login,login); assert.ok(account && !disabled); disabled=true; hit('account-disable:modeled');
         return { executionMode:'rebuild',status:'disabled',login,relayCount:1,sessionsTerminated:0,privateSentinel }; },
-    async previewRemoveRelay(id) { assert.equal(id,node); assert.ok(installed && disabled); hit('remove-preview:modeled'); return estimate; },
-    async confirmRemoveRelay(id, prior) { assert.equal(id,node); assert.equal(prior,estimate); assert.ok(disabled && installed); installed=false; hit('remove:modeled');
+    async previewRemoveRelay(id) {
+        if (removal) {
+            const snapshot=await removal.previewRemoveRelay(id);
+            assert.deepEqual(snapshot,{nodeId:node, accountCount:2, activeSessions:hostCounts[disabled?'after':'active'],
+                activeIpsec:hostCounts[disabled?'ipsecIdle':'ipsecBusy'],confirmable:disabled});
+            hit(disabled?'remove:stock-preview-idle':'remove:stock-preview-busy');
+            return snapshot;
+        }
+        assert.equal(id,node); assert.ok(installed && disabled); hit('remove-preview:modeled'); return estimate;
+    },
+    async confirmRemoveRelay(id, prior) {
+        if (removal) {
+            const result=await removal.confirmRemoveRelay(id,prior);
+            assert.deepEqual([installedState.status,installedState.desiredState,relayUsers.size],['not_installed','absent',0]);
+            assert.equal(directory.accounts.length,2);
+            hit('remove:verified-modeled-postimage');
+            return result;
+        }
+        assert.equal(id,node); assert.equal(prior,estimate); assert.ok(disabled && installed); installed=false; hit('remove:modeled');
         return { nodeId:id, status:'not_installed', privateSentinel }; },
     async execute(input) {
         hit(input.preview ? 'rebuild-preview:modeled' : 'rebuild-apply:modeled');
         const previewId = '8'.repeat(128);
         const ids = input.nodeId ? [input.nodeId] : ['P','R1','A','B'].map(k=>roles.get(k));
         if (!input.preview) assert.equal(input.expectedPreview,previewId);
+        if (hostCounts) {
+            assert.equal(input.linkId,link); assert.equal(input.nodeId,undefined);
+            let rows;
+            try { rows=await aboutProfiles(ids); }
+            catch (error) {
+                const locus=error.stack?.match(/mounted_five_wire\.cjs:(\d+):\d+/)?.[1] ?? 'unknown';
+                console.error('fork-compose-refused', /^REBUILD_[A-Z_]+$/.test(error.code) ? error.code : error.name, locus);
+                throw error;
+            }
+            if (input.preview) composed=rows;
+            else {
+                assert.deepEqual(rows,composed);
+                const { appliedLink }=get('src/services/rebuildAppliedLink');
+                for (const row of links.values()) {
+                    row.set('rebuildApplied',appliedLink(row)); row.set('status','deployed');
+                }
+                hit('fork:modeled-applied-descriptors');
+            }
+            return {allowed:true,previewId,nodes:rows};
+        }
         return { allowed:true, previewId, nodes:ids.map(nodeId=>({ nodeId, profiles:['main','bridge'].map(profile=>({profile,change:'replace',protectedChanged:false})) })) };
     },
     async prepareAppliedProfileSnapshot(id) { assert.equal(id,link); hit('snapshot:modeled'); return { status:'prepared' }; },
@@ -297,15 +604,23 @@ function mountIndex(start, end, vars) {
     const a = source.indexOf(start), b = source.indexOf(end, a);
     assert.ok(a >= 0 && b >= 0 && source.indexOf(start, a+1) === -1);
     const bytes = source.slice(a,b);
-    assert.ok(bytes.trimEnd().endsWith('});') || bytes.trimEnd().endsWith('}));'));
+    assert.ok(bytes.trimEnd().endsWith(');') || bytes.trimEnd().endsWith('});'));
     console.error('stock index slice sha256', createHash('sha256').update(bytes).digest('hex'));
     Function('app','require',...Object.keys(vars),bytes)(app, product, ...Object.values(vars));
 }
 app.disable('x-powered-by');
 app.set('view engine','ejs'); app.set('views',path.join(root,'views'));
-mountIndex('app.use(compression({', '\n\nif (rebuildEnabled)', { compression });
 const l2tp = get('src/routes/panel/rebuildL2tp');
-app.use(l2tp.rebuildL2tpIngress, express.json(), get('src/middleware/mcpJsonLimitError'), express.urlencoded({ extended:true }));
+if (hostCounts) {
+    app.set('trust proxy',1);
+    mountIndex('app.use(helmet({', '\n\n// Access-logs ingest', { helmet:product('helmet'), compression,
+        rebuildEnabled:true, cascadeTopologyClients:get('src/routes/cascadeTopologyClients'), cors:product('cors'),
+        config:{ BASE_URL:'http://fixture.invalid' } });
+} else {
+    mountIndex('app.use(compression({', '\n\nif (rebuildEnabled)', { compression });
+    app.use(l2tp.rebuildL2tpIngress);
+}
+app.use(express.json(), get('src/middleware/mcpJsonLimitError'), express.urlencoded({ extended:true }));
 const session = product('express-session'), store = new session.MemoryStore(), secret = process.env.SESSION_SECRET;
 const signed = product('cookie-signature').sign('fixture-session',secret);
 const csrf = 'a'.repeat(43);
@@ -313,11 +628,18 @@ store.set('fixture-session', { cookie:{ path:'/', httpOnly:true }, sessionStarte
     adminId,adminUsername:'fixture-admin',authVersion:1,panelCsrfToken:csrf });
 const sessions = get('src/services/panelAdminSessions');
 app.use(session({ store, secret, resave:false, saveUninitialized:false }));
-app.use(l2tp.rebuildL2tpSessionCensus, sessions.validatePanelSession, product('cookie-parser')(), get('src/middleware/i18n').i18nMiddleware);
+app.use(l2tp.rebuildL2tpSessionCensus, sessions.validatePanelSession, product('cookie-parser')());
+if (hostCounts) get('src/routes/panel/deletePrecheck').mount(app);
+app.use(get('src/middleware/i18n').i18nMiddleware);
 app.use((_req,res,next) => { Object.assign(res.locals,{ c3Rebuild:true, appVersion:get('package.json').version }); next(); });
 mountIndex('app.use((req, res, next) => {\n    const originalJson', '\n\napp.set(\'view engine\'', {});
 const auth = get('src/middleware/auth');
-app.use('/api', get('src/routes/subscription'));
+const subscriptionRoutes = get('src/routes/subscription');
+if (hostCounts) {
+    const { subscriptionLimiter, applyRateLimits } = get('src/utils/rateLimiters');
+    applyRateLimits({rateLimit:{subscriptionPerMinute:2}}); // bounded fixture setting, real middleware and store
+    mountIndex("app.use('/api/files', subscriptionLimiter)", '\n\n// Marzban legacy-link compatibility', { subscriptionLimiter, subscriptionRoutes });
+} else app.use('/api', subscriptionRoutes);
 app.use('/api/nodes', auth, get('src/routes/nodes'));
 app.use('/api/groups', auth, get('src/routes/groups'));
 app.use('/api/users', auth, get('src/routes/users'));
@@ -338,8 +660,19 @@ const server = app.listen(0,'127.0.0.1',() => {
 server.on('error', err => { console.error(err.name,err.code); process.exitCode=1; });
 function close() {
     server.close(() => {
-        console.error(JSON.stringify({effects,externalAttempts,...(process.env.FIVE_DIAGNOSTICS === '1'&&{diagnostic})}));
-        process.exit(externalAttempts ? 1 : 0);
+        const requiredEffects={
+            'delete-precheck:modeled-lock-read':2, 'fork:stock-compiler-composer-main-geo':2,
+            'admission-confirm':1,
+            'census:modeled-close':4, 'accounts:modeled-ssh-sync':2, 'accounts:modeled-ssh-close':2,
+            'accounts:stock-create/modeled-publish':1, 'accounts:stock-disable/modeled-publish':1,
+            'remove:stock-preview-busy':1, 'remove:stock-preview-idle':1, 'remove:modeled-ssh-census':3,
+            'remove:modeled-ssh-close':3, 'remove:modeled-state-cas':2, 'remove:modeled-commit':2,
+            'remove:stock-planner/modeled-ssh-prepare':1, 'remove:modeled-ssh-effect':1,
+            'remove:verified-modeled-postimage':1,
+        };
+        const countsMatch=!hostCounts || (censusCount===4 && Object.entries(requiredEffects).every(([key,n])=>effects[key]===n));
+        console.error(JSON.stringify({effects,externalAttempts,countsMatch,...(process.env.FIVE_DIAGNOSTICS === '1'&&{diagnostic})}));
+        process.exit(externalAttempts || !countsMatch ? 1 : 0);
     });
     server.closeAllConnections();
 }

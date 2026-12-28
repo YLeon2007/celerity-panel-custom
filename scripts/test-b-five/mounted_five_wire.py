@@ -20,9 +20,12 @@ P.add_argument('--out', type=Path, required=True)
 P.add_argument('--node', required=True)
 P.add_argument('--app', type=Path, default=Path(__file__).resolve().parents[2])
 P.add_argument('--reader', type=Path, help='Directory containing vm_panel.py; default: app/scripts/test-b-five')
+P.add_argument('--retained', type=Path, help='Read the exact retained trial (stock replay extension)')
 P.add_argument('--continuation', action='store_true')
 P.add_argument('--managed-controls', action='store_true', help='Also sample the non-ordinary optional agent status/Sync calls')
 args = P.parse_args()
+if args.retained and (args.mode != 'stock' or args.continuation or args.managed_controls):
+    P.error('--retained requires stock ordinary mode')
 root = args.app.resolve()
 sys.path.insert(0, str(args.reader or root/'scripts/test-b-five'))
 import vm_panel as panel
@@ -69,10 +72,22 @@ out.mkdir(mode=0o700)
 state = out/'state'
 state.mkdir(mode=0o700)
 os.environ.update(FIVE_STATE=str(state), FIVE_APP=str(root), TMPDIR=str(state))
+host = None
+os.environ.pop('FIVE_HOST_COUNTS', None)
+if args.retained:
+    from mounted_five_wire_host import replay
+    require(os.environ.get('FIVE_OUTER_NET') != os.readlink('/proc/self/ns/net') and os.environ.get('FIVE_OUTER_NET'), 'HOST_REPLAY_NETNS')
+    def ip(*params):
+        return subprocess.run(['/usr/sbin/ip',*params],check=True,capture_output=True,timeout=2).stdout
+    require([row['ifname'] for row in json.loads(ip('-j','link','show'))]==['lo'] and
+            all(not ip(family,'route','show') for family in ('-4','-6')), 'HOST_REPLAY_LOOPBACK_ONLY')
+    host = replay(root, args.retained)
+    (out/'host.json').write_text(json.dumps(host, indent=2)+'\n')
+    os.environ['FIVE_HOST_COUNTS'] = json.dumps(host['samples'])
 server_script = Path(__file__).with_name('mounted_five_wire.cjs')
 log = (out/'server.log').open('x', encoding='utf-8')
 conf = (out/'run.json').open('x', encoding='utf-8')
-json.dump({'mode':args.mode,'continuation':args.continuation,'managedControls':args.managed_controls,'app':str(root), 'node':args.node,
+json.dump({'mode':args.mode,'retainedHostReplay':host is not None,'continuation':args.continuation,'managedControls':args.managed_controls,'app':str(root), 'node':args.node,
     'argv':[sys.executable,'-B',*sys.argv], 'driverSha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
     'fixtureSha256':hashlib.sha256(server_script.read_bytes()).hexdigest(),
     'reader':str(Path(panel.__file__).resolve()),'readerSha256':hashlib.sha256(Path(panel.__file__).read_bytes()).hexdigest(),
@@ -112,7 +127,9 @@ class RawHeaderTap:
             key, value = line.split(':', 1)
             fields.setdefault(key.lower(), []).append(value.strip())
         observed = {k:fields.get(k.lower(),[]) for k in ('Content-Type','Content-Length',
-                    'Transfer-Encoding','Content-Encoding','Vary','Cache-Control','ETag','Location')}
+                    'Transfer-Encoding','Content-Encoding','Vary','Cache-Control','ETag','Location',
+                    'Referrer-Policy','X-Content-Type-Options','Access-Control-Allow-Origin','Access-Control-Allow-Credentials',
+                    'Retry-After','Allow')}
         observation.update(status=int(status.split(' ',2)[1]), headers=observed,
                            chunked=observed['Transfer-Encoding']==['chunked'])
         self.header = None
@@ -136,7 +153,9 @@ class ObserveConnection(real_connection):
     def getresponse(self):
         reply = super().getresponse()
         observation.update(status=reply.status, headers={k:reply.headers.get_all(k, []) for k in (
-            'Content-Type','Content-Length','Transfer-Encoding','Content-Encoding','Vary','Cache-Control','ETag','Location')},
+            'Content-Type','Content-Length','Transfer-Encoding','Content-Encoding','Vary','Cache-Control','ETag','Location',
+            'Referrer-Policy','X-Content-Type-Options','Access-Control-Allow-Origin','Access-Control-Allow-Credentials',
+            'Retry-After','Allow')},
             chunked=reply.chunked,bodyReadCalls=0)
         read=reply.read
         def observe_read(*a,**k):
@@ -147,24 +166,25 @@ class ObserveConnection(real_connection):
 
 def req(label, method, path, status=200, body=None, *, typ='application/json', validator=None, anonymous=False,
         origin=True, no_store=False, tag=None, journal=None, continuation=False, credit='stock-route',
-        group='ordinary', model_input=False):
+        group='ordinary', model_input=False, redacted_path=None, no_session=False, csrf_ok=True, origin_override=None,
+        encoded=None):
     headers = {'Connection':'close'}
     if origin or anonymous:
         headers['Accept']=typ
     if anonymous:
         headers['User-Agent'] = 'C3-TestB-Five/1'
-    else:
+    elif not no_session:
         headers.update(Cookie=ready['cookie'])
-        if origin:
-            headers.update({'Sec-Fetch-Site':'same-origin','Origin':f'http://127.0.0.1:{ready["port"]}'})
-    raw = json.dumps(body,sort_keys=True,separators=(',',':'),allow_nan=False).encode() if body is not None else None
+    if origin and not anonymous:
+        headers.update({'Sec-Fetch-Site':'same-origin','Origin':origin_override or f'http://127.0.0.1:{ready["port"]}'})
+    raw = encoded if encoded is not None else json.dumps(body,sort_keys=True,separators=(',',':'),allow_nan=False).encode() if body is not None else None
     if raw is not None: headers['Content-Type']='application/json'
-    if method != 'GET': headers['X-CSRF-Token']=ready['csrf']
+    if method != 'GET': headers['X-CSRF-Token']=ready['csrf'] if csrf_ok else 'z'*43
     if tag: headers['If-Match']=tag
     if journal: headers.update({'X-Rebuild-Operation-Id':journal,'X-Rebuild-Operation-Journal':'1'})
     if continuation: headers['x-rebuild-l2tp-install-continuation']='1'
     observation.clear()
-    shown = path if not anonymous else '/api/files/[fixture-token]?format=raw'
+    shown = redacted_path or (path if not anonymous else '/api/files/[fixture-token]?format=raw')
     row = {'case':label,'method':method,'path':shown,'requestHeaderNames':sorted(headers),
         'requestBodyKeys':sorted(body) if type(body) is dict else None,'requestBytes':len(raw or b''),'credit':credit,'group':group}
     if model_input:
@@ -177,6 +197,9 @@ def req(label, method, path, status=200, body=None, *, typ='application/json', v
         row.update(bodyBytes=len(data), bodySha256=hashlib.sha256(data).hexdigest(),parser='accepted')
         require(code==status,'STATUS_EXPECTED')
         require((meta['content-type'] or '').partition(';')[0].lower()==typ,'RESPONSE_TYPE')
+        if host:
+            require(observation['headers']['Referrer-Policy']==['same-origin'] and
+                    observation['headers']['X-Content-Type-Options']==['nosniff'],'HELMET')
         if no_store: require('no-store' in {v.strip().lower() for v in (meta['cache-control'] or '').split(',')},'NO_STORE')
         lengths=observation['headers']['Content-Length']
         if lengths: require(lengths==[str(len(data))],'RESPONSE_LENGTH')
@@ -185,6 +208,8 @@ def req(label, method, path, status=200, body=None, *, typ='application/json', v
         if validator:
             require(validator(value),'DTO_REJECTED')
         row.update(dto=('matched' if validator else 'decoded'), keys=(sorted(value) if type(value) is dict else None))
+        if label.startswith('session-census-'):
+            row['activeSessions']=value['activeSessions']
         if credit in ('stock-route/model-identity','stock-route/model-report','stock-route/model-snapshot',
                 'stock-route/model-managed-sync') or label in ('setup-P','setup-R1','setup-R2'):
             row['dtoProvenance']='partly-or-wholly-modeled-service-result'
@@ -192,6 +217,10 @@ def req(label, method, path, status=200, body=None, *, typ='application/json', v
             row['dtoProvenance']='stock-route-or-renderer-over-modeled-input'
         return value
     except Exception as e:
+        if (host and label=='census-head-denied' and str(e)=='PANEL_HTTP_FRAMING' and observation.get('status')==405
+                and observation.get('bodyReadCalls')==0 and validator(b'')):
+            row.update(parser='head-framing-refusal-verified',dto='not-applicable')
+            return None
         row['error']=str(e) if re.fullmatch(r'[A-Z_]{3,72}',str(e)) else type(e).__name__
         if 'parser' not in row: row['parser']='rejected'
         row.setdefault('dto','not-checked' if row['parser']=='rejected' else 'mismatch')
@@ -211,7 +240,9 @@ def go():
     req('panel-mode','GET',rebuild+'/mode',validator=lambda x: exact(x,{'mode':'rebuild'}), origin=False,group='bootstrap')
     req('panel-csrf','GET',rebuild+'/csrf-token',validator=lambda x: exact(x,{'csrfRequired':True,'csrfToken':ready['csrf']}),
         origin=False,no_store=True,group='bootstrap')
-    req('opening-cards','GET','/api/nodes',validator=lambda x: type(x) is list and not x)
+    req('opening-cards','GET','/api/nodes',validator=lambda x: type(x) is list and not x and (not host or (
+        observation['headers']['Access-Control-Allow-Origin']==['http://fixture.invalid'] and
+        observation['headers']['Access-Control-Allow-Credentials']==['true'])))
     pin='SHA256:'+'A'*43
     tag='"'+'e'*64+'"'
     for role, nid in ids.items():
@@ -324,14 +355,55 @@ def go():
     if confirmed and args.continuation: install={'continuationTicket':confirmed['continuationTicket']}
     req('install','POST',relay+'/install',body=install,no_store=True,model_input=not confirmed,
         validator=lambda x:exact(x,{'executionMode':'rebuild','status':'installed','nodeId':node}),credit='stock-route/model-install')
+    account_credit='stock-route/stock-account-planner/modeled-ssh-and-store' if host else 'stock-route/model-account'
     req('account-create','POST',acct+'/create',201,{'login':login,'password':'q'*32},no_store=True,
-        validator=lambda x:exact(x,{'executionMode':'rebuild','status':'created','login':login,'relayCount':1}),credit='stock-route/model-account')
+        validator=lambda x:exact(x,{'executionMode':'rebuild','status':'created','login':login,'relayCount':1}),credit=account_credit)
     req('psk-reveal','POST',relay+'/psk/reveal',body={},no_store=True,
         validator=lambda x:exact(x,{'secret':'s'*32}) and not observation['headers']['ETag'],credit='stock-route/model-secret')
+    census_path=relay+'/session-census'
+    if host:
+        def refused(code):
+            return lambda x: exact(x, {'error':{'code':code}}) and not observation['headers']['Access-Control-Allow-Origin']
+        negative='mounted-negative-control'
+        req('census-get-denied','GET',census_path,405,no_store=True,group=negative,
+            validator=lambda x:refused('METHOD_NOT_ALLOWED')(x) and observation['headers']['Allow']==['POST'])
+        req('census-head-denied','HEAD',census_path,405,no_store=True,group=negative,
+            validator=lambda x:x==b'' and observation['headers']['Allow']==['POST'] and
+                    observation['headers']['Content-Length']==['39'] and not observation['headers']['Transfer-Encoding'] and
+                    observation['headers']['Cache-Control']==['no-store'] and not observation['headers']['Access-Control-Allow-Origin'])
+        req('census-no-session','POST',census_path,403,{},no_store=True,no_session=True,group=negative,
+            validator=refused('REBUILD_L2TP_SESSION_REQUIRED'))
+        req('census-wrong-csrf','POST',census_path,403,{},no_store=True,csrf_ok=False,group=negative,
+            validator=lambda x:x.get('code')=='CSRF_TOKEN_INVALID' and not observation['headers']['Access-Control-Allow-Origin'])
+        req('census-foreign-origin','POST',census_path,403,{},no_store=True,origin_override='http://foreign.invalid',group=negative,
+            validator=lambda x:x.get('code')=='CSRF_ORIGIN_INVALID' and not observation['headers']['Access-Control-Allow-Origin'])
+        req('census-malformed-json','POST',census_path,400,no_store=True,encoded=b'{"x":0,"x":1}',group=negative,
+            validator=lambda x:exact(x,{'error':{'code':'REBUILD_INVALID_REQUEST'}}) and not observation['headers']['Access-Control-Allow-Origin'])
+        req('census-body-limit','POST',census_path,400,no_store=True,encoded=b'{' + b' '*1024 + b'}',group=negative,
+            validator=lambda x:exact(x,{'error':{'code':'REBUILD_INVALID_REQUEST'}}))
+        precheck='/panel/delete-precheck/node/'+('0'*24)
+        req('delete-precheck-no-session','GET',precheck,403,no_store=True,no_session=True,group=negative,
+            validator=refused('panel-session-required'))
+        req('delete-precheck-invalid-target','GET','/panel/delete-precheck/node/invalid',400,no_store=True,group=negative,
+            validator=refused('invalid-target'))
+        req('delete-precheck-exact-absence','GET',precheck,no_store=True,group='mounted-control',
+            validator=lambda x:x.get('target',{}).get('presence') == 'absent' and not observation['headers']['ETag']
+                               and not observation['headers']['Access-Control-Allow-Origin'])
     for i,n in enumerate((0,1,0)):
         req('session-census-'+str(i),'POST',relay+'/session-census',body={},no_store=True,
-            validator=lambda x:exact(x,{'nodeId':node,'activeSessions':n}),credit='stock-route/model-census')
+            validator=lambda x:exact(x,{'nodeId':node,'activeSessions':n}),credit=(
+                ['stock-route/host-parser/modeled-idle','stock-route/host-parser/retained-active','stock-route/host-parser/modeled-drain'][i]
+                if host else 'stock-route/model-census'))
         if i==1:
+            if host:
+                def no_remove_ticket(html):
+                    try:
+                        remove_ticket(html,node)
+                    except AssertionError as error:
+                        return str(error)=='FIVE_REMOVE_PREVIEW'
+                    return False
+                req('remove-preview-busy','GET','/panel/nodes/'+node,typ='text/html',no_store=True,
+                    validator=no_remove_ticket,credit='stock-route/stock-ejs/remove-planner/modeled-ssh',group='mounted-negative-control')
             req('profile-snapshot','POST',rebuild+'/applied-profile-snapshot',body={'linkId':lid},
                 validator=lambda x:exact(x,{'status':'prepared'}),credit='stock-route/model-snapshot')
             # Wire predicate from applied_login; independent MAIN/PID/readback is not modeled as passing.
@@ -347,23 +419,41 @@ def go():
                         {'type':['tcp'],'security':['none'],'encryption':['none']}))
             req('subscription-raw','GET','/api/files/'+token+'?format=raw',typ='text/plain',anonymous=True,
                 validator=subscription_dto,credit='stock-route/model-publication')
+            if host:
+                # Arm stock shared limiter last in this bucket; no sleep or configured cap outside this process.
+                probe='/api/files/'+token+'?format=raw'
+                req('subscription-limit-allowed','GET',probe,typ='text/plain',anonymous=True,
+                    validator=subscription_dto,group='mounted-control')
+                req('subscription-limited','GET',probe,429,typ='text/plain',anonymous=True,group='mounted-negative-control',
+                    validator=lambda raw:raw==b'# Too many requests' and observation['headers']['Retry-After']==['60'])
     req('session-census-unavailable-control','POST',relay+'/session-census',body={},no_store=True,
         validator=lambda x:exact(x,{'nodeId':node,'activeSessions':None}),credit='stock-route/model-census-unavailable',
         group='modeled-negative-control')
     req('account-disable','POST',acct+'/disable',body={'login':login},no_store=True,
         validator=lambda x:exact(x,{'executionMode':'rebuild','status':'disabled','login':login,'relayCount':1,'sessionsTerminated':0}),
-        credit='stock-route/model-account')
+        credit=account_credit)
     html=req('remove-preview-html','GET','/panel/nodes/'+node,typ='text/html',no_store=True,
-        validator=lambda x:literal(hex64,remove_ticket(x,node)),credit='stock-route/stock-ejs/model-estimate')
+        validator=lambda x:literal(hex64,remove_ticket(x,node)),credit=(
+            'stock-route/stock-ejs/remove-planner/modeled-ssh' if host else 'stock-route/stock-ejs/model-estimate'))
     if html:
         ticket=remove_ticket(html,node)
         req('remove','POST',relay+'/remove',body={'decision':'confirm','ticket':ticket},no_store=True,
-            validator=lambda x:exact(x,{'executionMode':'rebuild','status':'not_installed','nodeId':node}),credit='stock-route/model-remove')
+            validator=lambda x:exact(x,{'executionMode':'rebuild','status':'not_installed','nodeId':node}),
+            credit='stock-route/remove-planner/modeled-ssh-and-commit' if host else 'stock-route/model-remove')
+        if host:
+            req('remove-spent-ticket-denied','POST',relay+'/remove',409,{'decision':'confirm','ticket':ticket},no_store=True,
+                validator=lambda x:exact(x,{'error':{'code':'REBUILD_L2TP_REMOVE_CONFIRMATION_REQUIRED'}}),group='mounted-negative-control')
     else:
         emit({'case':'remove','group':'ordinary','unavailable':'no real ticket extracted from prior HTML'})
-    # A separate, deliberately modeled unknown. This is never an authorization nor a retry of the confirmed input.
-    req('admission-confirm-unknown-control','POST',relay+'/admission/confirm',503,{'challenge':'f'*64},no_store=True,
-        validator=lambda x:exact(x,{'error':'Internal Server Error'}),credit='stock-route/model-unknown/sanitizer',group='modeled-negative-control')
+    if host:
+        # Shared effect budget: the two previews and spent-ticket control also count.
+        req('l2tp-effect-budget-limited','POST',relay+'/admission/confirm',429,{'challenge':'f'*64},typ='text/html',no_store=True,
+            validator=lambda x:x==b'Too many requests, please try again later.' and observation['headers']['Retry-After']==['60'],
+            group='mounted-negative-control')
+    else:
+        # Deliberately modeled unknown, neither authorization nor a retry of the confirmed input.
+        req('admission-confirm-unknown-control','POST',relay+'/admission/confirm',503,{'challenge':'f'*64},no_store=True,
+            validator=lambda x:exact(x,{'error':'Internal Server Error'}),credit='stock-route/model-unknown/sanitizer',group='modeled-negative-control')
 
 try:
     require(bool(select.select([server.stdout],[],[],10)[0]),'SERVER_READY_TIMEOUT')
@@ -383,7 +473,6 @@ finally:
         server.kill(); server.wait(); raise
     wire.close(); log.close()
 
-require(server.returncode==0,'SERVER_EXIT')
 require(len(rows)==len({r['case'] for r in rows}),'CASE_DUPLICATE')
 red=[r['case'] for r in rows if r.get('parser')=='rejected' and r.get('error')=='PANEL_HTTP_FRAMING' and r.get('chunked')
     and r.get('status')==200 and r.get('bodyReadCalls')==0 and r['headers']['Transfer-Encoding']==['chunked']
@@ -391,14 +480,19 @@ red=[r['case'] for r in rows if r.get('parser')=='rejected' and r.get('error')==
 expected_red=['admission-probe','admission-verify','admission-confirm','psk-reveal',
     *[f'session-census-{i}' for i in range(3)],'session-census-unavailable-control']
 errors=[r['case'] for r in rows if (r.get('error') and not (args.mode=='fixed-red' and r['case'] in red)) or 'unavailable' in r]
+if server.returncode!=0:
+    errors.append('SERVER_EXIT')
 if args.mode=='fixed-red' and red!=expected_red:
     errors.append('WRONG_RED_ROSTER')
-if args.mode=='stock' and [r['case'] for r in rows if r.get('chunked')] != expected_red:
+expected_stock=expected_red[:4]+['delete-precheck-exact-absence']+expected_red[4:] if host else expected_red
+if args.mode=='stock' and [r['case'] for r in rows if r.get('chunked')] != expected_stock:
     errors.append('WRONG_STOCK_CHUNKED_ROSTER')
-summary={'nodeVersion':ready['nodeVersion'],'mode':args.mode,'cases':len(rows),'dto':dict(Counter(r.get('dto','not-sent') for r in rows)),
+summary={'nodeVersion':ready['nodeVersion'],'mode':args.mode,'cases':len(rows),'serverExit':server.returncode,
+    'dto':dict(Counter(r.get('dto','not-sent') for r in rows)),
     'groups':dict(Counter(r['group'] for r in rows)),
     'dtoProvenance':dict(Counter(r['dtoProvenance'] for r in rows if 'dtoProvenance' in r)),
     'chunked':[r['case'] for r in rows if r.get('chunked')],'strictChunkedRefusals':red,
+    'headFramingRefusals':[r['case'] for r in rows if r.get('parser')=='head-framing-refusal-verified'],
     'unavailable':{r['case']:r['unavailable'] for r in rows if 'unavailable' in r},'errors':errors}
 (out/'summary.json').write_text(json.dumps(summary,indent=2)+'\n')
 print(json.dumps(summary,sort_keys=True))

@@ -44,3 +44,37 @@ Each named directory under `D` contains `run.json` (argv, namespace, hashes), `s
 | `fixed-on-base-final` | 71 | 63 | 8 | 1 (strict gate refused base) |
 
 Of the default 71 cases, 67 are ordinary, two are bootstrap reads and two are modeled negative controls. All eight refused replies were HTTP 200, `Transfer-Encoding: chunked`, without `Content-Length` or `Content-Encoding`: admission probe/verify/confirm, PSK reveal, census 0/1/0, and the separate unavailable census. All other 63 replies had one exact `Content-Length`, including Install, account create/Disable, actual removal preview HTML, Remove and anonymous raw subscription. No fixed product candidate was applied or tested in these receipts.
+
+## Retained ordinary replay (pinned PPP parser tree)
+
+Use a disposable clone of `9c9713a3e43f8c82aa2bc5491f2471621b871274` / tree
+`933794754fdda25faa999160858ed0be2da26211` with only these fixture changes. Use
+the existing dependency symlink, set `NODE_PATH=/home/leon/c3-1677-fork-simple/node_modules`
+in the scrubbed environment, and add the following arguments to the invocation
+above (adjust `archive` in the script path to your clone's name):
+
+```sh
+--retained /home/leon/c3-14-writer-design/ab-archive/170-testb/03-five-ordinary-retry
+```
+
+Use `MODE=stock`. Run separately with
+`/home/leon/c3-tools/node-v20.20.2/bin/node` and `/home/leon/.hermes/node/bin/node`
+in fresh output directories/namespaces. `--retained` excludes strict,
+continuation and managed modes. The Python and Node halves both verify private
+loopback-only networking. No real runtime effects are permitted; the Node
+fixture rejects and counts outbound connects and application subprocesses.
+
+| Stage | Executed stock behavior | Retained/model boundary |
+| --- | --- | --- |
+| Host census → mounted reply | `session_sample`, `ipsec_status_inventory`, majority-shaped census reader/guards, CHAP projection and HTTP response | The active R1 argv tail, IPCP endpoint/interface, `/proc/net/pppol2tp` and two directional XFRM rows are retained. The parser checks that IPCP differs from the argv slot. Process ownership, cgroup, pidfds, ioctl, stamps, pool and idle snapshots are modeled. A pre-dial zero event and P-side LAC stop receipt do not provide raw idle R1 inputs or a post-stop R1 zero. `statusall` is explicitly synthetic; XFRM directions are not an IKE status census. Reply: `0 → 1 → 0`, plus separate unavailable `null`. |
+| Setup / Main and Geo | Stock role dispatcher and MAIN generator; bridge seed literal; stock chain draft, link-key preparation, compiler, composer and profile-diff code exercised inside mounted Preview/Apply. Check subscriber on P MAIN, P→R1 and ordered R1 Geo→A/Default→B rules. | Setup host/health, actual profile application, transaction/journal backing, Applied/profile snapshot and persistence are modeled. No native MAIN file, PID, listener, sidecar or Main/Geo HTTPS observation. Ordinary does not run reserve Add/Delete or a cut. |
+| Account create / disable; Preview / Remove | Stock account planner, exact CHAP check/sync boundary, busy Preview with no ticket, idle Preview EJS and exact extracted ticket, stock Remove planner with fresh census, reservation and settlement, reused ticket refused | Mocked Install/grant/PSK and account store. Synthetic transport ACKs and transaction-shaped model, with checked account reprojection removal and retained logical directory. No actual daemon restart, CHAP write, session termination or installed-host removal. |
+| Panel wire | Original `index.js` Helmet, compression, CORS, delete-precheck no-store, subscription-limiter registration and sanitizer. Check headers, exact-absence delete precheck, census method/session/CSRF/origin/body bounds, anonymous raw subscription joined by subscriber UUID to P's composed MAIN, and both 429s. | The raw subscription traverses the real renderer over modeled business rows, not a live login. Subscription limit is set to two in this process through stock settings; shared L2TP limit stays at 10. HEAD gets 405/`Allow: POST` and the stock complete reader rejects the HEAD frame before reading a body (not a DTO check). |
+
+`host.json` records only boolean provenance, small counts and input/source
+digests, including the LAC stop which is independent of relay idle. Only that
+safe count projection crosses to the Node process. Do not include the private
+startup handshake, archived argv/journal/XFRM text, passwords, cookies, tickets,
+raw subscription URI or produced MAIN bytes in evidence. The previous ordinary
+framing matrix remains a separate regression; the retained arm adds the real
+delete-precheck response to the original eight chunked replies.
