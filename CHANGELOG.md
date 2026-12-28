@@ -1,5 +1,28 @@
 # Changelog
 
+## v1.6.107 · Порты, PPP и IPv6 / Ports, PPP and IPv6
+
+### RU
+
+- В 1.6.106 проверка порта на части узлов отвечала «не проверено», если `ss` показывал имя интерфейса рядом с адресом. Теперь панель разбирает такие строки и считает порт занятым независимо от интерфейса.
+- Подсчёт PPP-сессий, изменение учётных записей и удаление L2TP больше не отказывают из-за старого неактивного блока CHAP, если его исходные байты подтверждает квитанция установки. Старый блок сохраняется.
+- В мастере можно проверить доступность IPv6-адреса второго узла с узла, который открывает соединение. Проверка использует уже открытый TCP-порт SSH и ничего не говорит о порте будущей связи.
+- Трафик и подписку после применения цепочки панель пока не проверяет.
+
+### EN
+
+- In 1.6.106, the port check reported “not checked” on some nodes when `ss` printed an interface name with the address. The panel now parses those rows and treats the port as occupied regardless of interface.
+- Counting PPP sessions, changing accounts and removing L2TP no longer fail because of an old inactive CHAP block when its original bytes are proved by the installation receipt. The old block is preserved.
+- In the wizard, you can check whether the node that opens the connection can reach its peer's IPv6 address. This uses an already open SSH TCP port and does not check the future link port.
+- The panel does not yet verify traffic or subscriptions after applying a chain.
+
+### zh-CN
+
+- 在 1.6.106 中，如果 `ss` 在地址旁显示接口名称，部分节点的端口检查会返回“未检查”。现在面板能解析这些记录，无论套接字绑定到哪个接口，均将该端口视为已占用。
+- 如果安装回执能证明旧的非活动 CHAP 块仍保留原始字节，统计 PPP 会话、修改账号和移除 L2TP 不再因此失败。旧块会保留。
+- 向导可检查发起连接的节点能否访问对端的 IPv6 地址。检查使用已打开的 SSH TCP 端口，不检查未来链路的端口。
+- 应用链路后，面板暂不验证流量或订阅。
+
 ## v1.6.106 · Проверки цепочки и PPP / Chain and PPP checks
 
 ### RU
