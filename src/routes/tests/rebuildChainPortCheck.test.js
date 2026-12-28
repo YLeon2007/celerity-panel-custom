@@ -5,7 +5,7 @@ const test = require('node:test');
 const Module = require('node:module');
 const express = require('express');
 const { createAdminAdmission } = require('../../services/panelAdminAdmission');
-const { checkAccountPorts, portRefusalForError } = require('../../services/rebuildAccountPortPreview');
+const { parseListenerInventory, checkAccountPorts, portRefusalForError } = require('../../services/rebuildAccountPortPreview');
 const { issuePanelCsrfToken } = require('../panel/csrf');
 const { request } = require('../../services/tests/helpers/rebuildPanelRequest');
 const path = '/api/cascade/rebuild/chain-ports/check';
@@ -16,10 +16,12 @@ const tcp = 'tcp LISTEN 0 32 [::]:10086 [::]:*\n';
 const udp = 'udp UNCONN 0 0 0.0.0.0:10087 0.0.0.0:*\n';
 const complete = { code: 0, stderr: '', stdout: tcp + udp };
 const scoped = { ...complete, stdout: complete.stdout + [
-    'udp UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:*\n',
+    'udp UNCONN 0 0 127.0.0.53%lo:53 [fe80::a]%eth0:*\n',
     'tcp LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:*\n',
-    'udp UNCONN 0 0 [fe80::a]%eth0:546 [::]:*\n',
-    'tcp LISTEN 0 32 [fe80::b%abcdefghijklmno]:544 [::]:*\n',
+    'udp UNCONN 0 0 [fe80::a]%eth0:546 [fe80::a%eth0]:*\n',
+    'tcp LISTEN 0 32 [fe80::a%eth0]:544 fe80::b%vlan.42@port-1:0\n',
+    'tcp LISTEN 0 32 fe80::b%abcdefghijklmno:545 192.0.2.1%a:*\n',
+    `udp UNCONN 0 0 fe80::b%${'é'.repeat(7)}x:547 192.0.2.1%lo:1234\n`,
 ].join('') };
 const body = { sourceId: P, targetId: G, mode: 'reverse', tunnelTransport: 'tcp', tunnelPort: 10086, candidates: [10087, 10088] };
 
@@ -188,11 +190,12 @@ test('an alternate is withheld when every requested candidate is occupied on the
     assert.deepEqual(JSON.parse(alternate.body), verdict(P, 'udp', 10087, 'occupied', 10089));
 });
 
-test('complete scoped IPv4 and both bracketed IPv6 inventories count the port regardless of device', async t => {
+test('complete scoped IPv4 and IPv6 inventories count the port regardless of device', async t => {
     const f = fixture(t, { reply: scoped });
     for (const [tunnelTransport, protocol, tunnelPort, state] of [
         ['tcp', 'tcp', 53, 'occupied'], ['kcp', 'udp', 53, 'occupied'],
         ['kcp', 'udp', 546, 'occupied'], ['tcp', 'tcp', 544, 'occupied'],
+        ['tcp', 'tcp', 545, 'occupied'], ['kcp', 'udp', 547, 'occupied'],
         ['tcp', 'tcp', 546, 'free'],
     ]) {
         const response = await f.send({ ...body, tunnelTransport, tunnelPort, candidates: [] });
@@ -201,13 +204,58 @@ test('complete scoped IPv4 and both bracketed IPv6 inventories count the port re
     }
 });
 
-test('a malformed interface on an unrelated socket still invalidates the whole listener inventory', async t => {
-    for (const address of ['127.0.0.53%', '[fe80::a%]', '[fe80::a]%', '[fe80::a]%abcdefghijklmnop',
-        '[fe80::a%abcdefghijklmnop]', 'fe80::a%abcdefghijklmnop', '%lo', '[]%lo', '*%lo',
-        '127.0.0.53%bad/name', '127.0.0.53%bad name', '[fe80::a%lo]%eth0']) {
-        await t.test(address, async sub => {
-            const f = fixture(sub, { reply: { ...complete, stdout: complete.stdout + `udp UNCONN 0 0 ${address}:53 0.0.0.0:*\n` } });
-            assert.deepEqual(JSON.parse((await f.send()).body), verdict(P, 'tcp', 10086, 'not-checked'));
+test('a malformed interface in either endpoint of an unrelated row invalidates the whole inventory', async t => {
+    for (const address of [
+        '127.0.0.53%', '[fe80::a%]', '[fe80::a]%', '%lo', '[]%lo', '*%lo',
+        '[127.0.0.53%lo]', '[127.0.0.53]%lo',
+        '127.0.0.53%bad/name', '127.0.0.53%bad name', '127.0.0.53%bad\x00name', '127.0.0.53%bad\u0085name',
+        '127.0.0.53%lo%eth0', 'fe80::a%lo%eth0', '[fe80::a%lo%eth0]', '[fe80::a]%lo%eth0', '[fe80::a%lo]%eth0',
+        '[fe80::a]%lo]', '[fe80::a%lo]]', 'fe80::a%lo[', '[fe80::a]junk%lo',
+        '127.0.0.53%foo:bar', 'fe80::a%foo:bar', '[fe80::a%foo:bar]', '[fe80::a]%foo:bar',
+        '127.0.0.53%abcdefghijklmnop', 'fe80::a%abcdefghijklmnop', '[fe80::a%abcdefghijklmnop]', '[fe80::a]%abcdefghijklmnop',
+        `127.0.0.53%${'é'.repeat(8)}`, `fe80::a%${'é'.repeat(8)}`, `[fe80::a%${'é'.repeat(8)}]`, `[fe80::a]%${'é'.repeat(8)}`,
+    ]) {
+        for (const [slot, endpoints] of [['local', `${address}:53 0.0.0.0:*`], ['peer', `127.0.0.53:53 ${address}:*`]]) {
+            await t.test(`${slot} ${JSON.stringify(address)}`, async sub => {
+                const reply = { ...complete, stdout: complete.stdout + `udp UNCONN 0 0 ${endpoints}\n` };
+                const f = fixture(sub, { reply });
+                const occupied = await f.send();
+                const free = await f.send({ ...body, tunnelPort: 10089 });
+                assert.equal(occupied.status, 200);
+                assert.equal(free.status, 200);
+                assert.deepEqual([JSON.parse(occupied.body), JSON.parse(free.body)], [
+                    verdict(P, 'tcp', 10086, 'not-checked'), verdict(P, 'tcp', 10089, 'not-checked'),
+                ]);
+            });
+        }
+    }
+});
+
+test('unscoped endpoints keep the existing wildcard and numeric port grammar', () => {
+    const parse = stdout => parseListenerInventory({ ...complete, stdout });
+    assert.deepEqual(parse([
+        'tcp LISTEN 0 00 *:1 *:0\n',
+        'tcp LISTEN 0 32 [192.0.2.1]:65535 [::]:*\n',
+        'udp UNCONN 0 0 :::53 192.0.2.1:65535\n',
+        'udp UNCONN 00 0 [::ffff:192.0.2.1]:54 *:*\n',
+    ].join('')), { tcp: new Set([1, 65535]), udp: new Set([53, 54]) });
+    const unconfirmed = { code: 'REBUILD_L2TP_ACCOUNT_PORTS_UNCONFIRMED' };
+    for (const [local, peer] of [
+        ['*:0', '*:0'], ['*:*', '*:*'], ['*:01', '*:*'], ['*:+1', '*:*'], ['*:65536', '*:*'],
+        ['*:1', '*:01'], ['*:1', '*:+1'], ['*:1', '*:65536'],
+    ]) {
+        assert.throws(() => parse(`tcp LISTEN 0 32 ${local} ${peer}\n`), unconfirmed);
+    }
+});
+
+test('L2TP account port check refuses an unknown census even before comparing account ports', async () => {
+    for (const endpoints of ['127.0.0.53%lo%eth0:53 *:*', '127.0.0.53:53 [fe80::a]%lo]:*']) {
+        const transport = { async observeAccountPorts() {
+            return { ...complete, stdout: complete.stdout + `udp UNCONN 0 0 ${endpoints}\n` };
+        } };
+        await assert.rejects(checkAccountPorts([{ port: 10090 }], transport), error => {
+            assert.deepEqual(portRefusalForError(error), { code: 'REBUILD_L2TP_ACCOUNT_PORTS_UNCONFIRMED' });
+            return true;
         });
     }
 });

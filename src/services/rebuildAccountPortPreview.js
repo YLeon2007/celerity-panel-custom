@@ -29,8 +29,12 @@ function endpointPort(endpoint, peer) {
         const ip = outside ? outside[1] : zone === -1 ? literal : literal.slice(0, zone);
         const device = outside ? outside[2] : zone === -1 ? null : literal.slice(zone + 1);
         const family = isIP(ip);
-        if (!family || (device !== null && (!/^[^\s/\x00]{1,15}$/u.test(device)
-            || ((bracketed || outside) && family !== 6)))) return;
+        if (!family) return;
+        if (device !== null) {
+            // IFNAMSIZ counts bytes and includes the NUL terminator. Reject Unicode whitespace too.
+            if (device === '' || Buffer.byteLength(device) > 15 || /[\s\p{White_Space}/%[\]:\x00]/u.test(device)) return;
+            if ((bracketed || outside) && family !== 6) return;
+        }
     }
     if (peer && (service === '*' || service === '0')) return 0;
     if (/^[1-9][0-9]{0,4}$/.test(service) && validPort(Number(service))) return Number(service);
