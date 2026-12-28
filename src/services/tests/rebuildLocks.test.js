@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 const test=require('node:test');const assert=require('node:assert/strict');
 const {withNodes,withNode,withIdleNodes,makeLocks}=require('../rebuildLocks');
 
@@ -10,10 +11,10 @@ test('binary update hands the original node queues back only after acknowledged 
             const value=await Promise.race([phase.then(()=>undefined), outcome]);
             assert.equal(value,undefined,'update must reach this phase before returning');
         };
-        const {promise:pinned,resolve:notifyPinned}=Promise.withResolvers();
-        const {promise:finish,resolve:finishUpdate}=Promise.withResolvers();
-        const {promise:deleting,resolve:notifyDeleting}=Promise.withResolvers();
-        const {promise:ack,resolve:allowAck}=Promise.withResolvers();
+        const {promise:pinned,resolve:notifyPinned}=withResolversForTest();
+        const {promise:finish,resolve:finishUpdate}=withResolversForTest();
+        const {promise:deleting,resolve:notifyDeleting}=withResolversForTest();
+        const {promise:ack,resolve:allowAck}=withResolversForTest();
         let row=null, deletes=0, writes=0;
         const store={
             async insertOne(record) { row=structuredClone(record); return {acknowledged:true}; },

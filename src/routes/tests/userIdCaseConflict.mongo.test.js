@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -163,7 +164,7 @@ test('mounted HyUser creation with real Mongo', { skip: !process.env.C3_MONGOD &
     const { User, request, source, effects, mongo } = await mounted(t);
     const snapshot = () => User.collection.find({}).sort({ userId: 1 }).toArray();
     const race = async (t, firstId, contend) => {
-        const entered = Promise.withResolvers(), release = Promise.withResolvers();
+        const entered = withResolversForTest(), release = withResolversForTest();
         const insert = User.collection.insertOne;
         const hold = t.mock.method(User.collection, 'insertOne', async function (doc, ...args) {
             if (doc.userId === firstId) { entered.resolve(); await release.promise; }
@@ -250,7 +251,7 @@ test('mounted HyUser creation with real Mongo', { skip: !process.env.C3_MONGOD &
 
     await t.test('Marzban compares mapped IDs, notices late winner and skips repeated exact IDs across a fetch cohort', async () => {
         await User.create({ userId: 'İmport', password: 'private-upstream-incumbent' });
-        const fetched = Promise.withResolvers(), release = Promise.withResolvers();
+        const fetched = withResolversForTest(), release = withResolversForTest();
         source.total = 201;
         const entry = username => ({ username, status: 'active' });
         source.page = async offset => {
@@ -287,7 +288,7 @@ test('mounted HyUser creation with real Mongo', { skip: !process.env.C3_MONGOD &
     await t.test('an in-flight Marzban bulk write holds REST admission through its acknowledgement', async t => {
         source.total = 1;
         source.page = async () => [{ username: 'MarzRace', status: 'active' }];
-        const entered = Promise.withResolvers(), release = Promise.withResolvers();
+        const entered = withResolversForTest(), release = withResolversForTest();
         const bulk = User.collection.bulkWrite;
         const stall = t.mock.method(User.collection, 'bulkWrite', async function (...args) {
             entered.resolve();

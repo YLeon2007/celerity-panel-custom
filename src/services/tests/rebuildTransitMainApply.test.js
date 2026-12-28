@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const { createHash, randomBytes } = require('node:crypto');
@@ -560,7 +561,7 @@ test('joined MAIN wire: initial hold refusal preserves check IDs and releases af
     assert.equal(f.store.copy(), null);
 });
 test('joined MAIN wire: even a terminal certificate cannot release during live adapter drain', async t => {
-    const draining = Promise.withResolvers(), finish = Promise.withResolvers();
+    const draining = withResolversForTest(), finish = withResolversForTest();
     const f = fixture(t, { refusalAction: 'hold', refusalReply: { ok: false, reason: 'REBUILD_MAIN_AUTHORITY_UNPROVED' },
         async drain(done) { draining.resolve(); await finish.promise; await done; } });
     const running = f.run();

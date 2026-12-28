@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 // Opt-in: run only in a separate loopback-only network namespace with a
 // disposable MongoDB replica set. Never accept an arbitrary URI.
@@ -137,7 +138,7 @@ test('MAIN drift against an isolated native Mongo replica set', { skip: !parentN
 
     await t.test('a concurrent successful comparison cannot veto a pending business mark', async () => {
         const id = 'concurrent-mark';
-        const entered = Promise.withResolvers(), release = Promise.withResolvers();
+        const entered = withResolversForTest(), release = withResolversForTest();
         await withUpdateHook(async (send, _filter, update) => {
             if (update.$set.operationId === 'next-writer') {
                 entered.resolve();
@@ -184,7 +185,7 @@ test('MAIN drift against an isolated native Mongo replica set', { skip: !parentN
             ['drift', () => drift.readMainForDrift(id, () => image('out-of-band'))],
             ['awaiting', async () => drift.confirmMainWrite(await drift.beginMainWrite([id]), id, image('new-baseline'))],
         ]) {
-            const opened = Promise.withResolvers(), release = Promise.withResolvers();
+            const opened = withResolversForTest(), release = withResolversForTest();
             const old = drift.readMainForDrift(id, () => { opened.resolve(); return release.promise; });
             try {
                 await opened.promise;
@@ -244,7 +245,7 @@ test('MAIN drift against an isolated native Mongo replica set', { skip: !parentN
 
     for (const priorRow of [false, true]) await t.test(`a delayed mark cannot overwrite ${priorRow ? 'a newer revision' : 'a winning insert'}`, async () => {
         const id = priorRow ? 'delay-existing' : 'delay-first';
-        const entered = Promise.withResolvers(), release = Promise.withResolvers();
+        const entered = withResolversForTest(), release = withResolversForTest();
         let driverError;
         await withUpdateHook(async (send, _filter, update) => {
             if (update.$set.operationId !== 'delayed-mark') return send();
@@ -284,7 +285,7 @@ test('MAIN drift against an isolated native Mongo replica set', { skip: !parentN
         const ticket = await drift.beginMainWrite([id]);
         await drift.confirmMainWrite(ticket, id, image('before'));
         assert.equal((await read(id)).status, 'awaiting');
-        const committed = Promise.withResolvers(), delivery = Promise.withResolvers();
+        const committed = withResolversForTest(), delivery = withResolversForTest();
         const start = commands.length;
         let durable;
         await withUpdateHook(async send => {

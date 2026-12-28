@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const assert = require('node:assert/strict');
 const { panelAdminFixture } = require('../../services/tests/helpers/panelAdminFixture');
@@ -278,7 +279,7 @@ test('mounted backup/restore keep the stock wire and effects with observation of
         const id = randomUUID();
         let stock;
         for (const observe of [false, true]) {
-            handback = { arrived: Promise.withResolvers(), release: Promise.withResolvers() };
+            handback = { arrived: withResolversForTest(), release: withResolversForTest() };
             effects.length = 0;
             const pending = post(url, { ...opts, id: observe ? id : undefined });
             try {

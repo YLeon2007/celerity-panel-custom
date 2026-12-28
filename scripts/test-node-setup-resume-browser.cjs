@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('./test-helpers/with-resolvers.cjs');
 
 // Private loopback only; actual node form, CSS and asset bytes in stock Firefox.
 const assert = require('node:assert/strict');
@@ -207,8 +208,8 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
     const { port } = server.address();
     const origin = `http://127.0.0.1:${port}`;
     const page = origin + pathFor(nodeId);
-    const fresh = (lang, identity = 'unbound') => ({ lang, identity, reply: 'running', gate: Promise.withResolvers(),
-        reconnect: Promise.withResolvers(), reconnectFrame: Promise.withResolvers(),
+    const fresh = (lang, identity = 'unbound') => ({ lang, identity, reply: 'running', gate: withResolversForTest(),
+        reconnect: withResolversForTest(), reconnectFrame: withResolversForTest(),
         posts: [], intents: [], reads: [], eventReads: [], identityReads: [], pages: [], detects: [] });
     const setViewport = (width, height) => browser.send('browsingContext.setViewport', {
         context: browser.context, viewport: { width, height }, devicePixelRatio: 1,
@@ -541,7 +542,7 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
             await browser.navigate(page);
             await openSetup('unbound');
             await browser.click(consent);
-            state.identityGate = Promise.withResolvers();
+            state.identityGate = withResolversForTest();
             const warning = t('errors.SETUP_IDENTITY_OUTCOME_UNKNOWN', 'en');
             try {
                 await browser.click(submit);
@@ -561,7 +562,7 @@ test('Firefox: Auto Setup binds SSH consent to the saved card and never replays 
             state = fresh('en');
             await browser.navigate(page);
             await browser.wait(cardStatus('unbound'), 4000);
-            state.identityGate = Promise.withResolvers();
+            state.identityGate = withResolversForTest();
             try {
                 await openSetup('loading');
                 await browser.navigate(origin + pathFor(peer));

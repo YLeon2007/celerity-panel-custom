@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -825,7 +826,7 @@ test('automatic Save stays parked in its original journal through exact majority
     detachDraft(f);
     const before = reserveEstate(f);
     f.store.current[COLLECTION].clear();
-    const reached = Promise.withResolvers(), release = Promise.withResolvers();
+    const reached = withResolversForTest(), release = withResolversForTest();
     let reads = 0;
     fault.beforeSnapshotRead = async (_filter, options) => {
         if (!options.session && f.store.commits.length === 1) {
@@ -1601,7 +1602,7 @@ async function openReservePreviewDialog(f, lang) {
     const ids = new Map([...html.matchAll(/\bid="([\w-]+)"/g)].map(([, id]) => [id, {}]));
     const get = suffix => ids.get(`rebuildPreview${suffix}`);
     const dialog = get('');
-    const shown = Promise.withResolvers();
+    const shown = withResolversForTest();
     dialog.showModal = () => { dialog.open = true; shown.resolve(); };
     dialog.close = () => { dialog.open = false; dialog.onclose(); };
     const opener = { dataset:{ relayReserve:M, nodeName:'Fixture relay' }, addEventListener(_name, callback) { this.click = callback; } };

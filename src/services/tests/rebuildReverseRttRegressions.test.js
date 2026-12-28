@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
@@ -251,7 +252,7 @@ for (const replace of ['Apply', 'OLD', 'superseding candidate']) test(`late RTT 
     const c = clock(t);
     const f = fixture(t, 1, 1);
     const [row] = f.rows;
-    const held = Promise.withResolvers();
+    const held = withResolversForTest();
     let reads = 0;
     const observer = f.make(health, async () => {
         const ms = ++reads === 1 ? 9 : 12;
@@ -358,7 +359,7 @@ test('periodic health acknowledgement must not blink a fresh RTT while SSH waits
     const c = clock(t);
     const f = fixture(t, 1, 1);
     const [row] = f.rows;
-    const waiting = Promise.withResolvers();
+    const waiting = withResolversForTest();
     let reads = 0;
     const observer = f.make(health, async () => ++reads === 1
         ? { latencyMs: 9, latencyObservedAt: new Date(Date.now()) } : waiting.promise);

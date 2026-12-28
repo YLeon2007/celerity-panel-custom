@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
@@ -827,7 +828,7 @@ for (const mode of ['ssh-then-success', 'profile-mismatch', 'generation-race', '
         probe.readOnly = true;
         let body;
         if (mode === 'concurrent-writers') {
-            const entered = Promise.withResolvers(), release = Promise.withResolvers();
+            const entered = withResolversForTest(), release = withResolversForTest();
             probe.beforeConnect = async node => {
                 assert.equal(node, P);
                 probe.beforeConnect = undefined;

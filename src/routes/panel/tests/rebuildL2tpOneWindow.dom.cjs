@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../../scripts/test-helpers/with-resolvers.cjs');
 
 // Explicit offline DOM suite; jsdom is a fixture dependency (as in scripts/test-modern-create-workflow.cjs).
 // Run with `node --test src/routes/panel/tests/rebuildL2tpOneWindow.dom.cjs` and jsdom on NODE_PATH.
@@ -560,7 +561,7 @@ for (const mode of ['one window', 'already granted']) test(`an exact Install ref
 for (const scenario of ['gone', 'foreign CSRF before click', 'session changes during Preview', 'server refuses foreign CSRF']) test(`an exact link handoff fails closed: ${scenario}`, async context => {
     const server = state();
     server.grant = true;
-    const hold = Promise.withResolvers();
+    const hold = withResolversForTest();
     const csrfError = { error: 'CSRF validation failed', code: 'CSRF_TOKEN_INVALID' };
     const reply = scenario === 'gone' ? [409, { error: { code: 'REBUILD_LINK_CHANGED' } }] :
         scenario === 'server refuses foreign CSRF' ? [403, csrfError] : () => hold.promise;

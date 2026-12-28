@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const assert = require('node:assert/strict');
 const { test, after } = require('node:test');
@@ -94,7 +95,7 @@ test('busy, failed lock acquisition and a failed guarded prelude never retain an
         entries.push(inFlight.snapshot().code);
     };
     try {
-        const entered = Promise.withResolvers(), release = Promise.withResolvers();
+        const entered = withResolversForTest(), release = withResolversForTest();
         const contender = service.locks.run(async () => { entered.resolve(held()); await release.promise; });
         try {
             const original = await entered.promise;

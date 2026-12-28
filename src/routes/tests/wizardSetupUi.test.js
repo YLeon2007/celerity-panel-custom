@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
@@ -84,7 +85,7 @@ test('shipped wizard on reload never treats SSE or unverified status as an ackno
     const progress = { operationId: taskId, kind: 'onboarding-wizard', status: 'running', current: { step: 'agent-install' }, events: [] };
     const status = state => ({ taskId, state, nodes: [{ id, type: 'xray', state }], progress: { ...progress, status: 'succeeded' },
         subscription: { url } });
-    let receive, onClosed, closes = 0, connects = 0, poll, get = Promise.withResolvers();
+    let receive, onClosed, closes = 0, connects = 0, poll, get = withResolversForTest();
     runInNewContext(readFileSync(join(root, 'public/js/wizard-setup.js'), 'utf8'), {
         AbortController, AbortSignal, URL, location: { origin }, performance: { now: () => 0 },
         clearTimeout() {}, setTimeout(fn) { poll = fn; },
@@ -117,7 +118,7 @@ test('shipped wizard on reload never treats SSE or unverified status as an ackno
     assert.equal(meter.querySelector('[data-subscription]').href, undefined);
     assert.ok(stored.has(marker));
     assert.equal(connects, 2);
-    get = Promise.withResolvers();
+    get = withResolversForTest();
     poll();
     get.resolve(status('succeeded'));
     await tick();

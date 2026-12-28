@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -192,7 +193,7 @@ test('a pending CHAP handoff stays busy and does not transfer stdin when its loc
     const { remote, seen } = driver();
     await remote.checkChap(installation, [], [row], () => true);
     const before = seen.length;
-    const handoff = Promise.withResolvers(), owner = Promise.withResolvers();
+    const handoff = withResolversForTest(), owner = withResolversForTest();
     let checks = 0;
     const pending = remote.syncChap(installation, [], [row], () => {
         if (++checks === 1) return true;

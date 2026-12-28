@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('./test-helpers/with-resolvers.cjs');
 
 // No app entrypoint, database, SSH or update service: only SSR/static bytes and an isolated HTTP contract fixture.
 const assert = require('node:assert/strict');
@@ -98,7 +99,7 @@ test('Firefox renders managed updates and F5 resumes without submitting again', 
         await browser.start(scratch, { headless: !f5 });
         const sections = [ ['en', 'xray', ''], ['ru', 'agent', '1.6.91'], ['zh-CN', 'xray', ''] ];
         for (const [lang, kind, target] of sections) await suite.test(`${lang}: ${kind}, native confirmation and ${f5 ? 'F5' : 'browser reload'}`, async () => {
-            fixture = { lang, pages: 0, reads: [], posts: [], operation: null, releasePost: Promise.withResolvers() };
+            fixture = { lang, pages: 0, reads: [], posts: [], operation: null, releasePost: withResolversForTest() };
             const words = require(`../src/locales/${lang}.json`).broadcast.updates;
             const kindId = kind === 'xray' ? 'Xray' : 'Agent';
             await browser.navigate(url);

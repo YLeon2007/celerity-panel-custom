@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 // Exercise shipped entrypoints with the real process-local queue and modeled
 // collection, SSH, TCP readiness and agent HTTP boundaries. No network I/O.
@@ -44,7 +45,7 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false, certMtime }
     const events = [];
     let row, retained = null, current, applyCard, uploadGate, socketGate, syncGate, kitFailure, statusAck = true;
 
-    const blockedRead = Promise.withResolvers();
+    const blockedRead = withResolversForTest();
     const user = { userId: 'disabled', xrayUuid: 'fixture-uuid', enabled: true, subscriptionToken: 'fixture-only' };
     const runtime = new Set([user.userId]);
     const fixtureToken = 'fixture-agent-bearer';
@@ -226,7 +227,7 @@ function fixture(t, { managed = false, loseCutoverDeleteAck = false, certMtime }
             return { status: 200, data: path === '/xray-health' ? { xray_status: 'online' } : {} };
         },
     }, ['https', 'node:perf_hooks', './rebuildLocks', './rebuildMode', './agentPollTransport', './mainDrift']);
-    const gate = () => ({ entered: Promise.withResolvers(), release: Promise.withResolvers() });
+    const gate = () => ({ entered: withResolversForTest(), release: withResolversForTest() });
     return { node, ssh, setup, sync, guard, events, fixtureToken, user, runtime, blockedRead,
         setRetained(value) { retained = value; }, setCurrent(value) { current = value; },
         setApplyCard(value) { applyCard = value; },
@@ -279,8 +280,8 @@ const bounded = { timeout: 3000 };
 test('standalone and same-context detached refresh wait for serial ownership; explicit join is node- and generation-bound', bounded, async t => {
     const f = fixture(t);
     const refresh = (node = f.node, token) => (f.setup.refreshAgentConfig || f.setup.reloadCcAgent)(node, f.ssh, token);
-    const entered = Promise.withResolvers();
-    const release = Promise.withResolvers();
+    const entered = withResolversForTest();
+    const release = withResolversForTest();
     const uploads = f.pauseUpload();
     let detached, stale;
     const apply = withNodes([peer, id], async nodeLockFor => {
@@ -350,10 +351,10 @@ for (const [change, update] of [
     ['still eligible', node => node],
 ]) test(`AutoPush checks ${change} on the current card after cutover handback`, bounded, async t => {
     const f = fixture(t, { managed: true });
-    const finalCheck = Promise.withResolvers();
-    const entered = Promise.withResolvers();
-    const held = Promise.withResolvers();
-    const queued = Promise.withResolvers();
+    const finalCheck = withResolversForTest();
+    const entered = withResolversForTest();
+    const held = withResolversForTest();
+    const queued = withResolversForTest();
     const owner = locks.makeLocks().run((_verify, retain) => withNodes([id, peer], async () => {
         const reservation = await locks.cutoverOwner(retain).promote({
             scope: 'fixture', operationId: randomUUID(), fenceId: randomUUID(), planDigest: 'a'.repeat(64),
@@ -484,8 +485,8 @@ test('queued user removal waits for the original cutover handback acknowledgemen
     const f = fixture(t, { managed: true });
     // Only the settlement proofs are modeled. Keep the actual Apply -> nodes
     // nesting and its exact outer lock handback.
-    const finalCheck = Promise.withResolvers();
-    const entered = Promise.withResolvers();
+    const finalCheck = withResolversForTest();
+    const entered = withResolversForTest();
     let delta;
     const owner = locks.makeLocks().run((_verify, retain) => withNodes([peer, id], async () => {
         const reservation = await locks.cutoverOwner(retain).promote({

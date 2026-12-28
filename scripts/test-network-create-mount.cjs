@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('./test-helpers/with-resolvers.cjs');
 
 // node --experimental-vm-modules --test scripts/test-network-create-mount.cjs
 // Exercise the real entry, inspector, store and actions. The separately owned
@@ -263,7 +264,7 @@ test('shipped modern Rebuild reads fresh node/link status without clearing its c
     const previewId = 'b'.repeat(64), phase = 'xray-restart', reason = 'REBUILD_MAIN_RESTART_UNCONFIRMED';
     for (const lang of ['en', 'ru', 'zh-CN']) {
         let deployed = false, started = 0;
-        const old = Promise.withResolvers(), status = Promise.withResolvers();
+        const old = withResolversForTest(), status = withResolversForTest();
         const ui = await boot({ shipped: true, lang, send(url, init, topology) {
             const result = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
             if (url === read) {

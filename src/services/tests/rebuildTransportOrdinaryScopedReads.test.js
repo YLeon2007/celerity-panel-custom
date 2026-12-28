@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
@@ -54,7 +55,7 @@ test('MAIN observation classifies failures at the production authority and one-s
         });
         const client = Object.assign(new EventEmitter(), { _sock: {}, end() {} });
         let calls = 0, opens = 0, verifies = 0, armed = false, now = 4000;
-        const invoked = Promise.withResolvers();
+        const invoked = withResolversForTest();
         client.exec = (command, done) => {
             const stream = Object.assign(new EventEmitter(), { stderr: new EventEmitter(), destroy() {} });
             const emit = stdout => {

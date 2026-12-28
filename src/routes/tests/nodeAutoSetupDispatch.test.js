@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const assert = require('node:assert/strict');
 const { panelAdminFixture } = require('../../services/tests/helpers/panelAdminFixture');
@@ -236,7 +237,7 @@ async function waitForOpening(journal, operation, installs) {
 test('mounted card stream observes live and terminal snapshots on the original id without repeating Setup', async t => {
     const f = await fixture(t, { attest: true }), journal = journalFixture(t), operation = randomUUID();
     const path = cardEvents(operation);
-    const gate = Promise.withResolvers();
+    const gate = withResolversForTest();
     f.installGate = gate.promise;
     const setup = f.send('panel', { journal: operation });
     try {
@@ -265,7 +266,7 @@ test('mounted card stream observes live and terminal snapshots on the original i
         assert.equal(head.text, '');
         assert.equal(head.headers['content-type'], undefined);
 
-        const initial = Promise.withResolvers();
+        const initial = withResolversForTest();
         const stream = f.read(path, {}, { onChunk(text) { if (text.includes('\n\n')) initial.resolve(text); } });
         void stream.catch(initial.reject);
         const started = frame.exec(await initial.promise);
@@ -297,12 +298,12 @@ test('mounted card stream observes live and terminal snapshots on the original i
 
 test('an open card stream rechecks the actual session store before delivering later progress', async t => {
     const f = await fixture(t, { attest: true }), journal = journalFixture(t), operation = randomUUID();
-    const gate = Promise.withResolvers();
+    const gate = withResolversForTest();
     f.installGate = gate.promise;
     const setup = f.send('panel', { journal: operation });
     try {
         await waitForOpening(journal, operation, f.installs);
-        const initial = Promise.withResolvers();
+        const initial = withResolversForTest();
         const stream = f.read(cardEvents(operation), {}, { onChunk(text) { if (text.includes('\n\n')) initial.resolve(text); } });
         void stream.catch(initial.reject);
         const started = await initial.promise;

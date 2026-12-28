@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const assert = require('node:assert/strict');
 const { fork } = require('node:child_process');
@@ -518,7 +519,7 @@ if (process.argv[2] === '--cutover-child') {
 
     test('v3 revokes a detached checkpoint waiting for a live fence and refuses late reuse', async t => {
         const root = scratch(t), binding = mainFixture(root), { adapter } = binding;
-        const { promise, resolve } = Promise.withResolvers();
+        const { promise, resolve } = withResolversForTest();
         let detached, saved, waiting = false, effects = 0;
         const verifyFence = adapter.verifyFence;
         adapter.verifyFence = ctx => waiting ? promise : verifyFence(ctx);

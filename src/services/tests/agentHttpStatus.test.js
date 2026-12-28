@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const { test, after } = require('node:test');
@@ -98,8 +99,8 @@ test('Rebuild node lock holds panel user mutations until the agent is back', { t
         requests.push([req.method, req.url, agentBack]);
         return agentBack ? 200 : 503;
     }, async node => {
-        const entered = Promise.withResolvers();
-        const release = Promise.withResolvers();
+        const entered = withResolversForTest();
+        const release = withResolversForTest();
         const apply = withNodes([node._id], async () => {
             entered.resolve();
             await release.promise;

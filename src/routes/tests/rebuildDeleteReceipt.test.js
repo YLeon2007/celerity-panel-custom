@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const assert = require('node:assert/strict');
 const { randomUUID, webcrypto } = require('node:crypto');
@@ -126,7 +127,7 @@ test('ordinary DELETE wire: blocked reports and branded errors expose only bound
 
 test('ordinary DELETE wire: losing the HTTP reply preserves a session-bound success without redispatch', async t => {
     const store = persistence(), id = randomUUID();
-    const entered = Promise.withResolvers(), settle = Promise.withResolvers();
+    const entered = withResolversForTest(), settle = withResolversForTest();
     let executions = 0;
     const service = { async execute(input) {
         executions++;

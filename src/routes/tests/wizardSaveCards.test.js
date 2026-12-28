@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const assert = require('node:assert/strict');
 const { once } = require('node:events');
@@ -508,7 +509,7 @@ test('wizard handoff allows one CAS winner and closes an existing SSE stream of 
     const { request, state, csrf } = await mount(t, { rebuild: true });
     const { location } = await request(wizard, { ...submission, _csrf: csrf });
     const before = structuredClone(state.deployment.setupTask);
-    const gotFrame = Promise.withResolvers();
+    const gotFrame = withResolversForTest();
     const stream = request(`${location}/events`, null, { onFrame: gotFrame.resolve });
     void stream.catch(gotFrame.reject);
     await gotFrame.promise;
@@ -525,7 +526,7 @@ test('wizard handoff refuses while Setup is active', async t => {
     const { request, state, id, csrf } = await mount(t, { rebuild: true, modeledInstaller: true });
     const { location } = await request(wizard, { ...submission, _csrf: csrf });
     const { route, options } = await approval(request, location, id, csrf);
-    const gate = Promise.withResolvers();
+    const gate = withResolversForTest();
     state.installGate = gate.promise;
     t.after(gate.resolve);
     assert.equal((await request(route, { identity: { trustOnFirstUse: true } }, options)).status, 202);
@@ -575,8 +576,8 @@ test('wizard handoff loses its original CAS when explicit finish resumes publish
     await settled(request, location, 'failed');
     const before = structuredClone(state.deployment.setupTask);
     assert.equal(before.phase, 'publishing');
-    const entered = Promise.withResolvers(), releaseHandoff = Promise.withResolvers();
-    const publishing = Promise.withResolvers(), releasePublication = Promise.withResolvers();
+    const entered = withResolversForTest(), releaseHandoff = withResolversForTest();
+    const publishing = withResolversForTest(), releasePublication = withResolversForTest();
     state.beforeSettingsWrite = async ({ 'deployment.setupTask': next }) => {
         if (next.owner !== before.owner) {
             entered.resolve();
@@ -702,7 +703,7 @@ test('starter creation waits for a competing panel insert in real Mongo', {
     const { request, state, id, csrf } = await mount(t, { rebuild: true, modeledInstaller: true, userModel: User });
     const { location } = await request(wizard, { ...submission, _csrf: csrf });
     const { route, options } = await approval(request, location, id, csrf);
-    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    const entered = withResolversForTest(), release = withResolversForTest();
     const insert = User.collection.insertOne;
     t.mock.method(User.collection, 'insertOne', async function (doc, ...args) {
         if (doc.userId === 'Admin') { entered.resolve(); await release.promise; }
@@ -815,7 +816,7 @@ test('same-task wizard GET keeps bounded independent setup journals through sequ
     const codes = row => row.setupLog?.map(entry => entry.code);
     state.extraLog = { [hyId]: Array(68).fill('core-hysteria-ready'), [id]: Array(69).fill('core-xray-ready') };
 
-    const hyGate = Promise.withResolvers();
+    const hyGate = withResolversForTest();
     t.after(hyGate.resolve);
     state.installGate = hyGate.promise;
     await post(hyId);
@@ -833,7 +834,7 @@ test('same-task wizard GET keeps bounded independent setup journals through sequ
     assert.deepEqual(afterHy.nodes[0].setupLog, duringHy.nodes[0].setupLog);
     assert.equal(afterHy.nodes[0].setupStage, undefined);
 
-    const xrGate = Promise.withResolvers();
+    const xrGate = withResolversForTest();
     t.after(xrGate.resolve);
     state.installGate = xrGate.promise;
     await post(id);
@@ -1105,7 +1106,7 @@ test('Classic commits the inactive pair once, with no Setup effects', {
 
     // Pause the first HTTP request after the real Settings CAS, so the
     // second reaches Mongo while the first transaction is still open.
-    const updated = Promise.withResolvers(), end = Promise.withResolvers();
+    const updated = withResolversForTest(), end = withResolversForTest();
     const updateOne = Settings.updateOne;
     let attempts = 0;
     const gate = t.mock.method(Settings, 'updateOne', async function (...args) {

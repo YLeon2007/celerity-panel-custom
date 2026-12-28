@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const assert = require('node:assert/strict');
 const { once } = require('node:events');
@@ -184,7 +185,7 @@ for (const [label, mutate] of [
 
 test('Enable publishes active, then rereads under the held lease and syncs the late roster', async () => {
     await seed({ active: false, nodeRole: 'portal' });
-    const gate = { entered: Promise.withResolvers(), resume: Promise.withResolvers() };
+    const gate = { entered: withResolversForTest(), resume: withResolversForTest() };
     startGate = gate;
     const activeAtDispatch = [];
     onSend = async () => activeAtDispatch.push((await Node.findById(NA)).active);
@@ -202,8 +203,8 @@ test('Enable publishes active, then rereads under the held lease and syncs the l
 
 test('Enable does not wait for the corrective reply, and a later change queues behind it', async () => {
     await seed({ active: false, nodeRole: 'portal' });
-    const first = { entered: Promise.withResolvers(), resume: Promise.withResolvers() };
-    const correction = { entered: Promise.withResolvers(), resume: Promise.withResolvers() };
+    const first = { entered: withResolversForTest(), resume: withResolversForTest() };
+    const correction = { entered: withResolversForTest(), resume: withResolversForTest() };
     startGate = first;
     const enable = ok('POST', `/api/nodes/${NA}/enable`);
     try {
@@ -293,7 +294,7 @@ test('Onboarding activation picks up a user changed after the starter roster was
 
 test('queued delta rereads latest credentials only after admission, without delaying PUT', async () => {
     await seed({ groups: [C] });
-    const held = Promise.withResolvers(); const release = Promise.withResolvers();
+    const held = withResolversForTest(); const release = withResolversForTest();
     const blocker = locks.withNode(NB, async () => { held.resolve(); await release.promise; });
     await held.promise;
     try {
@@ -308,8 +309,8 @@ test('queued delta rereads latest credentials only after admission, without dela
 test('HOLD: Classic stock disable cannot overtake a held users-only roster', async () => {
     process.env.C3_REBUILD_ENABLED = 'false';
     await seed({ others: [{ userId: 'bob', groups: [B] }] });
-    const syncGate = { entered: Promise.withResolvers(), resume: Promise.withResolvers() };
-    const otherDelete = Promise.withResolvers();
+    const syncGate = { entered: withResolversForTest(), resume: withResolversForTest() };
+    const otherDelete = withResolversForTest();
     startGate = syncGate;
     onSend = async (node, method) => { if (node === NB && method === 'DELETE') otherDelete.resolve(); };
     let roster;
@@ -333,9 +334,9 @@ test('HOLD: Classic stock disable cannot overtake a held users-only roster', asy
 test('HOLD: queued Classic full Sync uses the post-admission card and roster', async t => {
     process.env.C3_REBUILD_ENABLED = 'false';
     await seed({ others: [{ userId: 'bob', groups: [B] }] });
-    const occupied = Promise.withResolvers(), release = Promise.withResolvers();
+    const occupied = withResolversForTest(), release = withResolversForTest();
     const blocker = locks.withNode(NA, async () => { occupied.resolve(); await release.promise; });
-    const entered = Promise.withResolvers(), proceed = Promise.withResolvers();
+    const entered = withResolversForTest(), proceed = withResolversForTest();
     let preAdmission = false;
     t.mock.method(sync, '_topologyManagesNode', async () => {
         preAdmission = !locks.nodeLockVerifier(NA)();
@@ -370,10 +371,10 @@ for (const [kind, replacementUuid] of [['enable', 9], ['disable', 1], ['disable'
         if (method === 'DELETE') live.delete(decodeURIComponent(route.slice('/users/'.length)));
         if (method === 'POST' && route === '/users' && !live.has(body.email)) live.set(body.email, body.id);
     };
-    const occupied = Promise.withResolvers(), release = Promise.withResolvers();
+    const occupied = withResolversForTest(), release = withResolversForTest();
     const blocker = locks.withNode(NA, async () => { occupied.resolve(); await release.promise; });
     const method = kind === 'enable' ? 'addUserToAllXrayNodes' : 'removeUserFromAllXrayNodes';
-    const fanout = sync[method], selected = Promise.withResolvers();
+    const fanout = sync[method], selected = withResolversForTest();
     t.mock.method(sync, method, async user => {
         try { return await fanout.call(sync, user); }
         finally { selected.resolve(); }
@@ -429,7 +430,7 @@ for (const mode of ['enable before pull', 'UUID before pull', 'explicit becomes 
         const unset = mode === 'UUID before pull' ? ['alice', 'missing'] : ['missing'];
         await User.collection.updateMany({ userId: { $in: unset } }, { $unset: { xrayUuid: '' } });
         await Node.updateOne({ _id: NA }, { $set: { groups: [A, A, B] } });
-        const reached = Promise.withResolvers(), release = Promise.withResolvers();
+        const reached = withResolversForTest(), release = withResolversForTest();
         const userPull = User.updateMany, nodePull = Node.updateMany;
         t.mock.method(User, 'updateMany', async function (...args) {
             if (args[1]?.$pull?.groups) { reached.resolve(); await release.promise; }
@@ -484,7 +485,7 @@ test('HOLD: failed Classic Enable of an active node records inactive, not only o
 test('queued node roster sync reads roster under lease and logs one lost reply without retry', async () => {
     await seed({ others: [{ userId: 'bob', groups: [B] }] });
     onSend = () => { throw new Error('synthetic lost reply'); };
-    const held = Promise.withResolvers(); const release = Promise.withResolvers();
+    const held = withResolversForTest(); const release = withResolversForTest();
     const blocker = locks.withNode(NA, async () => { held.resolve(); await release.promise; });
     try {
         await held.promise;

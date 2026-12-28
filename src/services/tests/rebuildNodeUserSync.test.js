@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { compileFunction } = require('node:vm');
@@ -152,8 +153,8 @@ test('fresh stock snapshot is acknowledged under the original node lock before q
     t.mock.method(require('../rebuildMode'), 'isRebuildEnabled', () => true);
     t.mock.method(require('mongoose').connection, 'collection', () => ({ async findOne() { return null; } }));
     const { state, service, scoped, sync } = fixture();
-    const entered = Promise.withResolvers();
-    const reply = Promise.withResolvers();
+    const entered = withResolversForTest();
+    const reply = withResolversForTest();
     state.reply = opts => {
         if (new URL(opts.url).pathname !== '/sync') return { status: 200, data: {} };
         entered.resolve();
@@ -267,7 +268,7 @@ test('a valid-looking verifier cannot replace the current node lock or reuse a d
     const opts = { verifyFence: async () => true };
     await assert.rejects(sync(nodeId, opts), safe(fenceError));
     await withNode(otherId, () => assert.rejects(sync(nodeId, opts), safe(fenceError)));
-    const afterExit = Promise.withResolvers();
+    const afterExit = withResolversForTest();
     let detached;
     await withNode(nodeId, () => {
         detached = afterExit.promise.then(() => sync(nodeId, opts));

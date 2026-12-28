@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const assert = require('node:assert/strict');
 const { Duplex } = require('node:stream');
@@ -625,8 +626,8 @@ test('mounted rebuild node writers cooperate with the real Apply lock and pendin
 
         await t.test('REST Sync waits for the majority mark but not for MAIN publication', async t => {
             effects.length = 0;
-            const markEntered = Promise.withResolvers(), markAck = Promise.withResolvers();
-            const uploadEntered = Promise.withResolvers(), uploadAck = Promise.withResolvers();
+            const markEntered = withResolversForTest(), markAck = withResolversForTest();
+            const uploadEntered = withResolversForTest(), uploadAck = withResolversForTest();
             const marked = mainDriftWriterFixture(t, { async beforeMark() {
                 markEntered.resolve();
                 await markAck.promise;
@@ -688,7 +689,7 @@ test('mounted rebuild node writers cooperate with the real Apply lock and pendin
             else if (!managed) rows[0].ssh = { port: priorSsh.port, username: priorSsh.username };
             t.after(() => { rows[0].ssh = priorSsh; expectUserSync = false; });
 
-            const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+            const entered = withResolversForTest(), resume = withResolversForTest();
             t.mock.method(sync, '_getUsersForNode', async () => { entered.resolve(); await resume.promise; return []; });
             t.mock.method(sync, 'checkXrayAgentHealth', async () => ({ online: true }));
             t.mock.method(setup, 'reloadCcAgent', async () => { effects.push('agent reload'); });

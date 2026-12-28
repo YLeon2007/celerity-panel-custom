@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
@@ -55,7 +56,7 @@ function fixture(t, { machine = MACHINE, deferOpen = false, factory = createBoun
     const calls = [], writes = [], checks = [];
     const state = { owner: true, frame: true, lock: undefined };
     let dials = 0, eof = 0, closes = 0;
-    const opening = Promise.withResolvers();
+    const opening = withResolversForTest();
     const socket = Object.assign(new EventEmitter(), { destroy() {
         if (this.destroyed) return;
         this.destroyed = this.closed = true;
@@ -413,8 +414,8 @@ test('a concurrent open or missing exec acknowledgement cannot result in a secon
     const f = fixture(t, { deferOpen: true });
     await f.transport.attest();
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    const owner = Promise.withResolvers();
-    const checked = Promise.withResolvers();
+    const owner = withResolversForTest();
+    const checked = withResolversForTest();
     const opened = fails(f.transport.openMainWindow({ ...f.options, verifyOwner: () => {
         checked.resolve();
         return owner.promise;

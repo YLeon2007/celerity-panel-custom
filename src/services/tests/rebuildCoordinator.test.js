@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 const test=require('node:test'), assert=require('node:assert/strict');
 const {runRebuild,componentFor,profilePreview,previewForError}=require('../rebuildCoordinator');
 const links=[['l','p','r'],['m','r','b'],['n','b','c'],['x','x','y']].map(([_id,portalNode,bridgeNode])=>({_id,portalNode,bridgeNode}));
@@ -215,7 +216,7 @@ test('ordinary Apply awaits group mark after last preimages and before keys; con
     d.stagePair=async id=>trace.push(`stage:${id}`);
     d.persistKeys=async()=>trace.push('keys');
     const revisions=new Map(), confirms=[];
-    const lastMark=Promise.withResolvers(), marking=Promise.withResolvers();
+    const lastMark=withResolversForTest(), marking=withResolversForTest();
     configureMainDrift({collection(){return {async findOne(){return null;},async updateMany(query,{$set},opts){
         assert.equal(opts.writeConcern.w,'majority');
         const id=query._id;

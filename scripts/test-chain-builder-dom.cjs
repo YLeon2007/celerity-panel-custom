@@ -1,3 +1,4 @@
+const withResolversForTest = require('./test-helpers/with-resolvers.cjs');
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const vm = require('node:vm');
@@ -1218,7 +1219,7 @@ test('a saved reserve with missing BRIDGE shows clear-and-save guidance, not pre
 });
 
 test('a manual reserve Save observes the original PUT inside the dialog, then enables a separate Preview', async () => {
-    const ack = Promise.withResolvers();
+    const ack = withResolversForTest();
     const savePath = `/api/cascade/rebuild/relay-reserve/${A}`;
     let desired = null;
     const f = await reserveDialogFixture(async (method, path, body) => {
@@ -1273,7 +1274,7 @@ test('a manual reserve Save observes the original PUT inside the dialog, then en
 
 for (const readbackCommits of [false, true]) {
     test(`bound reserve Save with a lost reply only reconciles with GET (saved=${readbackCommits})`, async () => {
-        const ack = Promise.withResolvers();
+        const ack = withResolversForTest();
         const savePath = `/api/cascade/rebuild/relay-reserve/${A}`;
         let desired = null;
         const f = await reserveDialogFixture(async (method, path, body) => {

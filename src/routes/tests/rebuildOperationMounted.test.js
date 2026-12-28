@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
@@ -15,7 +16,7 @@ const deploy = base + '/topology/deploy';
 const opaque = 'b'.repeat(64);
 const staleMs = 60 * 60 * 1000, ttlMs = 30 * 24 * staleMs;
 const post = (app, id, options = {}) => app.send(deploy, { method: 'POST', id, body: { expectedPreview: opaque, linkId }, ...options });
-const deferred = () => Promise.withResolvers();
+const deferred = () => withResolversForTest();
 const accepted = id => ({ operationId: id, status: 'running' });
 const resolution = { kind: 'apply', recovery: 'resolve' };
 

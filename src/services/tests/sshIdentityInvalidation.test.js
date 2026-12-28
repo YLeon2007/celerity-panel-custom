@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
@@ -144,7 +145,7 @@ test('invalidation cancels retry backoff and callers awaiting pool settings', as
     const count = clients.length;
     invalidateIdentityConnections(node._id, first.expectedHostKeySha256);
     await retry;
-    const settings = Promise.withResolvers();
+    const settings = withResolversForTest();
     const loadSettings = pool.loadSettings;
     try {
         pool.settingsLoaded = false;

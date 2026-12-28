@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
@@ -103,7 +104,7 @@ Module._load = function(id, parent) {
         createTopologyDeploymentService: noIO('strict deployment coordinator'),
     };
     if (id === 'mongoose' && !connect) {
-        const pending = Promise.withResolvers();
+        const pending = withResolversForTest();
         value.connection._waitForConnect = () => pending.promise;
         value.Model.createCollection = async function() { ddl.collections.push(this.modelName); };
         value.Model.ensureIndexes = async function() { ddl.indexes.push(this.modelName); };

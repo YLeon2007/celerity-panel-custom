@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -263,7 +264,7 @@ function fixture(t, { installed = true, realSshAdmission = false } = {}) {
         function settle() { activeSession.active = false; activeSession.finished.resolve(); activeSession = undefined; }
         return { client, transaction: { transition: settle }, inTransaction() { return this.active; },
             startTransaction() { mark('begin'); assert.equal(activeSession, undefined);
-                this.active = true; this.finished = Promise.withResolvers(); this.deletedNodeIds = new Set(); activeSession = this; },
+                this.active = true; this.finished = withResolversForTest(); this.deletedNodeIds = new Set(); activeSession = this; },
             async abortTransaction() { mark('abort'); settle(); },
             async endSession() { assert.equal(this.active, false); },
         };

@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('./test-helpers/with-resolvers.cjs');
 
 // Run in a loopback-only netns. Real EJS, bundled map and native controls with modeled API responses.
 const assert = require('node:assert/strict');
@@ -79,7 +80,7 @@ test('Firefox keeps chain drafts, anchor Preview and map reserve state separate'
     const requests = [], errors = [], receipts = [];
     let desired = null, applied = prior, refuse = true, refusePreview = true, rollback = true, pendingSaveAck = false;
     let guidanceMode;
-    const gates = { save: Promise.withResolvers(), reservePreview: Promise.withResolvers(), ordinaryPreview: Promise.withResolvers() };
+    const gates = { save: withResolversForTest(), reservePreview: withResolversForTest(), ordinaryPreview: withResolversForTest() };
     const journals = new Map();
     const observed = {};
     const lang = 'ru';
@@ -558,7 +559,7 @@ test('Firefox requires separate R2 preparation and reserve Add approvals', { tim
                 mode = scenario;
                 desired = applied = null;
                 phase = 'proposal';
-                applyGate = Promise.withResolvers();
+                applyGate = withResolversForTest();
                 const start = actions.length;
                 const wire = () => actions.slice(start).map(item => item.request);
                 await browser.navigate(url);

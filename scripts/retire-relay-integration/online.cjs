@@ -13,6 +13,7 @@ const { composeRebuildProfiles } = require('../src/modules/relay-l2tp/services/r
 const { rebuildApplyMachineGuard } = require('../src/services/tests/helpers/rebuildApplyMachineGuard');
 const { unframeDirectStdin } = require('../src/services/tests/helpers/unframeDirectStdin');
 const { inactiveClassicRelay, operations } = require('../src/services/tests/helpers/rebuildRelayClassicLifecycleFixture');
+const withResolversForTest = require('./test-helpers/with-resolvers.cjs');
 
 const sha = value => createHash('sha256').update(value).digest('hex');
 const hostKey = Buffer.from('synthetic retirement fixture key');
@@ -362,7 +363,7 @@ module.exports = function onlineTests(ctx) {
         // An independent Mongo client really commits during each HTTP request.
         // The timer keeps running until confirm returns (including settlement).
         const stop = new AbortController(), phases = [];
-        let next = Promise.withResolvers(), n = 0;
+        let next = withResolversForTest(), n = 0;
         const pump = (async () => {
             const ticks = require('node:timers/promises').setInterval(2000, null, { signal: stop.signal });
             try {
@@ -371,7 +372,7 @@ module.exports = function onlineTests(ctx) {
                     const ack = await cards.updateOne(target, { $set: { agentLastSeen: now, updatedAt: now,
                         'traffic.tx': n, 'traffic.rx': 2*n, 'traffic.lastUpdate': now, status: n % 2 ? 'offline' : 'online',
                         'xray.accessLogs.lastBatchAt': now } }, { writeConcern: { w: 'majority' } });
-                    const tick = next; next = Promise.withResolvers(); tick.resolve(ack.matchedCount);
+                    const tick = next; next = withResolversForTest(); tick.resolve(ack.matchedCount);
                 }
             } catch (err) { if (err.name !== 'AbortError') { next.resolve(-1); throw err; } }
         })();

@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 const assert = require('node:assert/strict');
 const { spawn, spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
@@ -187,7 +188,7 @@ test('a release ACK without natural completion leaves the wire unconfirmed', asy
 });
 
 test('abort waits for an in-flight independent verifier and fences the next frame', async () => {
-    const started = Promise.withResolvers(), done = Promise.withResolvers();
+    const started = withResolversForTest(), done = withResolversForTest();
     const f = fixture({ verify({ action }) {
         if (action !== 'read') return true;
         started.resolve();
@@ -209,7 +210,7 @@ test('abort waits for an in-flight independent verifier and fences the next fram
 
 test('a verifier that outlives abort cannot certify handback', async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    const started = Promise.withResolvers(), done = Promise.withResolvers();
+    const started = withResolversForTest(), done = withResolversForTest();
     const f = fixture({ verify({ action }) {
         if (action !== 'read') return true;
         started.resolve();

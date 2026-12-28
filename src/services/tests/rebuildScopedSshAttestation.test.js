@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter, once } = require('node:events');
@@ -138,7 +139,7 @@ test('a stale channel reply and loss of authority at the stdin gate are refused'
     await assert.rejects(() => transport.observeOrdinaryScopedPath('stdin probe', input, 1000));
     assert.equal(verifies, 3);
     assert.deepEqual(dials[0].input, []);
-    const dispatched = Promise.withResolvers();
+    const dispatched = withResolversForTest();
     let finish;
     dials[0].onExec = (command, done) => {
         if (command === machineCommand) return done();

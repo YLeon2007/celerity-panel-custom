@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const fs = require('node:fs');
@@ -66,7 +67,7 @@ test('the exact stored generation and journal are checked again at admission and
 
 test('concurrent confirmations cannot submit a second delete; new Apply needs a new click', async t => {
     const f = await fixture(t), releaseTicket = await ticket(f.locks);
-    const started = Promise.withResolvers(), finish = Promise.withResolvers();
+    const started = withResolversForTest(), finish = withResolversForTest();
     f.hooks.beforeDelete = async () => { started.resolve(); await finish.promise; };
     const pending = f.locks.releaseCutover(releaseTicket);
     await started.promise;

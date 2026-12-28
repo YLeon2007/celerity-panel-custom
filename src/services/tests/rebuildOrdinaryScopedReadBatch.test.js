@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
@@ -15,7 +16,7 @@ const fixture = settings => {
 test('bounds reads to three distinct hosts and returns results in roster order', async () => {
     const { ids, transports, cards } = fixture(['1', '2', '3', '4'].map(n => [n, `192.0.2.${n}`]));
     const run = createOrdinaryScopedReadBatch(cards, transports, new Map());
-    const gates = ids.map(() => Promise.withResolvers()), admitted = [];
+    const gates = ids.map(() => withResolversForTest()), admitted = [];
     const result = run(ids, async id => {
         admitted.push(id);
         await gates[id].promise;
@@ -38,7 +39,7 @@ test('bounds reads to three distinct hosts and returns results in roster order',
 test('joins admitted work on refusal, skips the next batch and throws the first error in roster order', async () => {
     const { ids, transports, cards } = fixture(['1', '2', '3', '4'].map(n => [n, `192.0.2.${n}`]));
     const run = createOrdinaryScopedReadBatch(cards, transports, new Map());
-    const slow = Promise.withResolvers(), wrap = new Error('first host'), admitted = [];
+    const slow = withResolversForTest(), wrap = new Error('first host'), admitted = [];
     let settled = false;
     const result = run(ids, async id => {
         admitted.push(id);
@@ -65,7 +66,7 @@ test('serializes shared machine, effective endpoint and transport, and falls bac
         if (kind === 'transport') transports.set('1', transports.get('0'));
         const run = createOrdinaryScopedReadBatch(cards, transports, bindings);
         let started = 0;
-        const release = Promise.withResolvers();
+        const release = withResolversForTest();
         const result = run(ids, async () => { started++; await release.promise; });
         try { await tick(); assert.equal(started, 1); }
         finally { release.resolve(); }

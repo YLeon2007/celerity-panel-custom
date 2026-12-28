@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('./test-helpers/with-resolvers.cjs');
 
 // Explicit gate: use run-rebuild-l2tp-one-window-browser.sh, not the default unit suite.
 // The stock page, styles, locale catalogue, JS, CSRF and observation codec are real.
@@ -475,7 +476,7 @@ if (process.argv.includes('--assets-only')) {
         });
         for (const locale of (grantReadbackOnly || linkPreviewOnly ? [] : Object.keys(localized))) await runCase(`${locale}: explicit consent, exact ticket, double click, positive close`, async () => {
             const w = words(locale), recipe = model();
-            const heldConfirm = Promise.withResolvers(), heldInstall = Promise.withResolvers();
+            const heldConfirm = withResolversForTest(), heldInstall = withResolversForTest();
             recipe[2].push({ hold: heldConfirm });
             recipe[3].push({ hold: heldInstall });
             pending = () => { heldConfirm.resolve(); heldInstall.resolve(); };
@@ -585,7 +586,7 @@ if (process.argv.includes('--assets-only')) {
             checkRoster(state, recipe);
             state.evidence.push(`${mode}; same journal UUID; no replay`);
             if (stage === 'confirm') {
-                const hold = Promise.withResolvers();
+                const hold = withResolversForTest();
                 recipe.push(['install', {}, installed, { hold }]);
                 try {
                     await ff.click(manualInstall);

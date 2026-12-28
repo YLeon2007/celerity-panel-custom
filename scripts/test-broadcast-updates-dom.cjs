@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('./test-helpers/with-resolvers.cjs');
 
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
@@ -101,7 +102,7 @@ test('restores current operation, shows shared progress, and reload uses the ori
 });
 
 test('confirmed update sends the selected subset once; a 202 for a different roster is not accepted', async () => {
-    const ack = Promise.withResolvers();
+    const ack = withResolversForTest();
     let recovery = null;
     const mounted = await mount({ respond: (url, options) => options.method === 'POST' ? ack.promise : reply(recovery) });
     mounted.chips[0].selected = false;

@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
@@ -175,7 +176,7 @@ test('authenticated receiver observations alone drive fresh rebuild status, with
     }
     assert.equal(redirects, 0);
     // Cancel a response on edit/re-Apply even when the dial tuple stays the same.
-    entered = Promise.withResolvers(); held = Promise.withResolvers(); behavior = 'held';
+    entered = withResolversForTest(); held = withResolversForTest(); behavior = 'held';
     const inflight = manual();
     await entered.promise;
     const beforeOverlap = requests;
@@ -195,7 +196,7 @@ test('authenticated receiver observations alone drive fresh rebuild status, with
     for (const replacement of [{ ...row.rebuildApplied, port: tunnelPort + 1 },
         { ...row.rebuildApplied, unexpected: true }, null]) {
         await Link.collection.updateOne({ _id }, { $set: { rebuildApplied: row.rebuildApplied }, $unset: { rebuildReverseObservation: '' } });
-        entered = Promise.withResolvers(); held = Promise.withResolvers(); behavior = 'held';
+        entered = withResolversForTest(); held = withResolversForTest(); behavior = 'held';
         const stale = manual();
         await entered.promise;
         try {
@@ -307,7 +308,7 @@ test('reverse sweep limits in-flight reads and advances past the first page', { 
             tunnelUuid: uuid, tunnelPort: port, rebuildApplied: { listener: portalNode, mode: 'reverse', protocol: 'vless', uuid, port } };
     });
     await Link.collection.insertMany(rows);
-    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    const entered = withResolversForTest(), release = withResolversForTest();
     const visited = [];
     let pending = 0, peak = 0;
     const observer = createReverseObserver({ Link, Node, request: async (_node, path) => {

@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
@@ -86,7 +87,7 @@ test('pinned exec proves zero stdin on final handoff refusal, not on a first-wri
 
 test('guarded direct exec waits for the late channel and the local guard before writing', async () => {
     const fixture = await createGuardedChannel();
-    const permission = Promise.withResolvers();
+    const permission = withResolversForTest();
     let checked = 0;
     const done = fixture.direct.exec('/fixed/receiver', guardedOptions, (...args) => {
         assert.deepEqual(args, []);
@@ -152,7 +153,7 @@ test('the pinned stdin deadline retains a safe timeout class before and during p
     for (const started of [false, true]) {
         const f = await createGuardedChannel();
         f.stream.end = () => {}; // No SSH completion after the payload write.
-        const gate = Promise.withResolvers();
+        const gate = withResolversForTest();
         const reply = assert.rejects(f.execPinned('/fixed/receiver', { ...guardedOptions, timeout: 100 },
             async () => started ? true : gate.promise), error => {
             assert.equal(execFailureReason(error), 'timeout');
@@ -192,7 +193,7 @@ test('one-shot exec cannot open a payload channel on an independently pinned rep
 
 test('one-shot exec refuses a changed underlying socket during the stdin guard', async () => {
     const f = await createGuardedChannel();
-    const allowed = Promise.withResolvers();
+    const allowed = withResolversForTest();
     const receiver = assert.rejects(f.execPinned('/fixed/receiver', guardedOptions, () => allowed.promise), stdinFailure);
     f.open();
     f.client._sock = {};
@@ -220,7 +221,7 @@ test('guarded direct exec rejects a changed endpoint or client while awaiting th
         f => { f.node.ssh.username = 'private-fixture'; }, f => { f.direct.usePool = true; },
         f => { f.direct.directClient = new EventEmitter(); }]) {
         const fixture = await createGuardedChannel();
-        const permission = Promise.withResolvers();
+        const permission = withResolversForTest();
         let checked = false;
         const rejected = assert.rejects(fixture.direct.exec('/fixed/receiver', guardedOptions, () => {
             checked = true;
@@ -240,14 +241,14 @@ test('guarded direct exec rejects a changed endpoint or client while awaiting th
 test('a newly pinned client does not authorize stdin on the original channel', async () => {
     const fixture = await createGuardedChannel();
     const replacement = new EventEmitter();
-    const ready = Promise.withResolvers();
+    const ready = withResolversForTest();
     let attempts = 0;
     fixture.direct._openDirectClient = () => ++attempts === 1 ? fixture.client : ready.promise;
     // Start both dials before a client is published, then delay the second ready event.
     const first = fixture.direct.connectDirect();
     const second = fixture.direct.connectDirect();
     await first;
-    const permission = Promise.withResolvers();
+    const permission = withResolversForTest();
     const rejected = assert.rejects(fixture.direct.exec('/fixed/receiver', guardedOptions, () => permission.promise), stdinFailure);
     fixture.open();
     ready.resolve(replacement);
@@ -263,7 +264,7 @@ test('guarded stdin refuses a late authorization even when the timeout callback 
     const fixture = await createGuardedChannel();
     let now = 0;
     t.mock.method(performance, 'now', () => now);
-    const permission = Promise.withResolvers();
+    const permission = withResolversForTest();
     const rejected = assert.rejects(fixture.direct.exec('/fixed/receiver', guardedOptions, () => permission.promise), stdinFailure);
     fixture.open();
     now = guardedOptions.timeout;
@@ -277,7 +278,7 @@ for (const reason of ['timeout before callback', 'timeout', 'disconnect', 'peer 
     test(`guarded direct exec cancels stdin on ${reason} even if authorization arrives later`, async t => {
         const fixture = await createGuardedChannel();
         t.mock.timers.enable({ apis: ['setTimeout'] });
-        const permission = Promise.withResolvers();
+        const permission = withResolversForTest();
         let checked = 0;
         const rejected = assert.rejects(fixture.direct.exec('/fixed/receiver', guardedOptions, () => {
             checked++;

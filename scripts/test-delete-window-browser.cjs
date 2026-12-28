@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('./test-helpers/with-resolvers.cjs');
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
@@ -432,7 +433,7 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
             ['session-change', en.chainSessionChanged, true], ['cancel', en.chainCancelled, false],
         ]) {
             const start = await open(variant, 'en', middleLink);
-            if (variant === 'session-change') holdInventory = Promise.withResolvers();
+            if (variant === 'session-change') holdInventory = withResolversForTest();
             await begin(chain, variant === 'preview-refused');
             const write = !['preview-refused', 'cancel'].includes(variant);
             if (write) await approve();
@@ -491,7 +492,7 @@ test('Firefox: delete precheck in three languages, narrow viewport, and wire-lev
         }
 
         const beforeReload = await open('reload', 'en', middleLink);
-        holdDelete = Promise.withResolvers();
+        holdDelete = withResolversForTest();
         await begin(); await approve();
         await browser.wait(`!!sessionStorage.getItem('c3.rebuild.pendingDelete')`);
         // Wait for the original write at the server, not only the tab marker.

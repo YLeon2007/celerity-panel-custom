@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('./test-helpers/with-resolvers.cjs');
 
 // Run in a private loopback-only netns with Node 22, EJS and Firefox ESR.
 // Native clicks, real rendered node cards and dialog/observer assets. HTTP
@@ -210,7 +211,7 @@ test('Firefox: node and map Apply, Resolve and ordinary DELETE progress', { time
     await once(server, 'listening');
     const page = `http://127.0.0.1:${server.address().port}/panel/nodes`;
     async function open(kind, options) {
-        state = { kind, ...options, phase: 'running', gate: Promise.withResolvers(), polls: [], mutations: [], resolutions: [],
+        state = { kind, ...options, phase: 'running', gate: withResolversForTest(), polls: [], mutations: [], resolutions: [],
             previewIds: new Set(),
             readbacks: 0, pageLoads: 0 };
         await browser.navigate(page);
@@ -283,7 +284,7 @@ test('Firefox: node and map Apply, Resolve and ordinary DELETE progress', { time
             assert.equal(state.readbacks, 0);
         });
         await suite.test('Resolve retains mismatch on re-entry and refreshes a confirmed node in place', async () => {
-            await openUnknown({ resolutionGate: Promise.withResolvers() });
+            await openUnknown({ resolutionGate: withResolversForTest() });
             const loads = state.pageLoads;
             await browser.click(resolveApply);
             await browser.wait(`document.querySelector('${resolveApply}').disabled`);

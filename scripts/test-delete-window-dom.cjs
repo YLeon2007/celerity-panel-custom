@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('./test-helpers/with-resolvers.cjs');
 
 const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
@@ -102,7 +103,7 @@ function fixture(lang = 'en', { realGraph = false, importGraph } = {}) {
     vm.runInNewContext(source.replace(/\bimport\(/g, 'importPreviewModule('), {
         window, document, URL, TextDecoder, AbortController, setTimeout, clearTimeout,
         fetch(url, options) {
-            const reply = Promise.withResolvers();
+            const reply = withResolversForTest();
             requests.push({ url: String(url), ...options, reply: (body, status = 200) => reply.resolve(new Response(JSON.stringify(body), {
                 status, headers: { 'Content-Type': 'application/json' },
             })) });
@@ -153,7 +154,7 @@ test('one dialog replaces stale data, aborts its old GET, and restores focus wit
 
 test('a displayed stock Preview refusal rereads once after dismissal without sending another Preview', async () => {
     const ui = fixture('ru');
-    const done = Promise.withResolvers();
+    const done = withResolversForTest();
     const reason = 'На сервере нельзя проверить профиль';
     const calls = [];
     ui.open({ kind: 'node', id: node, chainStep: id => { calls.push(id); ui.showStock(); return done.promise; } });
@@ -175,7 +176,7 @@ test('a displayed stock Preview refusal rereads once after dismissal without sen
 
 test('a failed fresh read keeps the stock Preview refusal and offers no action', async () => {
     const ui = fixture('ru');
-    const done = Promise.withResolvers();
+    const done = withResolversForTest();
     const reason = 'На сервере нельзя проверить профиль';
     const calls = [];
     const options = { kind: 'link', id: first, unreachable: () => { calls.push(first); ui.showStock(); return done.promise; } };
@@ -224,7 +225,7 @@ test('known exit refusal paints the exact link and names its owner, without repe
 test('single-step chain handoff with an exit refusal binds the roster and current session', async () => {
     for (const outcome of ['graph-changed', 'not-dispatched']) {
         const ui = fixture();
-        const lifecycle = Promise.withResolvers();
+        const lifecycle = withResolversForTest();
         const previewEdges = links.map(link => ({ ...link, state: link.id === second ? 'removed' : 'retained' }));
         let guard;
         ui.open({ kind: 'node', id: node, chainStep(id, receive) {
@@ -342,7 +343,7 @@ test('ordinary, unreachable, and retirement callbacks require their own explicit
 
 test('chain hands off only its first step and never resumes or reads until a fresh explicit opening', async () => {
     const ui = fixture();
-    const pending = Promise.withResolvers(), calls = [];
+    const pending = withResolversForTest(), calls = [];
     const options = { kind: 'link', id: second, proceed: () => assert.fail('out-of-order target'),
         unreachable: () => assert.fail('chain must not skip to fallback'),
         chainStep: id => { calls.push(id); return pending.promise; } };
@@ -428,7 +429,7 @@ test('explicit reopening obeys the new server order and cannot show old steps wh
 
 test('a proven step offers a single explicit GET for the original object and renders the new order', async () => {
     const ui = fixture('ru');
-    const pending = Promise.withResolvers();
+    const pending = withResolversForTest();
     const calls = [];
     let followup;
     ui.open({ kind: 'node', id: node, chainStep: (id, fromReceipt) => {
@@ -495,7 +496,7 @@ test('wrong, missing or ambiguous receipts and stale choices never grant a reche
         ['different session', receiptFor(first)], ['page left', receiptFor(first)],
     ]) {
         const ui = fixture();
-        const stock = Promise.withResolvers();
+        const stock = withResolversForTest();
         let receive;
         const options = { kind: 'node', id: node, chainStep: (_id, fromReceipt) => { receive = fromReceipt; return stock.promise; } };
         ui.open(options);
@@ -540,7 +541,7 @@ const originalFor = id => ({ ...receiptFor(id), expectedPreview: 'a'.repeat(128)
 
 test('Part 2: an original checked receipt refreshes the pinned last-link selector, without previewing the next link', async () => {
     const ui = fixture();
-    const inFlight = Promise.withResolvers(), invoked = [];
+    const inFlight = withResolversForTest(), invoked = [];
     let acknowledge;
     ui.open({ kind: 'link', id: second, chainStep: (id, receive) => {
         invoked.push(id);
@@ -564,7 +565,7 @@ test('Part 2: an original checked receipt refreshes the pinned last-link selecto
 
 test('Part 2: closing and reopening rejects a late original receipt and its stale action', async () => {
     const ui = fixture();
-    const prior = Promise.withResolvers(), replacement = Promise.withResolvers(), called = [];
+    const prior = withResolversForTest(), replacement = withResolversForTest(), called = [];
     let receivePrior, receiveCurrent;
     ui.open({ kind: 'link', id: second, chainStep(id, receive) { called.push(id); receivePrior = receive; return prior.promise; } });
     await ui.read(0, linkChain(second));
@@ -663,7 +664,7 @@ test('advisory graph selects only the requested node or link and is disposed on 
 });
 
 test('a late graph import rejection cannot clear a reopened target', async () => {
-    const old = Promise.withResolvers();
+    const old = withResolversForTest();
     let imports = 0;
     const ui = fixture('en', { importGraph: () => ++imports === 1 ? old.promise : {
         mount(container) { container.textContent = 'Second graph'; return () => {}; },

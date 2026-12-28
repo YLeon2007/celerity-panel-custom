@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -15,7 +16,7 @@ const { makeLocks } = require('../rebuildLocks');
 const lockName = 'c3_rebuild_locks';
 const driftName = 'c3maindrift';
 const dbName = 'restore_fixture';
-const deferred = () => Promise.withResolvers();
+const deferred = () => withResolversForTest();
 const nativeExec = cp.execFile, nativeSpawn = cp.spawn;
 const marker = 'raw-fixture-error-must-not-escape';
 

@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -1832,7 +1833,7 @@ for (const entrance of ['pinned extra', 'unpinned extra', 'ordinary']) test(`mou
         assert.equal(journal.rows.size,0);
         const collection = store.Link.db.collection(COLLECTION);
         const find = collection.findOne;
-        const reached = Promise.withResolvers(), release = Promise.withResolvers();
+        const reached = withResolversForTest(), release = withResolversForTest();
         let heldReads = 0;
         collection.findOne = async (filter, options) => {
             if (!options.session) {

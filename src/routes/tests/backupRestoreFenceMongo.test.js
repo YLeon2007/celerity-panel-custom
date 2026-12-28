@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 // Opt-in: a checked runner owns a scratch Mongo replica in a loopback-only
 // netns. Never accept an arbitrary database URI or an existing external server.
@@ -31,7 +32,7 @@ const boundary = 'OfflineBackupFenceMultipartFixture';
 const fixtureArchive = 'hysteria-backup-native-restore-fixture.tar.gz';
 const upload = '/panel/restore', stored = '/panel/settings/restore-backup';
 const sha = buffer => createHash('sha256').update(buffer).digest('hex');
-const defer = () => Promise.withResolvers();
+const defer = () => withResolversForTest();
 const nativeSpawn = cp.spawn;
 const waitForGate = (gate, response, label) => Promise.race([
     gate.arrived.promise,

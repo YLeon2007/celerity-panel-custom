@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('./test-helpers/with-resolvers.cjs');
 
 const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
@@ -9,7 +10,7 @@ const { getLocale, t } = require('../src/middleware/i18n');
 const shared = readFileSync(require.resolve('../public/js/rebuild-preview.js'), 'utf8');
 const partial = readFileSync(require.resolve('../views/partials/rebuild-preview.ejs'), 'utf8');
 const flush = () => new Promise(resolve => setImmediate(resolve));
-const deferred = () => Promise.withResolvers();
+const deferred = () => withResolversForTest();
 const graph = { version: 1, kind: 'remove-link', nodes: [
     { id: 'portal', label: 'Preview portal', state: 'changed', role: 'portal', flag: '🇺🇸', status: 'online' },
     { id: 'gateway', label: 'Preview gateway', state: 'retained', role: 'bridge', flag: '', status: 'unknown' },

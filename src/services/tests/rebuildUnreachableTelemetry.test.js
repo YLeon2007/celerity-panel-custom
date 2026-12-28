@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -77,7 +78,7 @@ const run = (name, fn) => test(name, {
 
 run('ordinary telemetry across Preview, Confirm host work and settlement preserves the exact raw CAS', async (f, t) => {
     const { cascade, linkId, read, readFields, check, owner, reverseId } = f;
-    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    const entered = withResolversForTest(), release = withResolversForTest();
     let blockTcp = true;
     t.mock.method(cascade, '_measureTcpLatency', async () => {
         if (blockTcp) { entered.resolve(); await release.promise; }

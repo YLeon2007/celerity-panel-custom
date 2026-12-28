@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('./test-helpers/with-resolvers.cjs');
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { setImmediate: tick } = require('node:timers/promises');
@@ -230,7 +231,7 @@ test('one rendered widget follows draft, Preview, manual approval and Apply with
         const id = p.progress.newId();
         assert.ok(!ids.includes(id)); ids.push(id);
         assert.equal(p.progress.headers(id)['X-Rebuild-Operation-Journal'], '1');
-        const ack = Promise.withResolvers();
+        const ack = withResolversForTest();
         p.state(id, kind, step, 3, 5, 57);
         const job = p.progress.observe(id, kind, () => { order.push(kind); return ack.promise; });
         await tick();
@@ -259,7 +260,7 @@ test('one rendered widget follows draft, Preview, manual approval and Apply with
 
 test('rollback and a lost reply do not show 100; a reload observes only the original UUID', async () => {
     const p = await setup('en');
-    const id = p.progress.newId(), ack = Promise.withResolvers();
+    const id = p.progress.newId(), ack = withResolversForTest();
     p.state(id,'apply','rollback',3,5,55);
     const job = p.progress.observe(id,'apply',() => ack.promise);
     const rejection = assert.rejects(job,/lost transport/);
@@ -288,7 +289,7 @@ test('rollback and a lost reply do not show 100; a reload observes only the orig
 
 test('an unknown denominator shows a stage without a percentage in Chinese', async () => {
     const p = await setup('zh-CN');
-    const id = p.progress.newId(), ack = Promise.withResolvers();
+    const id = p.progress.newId(), ack = withResolversForTest();
     p.state(id,'l2tp-admission','l2tp-admission',2,null,null);
     const job = p.progress.observe(id,'l2tp-admission',() => ack.promise);
     await tick();

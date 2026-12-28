@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { readFileSync, mkdtempSync, rmSync } = require('node:fs');
@@ -1049,7 +1050,7 @@ for(const [fault,expected,drift] of [
     assert.equal(await restarted.getMembershipOperation(id,'different-session'),null);
     const oldEpoch=f.links[0].rebuildApplyEpoch;
     if(expected==='succeeded'){
-        const pending=Promise.withResolvers(), resume=Promise.withResolvers();
+        const pending=withResolversForTest(), resume=withResolversForTest();
         f.setProbe(async()=>{pending.resolve();await resume.promise;});
         const resolving=restarted.resolveMembershipOperation(id,'different-session');
         await Promise.race([pending.promise,resolving.then(result=>assert.fail(JSON.stringify(result)))]);

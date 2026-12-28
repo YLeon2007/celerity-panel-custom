@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
@@ -277,7 +278,7 @@ for (const inverse of [false, true])
 
 test('opening estate refusal waits for admitted peers before cleanup and leaves no intent', async t => {
     const f = fixture(t), read = f.adapter.readProfile;
-    const held = Promise.withResolvers(), entered = Promise.withResolvers(), started = [];
+    const held = withResolversForTest(), entered = withResolversForTest(), started = [];
     f.adapter.readProfile = async (id, profile) => {
         started.push([id, profile]);
         if (id === portal) return { ...await read(id, profile), sha256: sha('drift') };

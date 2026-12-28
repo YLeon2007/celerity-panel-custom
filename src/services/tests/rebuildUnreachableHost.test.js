@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
@@ -153,7 +154,7 @@ test('forward standalone bridge: preview reads only, fresh confirm awaits intent
     const c = await f.open();
     assert.equal(c.plan.generation, a.plan.generation);
     let unblock;
-    const entered = Promise.withResolvers();
+    const entered = withResolversForTest();
     const apply = c.apply({ verify, async beforeEffect() {
         entered.resolve();
         await new Promise(resolve => { unblock = resolve; });

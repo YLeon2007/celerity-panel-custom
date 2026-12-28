@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 // Opt in only inside a fresh, loopback-only namespace with an owned disposable
 // replica set. The launcher passes the outer namespace identity, not a URI.
@@ -128,7 +129,7 @@ function monitor(client) {
 }
 
 function withholdReply(t, native, client, db, commands, mode, id) {
-    const gate = { arrived: Promise.withResolvers(), resume: Promise.withResolvers(), hits: 0 };
+    const gate = { arrived: withResolversForTest(), resume: withResolversForTest(), hits: 0 };
     const suppress = async receipt => {
         gate.hits++;
         gate.arrived.resolve(receipt);
@@ -297,7 +298,7 @@ test('native Mongo stock bare node DELETE', { skip: !parent, timeout: 48_000 }, 
             });
             const exit = once(child, 'exit');
             const readChild = () => Promise.race([once(child, 'message').then(([message]) => message), exit.then(() => 'exited')]);
-            const deleteDispatched = Promise.withResolvers();
+            const deleteDispatched = withResolversForTest();
             const onCommand = ({ commandName, command }) => {
                 if (commandName === 'delete' && command.delete === lockName) deleteDispatched.resolve();
             };

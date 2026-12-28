@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const assert = require('node:assert/strict');
 const { mkdtempSync, readFileSync, rmSync } = require('node:fs');
@@ -227,7 +228,7 @@ for (const [lang, surface, outcome, timeoutCopy] of [
     ['en', 'legacy delete', 'cancel'],
     ['en', 'legacy deploy', 'refuse'],
 ]) test(`Preview deadline (${surface}/${lang}): ${outcome}`, async testContext => {
-    const clock = previewClock(), body = Promise.withResolvers(), opened = Promise.withResolvers();
+    const clock = previewClock(), body = withResolversForTest(), opened = withResolversForTest();
     const app = makeApp();
     const nodeId = '1'.repeat(24), status = {};
     const card = { dataset: { applyNodeSettings: nodeId }, closest: () => ({ querySelector: () => status }),
@@ -523,8 +524,8 @@ test('session change between accepted preview and deploy refreshes once without 
 
 test('a concurrent refresh cannot change the token of an already started workflow', async () => {
     const app = makeApp();
-    const heldPreview = Promise.withResolvers();
-    const accepted = Promise.withResolvers();
+    const heldPreview = withResolversForTest();
+    const accepted = withResolversForTest();
     let previews = 0;
     const ui = mount('nodes', 'en', app.stale, true, async call => {
         const result = await dispatch(app, call);
@@ -573,7 +574,7 @@ test('a saved quick-create draft is not lost or saved again after the apply is r
 });
 
 test('delete refusal after preview never resends DELETE or marks it accepted', async () => {
-    const app = makeApp(), previewOpened = Promise.withResolvers(), refusedOpened = Promise.withResolvers();
+    const app = makeApp(), previewOpened = withResolversForTest(), refusedOpened = withResolversForTest();
     let opens = 0;
     const ui = mount('network', 'ru', app.stale, true, async call => {
         if (call.method !== 'DELETE') return dispatch(app, call);
@@ -760,8 +761,8 @@ test('Rebuild cutover HTTP projects only public fields; the guard is a distinct 
 for (const lang of ['en', 'ru', 'zh-CN']) test(`rendered Rebuild (${lang}): unknown cutover is close-only through fresh readback`, async () => {
     const [phase, reason] = checkpointFailures[4];
     const app = makeApp(undefined, cutoverFault({ phase, reason, raw: privateText }));
-    const confirm = Promise.withResolvers(), refused = Promise.withResolvers(), reading = Promise.withResolvers();
-    const topology = Promise.withResolvers();
+    const confirm = withResolversForTest(), refused = withResolversForTest(), reading = withResolversForTest();
+    const topology = withResolversForTest();
     const source = '2'.repeat(24), target = '3'.repeat(24);
     let opened = 0;
     const ui = mount('nodes', lang, app.stale, true, async call => {
@@ -821,7 +822,7 @@ test('rendered map shows scoped runtime 409 details and keeps a separate fence f
         ['unconfirmed handback', 'not-dispatched', notDispatched, 'not-dispatched', false, true],
     ]) {
         const app = makeApp();
-        const confirm = Promise.withResolvers(), verdict = Promise.withResolvers();
+        const confirm = withResolversForTest(), verdict = withResolversForTest();
         const journalCheckId = 'runtime-agent';
         const detail = { code: `STEP:prepare:NATIVE_STEP:${source}`, nodeId: source, action: 'read', reason, checkId: journalCheckId };
         const pollRows = [
@@ -961,7 +962,7 @@ test('shipped preview does not render unknown enums, arbitrary messages, or old 
 test('legacy account layout Preview is localized and close-only, without submitting Apply', async () => {
     const lang = 'ru';
     const legacy = Object.assign(new Error(privateText), { code: 'REBUILD_ACCOUNT_EXIT_LAYOUT_LEGACY' });
-    const opened = Promise.withResolvers();
+    const opened = withResolversForTest();
     const app = makeApp(legacy);
     const ui = mount('nodes', lang, app.stale, true, call => dispatch(app, call), { onDialog: opened.resolve });
     const action = ui.context._cascadeDeploy(linkId);
@@ -976,7 +977,7 @@ test('legacy account layout Preview is localized and close-only, without submitt
 
 test('Rebuild guard at preview stays close-only and never submits Apply', async () => {
     const lang = 'ru';
-    const opened = Promise.withResolvers();
+    const opened = withResolversForTest();
     const app = makeApp(cutoverFault(null, transitGuard));
     const ui = mount('nodes', lang, app.stale, true, call => dispatch(app, call), { onDialog: opened.resolve });
     const action = ui.context._cascadeDeploy(linkId);
@@ -994,7 +995,7 @@ test('Rebuild guard at preview stays close-only and never submits Apply', async 
 
 for (const [view, lang, protocol] of [['nodes', 'ru', 'tcp'], ['network', 'zh-CN', 'udp'], ['network', 'en', null]]) {
     test(`account-port D: ${view}/${lang} Preview refusal is localized and close-only`, async () => {
-        const opened = Promise.withResolvers();
+        const opened = withResolversForTest();
         const marker = '<raw-observer-diagnostic>';
         const code = protocol ? 'REBUILD_L2TP_ACCOUNT_PORT_COLLISION' : 'REBUILD_L2TP_ACCOUNT_PORTS_UNCONFIRMED';
         const port = 32327;
@@ -1041,12 +1042,12 @@ function assertRemovalWrite(call, csrfToken, body) {
 }
 
 function mountRemoval(app, send = call => dispatch(app, call)) {
-    let opened = Promise.withResolvers();
+    let opened = withResolversForTest();
     const ui = mount('network', 'en', app.stale, true, send,
         { trackApply: true, onDialog: dialog => opened.resolve(dialog) });
     return { ...ui, async waitForDialog(action) {
         const dialog = await openedBy({ ...ui, opened: opened.promise }, action);
-        opened = Promise.withResolvers();
+        opened = withResolversForTest();
         return dialog;
     } };
 }
@@ -1189,7 +1190,7 @@ for (const mode of ['preview', 'before dispatch', 'after dispatch']) {
 
 async function mountPreview(view, lang, { exitImpact, protectedChanged = false, allowed = !protectedChanged,
     native = true, approve = true, reportId = previewId, clientChanges, deploy } = {}) {
-    const opened = Promise.withResolvers();
+    const opened = withResolversForTest();
     const nodes = [
         { nodeId: portalId, role: 'portal', exitImpact, profiles: [profile('main', ['inbounds', 'routing'], { protectedChanged }),
             profile('bridge', ['inbounds'], { tunnelMigration: 'legacy-to-vless-reverse' })] },
@@ -1394,7 +1395,7 @@ test('a missing Preview ID cannot be approved or sent', async () => {
 });
 
 test('modern nodes share one report dialog and refuse malformed reports without prompting', async () => {
-    const opened = Promise.withResolvers();
+    const opened = withResolversForTest();
     const ui = mount('nodes', 'ru', 'fixture', true, () => assert.fail('shared preview must not fetch'),
         { useModernMap: true, onDialog: opened.resolve });
     assert.equal([...ui.html.matchAll(/<dialog[^>]*id="rebuildPreview"/g)].length, 1);
@@ -1654,7 +1655,7 @@ test('localized link Preview failures render close-only on the Rebuild map', asy
     for (const lang of ['ru', 'en', 'zh-CN']) {
         const code = 'REBUILD_INVALID_EDGE_ROLE';
         const app = makeApp(Object.assign(new Error(privateText), { code }));
-        const opened = Promise.withResolvers();
+        const opened = withResolversForTest();
         const ui = mount('nodes', lang, app.stale, true, call => dispatch(app, call), { onDialog: opened.resolve });
         const action = ui.context._cascadeDeploy(linkId);
         const dialog = await openedBy({ ...ui, opened: opened.promise }, action);
@@ -1734,7 +1735,7 @@ const applyHeaders = (op, token) => ({ cookie: 'fixture=session', origin,
 const validDeploy = { allowed: true, previewId, nodes: [] };
 
 test('Apply status is read-only and session/actor bound; duplicate IDs cannot dispatch', async () => {
-    const entered = Promise.withResolvers(), result = Promise.withResolvers();
+    const entered = withResolversForTest(), result = withResolversForTest();
     const app = makeApp(undefined, undefined, undefined, () => { entered.resolve(); return result.promise; });
     const id = randomUUID();
     const post = (operation = id, token = app.stale) => app.request(deployPath, { method: 'POST',

@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -29,7 +30,7 @@ const refuses = (promise, code) => assert.rejects(promise, e => {
     assert.equal(e.details, undefined);
     return true;
 });
-const deferred = () => Promise.withResolvers();
+const deferred = () => withResolversForTest();
 
 function fixture(status = ['reachable', 'unreachable'], { withoutHost = false } = {}) {
     const f = { status: [...status], events: [], revision: 'initial', ids: [source, target], before: bson(), blockers: [],

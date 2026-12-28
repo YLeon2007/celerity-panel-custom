@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -236,7 +237,7 @@ test('detection drops results when the saved transport changes and refuses overl
     assert.equal((await f.send('POST', path, {}, { 'X-Fixture-Scope': 'nodes:read' })).status, 403);
     assert.equal((await f.send('POST', path, {}, { 'X-Fixture-Session': '1' })).status, 403);
     assert.equal((await f.send('POST', `${path.replace(id, `${id}%0A`)}`, {}, writeScope)).status, 400);
-    const started = Promise.withResolvers(), finish = Promise.withResolvers();
+    const started = withResolversForTest(), finish = withResolversForTest();
     f.onExec = () => { started.resolve(); return finish.promise; };
     const detection = f.send('POST', path, {}, writeScope);
     try {

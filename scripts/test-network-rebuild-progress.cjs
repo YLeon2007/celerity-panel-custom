@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('./test-helpers/with-resolvers.cjs');
 
 // Socket-free UI/transport test. The shared progress API is modeled; the old
 // map, modern source actions and shared consent dialog are the production code.
@@ -155,7 +156,7 @@ test('link draft does not Apply on a rejected Preview or bypass the Preview on C
 
 test('legacy map Preview opts in, but retains its original deadline cue without an ID', async () => {
     for (const uuid of [true, false]) {
-        const held = Promise.withResolvers();
+        const held = withResolversForTest();
         const ui = mount({ [`POST ${preview}`]: () => held.promise }, { uuid });
         ui.startLegacy();
         const done = ui.context._cascadeDeployFull();

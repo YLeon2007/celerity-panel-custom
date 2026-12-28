@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const assert = require('node:assert/strict');
 const { createHash, generateKeyPairSync } = require('node:crypto');
@@ -150,7 +151,7 @@ test('scoped hold diagnostics survive a terminal exit in the same turn', async t
 
 test('held exec serializes JSON lines, verifies each frame and joins terminal evidence', async t => {
     const f = await fixture(t);
-    const gates = [Promise.withResolvers(), Promise.withResolvers()];
+    const gates = [withResolversForTest(), withResolversForTest()];
     let checked = 0;
     const held = await f.open({ verifyBeforeFrame: () => gates[checked++].promise });
     assert.deepEqual(Reflect.ownKeys(held).sort(), ['abort', 'abortAndDrain', 'finish', 'request']);
@@ -201,7 +202,7 @@ test('held exec rejects startup stdout and output while awaiting authorization',
     await fails(startup.open({}, () => startup.data('0\n')), 'SSH_HELD_PROTOCOL');
     assert.deepEqual(startup.writes, []);
     const f = await fixture(t);
-    const gate = Promise.withResolvers();
+    const gate = withResolversForTest();
     const held = await f.open({ verifyBeforeFrame: () => gate.promise });
     const result = fails(held.request(0), 'SSH_HELD_PROTOCOL');
     f.data('0\n');
@@ -225,7 +226,7 @@ test('held exec needs literal true and rechecks endpoint, original client/socket
         [() => { now += OPTIONS.timeout; }, 'SSH_HELD_TIMEOUT'],
     ]) {
         const f = await fixture(t);
-        const gate = Promise.withResolvers();
+        const gate = withResolversForTest();
         const held = await f.open({ verifyBeforeFrame: () => gate.promise });
         const result = fails(held.request(0), code);
         lose(f, gate);
@@ -241,7 +242,7 @@ test('held exec needs literal true and rechecks endpoint, original client/socket
 });
 
 test('held exec drain joins close, not destroy or a late affirmative verifier', async t => {
-    const f = await fixture(t), gate = Promise.withResolvers();
+    const f = await fixture(t), gate = withResolversForTest();
     f.socket.destroy = () => { f.socket.destroyed = true; };
     const held = await f.open({ verifyBeforeFrame: () => gate.promise });
     const request = fails(held.request({ fixture: 1 }), 'SSH_HELD_REVOKED');
@@ -258,7 +259,7 @@ test('held exec drain joins close, not destroy or a late affirmative verifier', 
 });
 
 test('held exec drain also waits for the original verifier after socket close', async t => {
-    const f = await fixture(t), gate = Promise.withResolvers(), entered = Promise.withResolvers();
+    const f = await fixture(t), gate = withResolversForTest(), entered = withResolversForTest();
     const held = await f.open({ verifyBeforeFrame: () => { entered.resolve(); return gate.promise; } });
     const request = fails(held.request({ fixture: 1 }), 'SSH_HELD_REVOKED');
     await entered.promise;
@@ -274,7 +275,7 @@ test('held exec drain also waits for the original verifier after socket close', 
 });
 
 test('held exec drain refuses when the verifier outlives the join budget', async t => {
-    const f = await fixture(t), gate = Promise.withResolvers(), entered = Promise.withResolvers();
+    const f = await fixture(t), gate = withResolversForTest(), entered = withResolversForTest();
     const held = await f.open({ verifyBeforeFrame: () => { entered.resolve(); return gate.promise; } });
     const request = fails(held.request({ fixture: 1 }), 'SSH_HELD_REVOKED');
     await entered.promise;
@@ -300,7 +301,7 @@ test('failed startup without an original socket close does not certify drain', a
 test('abort, disconnect and transport loss do not wait for a pending verifier', async t => {
     for (const revoke of [(f, held) => held.abort(), f => f.ssh.disconnect(), f => f.socket.emit('end'), f => f.client.emit('error', new Error('fixture'))]) {
         const f = await fixture(t);
-        const gate = Promise.withResolvers();
+        const gate = withResolversForTest();
         const held = await f.open({ verifyBeforeFrame: () => gate.promise });
         const result = fails(held.request(0), 'SSH_HELD_REVOKED');
         revoke(f, held);

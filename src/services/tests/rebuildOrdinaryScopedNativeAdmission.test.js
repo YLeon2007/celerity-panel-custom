@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
@@ -117,7 +118,7 @@ test('readiness binds the same native epochs across fresh connections and prepar
 });
 
 test('readiness joins independent node observations before returning the refusal', async () => {
-    const f = fixture(), release = Promise.withResolvers(), entered = new Set();
+    const f = fixture(), release = withResolversForTest(), entered = new Set();
     f.args.readNodes = createOrdinaryScopedReadBatch(f.args.composition.nodes, f.args.transports, f.args.bindings);
     for (const id of [P, R, S]) {
         const transport = f.args.transports.get(id), observe = transport.observeMain;

@@ -1,4 +1,5 @@
 'use strict';
+const withResolversForTest = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 // Opt in only in the same private loopback Mongo fixture as rebuildStockNodeDeleteMongo.test.js.
 const assert = require('node:assert/strict');
@@ -236,7 +237,7 @@ test('mounted delete precheck on native MongoDB', { skip: !parent, timeout: 40_0
         await db.collection('hynodes').insertOne({ _id: nodeId, name: 'Relay awaiting revoke', type: 'xray', active: true, cascadeRole: 'relay' });
         await grants.insertOne({ nodeId: String(nodeId) });
         const env = { ...rebuild, C3_REBUILD_L2TP_INSTALL_ENABLED: 'true' };
-        const entered = Promise.withResolvers(), release = Promise.withResolvers();
+        const entered = withResolversForTest(), release = withResolversForTest();
         const { createRebuildRelayAdmission } = require('../../services/rebuildRelayAdmission');
         const service = createRebuildRelayAdmission({ db, env, probe: {}, store: {
             async snapshot({ nodeIds }) {
@@ -757,7 +758,7 @@ test('mounted delete precheck on native MongoDB', { skip: !parent, timeout: 40_0
         await db.collection('hynodes').insertOne(card);
         const collection = db.collection('c3_rebuild_locks');
         const locks = require('../../services/rebuildLocks').makeLocks(collection);
-        const ready = Promise.withResolvers(), release = Promise.withResolvers();
+        const ready = withResolversForTest(), release = withResolversForTest();
         const running = locks.runLinkHealth(async verify => {
             await verify();
             ready.resolve();
