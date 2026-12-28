@@ -11,6 +11,7 @@ import re
 import select
 import subprocess
 import sys
+import time
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
@@ -23,7 +24,13 @@ P.add_argument('--reader', type=Path, help='Directory containing vm_panel.py; de
 P.add_argument('--retained', type=Path, help='Read the exact retained trial (stock replay extension)')
 P.add_argument('--continuation', action='store_true')
 P.add_argument('--managed-controls', action='store_true', help='Also sample the non-ordinary optional agent status/Sync calls')
+P.add_argument('--insert', action='store_true', help='Trace the unchanged five-insert Window until its first refusal')
+P.add_argument('--insert-rate-control', action='store_true', help='Separate loopback saturation control at the stock limit')
 args = P.parse_args()
+if args.insert_rate_control and not args.insert:
+    P.error('--insert-rate-control requires --insert')
+if args.insert and (args.mode != 'fixed' or args.retained or args.continuation or args.managed_controls or args.reader):
+    P.error('--insert requires its own exact-app fixed-mode run')
 if args.retained and (args.mode == 'fixed-red' or args.continuation or args.managed_controls):
     P.error('--retained requires stock or fixed ordinary mode')
 root = args.app.resolve()
@@ -72,6 +79,9 @@ out.mkdir(mode=0o700)
 state = out/'state'
 state.mkdir(mode=0o700)
 os.environ.update(FIVE_STATE=str(state), FIVE_APP=str(root), TMPDIR=str(state))
+os.environ.pop('FIVE_INSERT_TRACE', None)
+if args.insert:
+    os.environ['FIVE_INSERT_TRACE'] = '1'
 host = None
 os.environ.pop('FIVE_HOST_COUNTS', None)
 if args.retained:
@@ -87,7 +97,7 @@ if args.retained:
 server_script = Path(__file__).with_name('mounted_five_wire.cjs')
 log = (out/'server.log').open('x', encoding='utf-8')
 conf = (out/'run.json').open('x', encoding='utf-8')
-json.dump({'mode':args.mode,'retainedHostReplay':host is not None,'continuation':args.continuation,'managedControls':args.managed_controls,'app':str(root), 'node':args.node,
+json.dump({'mode':args.mode,'insert':args.insert,'retainedHostReplay':host is not None,'continuation':args.continuation,'managedControls':args.managed_controls,'app':str(root), 'node':args.node,
     'argv':[sys.executable,'-B',*sys.argv], 'driverSha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
     'fixtureSha256':hashlib.sha256(server_script.read_bytes()).hexdigest(),
     'reader':str(Path(panel.__file__).resolve()),'readerSha256':hashlib.sha256(Path(panel.__file__).read_bytes()).hexdigest(),
@@ -129,7 +139,7 @@ class RawHeaderTap:
         observed = {k:fields.get(k.lower(),[]) for k in ('Content-Type','Content-Length',
                     'Transfer-Encoding','Content-Encoding','Vary','Cache-Control','ETag','Location',
                     'Referrer-Policy','X-Content-Type-Options','Access-Control-Allow-Origin','Access-Control-Allow-Credentials',
-                    'Retry-After','Allow')}
+                    'Retry-After','Allow','X-RateLimit-Limit','X-RateLimit-Remaining')}
         observation.update(status=int(status.split(' ',2)[1]), headers=observed,
                            chunked=observed['Transfer-Encoding']==['chunked'])
         self.header = None
@@ -187,6 +197,7 @@ def req(label, method, path, status=200, body=None, *, typ='application/json', v
     shown = redacted_path or (path if not anonymous else '/api/files/[fixture-token]?format=raw')
     row = {'case':label,'method':method,'path':shown,'requestHeaderNames':sorted(headers),
         'requestBodyKeys':sorted(body) if type(body) is dict else None,'requestBytes':len(raw or b''),'credit':credit,'group':group}
+    if args.insert: row['startedNs']=time.monotonic_ns()
     if model_input:
         row['modeledPrerequisite']='previous HTTP reply refused by parser; fixed fixture value for independent measurement'
     try:
@@ -197,7 +208,7 @@ def req(label, method, path, status=200, body=None, *, typ='application/json', v
         row.update(bodyBytes=len(data), bodySha256=hashlib.sha256(data).hexdigest(),parser='accepted')
         require(code==status,'STATUS_EXPECTED')
         require((meta['content-type'] or '').partition(';')[0].lower()==typ,'RESPONSE_TYPE')
-        if host:
+        if host or args.insert:
             require(observation['headers']['Referrer-Policy']==['same-origin'] and
                     observation['headers']['X-Content-Type-Options']==['nosniff'],'HELMET')
         if no_store: require('no-store' in {v.strip().lower() for v in (meta['cache-control'] or '').split(',')},'NO_STORE')
@@ -231,6 +242,26 @@ def req(label, method, path, status=200, body=None, *, typ='application/json', v
     finally:
         row.update(observation)
         emit(row)
+
+def insert_subscription():
+    subscriber=ready['subscriber']
+    require(literal(panel.FIVE_SUB_TOKEN,subscriber.get('token')) and uuid4(subscriber.get('uuid')),'SUBSCRIBER_SEED')
+    path='/api/files/'+subscriber['token']+'?format=raw'
+    group='rate-saturation-control' if args.insert_rate_control else 'normal-issue'
+    def uri_matches(data):
+        url,=data.decode('ascii').splitlines()
+        uri=urlsplit(url)
+        return uri.scheme=='vless' and uri.netloc==f'{subscriber["uuid"]}@192.0.2.2:443'
+    for i in range(100 if args.insert_rate_control else 1):
+        require(req(f'insert-subscription-{i+1}','GET',path,typ='text/plain',anonymous=True,group=group,
+                    validator=uri_matches) is not None,'INSERT_SUBSCRIPTION')
+        require(observation['headers']['X-RateLimit-Limit']==['100'] and
+                observation['headers']['X-RateLimit-Remaining']==[str(99-i)],'STOCK_RATE_BUCKET')
+    if args.insert_rate_control:
+        require(req('insert-subscription-blocked','GET',path,429,typ='text/plain',anonymous=True,group=group,
+                    validator=lambda b:b==b'# Too many requests') is not None,'INSERT_RATE_CONTROL')
+        retry,=observation['headers']['Retry-After']
+        require(retry.isdecimal() and 1<=int(retry)<=60,'INSERT_STOCK_RETRY_AFTER')
 
 def go():
     node, lid = ready['node'], ready['link']
@@ -461,12 +492,20 @@ def go():
 try:
     require(bool(select.select([server.stdout],[],[],10)[0]),'SERVER_READY_TIMEOUT')
     ready = json.loads(server.stdout.readline())
-    require(set(ready)=={'port','cookie','csrf','node','link','nodeVersion'},'READY_SHAPE')
+    require(set(ready)==({'port','cookie','csrf','node','link','nodeVersion'}|({'subscriber'} if args.insert else set())),'READY_SHAPE')
     require(type(ready['port']) is int and 1023 < ready['port'] < 65536,'READY_PORT')
     require(panel.LO=='127.0.0.1','READER_LOOPBACK')
     panel.PORTS['panel']=ready['port']
-    panel.http.client.HTTPConnection=ObserveConnection
-    go()
+    if args.insert:
+        panel.http.client.HTTPConnection=ObserveConnection
+        insert_subscription()
+        panel.http.client.HTTPConnection=real_connection
+        if not args.insert_rate_control:
+            from test_mounted_five_insert import trace
+            insert_result = trace(ready, state, emit)
+    else:
+        panel.http.client.HTTPConnection=ObserveConnection
+        go()
 finally:
     panel.http.client.HTTPConnection=real_connection
     server.stdin.close()
@@ -475,6 +514,14 @@ finally:
     except subprocess.TimeoutExpired:
         server.kill(); server.wait(); raise
     wire.close(); log.close()
+
+if args.insert:
+    require(server.returncode==0,'SERVER_EXIT')
+    if args.insert_rate_control:
+        print('STOCK_LIMIT_CONTROL: 100 x 200, 1 x 429')
+        raise SystemExit(0)
+    print(json.dumps(insert_result,sort_keys=True))
+    raise SystemExit(1)  # An observed prefix is never full insertion acceptance.
 
 require(len(rows)==len({r['case'] for r in rows}),'CASE_DUPLICATE')
 red=[r['case'] for r in rows if r.get('parser')=='rejected' and r.get('error')=='PANEL_HTTP_FRAMING' and r.get('chunked')
