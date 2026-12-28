@@ -70,6 +70,7 @@ VM_EXERCISE_MODULES = ('vm_fork_entry.py', 'simple_fork_baseline.py', 'simple_fo
                        'subscriber_flow.py', 'r1_ppp.py', 'r1_ppp_runner.py', 'r1_ppp_provision.py',
                        'vm_fork_ppp.py', 'vm_fork_traffic.py')
 VM_FIVE_MODULES = (*VM_EXERCISE_MODULES, 'vm_five_client.py', 'vm_five_relay.py', 'acceptance_170.py')
+VM_INSERT_MODULES = (*VM_EXERCISE_MODULES, 'vm_five_client.py', 'topology_window.py', 'vm_five_insert.py')
 VM_MANAGED_MODULE = 'vm_fork_managed.py'
 VM_MANAGED_MODULES = (*VM_EXERCISE_MODULES, VM_MANAGED_MODULE, 'vm_fork_snapshot.py',
                       'vm_fork_broadcast.py', 'vm_fork_release.py')
@@ -245,8 +246,9 @@ def harness_modules(exercise):
 
 def exercise_modules(harness, exercise=VM_EXERCISE):
     if exercise in VM_FIVE_EXERCISES:
-        need(set(harness) <= {*harness_modules(exercise), *VM_FIVE_MODULES}, 'VM_FIVE_ROSTER')
-        return VM_FIVE_MODULES
+        names = VM_INSERT_MODULES if exercise == VM_FIVE_INSERT else VM_FIVE_MODULES
+        need(set(harness) <= {*harness_modules(exercise), *names}, 'VM_FIVE_ROSTER')
+        return names
     if exercise in VM_IDENTITY_EXERCISES:
         names = (VM_SETUP_MODULE, VM_WIZARD_MODULE) if exercise == VM_ONBOARDING else (VM_SETUP_MODULE,)
         need(set(harness) <= {*VM_HARNESS, *names}, 'VM_EXERCISE_ROSTER')
@@ -392,6 +394,8 @@ def launch(commit, tree, mode, backend='oci', *, exercise=None, pins=None):
     import five_admission as admission
     try:
         opening = admission.read_main(commit, tree, backend, exercise)
+        # Do not burn a MAIN slot on an exercise lacking native lane evidence.
+        need(exercise != VM_FIVE_INSERT, 'FIVE_INSERT_NATIVE_SAMPLER_NOT_QUALIFIED')
         return _launch(commit, tree, mode, backend, exercise=exercise, five=(admission, opening))
     except admission.Refusal as exc:
         raise Hold(str(exc)) from exc
@@ -402,6 +406,7 @@ def _launch(commit, tree, mode, backend, *, exercise, pins=None, five=None):
     started = time.monotonic()
     accel = timing.host_accel() if backend == 'vm' else None
     factor = timing.host_factor(accel=accel) if accel is not None else 1
+    need(five is None or (accel == 'kvm' and factor == 1), 'FIVE_KVM_REQUIRED')
     need(backend != 'vm' or mode == 'test-b', 'VM_TEST_B_ONLY')
     need(exercise is None or (exercise in VM_EXERCISES and backend == 'vm' and mode == 'test-b'), 'VM_EXERCISE_MODE')
     need(pins is None or exercise is not None, 'VM_EXERCISE_PINS')

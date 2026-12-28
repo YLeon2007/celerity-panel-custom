@@ -66,7 +66,7 @@ class AdmissionTests(unittest.TestCase):
         self.stack.enter_context(patch.dict(os.environ, {'TMPDIR': str(l.SCRATCH)}))
         for key, value in {'getuid': 1000, 'geteuid': 1000}.items():
             self.stack.enter_context(patch.object(l.os, key, return_value=value))
-        self.stack.enter_context(patch.object(l.timing, 'host_accel', return_value='tcg'))
+        self.stack.enter_context(patch.object(l.timing, 'host_accel', return_value='kvm'))
         self.stack.enter_context(patch.object(l, '_five_source_blobs', return_value={'unit': b'fixture'}))
         self.stack.enter_context(patch.object(l.sp, 'Popen', side_effect=AssertionError('spawn')))
         reader = self.stack.enter_context(patch.object(vm, 'five_input_pins', create=True, return_value=PINS.copy()))
@@ -153,20 +153,27 @@ class AdmissionTests(unittest.TestCase):
             self.read()
 
     def test_launcher_missing_changed_extra_inputs_refuse_without_spend_or_runtime(self):
-        for exercise in a.EXERCISES:
-            self.publish(exercise)
+        exercise = 'five-ordinary'
+        self.publish(exercise)
         reader, starts = self.mock_launcher()
         with patch.object(l, 'enroll_kernel_watch', side_effect=AssertionError('runtime preflight')):
             for observed in ({'boot/disk': PINS['boot/disk']}, {**PINS, 'agent/kit': '9'*64},
                              {**PINS, 'extra/unapproved': '9'*64}, None):
                 reader.return_value = observed
-                for exercise in a.EXERCISES:
-                    with self.subTest(observed=observed, exercise=exercise), \
-                            self.assertRaisesRegex(l.Hold, '^FIVE_INPUTS_MISMATCH$'):
-                        l.launch(COMMIT, TREE, 'test-b', 'vm', exercise=exercise)
-                    reader.assert_called_with(exercise)
-                    self.assertEqual(list(self.spent.iterdir()), [])
+                with self.subTest(observed=observed), self.assertRaisesRegex(l.Hold, '^FIVE_INPUTS_MISMATCH$'):
+                    l.launch(COMMIT, TREE, 'test-b', 'vm', exercise=exercise)
+                reader.assert_called_with(exercise)
+                self.assertEqual(list(self.spent.iterdir()), [])
         starts.assert_not_called()
+
+    def test_unavailable_kvm_does_not_fall_back_or_spend(self):
+        self.publish()
+        self.mock_launcher()
+        with patch.object(l.timing, 'host_accel', return_value='tcg'), patch.object(l, 'flock_file') as lock:
+            with self.assertRaisesRegex(l.Hold, '^FIVE_KVM_REQUIRED$'):
+                l.launch(COMMIT, TREE, 'test-b', 'vm', exercise='five-ordinary')
+        lock.assert_not_called()
+        self.assertEqual(list(self.spent.iterdir()), [])
 
     def test_launcher_uses_real_stock_flock_and_claim_is_already_durable_at_first_birth(self):
         self.publish()

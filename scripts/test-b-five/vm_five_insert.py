@@ -38,7 +38,7 @@ class State:
 class Sample:
     nonce: str
     path: tuple            # actual roles, never the scheduled path
-    status: str            # ok, miss (completed on the owned wire), withdrawn (positive block)
+    status: str            # ok or miss (completed on the owned wire)
     digest: str
 
 
@@ -126,6 +126,8 @@ class ProbeWindow:
 
     def __call__(self, phase, before, after, write, deadline):
         lanes = ('default','geo')
+        need(set(before)==set(after)==set(lanes) and all(before[lane] and after[lane] for lane in lanes),
+             'FLOW_SCOPE')
         last_ok, interruptions, stamps, switched = {}, {}, {}, set()
         opening = time.monotonic()
         with self.open_samples(phase,deadline) as receipts:
@@ -153,10 +155,6 @@ class ProbeWindow:
                     if interruptions.get(lane) and interruptions[lane][-1][-1] is None:
                         interruptions[lane][-1][-1] = at
                     last_ok[lane] = at
-                elif s.status=='withdrawn':
-                    need(s.path==() and () in paths, 'FLOW_EARLY_WITHDRAWAL')
-                    if a!=b and not a:
-                        switched.add(lane)
                 else:
                     need(s.status=='miss' and s.path==(), 'FLOW_UNPROVED')
                     need(writing is not None and at>=writing, 'FLOW_OPENING')
@@ -168,7 +166,7 @@ class ProbeWindow:
                 self.record(dict(kind='insert-flow',phase=phase,lane=lane,status=s.status,path=s.path,
                                  evidenceSha256=s.digest,observedNs=round(at*1e9)))
                 target = b if writing is None else a
-                ready = ((target and s.status=='ok' and s.path==target) or (not target and s.status=='withdrawn')) and (
+                ready = s.status=='ok' and s.path==target and (
                     settled is None or at>=settled)
                 return lane, ready
 
@@ -192,10 +190,10 @@ class ProbeWindow:
                 # Bounds for each observed interruption, not inferred downtime or SLA.
                 self.record(dict(kind='insert-interruption',phase=phase,lane=lane,
                                  boundsNs=[[None if t is None else round(t*1e9) for t in row]
-                                           for row in interruptions.get(lane,[])],withdrawn=not after[lane]))
+                                           for row in interruptions.get(lane,[])]))
 
 
-def choose(report, anchor, edges):
+def choose(report, anchor, edges, *, single=False):
     """Consume the stock window's actual next choice; never plan a substitute.
 
     The shipped chain UI won't open a passage for a partial ordered suffix
@@ -221,6 +219,10 @@ def choose(report, anchor, edges):
          {(r['id'],r.get('source'),r.get('target')) for r in rows} ==
          {(lid,edges[lid].source,edges[lid].target) for lid in component}, 'PRECHECK_SCOPE')
     steps = chain['steps']
+    if single:
+        need(action.get('standard') is True and action.get('chain') is False and
+             chain.get('state') == 'ambiguous' and not steps, 'PRECHECK_REFUSED')
+        return anchor, ()
     if len(component) == 1:
         need(action.get('standard') is True and action.get('chain') is False and
              chain.get('state') == 'none' and not steps, 'PRECHECK_REFUSED')
@@ -282,7 +284,16 @@ class Window(TopologyWindow):
              (lid not in before.edges or before.edges[lid][1]==after.edges[lid][1]), 'SAVE_SIDE_EFFECT')
         return edge
 
-    def change(self, edge, expected, phase, *, before_paths, after_paths, remove=False):
+    def precheck(self, selected, edges, *, single=False):
+        report = self.request('GET',PRECHECK+selected)
+        lid, order = choose(report,selected,edges,single=single)
+        self.record(kind='precheck',linkId=selected,nextLinkId=lid,orderedRemaining=order,
+                    reportSha256=traffic.digest(traffic.encode(report)))
+        return lid
+
+    def change(self, edge, expected, phase, *, before_paths=None, after_paths=None, remove=False):
+        sampling = before_paths is not None
+        need(sampling == (after_paths is not None) and (sampling or remove), 'FLOW_SCOPE')
         before = self.state(expected,unchanged=True)
         component = {edge.source,edge.target}
         for _ in expected:
@@ -309,7 +320,8 @@ class Window(TopologyWindow):
                  g.get('kind')=='remove-link', 'DELETE_PREVIEW')
             self.graph(g.get('edges'),[e for e,_ in expected.values() if e.source in component],edge.id)
         p = next((n for n in nodes if n['nodeId']==self.portal),None)
-        if p is not None:
+        if p is not None and sampling:
+            need(p.get('exitImpact') not in ('lost','blocked'), 'PREVIEW_EXIT_DRIFT')
             if before_paths==after_paths and before_paths['geo']:
                 # A scoped multi-hop DTO may show the same path on both sides.
                 need(not {'exitImpact','portalExitGeoPaths','portalExitChange',
@@ -368,7 +380,13 @@ class Window(TopologyWindow):
 
         active = True
         try:
-            self.probes(phase, before_paths, after_paths, write, self.end)
+            if sampling:
+                self.probes(phase, before_paths, after_paths, write, self.end)
+            else:
+                # Withdrawal checks the removed wire's projected config and
+                # listener inventory, not whether a Geo hostname can fall
+                # through the still-present default path.
+                write()
         finally:
             active = False
         need(settled, 'EFFECT_UNCONFIRMED')
@@ -391,8 +409,6 @@ class Window(TopologyWindow):
         expected = {e.id:(e,True) for e in (anchor,old,geo)}
         stock = dict(default=OLD_DEFAULT,geo=GEO)
         inserted = dict(default=NEW_DEFAULT,geo=GEO)
-        only_default = dict(default=NEW_DEFAULT,geo=())
-        absent = dict(default=(),geo=())
         try:
             self.state(expected)
             old = self.save(replace(old,priority=200),expected,'save-priority')
@@ -401,20 +417,17 @@ class Window(TopologyWindow):
             self.change(tail,expected,'apply-tail',before_paths=stock,after_paths=stock)
             middle = self.save(Edge('',cards['R1'],cards['R2'],INSERT_MIDDLE_PORT),expected,'save-middle')
             self.change(middle,expected,'apply-middle',before_paths=stock,after_paths=inserted)
+            self.precheck(old.id,{lid:e for lid,(e,_) in expected.items()},single=True)
             self.change(old,expected,'delete-old',before_paths=inserted,after_paths=inserted,remove=True)
-            self.change(geo,expected,'delete-geo',before_paths=inserted,after_paths=only_default,remove=True)
+            self.precheck(geo.id,{lid:e for lid,(e,_) in expected.items()},single=True)
+            self.change(geo,expected,'delete-geo',remove=True)
             remaining = {e.id:e for e in (anchor,middle,tail)}
-            current = only_default
             while remaining:
-                # Prefer the original head as the reviewed target; only an
-                # actual fresh read decides the next mutation.
-                selected = anchor.id if anchor.id in remaining else next(iter(remaining))
-                precheck = self.request('GET',PRECHECK+selected)
-                lid, order = choose(precheck,selected,remaining)
-                self.record(kind='precheck',linkId=selected,nextLinkId=lid,orderedRemaining=order,
-                            reportSha256=traffic.digest(traffic.encode(precheck)))
-                self.change(remaining[lid],expected,'delete-chain',before_paths=current,after_paths=absent,remove=True)
-                current = absent
+                # Same selection as the shipped Firefox exercise. The fresh
+                # report, not this selection, decides what we may delete.
+                selected = middle.id if len(remaining)==3 else anchor.id
+                lid = self.precheck(selected,remaining)
+                self.change(remaining[lid],expected,'delete-chain',remove=True)
                 del remaining[lid]
             self.record(kind='complete',digest=self.current.digest)
             return {'windowId':self.window,'operations':self.operations,'evidenceSha256':self.current.digest}

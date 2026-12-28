@@ -23,7 +23,7 @@ class InsertPath(unittest.TestCase):
         marks = {r: dict(epoch=[i+10, '1'], out=[], **{'in': [], 'owners': {}})
                  for i, r in enumerate(traffic.sf.ROLES)}
         for i, (listener, dialer) in enumerate(zip(roles, roles[1:]), 1):
-            port = 25100+i
+            port = {('P','R1'):25101,('R1','R2'):25105,('R2','B'):25104}[listener,dialer]
             marks[listener]['in'].append([port, f'rebuild-rp-egress-{i:08x}', '0.0.0.0'])
             marks[listener]['owners'][str(port)] = ['0.0.0.0']
             marks[dialer]['out'].append([traffic.ADDRESSES[listener],port,f'rebuild-rp-ingress-{i:08x}'])
@@ -39,6 +39,11 @@ class InsertPath(unittest.TestCase):
         access['R2'] = [('peer', 'target', 'rebuild-rp-ingress-00000002', 'freedom')]
         with self.assertRaises(traffic.Refused):
             traffic.attributed(marks, access, origin, exercise='five-insert')
+
+    def test_harness_and_traffic_port_guards_match(self):
+        self.assertEqual(traffic.INSERT_PORTS,{(listener,dialer):port for port,(dialer,listener)
+                                              in fabric._INSERT_WIRES.items()})
+        self.assertTrue(set(traffic.INSERT_PORTS.values()).issubset(fabric.TEST_TUNNEL_PORTS))
 
 
 class FabricScope(unittest.TestCase):
@@ -116,17 +121,18 @@ class PanelModel:
         if path.startswith(stock.PRECHECK):
             lid = path.split('/')[-1]
             rows = self.component(lid)
+            fork = len(rows)>3
             order, pending = [], rows.copy()
-            while pending:
+            while pending and not fork:
                 tail, = [e for e in pending if all(n.source!=e.target for n in pending)]
                 order.append(tail)
                 pending.remove(tail)
             return dict(version=1,coverage='complete',target=dict(id=lid,kind='link',presence='present'),
-                        blockers=['exit-in-use'] if self.refused else [],
-                        actions=dict(standard=len(rows)==1,chain=len(rows)>1),
+                        blockers=['exit-in-use'] if self.refused and not fork else [],
+                        actions=dict(standard=True,chain=1<len(rows)<=3),
                         links=[dict(id=e.id,source=e.source,target=e.target) for e in rows],
-                        chain=dict(state='none' if len(rows)==1 else 'ordered',
-                                   steps=[] if len(rows)==1 else [e.id for e in order]))
+                        chain=dict(state='ambiguous' if fork else 'none' if len(rows)==1 else 'ordered',
+                                   steps=[] if fork or len(rows)==1 else [e.id for e in order]))
         if path==stock.PREVIEW:
             lid = body['linkId']
             ticket = hashlib.sha256(op.encode()).hexdigest()
@@ -206,7 +212,7 @@ class WindowTest(unittest.TestCase):
 
         def push(paths,*,miss=False):
             for lane,path in paths.items():
-                status = 'miss' if miss else 'ok' if path else 'withdrawn'
+                status = 'miss' if miss else 'ok'
                 stream.put((lane,time.monotonic(),insert.Sample(uuid4().hex,() if miss else path,status,'2'*64)))
 
         def sample(phase,before,after,write,deadline):
@@ -250,7 +256,12 @@ class WindowTest(unittest.TestCase):
         self.assertEqual({r['lane'] for r in events if r['kind']=='insert-interruption' and r['boundsNs']},
                          {'default','geo'})
         self.assertEqual(m.edges,{})
-        self.assertEqual(len([r for r in m.calls if r[1].startswith(stock.PRECHECK)]),3)
+        pre = [r[1].rsplit('/',1)[1] for r in m.calls if r[1].startswith(stock.PRECHECK)]
+        by_phase = {phase:lid for phase,lid,_ in result['operations'] if phase!='delete-chain'}
+        self.assertEqual(pre,[by_phase['delete-old'],by_phase['delete-geo'],by_phase['apply-middle'],
+                             m.opening['P','R1'].id,m.opening['P','R1'].id])
+        self.assertEqual([e['phase'] for e in events if e['kind']=='insert-interruption'],
+                         [phase for phase in ('apply-priority','apply-tail','apply-middle','delete-old') for _ in range(2)])
         self.assertFalse(w.session._unknown)
 
     def test_server_commits_delete_but_ack_is_truncated(self):

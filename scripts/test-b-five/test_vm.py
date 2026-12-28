@@ -23,11 +23,63 @@ from vm_fabric import mac
 
 
 class FiveDraftTests(unittest.TestCase):
-    def test_never_enters_launcher_with_the_draft_exercise(self):
-        with patch.object(l.timing, 'host_accel') as accel:
-            with self.assertRaisesRegex(l.Hold, 'FIVE_DRAFT_NOT_AUTHORIZED'):
-                l.launch('0'*40, '0'*40, 'test-b', 'vm', exercise=l.VM_FIVE_ORDINARY)
-            accel.assert_not_called()
+    def test_insert_cannot_spend_even_when_a_modelled_main_matches(self):
+        import five_admission
+        with patch.object(l, '_launch') as start, patch.object(five_admission, 'read_main'):
+            with self.assertRaisesRegex(l.Hold, '^FIVE_INSERT_NATIVE_SAMPLER_NOT_QUALIFIED$'):
+                l.launch('0'*40, '1'*40, 'test-b', 'vm', exercise=l.VM_FIVE_INSERT)
+            start.assert_not_called()
+
+    def test_inner_rejects_missing_handoff_before_runtime_or_media(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(vm, 'WORK', Path(tmp)), \
+                patch.object(vm.resource, 'setrlimit') as set_limit:
+            with self.assertRaises(FileNotFoundError):
+                vm.inner({}, '', {'five_admission.py':'a'*64}, '', 0, '', 'kvm', l.VM_FIVE_ORDINARY)
+            with self.assertRaisesRegex(l.Hold, '^VM_FIVE_ROSTER$'):
+                vm.inner({}, '', {'vm_five_client.py':'a'*64}, '', 0, '', 'kvm', l.VM_EXERCISE)
+            set_limit.assert_not_called()
+
+    def test_only_one_handoff_returns_the_spent_claim_input_pin(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(vm, 'WORK', Path(tmp)):
+            root = Path(tmp)
+            (root/'cgroup.procs').write_text(str(os.getpid()))
+            guard = object.__new__(vm.VmCgroups)
+            guard.five_pin, guard.five_joined, guard.supervisor = 'a'*64, False, root
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server, ThreadPoolExecutor(1) as tasks:
+                server.bind(str(root/vm.PID_SOCKET))
+                server.listen(1)
+                with patch.object(vm, 'proc_descends', return_value=False):
+                    denied = tasks.submit(vm.join_five_cgroup)
+                    with self.assertRaisesRegex(l.Hold, '^VM_FIVE_PEER$'):
+                        guard.handle(server, 1)
+                    with self.assertRaisesRegex(l.Hold, '^VM_FIVE_HANDOFF$'):
+                        denied.result(5)
+                with patch.object(vm, 'proc_descends', return_value=True):
+                    first = tasks.submit(vm.join_five_cgroup)
+                    guard.handle(server, 1)
+                    self.assertEqual(first.result(5), guard.five_pin)
+                    second = tasks.submit(vm.join_five_cgroup)
+                    with self.assertRaisesRegex(l.Hold, '^VM_FIVE_HANDOFF$'):
+                        guard.handle(server, 1)
+                    with self.assertRaisesRegex(l.Hold, '^VM_FIVE_HANDOFF$'):
+                        second.result(5)
+
+    def test_input_tree_includes_unpacked_files_modes_and_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            child = path/'module.js'
+            child.write_bytes(b'one')
+            before = vm.five_tree_digest(path)
+            child.write_bytes(b'two')
+            after = vm.five_tree_digest(path)
+            self.assertNotEqual(before, after)
+            directory = path/'.bin'
+            directory.mkdir()
+            (directory/'module').symlink_to('../module.js')
+            self.assertNotEqual(after, vm.five_tree_digest(path))
+            os.mkfifo(path/'bad')
+            with self.assertRaisesRegex(l.Hold, '^FIVE_INPUT_TREE_ENTRY:bad$'):
+                vm.five_tree_digest(path)
 
     def test_host_join_checks_original_origin_shape_and_progress_digests(self):
         from vm_fork_traffic import LANES, encode

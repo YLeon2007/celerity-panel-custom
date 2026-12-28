@@ -14,6 +14,7 @@ import stat
 import struct
 import subprocess as sp
 import sys
+import tarfile
 import tempfile
 import time
 import traceback
@@ -31,7 +32,7 @@ import vm_prepare as prep
 PY = '/usr/bin/python3.13'
 WORK = Path('/work')
 TOOLS = Path('/home/leon/c3-1661-pinned-link-testb/debian-tools-XhdkkOHO/tools/usr')
-RETAINED = l.SCRATCH/'testb-vm-yiQv4Axc/in'
+RETAINED = Path('/home/leon/c3-tools/testb-boot-6.12.117')
 BASE = Path('/home/leon/c3-1664-testb/inputs/debian-13-generic-amd64.qcow2')
 FILES = {'/input/base.qcow2': BASE, '/input/vmlinuz': RETAINED/'vmlinuz', '/input/initrd.img': RETAINED/'initrd.img',
          prep.XRAY_ZIP: l.INPUTS['xray'][0]}
@@ -66,6 +67,96 @@ QEMU_SECCOMP = ['-sandbox', 'on,obsolete=deny,elevateprivileges=deny,spawn=deny,
 # Their disposable COW images need separate headroom, not a higher global cap.
 VM_FILE_CAP = {role: (1024 if role in ('P', 'R1') else 96) << 20 for role in l.ROLES}
 SANDBOX_PASSWD = b'c3-test-b:x:1000:1000:TEST B fixture:/work:/usr/sbin/nologin\n'
+
+
+def five_tree_digest(root):
+    """Inventory all entries without dereferencing links or opening special files."""
+    l.need(root.resolve() == root and root.is_dir(), 'FIVE_INPUT_TREE:'+root.name)
+    result = hashlib.sha256()
+    def onerror(exc):
+        raise exc
+
+    for parent, dirs, files in os.walk(root, onerror=onerror):
+        dirs.sort()
+        for name in sorted(dirs+files):
+            path = Path(parent)/name
+            st = path.lstat()
+            kind = stat.S_IFMT(st.st_mode)
+            if stat.S_ISREG(st.st_mode):
+                value = l.digest(path)
+            elif stat.S_ISLNK(st.st_mode):
+                value = os.readlink(path)
+            else:
+                l.need(stat.S_ISDIR(st.st_mode), 'FIVE_INPUT_TREE_ENTRY:'+name)
+                value = None
+            l.need(_five_stamp(path.lstat()) == _five_stamp(st), 'FIVE_INPUT_CHANGED:'+name)
+            result.update(json.dumps([str(path.relative_to(root)), kind, stat.S_IMODE(st.st_mode), value],
+                                     ensure_ascii=True, separators=(',', ':')).encode()+b'\n')
+    return result.hexdigest()
+
+
+def _five_stamp(st):
+    return (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def five_files():
+    files = FILES | {name: TOOLS/name.removeprefix('/tools/') for name in PINS if name.startswith('/tools/')}
+    files.update({name: path for name, path in PANEL_INPUTS.items() if name != '/panel-input/node_modules'})
+    files.update(RELAY_INPUTS)
+    files.update({str(prep.AGENT_ROOT/name): prep.AGENT_DONOR/name for name in prep.guest.AGENT_KIT_FILES.values()})
+    files[prep.XKEYGEN] = Path(prep.XKEYGEN)
+    return files
+
+
+def five_input_pins(exercise, *, mounted=False):
+    l.need(exercise in l.VM_FIVE_EXERCISES, 'VM_EXERCISE_MODE')
+    files = five_files()
+    if not mounted:
+        l.need(all(path.resolve() == path and not path.is_relative_to(l.SCRATCH)
+                   for path in (*files.values(), TOOLS, panel_seed.DEPS)), 'FIVE_INPUT_LOCATION')
+    pins = {}
+    stock = PINS | {'/panel-input/'+k: ('sha256', v) for k,v in panel_seed.INPUT_PINS.items()}
+    stock |= {str(prep.RELAY_ROOT/k): ('sha256', v) for k,v in prep.RELAY_PINS.items()}
+    stock[prep.XKEYGEN] = ('sha256', prep.KEYGEN_SHA)
+    manifest_name = str(prep.AGENT_ROOT/'SHA256SUMS')
+    manifest = Path(manifest_name) if mounted else files[manifest_name]
+    raw = manifest.read_bytes()
+    l.need(0 < len(raw) <= 1024 and hashlib.sha256(raw).hexdigest() == prep.AGENT_MANIFEST_SHA256,
+           'VM_AGENT_KIT_MANIFEST')
+    rows = [line.split() for line in raw.decode('ascii').splitlines()]
+    l.need(all(len(row) == 2 for row in rows) and len(rows) == 2 and
+           {row[1] for row in rows} == set(prep.guest.AGENT_KIT_FILES.values())-{'SHA256SUMS'}, 'VM_AGENT_KIT_ROSTER')
+    stock.update({str(prep.AGENT_ROOT/name): ('sha256', pin) for pin, name in rows})
+    stock[manifest_name] = ('sha256', prep.AGENT_MANIFEST_SHA256)
+    l.need(set(stock) == set(files), 'FIVE_INPUT_ROSTER')
+    for name, source in sorted(files.items()):
+        path = Path(name) if mounted else source
+        before = path.lstat()
+        l.need(stat.S_ISREG(before.st_mode), 'FIVE_INPUT_TYPE:'+name)
+        alg, pin = stock[name]
+        with path.open('rb') as stream:
+            l.need(_five_stamp(os.fstat(stream.fileno())) == _five_stamp(before), 'FIVE_INPUT_CHANGED:'+name)
+            actual = hashlib.file_digest(stream, alg).hexdigest()
+            l.need(actual == pin, 'FIVE_INPUT_PIN:'+name)
+            if alg != 'sha256':
+                stream.seek(0)
+                actual = hashlib.file_digest(stream, 'sha256').hexdigest()
+            l.need(_five_stamp(os.fstat(stream.fileno())) == _five_stamp(before) == _five_stamp(path.lstat()),
+                   'FIVE_INPUT_CHANGED:'+name)
+        pins[name] = actual
+    if mounted:
+        with tarfile.open(prep.ARCHIVE, 'r:') as archive:
+            item = archive.getmember('package-lock.json')
+            l.need(item.isreg() and 0 < item.size <= 2**22, 'FIVE_LOCKFILE')
+            lock = json.load(archive.extractfile(item))
+    else:
+        lock = l.load(l.REPO/'package-lock.json')
+    deps = Path('/panel-input/node_modules') if mounted else panel_seed.DEPS
+    pins['/panel-input/node_modules:payload'] = panel_seed.dependencies(deps, lock)
+    l.need(pins['/panel-input/node_modules:payload'] == panel_seed.DEPENDENCY_PIN, 'PANEL_DEPS_PIN')
+    pins['/panel-input/node_modules:tree'] = five_tree_digest(deps)
+    pins['/tools:tree'] = five_tree_digest(Path('/tools') if mounted else TOOLS)
+    return pins
 
 
 def owner_holds_lock(owner):
@@ -148,9 +239,18 @@ def proc_parent(pid):
     return int(Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[1])
 
 
+def proc_descends(pid, ancestor):
+    for _ in range(128):
+        pid = proc_parent(pid)
+        if pid <= 1 or pid == ancestor:
+            return pid == ancestor
+    return False
+
+
 class VmCgroups:
     """Delegate only task accounting; bwrap/QEMU never see a cgroup mount."""
-    def __init__(self, cg):
+    def __init__(self, cg, five_pin=None):
+        self.five_pin, self.five_joined = five_pin, False
         members = {int(pid) for pid in (cg/'cgroup.procs').read_text().split()}
         ours, pid = set(), os.getpid()
         while pid in members:
@@ -182,6 +282,16 @@ class VmCgroups:
             try:
                 pid, uid, _ = struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
                 role = conn.recv(16).decode('ascii', 'replace')
+                if role == 'five-admission':
+                    l.need(self.five_pin is not None and not self.five_joined and uid == os.getuid() and pid > 1,
+                           'VM_FIVE_HANDOFF')
+                    ticks = l.start(pid)
+                    l.need(proc_descends(pid, child_pid) and l.start(pid) == ticks and
+                           str(pid) in (self.supervisor/'cgroup.procs').read_text().split(), 'VM_FIVE_PEER')
+                    self.five_joined = True
+                    conn.sendall(self.five_pin.encode('ascii'))
+                    return
+                l.need(self.five_pin is None or self.five_joined, 'VM_FIVE_HANDOFF')
                 l.need(uid == os.getuid() and role in self.groups and role not in self.joined and pid > 1,
                        'VM_CGROUP_HANDOFF')
                 ticks = l.start(pid)
@@ -219,6 +329,16 @@ def join_vm_cgroup(role):
         l.need(conn.recv(2) == b'OK', 'VM_CGROUP_JOIN:'+role)
 
 
+def join_five_cgroup():
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as conn:
+        conn.settimeout(scaled(4))
+        conn.connect(str(WORK/PID_SOCKET))
+        conn.sendall(b'five-admission')
+        reply = conn.recv(65)
+    l.need(re.fullmatch(rb'[a-f0-9]{64}', reply), 'VM_FIVE_HANDOFF')
+    return reply.decode('ascii')
+
+
 def vm_exec_argv(role, args):
     # The fabric runs a Python thread. Do not run Python in preexec_fn.
     code = ('import os,sys; sys.path.insert(0,sys.argv.pop(1)); '
@@ -227,8 +347,7 @@ def vm_exec_argv(role, args):
     return [sys.executable, '-IB', '-c', code, str(l.HERE), role, *args]
 
 
-def scope_run(work, owner, cg):
-    source = l.load(work/'source.json')
+def scope_run(work, owner, cg, source, five_pin):
     exercise = source.get('exercise')
     accel = owner['accel']
     l.need(accel in ('kvm', 'tcg') and (accel != 'kvm' or (timing_env() == {'TCG_SLOWDOWN': '1'} and kvm_rw())),
@@ -257,7 +376,7 @@ def scope_run(work, owner, cg):
         signal.signal(s, interrupt)
     cancel = None
     fence(work, owner)
-    groups = VmCgroups(cg)
+    groups = VmCgroups(cg, five_pin)
     with (work/'vm-passwd').open('xb') as passwd:
         passwd.write(SANDBOX_PASSWD)  # only for ssh-keygen getpwuid; never expose host NSS or credentials
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener, ExitStack() as stack:
@@ -702,7 +821,7 @@ def panel_http_error(raw):
 
 
 def check_harness(harness, activation, exercise=l.VM_EXERCISE):
-    expected = set(l.VM_HARNESS)
+    expected = set(l.harness_modules(exercise))
     if activation:
         expected.update(l.exercise_modules(harness, exercise))
     l.need(type(harness) is dict and set(harness) == expected and all(type(v) is str and
@@ -1441,6 +1560,12 @@ def check_sandbox_mounts(accel, *, setup_identity=False, managed=False):
 
 
 def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel, exercise):
+    # The staged inner CLI cannot self-admit; the host controller issues this
+    # once to its own bwrap child after verifying the durable MAIN claim.
+    five = exercise in l.VM_FIVE_EXERCISES
+    l.need(exercise != l.VM_FIVE_INSERT, 'FIVE_INSERT_NATIVE_SAMPLER_NOT_QUALIFIED')
+    l.need(five == ('five_admission.py' in harness or 'vm_five_client.py' in harness), 'VM_FIVE_ROSTER')
+    five_pin = join_five_cgroup() if five else None
     resource.setrlimit(resource.RLIMIT_FSIZE, (320*1024**2, 1024*1024**2))
     private = l.ns(fields=VM_NS)
     l.need(all(private[k] != host_ns[k] for k in private), 'VM_HOST_NAMESPACES_VISIBLE')
@@ -1470,10 +1595,17 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel, exer
     else:
         exercise_sources = None
     l.verify(Path(prep.ARCHIVE), archive_sha)
-    for path, (alg, pin) in PINS.items():
+    if five_pin is not None:
         gate()
-        with open(path, 'rb') as file:
-            l.need(hashlib.file_digest(file, alg).hexdigest() == pin, 'VM_INPUT_PIN:' + path)
+        pins = five_input_pins(exercise, mounted=True)
+        raw = json.dumps(pins, sort_keys=True, separators=(',', ':')).encode('ascii')
+        l.need(hashlib.sha256(raw).hexdigest() == five_pin, 'FIVE_INPUTS_MISMATCH')
+        gate()
+    else:
+        for path, (alg, pin) in PINS.items():
+            gate()
+            with open(path, 'rb') as file:
+                l.need(hashlib.file_digest(file, alg).hexdigest() == pin, 'VM_INPUT_PIN:' + path)
     file_caps = qemu_file_caps(managed=managed)
     l.save(WORK/'inputs.json', {'pins': PINS, 'partUUID': PARTUUID, 'release': RELEASE, 'privateNamespaces': private,
                                'links': opening[0], 'routes': opening[1], 'hostMountsInGuest': False, 'hostDevicesInGuest': False,
@@ -1587,12 +1719,22 @@ def controller(work, mode):
     l.need(mode == 'test-b', 'VM_TEST_B_ONLY')
     l.need(work.parent == l.SCRATCH and work.resolve() == work and re.fullmatch(r'test-b-five-[a-z0-9_]{8}', work.name), 'WORK_PATH')
     owner = l.load(work/'owner.json')
+    source = l.load(work/'source.json')
+    five_pin = None
+    if any(record.get('exercise') in l.VM_FIVE_EXERCISES for record in (owner, source)):
+        import five_admission as admission
+        try:
+            five_pin = admission.require_controller(owner, source, is_creator_ancestor=
+                                                    lambda pid: proc_descends(os.getpid(), pid))
+        except admission.Refusal as exc:
+            raise l.Hold(str(exc)) from exc
+        l.need(owner['exercise'] != l.VM_FIVE_INSERT, 'FIVE_INSERT_NATIVE_SAMPLER_NOT_QUALIFIED')
     cg = fence(work, owner)
     l.save(work/'isolation.json', {'backend': 'vm', 'scope': str(cg), 'limits': l.VM_CAPS,
                                   'lock': l.LOCK_ID, 'lockOwnerPid': owner['pid'], 'hostNamespaces': owner['vmHostNamespaces'],
                                   'inputSources': {name: str(path) for name, path in FILES.items()}, 'toolsSource': str(TOOLS)})
     try:
-        scope_run(work, owner, cg)
+        scope_run(work, owner, cg, source, five_pin)
     except Exception as exc:
         code = str(exc) if isinstance(exc, l.Hold) else f'{type(exc).__name__}:{getattr(exc, "errno", None)}'
         frames = [{'file': Path(f.filename).name, 'function': f.name, 'line': f.lineno} for f in traceback.extract_tb(exc.__traceback__)]

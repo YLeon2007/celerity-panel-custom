@@ -247,4 +247,4 @@ def require_controller(owner, source, *, is_creator_ancestor):
     except OSError as exc:
         raise Refusal('FIVE_CONTROLLER_CLAIM') from exc
     _need(raw == _encode(expected) + b'\n', 'FIVE_CONTROLLER_CLAIM')
-    return True
+    return expected['inputsSha256']

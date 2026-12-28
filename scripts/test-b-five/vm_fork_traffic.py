@@ -721,10 +721,12 @@ def valid_wires(wires):
             len({r[3] for r in wires}) == len(wires))
 
 
+# Kept script-local: the remote worker receives only this module and sf.
+INSERT_PORTS = {('P','R1'):25101,('R1','B'):25102,('R1','A'):25103,('R2','B'):25104,('R1','R2'):25105}
+
+
 def insert_wires(wires):
-    # Kept script-local: the remote worker receives only this module and sf.
-    ports = {('P','R1'):25101,('R1','B'):25102,('R1','A'):25103,('R2','B'):25104,('R1','R2'):25105}
-    return valid_wires(wires) and all(ports.get((a,b))==p for a,b,p,_ in wires)
+    return valid_wires(wires) and all(INSERT_PORTS.get((a,b))==p for a,b,p,_ in wires)
 
 
 def insert_refs(config, role, wires):
@@ -1458,8 +1460,10 @@ def _insert_attributed(marks,access,accepted):
     candidates = (('P','R1','A'),) if accepted.gateway=='A' else (('P','R1','B'),('P','R1','R2','B'))
     matched = []
     for path in candidates:
-        legs = [edge(marks,b,a) for a,b in zip(path,path[1:])]
-        if not all(legs) or any(rows for role,rows in access.items() if role not in path):
+        pairs = list(zip(path,path[1:]))
+        legs = [edge(marks,b,a) for a,b in pairs]
+        if not all(leg and leg[0]==INSERT_PORTS[pair] for pair,leg in zip(pairs,legs)) or any(
+                rows for role,rows in access.items() if role not in path):
             continue
         ins = ['vless-in',*(leg[2] for leg in legs)]
         outs = [*(leg[1] for leg in legs),'freedom']
