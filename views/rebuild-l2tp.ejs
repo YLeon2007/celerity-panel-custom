@@ -67,6 +67,8 @@ function secretControl(kind, url, index, login) {
     #rebuild-l2tp [data-relay-control]:has(> :is(:disabled, [aria-disabled="true"])) { cursor: not-allowed; }
     #rebuild-l2tp [data-relay-control] > :is(:disabled, [aria-disabled="true"]) { pointer-events: none; }
     #rebuild-l2tp [data-relay-refresh-reason]:not([hidden]) { display: block; margin-top: .35rem; }
+    #rebuild-l2tp [data-session-census] { white-space: normal; min-inline-size: 10rem; }
+    #rebuild-l2tp [data-session-census] button { max-inline-size: 100%; white-space: normal; }
     /* Long install notes stay one hover/tap away so the relay row stays compact on phones. */
     #rebuild-l2tp .l2tp-hint { display: inline-block; position: relative; vertical-align: middle; margin-right: .35rem; }
     #rebuild-l2tp .l2tp-hint-toggle { background: none; border: 0; cursor: pointer; color: var(--text-muted, #a1a1aa); font-size: 1.15rem; line-height: 1; padding: .15rem; }
@@ -158,7 +160,21 @@ function secretControl(kind, url, index, login) {
                                 <td>
                                     <% if (status === 'installed') { %>
                                         <span class="badge badge-success"><%= l('oneWindow.serviceInstalled') %></span>
+                                        <% if (actionable && !changed && exitEditable && relay.canRemove === true
+                                            && typeof canCheckRelaySessions !== 'undefined' && canCheckRelaySessions === true) { %>
+                                        <div data-session-census data-node-id="<%= relay.id %>"
+                                             data-unchecked="<%= l('oneWindow.pppNotChecked') %>"
+                                             data-checking="<%= t('l2tp.sessionCensus.checking') %>"
+                                             data-zero="<%= t('l2tp.sessionCensus.zero') %>"
+                                             data-active="<%= t('l2tp.sessionCensus.active') %>"
+                                             data-unknown="<%= t('l2tp.sessionCensus.unknown') %>">
+                                            <p class="text-muted" id="relay-session-census-<%= relay.id %>" data-relay-client-status role="status"><%= l('oneWindow.pppNotChecked') %></p>
+                                            <button type="button" class="btn btn-sm btn-secondary" disabled data-check-relay-sessions
+                                                    aria-describedby="relay-session-census-<%= relay.id %>"><%= t('l2tp.sessionCensus.check') %></button>
+                                        </div>
+                                        <% } else { %>
                                         <p class="text-muted" data-relay-client-status><%= l('oneWindow.pppNotChecked') %></p>
+                                        <% } %>
                                     <% } else { %>
                                         <span class="badge badge-secondary"><%= l(`status.${status}`) %></span>
                                     <% } %>

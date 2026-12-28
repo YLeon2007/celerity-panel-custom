@@ -254,6 +254,13 @@
       "not_installed": "未安装",
       "installed": "已安装"
     },
+    "sessionCensus": {
+      "check": "检查 PPP 会话",
+      "checking": "正在检查 PPP 会话…",
+      "zero": "未观察到活动的 PPP 会话。",
+      "active": "观察到的活动 PPP 会话数：{count}。未验证流量是否可通过。",
+      "unknown": "无法确定活动的 PPP 会话数。"
+    },
     "oneWindow": {
       "label": "安装 L2TP",
       "grantAndInstall": "授权并安装 L2TP",

@@ -2,7 +2,7 @@
 
 const express = require('express');
 const rateLimit = require('express-rate-limit');
-const { requireAuth, render } = require('./helpers');
+const { checkIpWhitelist, requireAuth, render } = require('./helpers');
 const { requirePanelCsrf } = require('./csrf');
 const { isRebuildEnabled } = require('../../services/rebuildMode');
 const { installCheckIds } = require('../../services/rebuildRelayInstallDiagnostics');
@@ -18,6 +18,7 @@ const { exitPath, accountExitHandler, invalidAccountRequest } = require('./rebui
 const { ACCOUNT_EXIT_ASSIGNED } = require('../../services/rebuildAccountExitGuard');
 const { MARK_UNCONFIRMED } = require('../../services/mainDrift');
 const { accountExitAssignedResponse } = require('./rebuildAccountExitRefusal');
+const { binding, acquireResponseLease, getStoredSession, readAdmin } = require('../../services/panelAdminSessions');
 
 const pagePath = /^\/l2tp$/;
 const accountPath = /^\/rebuild\/relays\/l2tp\/accounts\/reveal$/;
@@ -26,6 +27,7 @@ const reconcilePath = /^\/rebuild\/relays\/l2tp\/accounts\/reconcile$/;
 const pskPath = /^\/rebuild\/relays\/[^/]+\/l2tp\/psk\/reveal$/;
 const installRecoveryPath = /^\/rebuild\/relays\/[^/]+\/l2tp\/install\/recover$/;
 const mainReattestPath = /^\/rebuild\/relays\/[^/]+\/l2tp\/reattest-main$/;
+const sessionCensusPath = /^\/rebuild\/relays\/[^/]+\/l2tp\/session-census$/;
 const effectPath = /^\/rebuild\/relays\/(?:[^/]+\/l2tp\/(?:install|remove(?:\/cancel)?)|l2tp\/accounts\/(?:create|disable|delete))\/?$/i;
 const loginPattern = /^[A-Za-z0-9._@-]{1,64}(?![\s\S])/;
 const idPattern = /^[a-f0-9]{24}(?![\s\S])/;
@@ -98,16 +100,18 @@ function rebuildL2tpIngress(req, res, next) {
     const retire = retirePath.test(path);
     const installRecovery = installRecoveryPath.test(path);
     const mainReattest = mainReattestPath.test(path);
+    const sessionCensus = sessionCensusPath.test(path);
     const exit = exitPath.test(path);
-    if (!admission && !retire && !reconcile && !installRecovery && !mainReattest && !exit && !accountPath.test(path) && !pskPath.test(path)) return next();
+    if (!admission && !retire && !reconcile && !installRecovery && !mainReattest && !sessionCensus && !exit && !accountPath.test(path) && !pskPath.test(path)) return next();
     res.set('Cache-Control', 'no-store');
-    if (req.method !== 'POST') return next();
+    if (req.method !== 'POST') return sessionCensus
+        ? revealError(res.set('Allow', 'POST'), 405, 'METHOD_NOT_ALLOWED') : next();
     const reject = () => admission ? rejectAdmission(res)
-        : retire ? rejectRetire(res) : installRecovery || mainReattest ? invalidRecovery(res)
+        : retire ? rejectRetire(res) : installRecovery || mainReattest || sessionCensus ? invalidRecovery(res)
             : exit ? revealError(res, 400, invalidAccountRequest)
                 : reconcile ? revealError(res, 400, reconcileInvalid) : invalidRequest(res);
     if (req.url.includes('?') || !req.is('application/json') || req.get('content-length') === '0') return reject();
-    if ((admission || retire || installRecovery || mainReattest || exit) && !req.get('content-length') && !req.get('transfer-encoding')) return reject();
+    if ((admission || retire || installRecovery || mainReattest || sessionCensus || exit) && !req.get('content-length') && !req.get('transfer-encoding')) return reject();
     return parseScopedJson(req, res, err => err ? reject() : next());
 }
 
@@ -179,7 +183,7 @@ function revealInput(isAccount) {
 }
 
 function mountNoStore(router) {
-    router.all([accountPath, pskPath, reconcilePath, admissionPath, effectPath, retirePath, installRecoveryPath, mainReattestPath, exitPath], noStore);
+    router.all([accountPath, pskPath, reconcilePath, admissionPath, effectPath, retirePath, installRecoveryPath, mainReattestPath, exitPath, sessionCensusPath], noStore);
     router.get(pagePath, (req, res, next) => req.method === 'GET' ? noStore(req, res, next) : next());
 }
 
@@ -200,12 +204,88 @@ function mountOverview(router, getOverview, exposePanelCsrfToken) {
                     && req.query.view !== 'only' && changedRelayId === null });
                 if (outcome) res.set(header, `${req.headers[header]}:${outcome}`);
                 return renderPage(res, { ...model, changedRelayId,
+                    canCheckRelaySessions: hasSessionId(req) && !!binding(req.session),
                     canRequestInstallRecovery: hasSessionId(req) && validActor(req.session.adminUsername) && req.query.view !== 'only',
                     reconcileViewOnly: req.query.view === 'only' || changedRelayId !== null });
             } catch {
                 return sendLoadError(res);
             }
         });
+}
+
+const pendingCensuses = new Set();
+// Mount after the session loader, BEFORE validatePanelSession. The normal
+// validator may adopt and save a legacy session, which this read must not do.
+function rebuildL2tpSessionCensus(req, res, next) {
+    if (!isRebuildEnabled() || !req.path.startsWith('/panel/') || !sessionCensusPath.test(req.path.slice('/panel'.length))) return next();
+    const { session, sessionID, sessionStore } = req;
+    delete req.session; // Neither save nor extend the session, even on refusal.
+    res.set('Cache-Control', 'no-store');
+    res.removeHeader('Access-Control-Allow-Origin');
+    res.removeHeader('Access-Control-Allow-Credentials');
+    checkIpWhitelist(req, res, () => { void serveCensus(req, res, session, sessionID, sessionStore); });
+}
+
+async function serveCensus(req, res, session, sessionID, sessionStore) {
+    if (req.method !== 'POST') return revealError(res.set('Allow', 'POST'), 405, 'METHOD_NOT_ALLOWED');
+    const pin = binding(session);
+    const denied = () => revealError(res, 403, 'REBUILD_L2TP_SESSION_REQUIRED');
+    if (!pin || typeof sessionID !== 'string' || !sessionID || typeof sessionStore?.get !== 'function') return denied();
+    const csrf = session.panelCsrfToken;
+    if (typeof csrf !== 'string' || !csrfToken.test(csrf)) return denied();
+    const nodeId = req.path.split('/')[4];
+    const body = req.body;
+    if (!validNodeId(nodeId) || req.url.includes('?') || !req.is('application/json') || !body
+        || Object.getPrototypeOf(body) !== Object.prototype || Object.keys(body).length) return invalidRecovery(res);
+    let approved = false;
+    checkCsrf({ get: name => req.get(name), method: req.method, protocol: req.protocol, headers: req.headers, session },
+        res, () => { approved = true; });
+    if (!approved) return;
+    const reply = activeSessions => res.type('application/json').end(JSON.stringify({ nodeId, activeSessions }));
+    if (pendingCensuses.has(sessionID)) return reply(null);
+    pendingCensuses.add(sessionID);
+    const closed = new AbortController();
+    const onClose = () => closed.abort();
+    res.once('close', onClose);
+    let lease;
+    try {
+        // The bound session above cannot enter legacy adoption in the lease.
+        lease = await acquireResponseLease({ session, sessionID, sessionStore }, res);
+        if (!lease) return denied();
+        const signal = AbortSignal.any([closed.signal, lease.signal, AbortSignal.timeout(25_000)]);
+        const checkSession = async () => {
+            if (signal.aborted) return false;
+            let onAbort;
+            const canceled = new Promise(resolve => { onAbort = () => resolve([]); });
+            signal.addEventListener('abort', onAbort, { once: true });
+            try {
+                // A stalled Redis read cannot retain the transport or publish
+                // a result after the observation window or request closes.
+                const [stored, admin] = await Promise.race([canceled,
+                    Promise.all([getStoredSession(sessionStore, sessionID), readAdmin(session)])]);
+                const current = binding(stored);
+                const fresh = value => value?.cookie?.expires == null || new Date(value.cookie.expires).getTime() > Date.now();
+                return !signal.aborted && !!admin && fresh(session) && fresh(stored) && stored?.panelCsrfToken === csrf
+                    && current?.id === pin.id && current.username === pin.username && current.version === pin.version;
+            } finally { signal.removeEventListener('abort', onAbort); }
+        };
+        if (!await checkSession()) return denied();
+        const Settings = require('../../models/settingsModel');
+        // Settings.get() may seed a missing row; do not call it on this path.
+        const onboarded = async () => (await Settings.findById('settings').select('deployment.completed')
+            .read('primary').readConcern('majority').setOptions({ timeoutMS: 5000 }).lean())?.deployment?.completed === true;
+        if (!await onboarded()) return denied();
+        const { observeRelaySessions } = require('./rebuildL2tpSessionCensus');
+        const count = await observeRelaySessions(nodeId, checkSession, signal);
+        const publish = count !== null && await onboarded() && await checkSession();
+        if (!res.destroyed) return reply(publish && !signal.aborted ? count : null);
+    } catch {
+        if (!res.destroyed) return reply(null);
+    } finally {
+        pendingCensuses.delete(sessionID);
+        res.off('close', onClose);
+        lease?.close();
+    }
 }
 
 function mountReveals(router, getOverview) {
@@ -459,4 +539,4 @@ function createRoutes(service, admission) {
     };
 }
 
-module.exports = { createRoutes, rebuildL2tpIngress };
+module.exports = { createRoutes, rebuildL2tpIngress, rebuildL2tpSessionCensus };

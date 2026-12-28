@@ -668,6 +668,7 @@
 
     function updateMutations() {
         const locked = !active || busy || !!flow || requireRefresh || !!windowPointer;
+        updateCensusControls(locked);
         for (const button of mutations) button.disabled = locked;
         for (const button of admissionButtons) button.disabled = !active || busy || !!flow || !!windowPointer || (requireRefresh && !canReview(button));
         for (const link of removeLinks) link.setAttribute('aria-disabled', String(locked));
@@ -693,6 +694,7 @@
         const previous = page.querySelector('[data-l2tp-view]');
         if (!previous) return false;
         clearSecrets();
+        cancelCensus();
         previous.replaceWith(view);
         bindView();
         for (const nodeId of relayResults.keys()) drawRelayResult(nodeId);
@@ -1608,7 +1610,56 @@
         return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
     }
 
+    let censusControls = [], currentCensus;
+    function cancelCensus() {
+        const canceled = currentCensus;
+        currentCensus = undefined;
+        canceled?.controller.abort();
+    }
+    window.addEventListener('pagehide', () => updateCensusControls(true));
+
+    function censusLocked() { return !active || busy || !!flow || requireRefresh || !!windowPointer; }
+
+    function updateCensusControls(locked = censusLocked()) {
+        if (locked) cancelCensus();
+        for (const { widget, button, result } of censusControls) {
+            button.disabled = locked || !page.dataset.csrf || !!currentCensus;
+            if (locked) result.textContent = widget.dataset.unchecked;
+        }
+    }
+
+    function bindCensus(widget) {
+        const button = widget.querySelector('[data-check-relay-sessions]');
+        const result = widget.querySelector('[data-relay-client-status]');
+        button.addEventListener('click', async () => {
+            const { nodeId, checking, zero, active: positive, unknown } = widget.dataset;
+            const csrf = page.dataset.csrf;
+            if (censusLocked() || currentCensus || button.disabled || !isCurrent(widget) || !hex(nodeId, 24) || !csrf) return;
+            const controller = new AbortController();
+            const pending = currentCensus = { controller };
+            result.textContent = checking;
+            updateCensusControls();
+            const path = `/panel/rebuild/relays/${nodeId}/l2tp/session-census`;
+            let message = unknown;
+            try {
+                const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(28_000)]);
+                const { response, data } = await post(path, {}, signal, undefined, csrf);
+                if (!signal.aborted && response.status === 200 && !response.redirected && response.url === new URL(path, location.origin).href
+                    && data?.nodeId === nodeId && Object.keys(data).length === 2 && Number.isSafeInteger(data.activeSessions)
+                    && data.activeSessions >= 0 && !Object.is(data.activeSessions, -0)) {
+                    message = data.activeSessions === 0 ? zero : positive.replace('{count}', String(data.activeSessions));
+                }
+            } catch { /* A refusal/timeout is unknown, never zero. */ }
+            if (currentCensus !== pending) return;
+            currentCensus = undefined;
+            if (!censusLocked() && isCurrent(widget)) result.textContent = page.dataset.csrf === csrf ? message : widget.dataset.unchecked;
+            updateCensusControls();
+        });
+        return { widget, button, result };
+    }
+
     function bindView() {
+        censusControls = Array.from(page.querySelectorAll('[data-session-census]'), bindCensus);
         hideSecrets = Array.from(page.querySelectorAll('[data-secret-url]'), bindSecret);
         form = page.querySelector('[data-create]');
         installs = page.querySelectorAll('[data-install-url]');

@@ -3687,6 +3687,13 @@
     "modalSubtitle": "A file backup, MongoDB dump, and ROLLBACK.sh will be created before updating."
   },
   "rebuildL2tp": {
+    "sessionCensus": {
+      "check": "Check PPP sessions",
+      "checking": "Checking PPP sessions…",
+      "zero": "No active PPP sessions observed.",
+      "active": "Active PPP sessions observed: {count}. Traffic was not verified.",
+      "unknown": "Could not determine the number of active PPP sessions."
+    },
     "oneWindow": {
       "label": "Install L2TP",
       "grantAndInstall": "Grant access and install L2TP",

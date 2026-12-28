@@ -280,6 +280,7 @@ app.use((req, res, next) => {
     next();
 });
 
+if (rebuildEnabled) app.use(require('./src/routes/panel/rebuildL2tp').rebuildL2tpSessionCensus);
 app.use(panelAdminSessions.validatePanelSession);
 app.use(cookieParser());
 // Card inventory must not enter panel settings initialization or CSRF/onboarding middleware.
