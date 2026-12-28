@@ -35,6 +35,13 @@ DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 FIELDS = {'version', 'commit', 'tree', 'exercise', 'backend', 'inputs'}
 SOURCE_FIELDS = ('commit', 'tree', 'exercise', 'backend')
+ORIGINAL_ORDINARY = '7d617c902c495bba1bfa4f0b33ceccf244d45080'
+ORIGINAL_TREE = 'd3b67ede9663cb3735f33fe198da81bd43411a58'
+ORIGINAL_SLOT = 'five-ordinary'
+RETRY_SLOT = 'five-ordinary-retry'
+PREVIOUS_PIN = 'previousSpendSha256'
+RECEIPT_FIELDS = {'version', *SOURCE_FIELDS, 'approvalSha256', 'inputsSha256', 'pid', 'start', 'boot', 'nonce'}
+
 CREATOR_SOCKET = 'five-creator.sock'
 CREATOR_WAIT = 5
 HANDOFF_BYTES = 4096
@@ -145,44 +152,83 @@ def _source(commit, tree, backend, exercise):
     return dict(commit=commit, tree=tree, exercise=exercise, backend=backend)
 
 
+def _slot(source):
+    exercise = source['exercise']
+    return RETRY_SLOT if exercise == ORIGINAL_SLOT and source['commit'] != ORIGINAL_ORDINARY else exercise
+
+
+def _hex(value, size):
+    return type(value) is str and re.fullmatch(r'[0-9a-f]{%d}' % size, value) is not None
+
+
+def _previous(directory, approval):
+    if approval.slot != RETRY_SLOT:
+        return
+    try:
+        raw, _ = _read(directory, ORIGINAL_SLOT + '.used', uid=RUN_UID)
+    except FileNotFoundError as exc:
+        raise Refusal('FIVE_PREVIOUS_SPEND_MISSING') from exc
+    code = 'FIVE_PREVIOUS_SPEND_MISMATCH'
+    row = _decode(raw, code)
+    source = _source(ORIGINAL_ORDINARY, ORIGINAL_TREE, 'vm', ORIGINAL_SLOT)
+    _need(type(row) is dict and row.keys() == RECEIPT_FIELDS and type(row['version']) is int and
+          row['version'] == 1 and all(row[k] == v for k, v in source.items()) and
+          _hex(row['approvalSha256'], 64) and _hex(row['inputsSha256'], 64) and
+          type(row['pid']) is int and row['pid'] > 1 and type(row['start']) is str and
+          re.fullmatch(r'[1-9][0-9]*', row['start']) and type(row['boot']) is str and
+          re.fullmatch(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', row['boot']) and
+          _hex(row['nonce'], 32) and raw == _encode(row) + b'\n' and
+          _sha(raw) == approval.document[PREVIOUS_PIN], code)
+
+
 @dataclass(frozen=True)
 class Approval:
     document: dict
     sha256: str
     metadata: tuple
 
+    @property
+    def slot(self):
+        return _slot(self.document)
+
     def check_inputs(self, observed):
         _need(_pin_map(observed) and observed == self.document['inputs'], 'FIVE_INPUTS_MISMATCH')
 
     def receipt(self, owner):
-        return {'version': 1, **{key: self.document[key] for key in SOURCE_FIELDS},
+        return {'version': self.document['version'], **{key: self.document[key] for key in SOURCE_FIELDS},
                 'approvalSha256': self.sha256, 'inputsSha256': _sha(_encode(self.document['inputs'])),
-                **{key: owner[key] for key in ('pid', 'start', 'boot', 'nonce')}}
+                **{key: owner[key] for key in ('pid', 'start', 'boot', 'nonce')},
+                **({PREVIOUS_PIN: self.document[PREVIOUS_PIN]} if self.slot == RETRY_SLOT else {})}
 
 
 def read_main(commit, tree, backend, exercise):
     source = _source(commit, tree, backend, exercise)
+    slot = _slot(source)
+    retry = slot == RETRY_SLOT
     try:
         with _directory(MAIN_DIR) as directory:
-            raw, metadata = _read(directory, exercise + '.json', uid=ROOT_UID, gid=ROOT_GID)
+            raw, metadata = _read(directory, slot + '.json', uid=ROOT_UID, gid=ROOT_GID)
     except FileNotFoundError as exc:
         raise Refusal('FIVE_MAIN_MISSING') from exc
     except OSError as exc:
         raise Refusal('FIVE_MAIN_IO') from exc
     data = _decode(raw, 'FIVE_MAIN_SCHEMA')
-    _need(type(data) is dict and set(data) == FIELDS and type(data['version']) is int and data['version'] == 1 and
-          _pin_map(data['inputs']), 'FIVE_MAIN_SCHEMA')
+    fields = FIELDS | ({PREVIOUS_PIN} if retry else set())
+    _need(type(data) is dict and data.keys() == fields and type(data['version']) is int and
+          data['version'] == (2 if retry else 1) and _pin_map(data['inputs']) and
+          (not retry or _hex(data[PREVIOUS_PIN], 64)), 'FIVE_MAIN_SCHEMA')
     _need(all(data[key] == expected for key, expected in source.items()), 'FIVE_MAIN_MISMATCH')
     return Approval(data, _sha(raw), metadata)
 
 
-def ensure_unspent(exercise):
-    _need(exercise in EXERCISES, 'FIVE_SOURCE')
+def ensure_unspent(approval):
+    _need(type(approval) is Approval, 'FIVE_SOURCE')
     try:
         with _directory(SPENT_DIR, spent=True) as directory:
             try:
-                os.stat(exercise + '.used', dir_fd=directory, follow_symlinks=False)
+                os.stat(approval.slot + '.used', dir_fd=directory, follow_symlinks=False)
             except FileNotFoundError:
+                _previous(directory, approval)
                 return
     except OSError as exc:
         raise Refusal('FIVE_SPENT_IO') from exc
@@ -197,13 +243,15 @@ def claim(approval, owner):
     """
     doc = approval.document
     exercise = doc['exercise']
+    slot = approval.slot
     _need(read_main(doc['commit'], doc['tree'], doc['backend'], exercise) == approval, 'FIVE_MAIN_CHANGED')
     receipt = approval.receipt(owner)
     raw = _encode(receipt) + b'\n'
     try:
         with _directory(SPENT_DIR, spent=True) as directory:
+            _previous(directory, approval)
             try:
-                fd = os.open(exercise + '.used', os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                fd = os.open(slot + '.used', os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                              0o400, dir_fd=directory)
             except FileExistsError as exc:
                 raise Refusal('FIVE_ALREADY_SPENT') from exc
@@ -218,8 +266,9 @@ def claim(approval, owner):
                 saved = os.fstat(fd)
                 _need((saved.st_dev, saved.st_ino) == (st.st_dev, st.st_ino) and
                       os.pread(fd, len(raw) + 1, 0) == raw and _mark(saved) == _mark(os.fstat(fd)) ==
-                      _mark(os.stat(exercise + '.used', dir_fd=directory, follow_symlinks=False)),
+                      _mark(os.stat(slot + '.used', dir_fd=directory, follow_symlinks=False)),
                       'FIVE_SPENT_CHANGED')
+                _previous(directory, approval)
             finally:
                 os.close(fd)
     except OSError as exc:
@@ -308,7 +357,8 @@ def require_controller(owner, source, *, is_creator_ancestor, receive):
         raise Refusal('FIVE_CONTROLLER_CLAIM') from exc
     try:
         with _directory(SPENT_DIR, spent=True) as directory:
-            raw, marker = _read(directory, exercises[0] + '.used', uid=RUN_UID)
+            _previous(directory, launch)
+            raw, marker = _read(directory, launch.slot + '.used', uid=RUN_UID)
     except OSError as exc:
         raise Refusal('FIVE_CONTROLLER_CLAIM') from exc
     _need(raw == _encode(expected) + b'\n', 'FIVE_CONTROLLER_CLAIM')

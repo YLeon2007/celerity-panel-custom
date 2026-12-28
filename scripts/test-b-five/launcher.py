@@ -380,7 +380,7 @@ def scope_command(work, name, mode, backend, exercise=None, *, factor=None, cap=
 def _five_preflight(commit, tree, exercise, factor, admission, opening):
     current = admission.read_main(commit, tree, 'vm', exercise)
     need(current == opening, 'FIVE_MAIN_CHANGED')
-    admission.ensure_unspent(exercise)
+    admission.ensure_unspent(current)
     blobs = _five_source_blobs(commit, tree, exercise, factor)
     import vm
     reader = getattr(vm, 'five_input_pins', None)

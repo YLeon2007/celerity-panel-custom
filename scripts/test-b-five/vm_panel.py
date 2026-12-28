@@ -4,6 +4,7 @@ from contextvars import ContextVar
 import hashlib
 import http.client
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -49,6 +50,9 @@ HTTP_ERROR_COUNT = 8192
 HTTP_ERROR_CODE = r'[A-Za-z][A-Za-z0-9_.:-]{0,95}'
 HTTP_ERROR_CHECK = r'[A-Z][A-Z0-9_]{0,95}'
 HTTP_ERROR_PATH = r'/[A-Za-z0-9_/.\-]{1,179}'
+FIXED_HTTP_CODES = frozenset({'PANEL_HTTP_FRAMING', 'PANEL_HTTP_TRUNCATED', 'PANEL_HTTP_SIZE',
+                             'PANEL_HTTP_TIMEOUT', 'PANEL_HTTP_IO', 'PANEL_HTTP_STATUS',
+                             'PANEL_HTTP_METADATA', 'PANEL_HTTP_JSON'})
 HTTP_ERROR_PRIVATE = re.compile(
     r'-----BEGIN [^-\n]*PRIVATE KEY-----|\b(?:Bearer|Basic)\s+\S|://|'
     r'\b(?:password|passphrase|psk|privateKey|credential|secret|authorization|'
@@ -356,11 +360,22 @@ def owned(proc, name):
          proc.poll() is None, 'PANEL_LISTENER_'+name.upper())
 
 
-def capture_http_error(method, path, headers, status, raw, *, incomplete=False):
+def capture_http_error(method, path, headers, status, raw=b'', *, incomplete=False, fixed_code=None):
     capture = HTTP_ERRORS.get()
-    if capture is None or 200 <= status < 300:
+    if capture is None or (fixed_code is None and 200 <= status < 300):
         return
     report, private = capture
+    if fixed_code is not None:
+        # Never parse or project any upstream body, header value or exception text.
+        need(fixed_code in FIXED_HTTP_CODES, 'PANEL_HTTP_DIAGNOSTIC_CODE')
+        operation = headers.get('X-Rebuild-Operation-Id')
+        def public(value, pattern):
+            return value if value and re.fullmatch(pattern, value) and not any(s in value for s in private if s) else None
+        row = {'method': method, 'path': public(path, HTTP_ERROR_PATH), 'status': status,
+               'operationId': public(operation, OPERATION_ID), 'error': {'code': fixed_code, 'check': None},
+               'message': None, 'truncated': fixed_code == 'PANEL_HTTP_TRUNCATED', 'fixed': True}
+        report(json.dumps(row, separators=(',', ':')).encode('ascii'))
+        return
     try:
         dto = json.loads(raw) if raw and len(raw) <= HTTP_LIMIT else None
     except (ValueError, RecursionError):
@@ -418,12 +433,179 @@ def _unique_l2tp_object(pairs):
 def _five_json(raw):
     def invalid_constant(_):
         raise ValueError('PANEL_JSON_CONSTANT')
+    def finite_float(text):
+        value = float(text)
+        if not math.isfinite(value):
+            invalid_constant(text)
+        return value
+    return json.loads(raw, object_pairs_hook=_unique_l2tp_object,
+                      parse_constant=invalid_constant, parse_float=finite_float)
 
-    return json.loads(raw, object_pairs_hook=_unique_l2tp_object, parse_constant=invalid_constant)
+
+def _fixed_json_reply(method, path, headers, status, raw):
+    try:
+        payload = _five_json(raw)
+        if payload is None:
+            raise ValueError('PANEL_JSON_NULL')
+        return payload
+    except (ValueError, _ExerciseRefusal, RecursionError):
+        capture_http_error(method, path, headers, status, fixed_code='PANEL_HTTP_JSON')
+        raise ValueError('PANEL_HTTP_JSON') from None
+
+
+_FIXED_LINE_LIMIT = 8192
+_FIXED_FIELDS_LIMIT = 64 * 1024
+_FIXED_TOKEN = rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+"
+_FIXED_FIELD = re.compile(rb'(' + _FIXED_TOKEN + rb'):([\t\x20-\x7e\x80-\xff]*)')
+_FIXED_STATUS = re.compile(rb'HTTP/(1\.[01]) ([1-5][0-9]{2}) [\t\x20-\x7e\x80-\xff]*')
+_FIXED_HEX = re.compile(rb'[0-9A-Fa-f]+')
+_FIXED_QUOTED = rb'"(?:[\t\x20\x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t\x20-\x7e\x80-\xff])*"'
+_FIXED_EXTENSIONS = re.compile(rb'(?:[ \t]*;[ \t]*' + _FIXED_TOKEN +
+                               rb'(?:[ \t]*=[ \t]*(?:' + _FIXED_TOKEN + rb'|' + _FIXED_QUOTED + rb'))?)*')
+
+
+class _FixedHTTPRefusal(RuntimeError):
+    pass
+
+
+def _fixed_need(ok, code):
+    if not ok:
+        raise _FixedHTTPRefusal('PANEL_HTTP_' + code)
+
+
+class _FixedResponse:
+    """Raw framed reader; HTTPResponse treats EOF in trailers as success."""
+    def __init__(self, deadline):
+        self.deadline = deadline
+        self.status = None
+        self.buf = bytearray()
+
+    def remaining(self):
+        remaining = self.deadline - time.monotonic()
+        _fixed_need(remaining > 0, 'TIMEOUT')
+        return remaining
+
+    def fill(self):
+        self.sock.settimeout(self.remaining())
+        part = self.sock.recv(_FIXED_LINE_LIMIT)
+        _fixed_need(part, 'TRUNCATED')
+        self.buf.extend(part)
+
+    def line(self):
+        offset = 0
+        while (end := self.buf.find(b'\n', offset)) < 0:
+            offset = len(self.buf)
+            _fixed_need(offset < _FIXED_LINE_LIMIT, 'SIZE')
+            self.fill()
+        _fixed_need(end < _FIXED_LINE_LIMIT, 'SIZE')
+        _fixed_need(end > 0 and self.buf[end - 1] == 13, 'FRAMING')
+        out = bytes(self.buf[:end - 1])
+        del self.buf[:end + 1]
+        return out
+
+    def read(self, count):
+        while len(self.buf) < count:
+            self.fill()
+        out = bytes(self.buf[:count])
+        del self.buf[:count]
+        return out
+
+    def fields(self, *, trailers=False):
+        remaining, fields = _FIXED_FIELDS_LIMIT, {}
+        while True:
+            line = self.line()
+            remaining -= len(line) + 2
+            _fixed_need(remaining >= 0, 'SIZE')
+            if not line:
+                return fields
+            field = _FIXED_FIELD.fullmatch(line)
+            _fixed_need(field, 'FRAMING')
+            key = field[1].lower()
+            if trailers:
+                _fixed_need(key not in (b'content-length', b'transfer-encoding', b'trailer'), 'FRAMING')
+            # The fixed exercise is already authenticated and its routes
+            # have no duplicate response fields, including Set-Cookie.
+            _fixed_need(key not in fields, 'FRAMING')
+            fields.setdefault(key, []).append(field[2].strip(b' \t'))
+
+    def chunks(self):
+        body, overhead = bytearray(), 0
+        while True:
+            line = self.line()
+            overhead += len(line) + 2
+            _fixed_need(overhead <= HTTP_LIMIT, 'SIZE')
+            size = _FIXED_HEX.match(line)
+            _fixed_need(size and _FIXED_EXTENSIONS.fullmatch(line[size.end():]), 'FRAMING')
+            digits = size[0].lstrip(b'0')
+            _fixed_need(len(digits) <= len(hex(HTTP_LIMIT)) - 2, 'SIZE')
+            count = int(digits, 16) if digits else 0
+            if count == 0:
+                self.fields(trailers=True)
+                return bytes(body)
+            _fixed_need(count <= HTTP_LIMIT - len(body), 'SIZE')
+            body.extend(self.read(count))
+            _fixed_need(self.read(2) == b'\r\n', 'FRAMING')
+            overhead += 2
+
+    def response(self, sock, *, wizard):
+        self.sock = sock
+        status = _FIXED_STATUS.fullmatch(self.line())
+        _fixed_need(status, 'STATUS')
+        self.status = int(status[2])
+        _fixed_need(self.status >= 200, 'STATUS')  # No informational replies in this protocol.
+        fields = self.fields()
+        lengths, encodings = fields.get(b'content-length', []), fields.get(b'transfer-encoding', [])
+        if encodings:
+            _fixed_need(not lengths and len(encodings) == 1 and encodings[0].lower() == b'chunked' and
+                        status[1] == b'1.1' and self.status not in (204, 304), 'FRAMING')
+            body = self.chunks()
+        else:
+            _fixed_need(len(lengths) == 1 and re.fullmatch(rb'0|[1-9][0-9]*', lengths[0]), 'FRAMING')
+            _fixed_need(len(lengths[0]) <= len(str(HTTP_LIMIT)), 'SIZE')
+            count = int(lengths[0])
+            _fixed_need(count <= HTTP_LIMIT, 'SIZE')
+            _fixed_need(self.status not in (204, 304) or count == 0, 'FRAMING')
+            body = self.read(count)
+        # Every fixed request uses Connection: close. Join EOF under the same
+        # budget so bytes beyond Content-Length or the trailers cannot be ACKed.
+        _fixed_need(not self.buf, 'FRAMING')
+        self.sock.settimeout(self.remaining())
+        _fixed_need(not self.sock.recv(1), 'FRAMING')
+        self.remaining()  # Never acknowledge a reply completed after its budget.
+        if wizard:
+            meta = {}
+            for key in ('location', 'cache-control', 'content-type'):
+                values = fields.get(key.encode('ascii'), [])
+                meta[key] = (b', '.join(values).decode('latin-1') if values and
+                             (key == 'cache-control' or len(values) == 1) else None)
+        else:
+            meta = [item.decode('latin-1') for item in fields.get(b'set-cookie', [])]
+        return self.status, meta, body
+
+
+def _fixed_http_request(method, path, timeout, headers, body, *, wizard):
+    _fixed_need(type(timeout) in (int, float) and 0 < timeout <= scaled(180), 'TIMEOUT')
+    reader = _FixedResponse(time.monotonic() + timeout)
+    conn = http.client.HTTPConnection(LO, PORTS['panel'], timeout=timeout)
+    try:
+        if conn.sock is None:
+            conn.connect()
+        conn.sock.settimeout(reader.remaining())
+        conn.request(method, path, body, headers)
+        return reader.response(conn.sock, wizard=wizard)
+    except (_FixedHTTPRefusal, OSError, http.client.HTTPException) as exc:
+        code = (str(exc) if isinstance(exc, _FixedHTTPRefusal) else
+                'PANEL_HTTP_TIMEOUT' if isinstance(exc, TimeoutError) else 'PANEL_HTTP_IO')
+        capture_http_error(method, path, headers, reader.status, fixed_code=code)
+        raise _FixedHTTPRefusal(code) from None
+    finally:
+        conn.close()
 
 
 def _http_request(method, path, timeout, headers, body=None, *, wizard=False, complete=False, fixed=False):
-    framed = fixed or complete or _l2tp_write(method, path)
+    if fixed:
+        return _fixed_http_request(method, path, timeout, headers, body, wizard=wizard)
+    framed = complete or _l2tp_write(method, path)
     conn = http.client.HTTPConnection(LO, PORTS['panel'], timeout=timeout)
     try:
         conn.request(method, path, body, headers)
@@ -431,7 +613,7 @@ def _http_request(method, path, timeout, headers, body=None, *, wizard=False, co
             if framed:
                 lengths = reply.headers.get_all('Content-Length', [])
                 encodings = reply.headers.get_all('Transfer-Encoding', [])
-                need((not fixed and reply.chunked and not lengths and len(encodings) == 1 and encodings[0].lower() == 'chunked') or
+                need((reply.chunked and not lengths and len(encodings) == 1 and encodings[0].lower() == 'chunked') or
                      (not reply.chunked and not encodings and len(lengths) == 1 and
                       re.fullmatch(r'(?:0|[1-9][0-9]{0,6})', lengths[0]) and reply.length == int(lengths[0])),
                      'PANEL_HTTP_FRAMING')
@@ -561,9 +743,13 @@ class PanelSession:
             self.check()
             actual=(meta.get('content-type') or '').partition(';')[0].strip().lower()
             directives=(meta.get('cache-control') or '').lower().split(',')
-            exercise_need(status==200 and actual==content and
-                          (kind=='subscription' or 'no-store' in {value.strip() for value in directives}), 'FIVE_READ_REPLY')
-            return json.loads(raw,object_pairs_hook=_unique_l2tp_object) if content=='application/json' else raw
+            if status != 200:
+                capture_http_error(method, path, headers, status, fixed_code='PANEL_HTTP_STATUS')
+                exercise_need(False, 'FIVE_READ_REPLY')
+            if actual != content or (kind != 'subscription' and 'no-store' not in {value.strip() for value in directives}):
+                capture_http_error(method, path, headers, status, fixed_code='PANEL_HTTP_METADATA')
+                exercise_need(False, 'FIVE_READ_REPLY')
+            return _fixed_json_reply(method, path, headers, status, raw) if content == 'application/json' else raw
         except Exception:
             raise _ExerciseRefusal('PANEL_EXERCISE_FIVE_READ_REPLY') from None
 
@@ -641,16 +827,18 @@ class PanelSession:
         # permits another mutation on this session; read-only checks may follow.
         try:
             if broadcast is None:
-                # Do not retain untrusted error text from the five-only writes.
+                # The fixed reader reports local refusal codes, never server error text.
                 options = {'fixed':True,'complete':True} if self._five_fixed else {}
                 status, _, raw = _http_request(method, path, budget, headers, body, **options)
             else:
                 status, _, raw = _http_request(method, path, budget, headers, body, complete=True)
             self.check()
+            if self._five_fixed and status != expect:
+                capture_http_error(method, path, headers, status, fixed_code='PANEL_HTTP_STATUS')
             exercise_need(status == expect, 'HTTP_STATUS')
             if broadcast is None:
                 if self._five_fixed:
-                    payload = _five_json(raw) if raw else None
+                    payload = _fixed_json_reply(method, path, headers, status, raw)
                 else:
                     payload = json.loads(raw, object_pairs_hook=_unique_l2tp_object if
                                          _l2tp_write(method, path) else None) if raw else None

@@ -1,18 +1,22 @@
 """Offline doubles and local socket pairs, never a guest or credential file."""
 import unittest
+from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
 import json
 import socket
+from threading import Event, Thread
 import time
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import simple_fork_baseline as baseline
 import simple_fork_scenario as scenario
+import vm
 import vm_five_client as five
 import vm_five_relay as ppp
 import vm_panel
+from vm_guest import panel_log_frames
 from vm_panel import PanelSession
 
 NODE='a'*24
@@ -123,12 +127,17 @@ class ClientTests(unittest.TestCase):
             for framing, body, ok in (
                 (f'Content-Length: {len(payload)}',payload,True),
                 (f'Content-Length: {len(payload)+9}',payload,False),
+                ('Transfer-Encoding: chunked',f'{len(payload):x}\r\n'.encode()+payload+b'\r\n0\r\n\r\n',True),
+                ('Transfer-Encoding: Chunked',b'1;phase="a;b"\r\n'+payload[:1]+b'\r\n'+
+                 f'{len(payload)-1:X}\r\n'.encode()+payload[1:]+b'\r\n00\r\nX-Fixture: done\r\n\r\n',True),
                 ('Transfer-Encoding: chunked',f'{len(payload):x}\r\n'.encode()+payload+b'\r\n0\r\n',False),
                 ('Content-Length: 13',b'{"x":1,"x":2}',False),
                 *((f'Content-Length: {len(body)}', body, False) for body in (
                     b'{"status":"succeeded","extra":NaN}',
                     b'{"status":"succeeded","extra":[Infinity]}',
                     b'{"status":"succeeded","extra":{"value":-Infinity}}',
+                    b'{"status":"succeeded","extra":1e400}',
+                    b'{"status":"succeeded","extra":-1e400}',
                 )),
             ):
                 with self.subTest(baseline=use_book,framing=framing):
@@ -159,6 +168,211 @@ class ClientTests(unittest.TestCase):
                                     else:
                                         session.request('POST',path,expect=200,json_body={'decision':'confirm','ticket':'d'*64})
                             connect.assert_called_once()
+
+
+@contextmanager
+def stocked_socket(raw, *, finish=True):
+    """Feed actual HTTP bytes; only replace the connector's destination."""
+    client, peer = socket.socketpair()
+    with client, peer:
+        peer.settimeout(2)
+        peer.sendall(raw)
+        if finish:
+            peer.shutdown(socket.SHUT_WR)
+        conn = vm_panel.http.client.HTTPConnection('unused')
+        conn.sock = client
+        with patch.object(vm_panel.http.client, 'HTTPConnection', return_value=conn) as connect:
+            yield peer
+            connect.assert_called_once()
+
+
+def raw_reply(fields, body, status=b'200 OK'):
+    return b'HTTP/1.1 ' + status + b'\r\n' + fields + b'\r\n\r\n' + body
+
+
+class FixedWireTests(unittest.TestCase):
+    def setUp(self):
+        self.log = []
+        token = vm_panel.HTTP_ERRORS.set((self.log.append, ['local-credential', TOKEN]))
+        self.addCleanup(vm_panel.HTTP_ERRORS.reset, token)
+
+    def test_rejects_malformed_headers_chunks_and_trailers(self):
+        chunked = b'Transfer-Encoding: chunked'
+        valid_data = b'2\r\n{}\r\n'
+        for name, wire, code in (
+            ('mixed', raw_reply(chunked+b'\r\nContent-Length: 2', valid_data+b'0\r\n\r\n'), 'FRAMING'),
+            ('duplicate-length', raw_reply(b'Content-Length: 2\r\ncontent-length: 2', b'{}'), 'FRAMING'),
+            ('duplicate-coding', raw_reply(chunked+b'\r\nTransfer-Encoding: chunked', valid_data+b'0\r\n\r\n'), 'FRAMING'),
+            ('list-length', raw_reply(b'Content-Length: 2, 2', b'{}'), 'FRAMING'),
+            ('leading-zero-length', raw_reply(b'Content-Length: 02', b'{}'), 'FRAMING'),
+            ('signed-length', raw_reply(b'Content-Length: +2', b'{}'), 'FRAMING'),
+            ('coding-list', raw_reply(b'Transfer-Encoding: gzip, chunked', valid_data), 'FRAMING'),
+            ('length-extra', raw_reply(b'Content-Length: 2', b'{}!'), 'FRAMING'),
+            ('chunk-extra', raw_reply(chunked, valid_data+b'0\r\n\r\n!'), 'FRAMING'),
+            ('duplicate-field', raw_reply(b'Content-Length: 2\r\nX-A: x\r\nx-a: y', b'{}'), 'FRAMING'),
+            ('duplicate-trailer', raw_reply(chunked, valid_data+b'0\r\nX-A: x\r\nx-a: y\r\n\r\n'), 'FRAMING'),
+            ('missing-framing', raw_reply(b'X-Foo: yes', b'{}'), 'FRAMING'),
+            ('bad-header-before-length', raw_reply(b'X invalid\r\nContent-Length: 2', b'{}'), 'FRAMING'),
+            ('folded-length', raw_reply(b'Content-Length: 2\r\n\t2', b'{}'), 'FRAMING'),
+            ('early-header-end', b'HTTP/1.1 200 OK\r\nContent-Length: 0\r\n', 'TRUNCATED'),
+            ('oversize-length', raw_reply(b'Content-Length: 1048577', b''), 'SIZE'),
+            ('overflow-length', raw_reply(b'Content-Length: '+b'9'*4500, b''), 'SIZE'),
+            ('oversize-chunk', raw_reply(chunked, b'100001\r\n'), 'SIZE'),
+            ('overflow-chunk', raw_reply(chunked, b'f'*4500+b'\r\n'), 'SIZE'),
+            ('cumulative-chunks', raw_reply(chunked, b'1\r\nx\r\n100000\r\n'), 'SIZE'),
+            ('bad-hex', raw_reply(chunked, b'0x2\r\n{}\r\n0\r\n\r\n'), 'FRAMING'),
+            ('bad-extension', raw_reply(chunked, b'2;foo="bad\r\n{}\r\n0\r\n\r\n'), 'FRAMING'),
+            ('no-data-crlf', raw_reply(chunked, b'2\r\n{}xx0\r\n\r\n'), 'FRAMING'),
+            ('bare-lf', raw_reply(chunked, b'2\n{}\r\n0\r\n\r\n'), 'FRAMING'),
+            ('short-chunk', raw_reply(chunked, b'3\r\n{}'), 'TRUNCATED'),
+            ('no-zero', raw_reply(chunked, valid_data), 'TRUNCATED'),
+            ('no-trailer-terminator', raw_reply(chunked, valid_data+b'0\r\n'), 'TRUNCATED'),
+            ('lost-after-trailer', raw_reply(chunked, valid_data+b'0\r\nX-Test: local-credential\r\n'), 'TRUNCATED'),
+            ('partial-trailer', raw_reply(chunked, valid_data+b'0\r\nX-Test: local-credential\r'), 'TRUNCATED'),
+            ('bare-lf-trailers', raw_reply(chunked, valid_data+b'0\r\n\n'), 'FRAMING'),
+            ('bad-trailer', raw_reply(chunked, valid_data+b'0\r\nX-Secret local-credential\r\n\r\n'), 'FRAMING'),
+            ('framing-trailer', raw_reply(chunked, valid_data+b'0\r\nContent-Length: 2\r\n\r\n'), 'FRAMING'),
+            ('oversize-trailer', raw_reply(chunked, valid_data+b'0\r\nX: '+b'a'*8192+b'\r\n\r\n'), 'SIZE'),
+        ):
+            with self.subTest(name=name), stocked_socket(wire):
+                with self.assertRaisesRegex(RuntimeError, '^PANEL_HTTP_'+code+'$'):
+                    vm_panel._http_request('GET', '/api/nodes', 1, {'Connection':'close'}, fixed=True)
+                row = vm.panel_http_error(self.log.pop())
+                self.assertEqual((row['status'], row['error']['code'], row['message']),
+                                 (200, 'PANEL_HTTP_'+code, None))
+                self.assertFalse(self.log)
+
+    def test_legacy_complete_connector_retains_its_original_trailer_behavior(self):
+        with stocked_socket(raw_reply(b'Transfer-Encoding: chunked', b'2\r\n{}\r\n0\r\n')):
+            status, _, body = vm_panel._http_request('GET','/api/nodes',1,{'Connection':'close'},complete=True)
+        self.assertEqual((status, body), (200, b'{}'))
+        self.assertFalse(self.log)
+
+    def test_preview_json_and_status_refusals_cross_safe_log_frames(self):
+        for status, body, expect, code in (
+            (200,b'{"x":{"x":1,"\\u0078":"local-credential"}}',200,'JSON'),
+            (200,b'{"x":NaN}',200,'JSON'),
+            (200,b'{"x":1e999}',200,'JSON'),
+            (200,b'null',200,'JSON'),
+            (200,b'',200,'JSON'),
+            (200,b'{"message":"local-credential"}',201,'STATUS'),
+            (409,b'{"error":{"code":"LOCAL_CREDENTIAL","message":"local-credential"}}',200,'STATUS'),
+        ):
+            with self.subTest(status=status, code=code):
+                wire = raw_reply(f'Content-Length: {len(body)}'.encode(), body, f'{status} Synthetic'.encode())
+                session = PanelSession(lambda: 5, 'fixture-cookie', 'fixture-csrf')
+                session.start_five()
+                book = baseline._Book(session, 2, lambda _: None, lambda _: None)
+                with stocked_socket(wire):
+                    with self.assertRaisesRegex(RuntimeError, f'^SIMPLE_FORK_BASELINE_PREVIEW_HTTP_{status}$'):
+                        book._wire('preview', 'POST', scenario.PREVIEW, body={'linkId':NODE}, operation=OP, expect=expect)
+                raw, = self.log
+                self.log.clear()
+                self.assertNotIn(b'local-credential', raw)
+                self.assertNotIn(b'LOCAL_CREDENTIAL', raw)
+                nonce = 'e'*32
+                frames = iter(line.decode() for line in panel_log_frames(nonce, '1', raw, tag='PANEL_HTTP_ERROR'))
+                _, projection = vm.receive_panel_log(vm.decode_frame(next(frames), 'PANEL_HTTP_ERROR'), nonce,
+                                                    lambda: next(frames), http_seq=1)
+                self.assertEqual(vm.panel_http_error(projection), {
+                    'method': 'POST', 'path': scenario.PREVIEW, 'status': status, 'operationId': OP,
+                    'error': {'code': 'PANEL_HTTP_'+code, 'check': None}, 'message': None,
+                    'truncated': False, 'fixed': True,
+                })
+                self.assertTrue(session._unknown)
+
+    def test_fixed_preview_and_anonymous_subscription_accept_stock_shapes(self):
+        owner = fixture()
+        for chunked in (True, False):
+            session = PanelSession(lambda: 5, 'fixture-cookie', 'fixture-csrf')
+            session.start_five()
+            session._simple_fork_baseline_ack = owner
+            session.bind_five(owner)
+            book = baseline._Book(session, 2, lambda _: None, lambda _: None)
+            preview = {'allowed': True, 'previewId': 'f'*128, 'nodes': []}
+            for raw, content, send, expected in (
+                (json.dumps(preview).encode(), b'application/json',
+                 lambda: book._wire('preview', 'POST', scenario.PREVIEW, body={'linkId':NODE}, operation=OP), preview),
+                (RAW, b'text/plain; charset=utf-8', lambda: session.five_read(owner,'subscription',token=TOKEN), RAW),
+            ):
+                wire = raw_reply(b'Content-Type: '+content+b'\r\n'+(
+                    b'Transfer-Encoding: chunked' if chunked else f'Content-Length: {len(raw)}'.encode()),
+                    f'{len(raw):x}\r\n'.encode()+raw+b'\r\n0\r\n\r\n' if chunked else raw)
+                # Mirror the stock server's response to Connection: close.
+                with stocked_socket(wire) as peer:
+                    self.assertEqual(send(), expected)
+                    sent = peer.recv(8192)
+                    if content.startswith(b'text/plain'):
+                        self.assertTrue(sent.startswith(f'GET /api/files/{TOKEN}?format=raw HTTP/1.1\r\n'.encode()))
+                        self.assertNotIn(b'\r\nCookie:', sent)
+                        self.assertNotIn(b'\r\nX-CSRF-Token:', sent)
+                    else:
+                        self.assertTrue(sent.startswith(f'POST {scenario.PREVIEW} HTTP/1.1\r\n'.encode()))
+                        self.assertIn(f'\r\nX-Rebuild-Operation-Id: {OP}\r\n'.encode(), sent)
+            self.assertFalse(self.log)
+
+    def test_census_rejects_nonfinite_json_and_subscription_diagnostics_hide_token(self):
+        owner = fixture()
+        session = PanelSession(lambda: 5, 'fixture-cookie', 'fixture-csrf')
+        session.start_five()
+        session._simple_fork_baseline_ack = owner
+        session.bind_five(owner)
+        payload = b'{"activeSessions":Infinity}'
+        with stocked_socket(raw_reply(b'Content-Type: application/json\r\nCache-Control: no-store\r\n'+
+                                      f'Content-Length: {len(payload)}'.encode(), payload)):
+            with self.assertRaisesRegex(RuntimeError, '^PANEL_EXERCISE_FIVE_READ_REPLY$'):
+                session.five_read(owner,'census')
+        self.assertEqual(vm.panel_http_error(self.log.pop())['error']['code'], 'PANEL_HTTP_JSON')
+        with stocked_socket(raw_reply(b'Content-Type: text/html\r\nContent-Length: 0', b'')):
+            with self.assertRaisesRegex(RuntimeError, '^PANEL_EXERCISE_FIVE_READ_REPLY$'):
+                session.five_read(owner,'subscription',token=TOKEN)
+        raw, = self.log
+        self.assertNotIn(TOKEN.encode(), raw)
+        row = vm.panel_http_error(raw)
+        self.assertIsNone(row['path'])
+        self.assertEqual(row['error']['code'], 'PANEL_HTTP_METADATA')
+
+    def test_bounded_deadline_does_not_reset_on_chunk_trickles(self):
+        with stocked_socket(raw_reply(b'Transfer-Encoding: chunked', b'1\r\nx\r\n'), finish=False) as peer:
+            stop = Event()
+            def trickle():
+                for _ in range(25):
+                    if stop.wait(.02):
+                        return
+                    try:
+                        peer.sendall(b'1\r\nx\r\n')
+                    except BrokenPipeError:
+                        return
+                peer.sendall(b'0\r\n\r\n')
+            worker = Thread(target=trickle)
+            worker.start()
+            try:
+                with self.assertRaisesRegex(RuntimeError, '^PANEL_HTTP_TIMEOUT$'):
+                    vm_panel._http_request('GET','/api/nodes',.25,{'Connection':'close'},fixed=True)
+            finally:
+                stop.set()
+                worker.join(2)
+            self.assertFalse(worker.is_alive())
+        row = vm.panel_http_error(self.log.pop())
+        self.assertEqual((row['status'], row['error']['code']), (200, 'PANEL_HTTP_TIMEOUT'))
+
+    def test_consumer_rejects_untyped_200_and_fixed_untrusted_fields(self):
+        with stocked_socket(b'HTTP/1.1 999 Invalid\r\nContent-Length: 0\r\n\r\n'):
+            with self.assertRaisesRegex(RuntimeError, '^PANEL_HTTP_STATUS$'):
+                vm_panel._http_request('GET','/api/nodes',1,{'Connection':'close'},fixed=True)
+        row = vm.panel_http_error(self.log.pop())
+        self.assertIsNone(row['status'])
+        row['status'] = 200
+        self.assertEqual(vm.panel_http_error(json.dumps(row)), row)
+        for invalid in ({k:v for k,v in row.items() if k != 'fixed'}, {**row, 'fixed': 1},
+                        {**row, 'message': 'unapproved'}, {**row, 'truncated': True},
+                        {**row, 'error': {'code': 'ARBITRARY', 'check': None}},
+                        {**row, 'error': {**row['error'], 'check': 'ARBITRARY'}},
+                        {**row, 'status': None, 'error': {'code':'PANEL_HTTP_JSON','check':None}}):
+            with self.assertRaisesRegex(RuntimeError, '^VM_PANEL_HTTP_ERROR_SHAPE$'):
+                vm.panel_http_error(json.dumps(invalid))
+        with self.assertRaisesRegex(RuntimeError, '^VM_PANEL_HTTP_ERROR_JSON$'):
+            vm.panel_http_error('{"message":"hidden",'+json.dumps(row)[1:])
 
 
 class PppTests(unittest.TestCase):

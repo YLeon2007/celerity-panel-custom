@@ -20,9 +20,10 @@ import launcher as l
 import vm
 
 
-COMMIT, TREE = 'a' * 40, 'b' * 40
+COMMIT, TREE = a.ORIGINAL_ORDINARY, a.ORIGINAL_TREE
+REPAIR, REPAIR_TREE = 'a' * 40, 'b' * 40
 PINS = {'boot/disk': 'c' * 64, 'panel/dependencies': 'd' * 64, 'agent/kit': 'e' * 64}
-OWNER = {'pid': 4321, 'start': '1234', 'boot': 'synthetic-unit-test', 'nonce': 'f' * 32}
+OWNER = {'pid': 4321, 'start': '1234', 'boot': '0e64392c-2c5d-4fcb-bc21-26280f6cf95d', 'nonce': 'f' * 32}
 
 
 class AdmissionTests(unittest.TestCase):
@@ -209,10 +210,13 @@ class AdmissionTests(unittest.TestCase):
             l.launch(COMMIT, TREE, 'test-b', 'vm', exercise='five-ordinary')
         reader.assert_called_once_with('five-ordinary')
         old = marker.read_bytes()
-        # Independent new MAIN, same mode: neither its bytes nor new commit/tree creates a new slot.
-        self.publish(raw=json.dumps(self.document(commit='1'*40, tree='2'*40), indent=2).encode())
+        # Replacing the original approval or pointing it at a new commit cannot authorize a retry.
+        self.publish(raw=json.dumps(self.document(), indent=2).encode())
         with self.assertRaisesRegex(l.Hold, '^FIVE_ALREADY_SPENT$'):
-            l.launch('1'*40, '2'*40, 'test-b', 'vm', exercise='five-ordinary')
+            l.launch(COMMIT, TREE, 'test-b', 'vm', exercise='five-ordinary')
+        self.publish(commit=REPAIR, tree=REPAIR_TREE)
+        with self.assertRaisesRegex(l.Hold, '^FIVE_MAIN_MISSING$'):
+            l.launch(REPAIR, REPAIR_TREE, 'test-b', 'vm', exercise='five-ordinary')
         self.assertEqual(marker.read_bytes(), old)
         starts.assert_called_once()
 
@@ -266,7 +270,7 @@ class AdmissionTests(unittest.TestCase):
         marker = self.spent/'five-ordinary.used'
         marker.symlink_to(self.root/'absent')
         with self.assertRaisesRegex(a.Refusal, '^FIVE_ALREADY_SPENT$'):
-            a.ensure_unspent('five-ordinary')
+            a.ensure_unspent(self.read())
         with self.assertRaisesRegex(a.Refusal, '^FIVE_ALREADY_SPENT$'):
             a.claim(self.read(), OWNER)
         self.assertTrue(marker.is_symlink())
@@ -365,3 +369,81 @@ class AdmissionTests(unittest.TestCase):
             rc, (_, err) = exchange(os.getpid()+1,False)
             self.assertNotEqual(rc,0)
             self.assertIn(b'FIVE_CREATOR_PEER',err)
+
+    def retry(self, *, commit=REPAIR, tree=REPAIR_TREE, old=None, pin=None):
+        original = self.spent/'five-ordinary.used'
+        if old is None and not original.exists():
+            self.publish()
+            a.claim(self.read(), OWNER)
+        if old is not None:
+            original.write_bytes(old)
+            original.chmod(0o400)
+        path = self.main_file(a.RETRY_SLOT)
+        path.unlink(missing_ok=True)
+        path.write_bytes(a._encode(self.document(version=2, commit=commit, tree=tree,
+                  previousSpendSha256=pin or a._sha(original.read_bytes()))) + b'\n')
+        path.chmod(0o444)
+        return self.read(commit=commit, tree=tree), original
+
+    def test_retry_requires_original_commit_and_exact_old_bytes(self):
+        approval, old = self.retry()
+        original = old.read_bytes()
+        old.unlink()
+        for action in (lambda: a.ensure_unspent(approval), lambda: a.claim(approval, OWNER)):
+            with self.assertRaisesRegex(a.Refusal, '^FIVE_PREVIOUS_SPEND_MISSING$'):
+                action()
+        for change in ({'commit':'c'*40}, {'tree':'d'*40}, {'version':True}, {'approvalSha256':'e'*64}):
+            with self.subTest(change=change):
+                data = {**json.loads(original), **change}
+                raw = a._encode(data) + b'\n'
+                # Pin even incorrect old bytes in a properly shaped new approval.
+                pin = approval.document[a.PREVIOUS_PIN] if 'approvalSha256' in change else a._sha(raw)
+                old.unlink(missing_ok=True)
+                altered, _ = self.retry(old=raw, pin=pin)
+                with self.assertRaisesRegex(a.Refusal, '^FIVE_PREVIOUS_SPEND_MISMATCH$'):
+                    a.claim(altered, OWNER)
+                self.assertFalse((self.spent/'five-ordinary-retry.used').exists())
+
+    def test_retry_race_and_third_attempt_even_with_new_main_pair(self):
+        approval, old = self.retry()
+        original = (old.stat().st_ino, old.read_bytes())
+        barrier = Barrier(2)
+        def race(pid):
+            barrier.wait(timeout=4)
+            try:
+                return a.claim(approval, {**OWNER, 'pid':pid})
+            except a.Refusal as exc:
+                return str(exc)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(race, (1234, 2345)))
+        self.assertEqual(results.count('FIVE_ALREADY_SPENT'), 1)
+        (receipt, marker), = (x for x in results if type(x) is tuple)
+        source = {k:approval.document[k] for k in a.SOURCE_FIELDS} | {'harnessOverlay':{}}
+        winner = {**OWNER, 'exercise':'five-ordinary', 'pid':receipt['pid']}
+        packet = a.creator_packet((receipt, marker), approval, source)
+        self.assertEqual(a.require_controller(winner, source, is_creator_ancestor=lambda _:True,
+                                              receive=lambda _:packet), receipt['inputsSha256'])
+        new, _ = self.retry(commit='e'*40, tree='f'*40)
+        self.assertEqual(new.slot, approval.slot)
+        for action in (lambda: a.ensure_unspent(new), lambda: a.claim(new, OWNER)):
+            with self.assertRaisesRegex(a.Refusal, '^FIVE_ALREADY_SPENT$'):
+                action()
+        self.assertEqual((old.stat().st_ino, old.read_bytes()), original)
+        self.assertEqual({x.name for x in self.spent.iterdir()}, {'five-ordinary.used','five-ordinary-retry.used'})
+
+    def test_retry_short_write_blocks_birth_and_consumes_slot(self):
+        approval, old = self.retry()
+        original = old.read_bytes()
+        _, starts = self.mock_launcher()
+        for method, result in (('enroll_kernel_watch', (1,'test')), ('kernel_guard', None), ('room', None),
+                               ('gateway', {}), ('boot', OWNER['boot']), ('start', OWNER['start'])):
+            self.stack.enter_context(patch.object(l, method, return_value=result))
+        write = os.write
+        with patch.object(a.os, 'write', side_effect=lambda fd, raw:write(fd,raw[:9])), \
+                self.assertRaisesRegex(l.Hold, '^FIVE_SPENT_WRITE_UNKNOWN$'):
+            l.launch(REPAIR, REPAIR_TREE, 'test-b','vm',exercise='five-ordinary')
+        self.assertEqual((self.spent/'five-ordinary-retry.used').stat().st_size,9)
+        with self.assertRaisesRegex(l.Hold, '^FIVE_ALREADY_SPENT$'):
+            l.launch(REPAIR, REPAIR_TREE, 'test-b','vm',exercise='five-ordinary')
+        starts.assert_not_called()
+        self.assertEqual(old.read_bytes(), original)

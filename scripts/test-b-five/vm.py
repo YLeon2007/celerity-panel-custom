@@ -806,10 +806,13 @@ def panel_http_error(raw):
         row = json.loads(raw)
     except (ValueError, RecursionError):
         raise l.Hold('VM_PANEL_HTTP_ERROR_JSON') from None
-    l.need(type(row) is dict and row.keys() == {'method','path','status','operationId','error','message','truncated'} and
+    fixed = type(row) is dict and row.get('fixed') is True
+    keys = {'method','path','status','operationId','error','message','truncated'}
+    l.need(type(row) is dict and row.keys() == (keys | {'fixed'} if fixed else keys) and
            row['method'] in ('GET','POST','PUT','DELETE') and
            (row['path'] is None or type(row['path']) is str and re.fullmatch(panel_runtime.HTTP_ERROR_PATH, row['path'])) and
-           type(row['status']) is int and 100 <= row['status'] <= 599 and not 200 <= row['status'] < 300 and
+           ((fixed and row['status'] is None) or (type(row['status']) is int and 100 <= row['status'] <= 599 and
+                                                (fixed or not 200 <= row['status'] < 300))) and
            (row['operationId'] is None or type(row['operationId']) is str and
             re.fullmatch(panel_runtime.OPERATION_ID, row['operationId'])) and
            type(row['error']) is dict and row['error'].keys() == {'code','check'} and
@@ -817,6 +820,16 @@ def panel_http_error(raw):
                for k, pattern in (('code', panel_runtime.HTTP_ERROR_CODE), ('check', panel_runtime.HTTP_ERROR_CHECK))) and
            (row['message'] is None or type(row['message']) is str and not panel_runtime.HTTP_ERROR_PRIVATE.search(row['message'])) and
            type(row['truncated']) is bool, 'VM_PANEL_HTTP_ERROR_SHAPE')
+    if fixed:
+        try:
+            panel_runtime._five_json(raw)  # Refuse duplicate keys on fixed diagnostic frames as well.
+        except (ValueError, RuntimeError):
+            raise l.Hold('VM_PANEL_HTTP_ERROR_JSON') from None
+        code = row['error']['code']
+        l.need(code in panel_runtime.FIXED_HTTP_CODES and row['message'] is None and row['error']['check'] is None and
+               row['truncated'] == (code == 'PANEL_HTTP_TRUNCATED') and
+               (row['status'] is not None or code not in ('PANEL_HTTP_JSON', 'PANEL_HTTP_METADATA')),
+               'VM_PANEL_HTTP_ERROR_SHAPE')
     return row
 
 

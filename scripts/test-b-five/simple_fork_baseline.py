@@ -217,7 +217,14 @@ class _Book:
             session._unknown |= write
             raise Hold('SIMPLE_FORK_BASELINE_'+phase.upper().replace('-', '_')+'_WIRE') from None
         try:
-            reply = (vm_panel._five_json(response) if session._five_fixed else json.loads(response)) if response else None
+            if session._five_fixed:
+                if status != expect:
+                    vm_panel.capture_http_error(method, path, headers, status, fixed_code='PANEL_HTTP_STATUS')
+                    reply = None
+                else:
+                    reply = vm_panel._fixed_json_reply(method, path, headers, status, response)
+            else:
+                reply = json.loads(response) if response else None
         except (ValueError, RecursionError, RuntimeError):
             reply = None
         if status != expect or reply is None:
