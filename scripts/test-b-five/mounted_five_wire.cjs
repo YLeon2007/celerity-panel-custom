@@ -587,9 +587,55 @@ const service = {
 // effects are modeled; draft, coordinator and response DTO are stock.
 const insertProfiles = new Map();
 const sha = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const cardBson = insertTrace && product('mongodb').BSON;
+const projectCard = insertTrace && new Function('BSON','createHash',
+    process.env.FIVE_INSERT_CARD_SOURCE+'\nreturn insertCardEntry;')(cardBson,require('node:crypto').createHash);
+function checkCardProjection() {
+    const { Int32, Long, Double, BSONRegExp } = cardBson;
+    const base = {_id:new cardBson.ObjectId('1234567890abcdef12345678'),maxOnlineUsers:0,traffic:{tx:new Long(0)},
+        xray:{accessLogs:{enabled:false,appliedFingerprint:'modelled',ingestTokenHash:'fixture-private-token'}},
+        unknown:{amount:new Int32(1)}};
+    const pin = value => {
+        const [id,pins] = projectCard(cardBson.serialize(value));
+        assert.equal(id,String(value._id));
+        return pins;
+    };
+    const before = pin(base);
+    const timed = pin({...base,updatedAt:new Date(1),traffic:{tx:new Long(1)},xray:{accessLogs:{
+        ...base.xray.accessLogs,lastBatchAt:new Date(2),lastReconcileAt:new Date(3),lastError:'fixture-private-error'}}});
+    assert.equal(timed.settingsSha256,before.settingsSha256);
+    assert.notEqual(timed.telemetrySha256,before.telemetrySha256);
+    assert.deepEqual(Object.keys(timed.telemetry).sort(),['traffic.tx','updatedAt','xray.accessLogs.lastBatchAt',
+        'xray.accessLogs.lastError','xray.accessLogs.lastReconcileAt']);
+    assert.doesNotMatch(JSON.stringify(timed),/fixture-private/);
+    for (const [field,value] of [
+        ['maxOnlineUsers',{...base,maxOnlineUsers:200}],
+        ['traffic.futureKey',{...base,traffic:{...base.traffic,futureKey:1}}],
+        ['xray.accessLogs.appliedFingerprint',{...base,xray:{accessLogs:{...base.xray.accessLogs,appliedFingerprint:'changed'}}}],
+        ['unknown',{...base,unknown:{amount:new Double(1)}}],
+        ['unknown',{...base,unknown:{amount:new Long(1)}}],
+        ['xray.accessLogs.$other',{...base,xray:{accessLogs:{...base.xray.accessLogs,'awkward.key':true}}}],
+    ]) {
+        const after = pin(value);
+        assert.notEqual(after.settingsSha256,before.settingsSha256,field);
+        assert.notEqual(after.settings[field],before.settings[field],field);
+    }
+    const minimal = {_id:base._id,xray:{}};
+    assert.notEqual(pin({...minimal,traffic:{}}).settingsSha256,pin(minimal).settingsSha256,'empty traffic');
+    assert.notEqual(pin({...minimal,xray:{accessLogs:{}}}).settingsSha256,pin(minimal).settingsSha256,'empty accessLogs');
+    const regex = (source,flags) => pin({...minimal, unknownRegex:new BSONRegExp(source,flags)}).settings.unknownRegex;
+    assert.notEqual(regex('a b','x'),regex('a b',''),'BSON regex option');
+    assert.ok(regex('(?i:a)',''),'BSON regex syntax outside JS');
+    assert.equal(pin({unknown:base.unknown,xray:base.xray,traffic:base.traffic,maxOnlineUsers:0,_id:base._id})
+        .settingsSha256,before.settingsSha256);
+}
 function writeInsertModel() {
     const cards=Object.fromEntries(roles);
-    const snapshot={cards, cardPins:Object.fromEntries([...replica].map(([id,card])=>[id,sha(card.toObject({transform:false}))])),
+    const snapshot={cards, cardEffects, cardPins:Object.fromEntries([...replica].map(([id,card])=>{
+        const entry=projectCard(cardBson.serialize(card.toObject({transform:false})));
+        assert.equal(entry[0],id);
+        return entry;
+    })),
         links:[...links].map(([id,link])=>({id,source:String(link.portalNode),target:String(link.bridgeNode),
             port:link.tunnelPort,priority:link.priority,epoch:link.rebuildApplyEpoch??null,
             businessSha256:sha(link.toObject({transform:false}))})),
@@ -599,6 +645,7 @@ function writeInsertModel() {
     fs.renameSync(file+'.tmp',file);
 }
 async function seedInsertModel() {
+    checkCardProjection();
     const { appliedLink }=get('src/services/rebuildAppliedLink');
     const { prepareLinks }=get('src/services/rebuildLinkKeys');
     const { composeRebuildProfiles }=get('src/modules/relay-l2tp/services/rebuildTopologyComposer');
@@ -608,6 +655,8 @@ async function seedInsertModel() {
         const card=new Node({_id:id,name,type:'xray',active:true,cascadeRole:i===0?'portal':i<3?'relay':'bridge',
             ip:`192.0.2.${i+2}`,port:443,groups:i===0?[group._id]:[],
             xray:{transport:'tcp',security:'none',flow:'',inboundTag:'vless-in',apiPort:61000}});
+        const initial = card.toObject({transform:false});
+        assert.ok(Object.hasOwn(initial.traffic,'tx') && Object.hasOwn(initial.xray.accessLogs,'lastBatchAt'));
         replica.set(id,card);
     }
     for (const [i,[a,b,port]] of [['P','R1',25101],['R1','B',25102],['R1','A',25103]].entries()) {
@@ -732,8 +781,42 @@ const insertService = insertTrace && rebuildService.createRebuildService({locks:
             async close(){hit('insert:modeled-native-close');}};
     },
 });
+let cardWrite = 0;
+const cardEffects = [];
+function backgroundCardWrite(kind, side) {
+    const seq = ++cardWrite;
+    const now = new Date(1700000000000 + seq * 1000);
+    for (const role of ['P','R1']) {
+        const row = replica.get(roles.get(role));
+        // Same persisted fields as accessLogsIngest.touchNode and
+        // syncService.checkXrayAgentHealth / collectXrayTrafficStats; no agent I/O.
+        row.set('xray.accessLogs.lastBatchAt', now);
+        row.set('xray.accessLogs.status', 'active');
+        row.set('agentStatus', 'online');
+        row.set('agentLastSeen', now);
+        row.set('healthFailures', 0);
+        row.set('status', 'online');
+        row.set('lastError', '');
+        row.set('lastSync', now);
+        row.set('xrayVersion', '26.1.'+seq);
+        row.set('agentVersion', '1.6.'+seq);
+        row.set('traffic.tx', (row.get('traffic.tx') ?? 0) + 101);
+        row.set('traffic.rx', (row.get('traffic.rx') ?? 0) + 97);
+        row.set('traffic.lastUpdate', now);
+        row.set('updatedAt', now);
+    }
+    cardEffects.push({seq,kind,side});
+    writeInsertModel();
+}
 const insertRouterService = insertTrace && {...insertService, async execute(input) {
-    try { return await insertService.execute(input); }
+    const applies = input.preview !== true;
+    const kind = input.remove ? 'delete' : 'apply';
+    try {
+        if (applies) backgroundCardWrite(kind, 'before');
+        const result = await insertService.execute(input);
+        if (applies && result.allowed === true) backgroundCardWrite(kind, 'after');
+        return result;
+    }
     catch (error) {
         // Keep the stock reply unchanged; the fixture log contains only the
         // error class/code and stock source locations, not the error message.
@@ -824,10 +907,17 @@ app.use((_req,res,next) => { Object.assign(res.locals,{ c3Rebuild:true, appVersi
 mountIndex('app.use((req, res, next) => {\n    const originalJson', '\n\napp.set(\'view engine\'', {});
 // One fixture-only framing negative on a read-only stock journal response.
 // The unmarked positive routes below retain the panel's original framing.
-let chunkedJournal = false;
+let chunkedJournal = false, settingsChanged = false;
 if (insertTrace) app.use((req,res,next) => {
-    if (req.method==='GET' && /^\/api\/cascade\/rebuild\/operations\/[a-f0-9-]{36}\/journal$/.test(req.path) &&
-        req.get('X-Fixture-Framing')==='chunked-journal') {
+    const journalGet = req.method==='GET' && /^\/api\/cascade\/rebuild\/operations\/[a-f0-9-]{36}\/journal$/.test(req.path);
+    if (journalGet && req.get('X-Fixture-Card')==='settings-drift') {
+        assert.equal(settingsChanged,false);
+        settingsChanged = true;
+        const card = replica.get(roles.get('R1'));
+        card.set('xray.accessLogs.enabled', !card.get('xray.accessLogs.enabled'));
+        writeInsertModel();
+    }
+    if (journalGet && req.get('X-Fixture-Framing')==='chunked-journal') {
         assert.equal(chunkedJournal,false);
         chunkedJournal = true;
         const json = res.json.bind(res);

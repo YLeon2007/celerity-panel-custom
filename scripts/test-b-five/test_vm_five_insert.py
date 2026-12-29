@@ -188,7 +188,11 @@ class PanelModel:
 
     def observe(self, _expected, _deadline):
         rows = {lid:(e,epoch,hashlib.sha256(repr((e,epoch)).encode()).hexdigest()) for lid,(e,epoch) in self.edges.items()}
-        return insert.State(tuple(self.cards.values()),rows,{r:r for r in self.cards},'a'*64)
+        def pin(node):
+            settings = {'_id': node.rjust(43,'0')}
+            hashed = lambda value: traffic.digest(traffic.encode(value)[:-1])
+            return dict(settings=settings,telemetry={},settingsSha256=hashed(settings),telemetrySha256=hashed({}))
+        return insert.State(tuple(pin(self.cards[r]) for r in traffic.sf.ROLES),rows,{r:r for r in self.cards},'a'*64)
 
     def component(self,lid):
         edge,_ = self.edges[lid]
@@ -368,6 +372,32 @@ class WindowTest(unittest.TestCase):
         self.assertEqual([e['phase'] for e in events if e['kind']=='insert-interruption'],
                          [phase for phase in ('apply-priority','apply-tail','apply-middle','delete-old') for _ in range(3)])
         self.assertFalse(w.session._unknown)
+
+    def test_settings_drift_after_first_apply_fences_next_save_and_reentry(self):
+        class Drift(PanelModel):
+            def observe(self, expected, deadline):
+                state = super().observe(expected,deadline)
+                if 'apply' not in self.journal.values():
+                    return state
+                cards = list(state.cards)
+                settings = {**cards[1]['settings'],'xray.accessLogs.enabled':'b'*43}
+                cards[1] = {**cards[1],'settings':settings,
+                            'settingsSha256':traffic.digest(traffic.encode(settings)[:-1])}
+                return insert.replace(state,cards=tuple(cards))
+
+        with (model := Drift()).serve():
+            window, events = self.exercise(model)
+            with self.assertRaisesRegex(insert.CardDrift,'^FIVE_INSERT_CARD_DRIFT$'):
+                window.run(model.cards,model.opening)
+            self.assertTrue(window.session._unknown)
+            self.assertEqual(len(model.edges),3)
+            self.assertEqual(window.operations,[])
+            self.assertEqual([kind for kind in model.journal.values()],['link-draft','preview','apply'])
+            self.assertEqual(events[-1],dict(kind='insert-card-drift',phase='state',role='R1',fields=['xray.accessLogs.enabled']))
+            count = len(model.calls)
+            with self.assertRaisesRegex(insert.Hold,'^FIVE_INSERT_PANEL_SESSION$'):
+                window.run(model.cards,model.opening)
+            self.assertEqual(len(model.calls),count)
 
     def test_server_commits_delete_but_ack_is_truncated(self):
         with (m := PanelModel(lost=True)).serve():

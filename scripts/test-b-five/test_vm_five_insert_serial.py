@@ -53,6 +53,8 @@ class InsertSerial(unittest.TestCase):
         legacy = l.VM_FIVE_MODULES if exercise == l.VM_FIVE_ORDINARY else l.VM_EXERCISE_MODULES
         names = l.VM_INSERT_MODULES if guest_insert else legacy
         files.update({'exercise-'+name: [0, '0'*64] for name in names})
+        if guest_insert:
+            files['exercise-vm_fork_controller.py'] = [0, '0'*64]
         manifest = dict(role='P', files=files)
         end = time.monotonic()+vm.PANEL_RETURN_SECONDS+8
         relay = dict(role='R1', archiveSha256=ARCHIVE)
@@ -276,7 +278,7 @@ class InsertSerial(unittest.TestCase):
         self.assertEqual(rows[-1]['sha256'], digest(body))
 
     def test_inventory_is_not_an_insert_timing_or_legacy_evidence_payload(self):
-        inventory = {'kind':'five-insert-inventory', 'cards':{}, 'links':{}, 'native':{'raw':PRIVATE}}
+        inventory = {'kind':'five-insert-inventory', 'cardSettings':{}, 'links':{}, 'native':{'raw':PRIVATE}}
         raw = json.dumps(inventory, separators=(',', ':')).encode()
 
         def produce(ctx, _emit):
@@ -284,6 +286,26 @@ class InsertSerial(unittest.TestCase):
                 ctx.retain(hashlib.sha256(raw).hexdigest(), raw)
 
         self.assertEqual(self.replay(produce), b'')
+
+    def test_card_events_are_one_closed_projection_from_guest_to_durable_host_log(self):
+        telemetry = dict(kind='insert-card-telemetry',phase='bookend',role='P',fields=['traffic.tx','updatedAt'])
+        drift = dict(kind='insert-card-drift',phase='state',role='R1',fields=['xray.accessLogs.enabled'])
+        invalid = dict(drift, values=[PRIVATE])
+        def produce(ctx, _emit):
+            ctx.record(telemetry)
+            ctx.record(drift)
+            with self.assertRaisesRegex(RuntimeError, '^PANEL_ACTIVATION_INSERT_CARD_EVENT$'):
+                ctx.record(invalid)
+        rows = [json.loads(row) for row in self.replay(produce).splitlines()]
+        self.assertEqual([{k:v for k,v in row.items() if k not in ('nonce','seq','sha256','atNs')} for row in rows],
+                         [telemetry,drift])
+        self.assertEqual([row['sha256'] for row in rows],[digest(telemetry),digest(drift)])
+        for foreign, reason in ((invalid,'VM_ACTIVATION_INSERT_CARD_EVENT'),
+                                 (dict(drift,fields=['foo', 'foo']),'VM_ACTIVATION_INSERT_CARD_EVENT')):
+            with self.subTest(reason=reason, fields=foreign['fields']):
+                self.assertEqual(self.replay(lambda _,emit:emit(event(foreign)),refusal=reason),b'')
+        self.assertEqual(self.replay(lambda _,emit:emit(event(telemetry)),exercise=l.VM_FIVE_ORDINARY,
+                          guest_insert=False,refusal='VM_ACTIVATION_INSERT_SCOPE'),b'')
 
 
 if __name__ == '__main__':

@@ -722,9 +722,69 @@ def prepare_reserve(session, captured, readback, *, timeout, reserve_observe, pr
     book.prepare_reserve(captured, reserve_observe, primary_observe, retain)
 
 
+_INSERT_CARD_PROJECTOR = r'''
+// Start with rebuildMainPublicationEvidence.nodeTelemetry. This test pins
+// the user-editable maxOnlineUsers capacity and splits traffic by writer.
+const topTelemetry = new Set(['status','lastError','lastSync','xrayVersion','agentVersion','agentStatus',
+    'agentLastSeen','onlineUsers','healthFailures','updatedAt']);
+const nestedTelemetry = new Set([
+    'traffic.tx','traffic.rx','traffic.lastUpdate', // syncService.collectXrayTrafficStats
+    'xray.accessLogs.lastBatchAt','xray.accessLogs.status', // accessLogsIngest.touchNode
+    'xray.accessLogs.lastError','xray.accessLogs.lastReconcileAt', // accessLogs/provisionService
+]);
+const ordered = o => Object.fromEntries(Object.keys(o).sort().map(k => [k,o[k]]));
+const cardHash = (value, encoding='hex') => createHash('sha256').update(JSON.stringify(value)).digest(encoding);
+const keyText = new TextDecoder('utf-8', {fatal:true,ignoreBOM:true});
+function insertCardEntry(raw) {
+    const settings = Object.create(null), telemetry = Object.create(null);
+    const branches = ['xray','xray.accessLogs','ssh','traffic'];
+    let id;
+    function scan(doc, parent='') {
+        const unusual = Object.create(null), seen = new Set();
+        // Use the locked driver's raw BSON; decoding and reserializing can
+        // silently change valid BSON (e.g. regex flags, scalar subtypes).
+        for (const [type,keyAt,keySize,at,size] of BSON.onDemand.parseToElements(doc)) {
+            const key = keyText.decode(doc.subarray(keyAt,keyAt+keySize));
+            if (seen.has(key)) throw Error('INSERT_CARD_DUPLICATE_KEY');
+            seen.add(key);
+            const value = doc.subarray(at,at+size);
+            const pin = () => cardHash([type,value.toString('base64')],'base64url');
+            if (!parent && key === '_id') {
+                if (type !== BSON.BSONType.objectId || size !== 12) throw Error('INSERT_CARD_ID_TYPE');
+                id = value.toString('hex');
+            }
+            if (key.length > 48 || !/^[A-Za-z_]/.test(key) || /[^A-Za-z0-9_-]/.test(key)) {
+                unusual[key] = pin();
+                continue;
+            }
+            const name = parent ? parent+'.'+key : key;
+            if ((!parent && topTelemetry.has(key)) || nestedTelemetry.has(name)) {
+                telemetry[name] = pin();
+            } else if (branches.includes(name) && type === BSON.BSONType.object) {
+                // Fresh fixture cards already carry these containers. Pin
+                // presence/type separately, including explicitly empty BSON.
+                settings[name] = cardHash([type],'base64url');
+                scan(value,name);
+            } else {
+                settings[name] = pin();
+            }
+        }
+        // No unbounded/map keys on the wire. Still bind their names and values.
+        if (Object.keys(unusual).length) settings[parent ? parent+'.$other' : '$other'] = cardHash(ordered(unusual),'base64url');
+    }
+    if (!(raw instanceof Uint8Array)) throw Error('INSERT_CARD_NOT_RAW');
+    scan(Buffer.from(raw.buffer,raw.byteOffset,raw.byteLength));
+    if (!id) throw Error('INSERT_CARD_ID_MISSING');
+    if (Object.keys(settings).length > 160) throw Error('INSERT_CARD_FIELD_BOUND');
+    return [id,{settingsSha256:cardHash(ordered(settings)),telemetrySha256:cardHash(ordered(telemetry)),settings,telemetry}];
+}
+'''
+
 _READ_MAJORITY = r'''
 const { MongoClient } = require('mongodb');
 const { createHash } = require('node:crypto');
+const { BSON } = require('mongodb');
+''' + _INSERT_CARD_PROJECTOR + r'''
 const { uri, name, replica, member, wiresOnly, insert } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 const client = new MongoClient(uri, { retryReads: false, readPreference: 'primary',
     readConcern: { level: 'majority' }, maxPoolSize: 2, serverSelectionTimeoutMS: 2500 * Number(process.env.TCG_SLOWDOWN || 1) });
@@ -747,8 +807,8 @@ const pick = (object, keys) => Object.fromEntries(keys.filter(key => Object.hasO
             session.startTransaction({ readPreference: 'primary', readConcern: { level: 'snapshot' },
                 writeConcern: { w: 'majority' }, maxCommitTimeMS: 2500 });
             const base = { session, maxTimeMS: 2500 };
-            const find = (collection, limit, projection) => db.collection(collection)
-                .find({}, { ...base, limit, projection }).toArray();
+            const find = (collection, limit, projection, opts) => db.collection(collection)
+                .find({}, { ...base, limit, projection, ...opts }).toArray();
             const cols = fields => Object.fromEntries(fields.split(' ').map(k => [k, 1]));
             if (wiresOnly) {
                 const rows = await find('cascadelinks', 7, cols('_id portalNode bridgeNode active mode ipVersion dualStack tunnelProtocol tunnelTransport tunnelPort rebuildApplied.port rebuildApplied.mode rebuildApplied.protocol rebuildApplied.listener rebuildRelayReserveFor rebuildAppliedRelayReserve'));
@@ -789,9 +849,8 @@ const pick = (object, keys) => Object.fromEntries(keys.filter(key => Object.hasO
                 for (const c of forbidden) counts.push((await find(c, 1, {_id: 1})).length);
                 out.insert = {
                     forbidden: counts,
-                    // Do not expose node credentials. Pin all durable card fields, excluding timestamps.
-                    cardPins: (await find('hynodes', 6, {createdAt: 0, updatedAt: 0, __v: 0}))
-                        .map(r => [String(r._id), createHash('sha256').update(linkSnapshotBytes(r)).digest('hex')]),
+                    // Full BSON read. Only commitments leave the Mongo reader.
+                    cardPins: (await find('hynodes', 6, undefined, {raw:true})).map(insertCardEntry),
                 };
             }
             }
@@ -824,7 +883,8 @@ def majority_reader(runtime, app, env, uid, *, uri, db, replica, verify, wires_o
             extra_groups=() if uid is not None else None, input=wire, capture_output=True,
             timeout=timeout, umask=0o077)
         verify()
-        need(proc.returncode == 0 and not proc.stderr and 0 < len(proc.stdout) <= 32768, 'MONGO_READ')
+        cap = 128*1024 if insert else 32768  # insert adds bounded per-field commitments, not documents
+        need(proc.returncode == 0 and not proc.stderr and 0 < len(proc.stdout) <= cap, 'MONGO_READ')
         return json.loads(proc.stdout)
 
     return readback

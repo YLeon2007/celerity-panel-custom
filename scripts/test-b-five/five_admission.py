@@ -42,11 +42,17 @@ RETRY_TREE = '239bd282b17d4f66c80ac506fc9c2977983588d4'
 ORIGINAL_SLOT = 'five-ordinary'
 RETRY_SLOT = 'five-ordinary-retry'
 CENSUS_RETRY_SLOT = 'five-ordinary-census-retry'
+INSERT_SLOT = 'five-insert'
+INSERT_RETRY_SLOT = 'five-insert-retry'
+ORIGINAL_INSERT = '32490a63116219ddedb6faf0ab796a4ffca274b3'
+ORIGINAL_INSERT_TREE = 'd905c0654dcc2d1667fcd0913cd557251ec741f9'
+ORIGINAL_INSERT_SPEND_SHA256 = '1f456112b54a6ea1c9b9b42d23ecbd3b50fa078997424907f6e40e705948f32a'
 PREVIOUS_PIN = 'previousSpendSha256'
 PREVIOUS_RETRY_PIN = 'previousRetrySpendSha256'
 RETRY_SCHEMAS = {
     RETRY_SLOT: (2, (PREVIOUS_PIN,)),
     CENSUS_RETRY_SLOT: (3, (PREVIOUS_PIN, PREVIOUS_RETRY_PIN)),
+    INSERT_RETRY_SLOT: (2, (PREVIOUS_PIN,)),
 }
 RECEIPT_FIELDS = {'version', *SOURCE_FIELDS, 'approvalSha256', 'inputsSha256', 'pid', 'start', 'boot', 'nonce'}
 
@@ -162,6 +168,12 @@ def _source(commit, tree, backend, exercise):
 
 def _slot(source):
     exercise = source['exercise']
+    if exercise == INSERT_SLOT:
+        if source['commit'] == ORIGINAL_INSERT:
+            _need(source['tree'] == ORIGINAL_INSERT_TREE, 'FIVE_SOURCE')
+            return INSERT_SLOT
+        # All successors share the one permanent retry slot.
+        return INSERT_RETRY_SLOT
     if exercise != ORIGINAL_SLOT or source['commit'] == ORIGINAL_ORDINARY:
         return exercise
     if source['commit'] == RETRY_ORDINARY:
@@ -176,15 +188,15 @@ def _hex(value, size):
     return type(value) is str and re.fullmatch(r'[0-9a-f]{%d}' % size, value) is not None
 
 
-def _check_predecessor(directory, slot, version, commit, tree, digest, lineage):
-    prefix = 'FIVE_PREVIOUS_SPEND' if slot == ORIGINAL_SLOT else 'FIVE_PREVIOUS_RETRY_SPEND'
+def _check_predecessor(directory, slot, version, commit, tree, digest, lineage, *, exercise=ORIGINAL_SLOT):
+    prefix = 'FIVE_PREVIOUS_SPEND' if slot == exercise else 'FIVE_PREVIOUS_RETRY_SPEND'
     try:
         raw, _ = _read(directory, slot + '.used', uid=RUN_UID)
     except FileNotFoundError as exc:
         raise Refusal(prefix + '_MISSING') from exc
     code = prefix + '_MISMATCH'
     row = _decode(raw, code)
-    source = _source(commit, tree, 'vm', ORIGINAL_SLOT)
+    source = _source(commit, tree, 'vm', exercise)
     _need(type(row) is dict and row.keys() == (RECEIPT_FIELDS | lineage.keys()) and type(row['version']) is int and
           row['version'] == version and all(row[k] == v for k, v in (source | lineage).items()) and
           _hex(row['approvalSha256'], 64) and _hex(row['inputsSha256'], 64) and
@@ -200,6 +212,12 @@ def _previous(directory, approval):
     if slot not in RETRY_SCHEMAS:
         return
     original = approval.document[PREVIOUS_PIN]
+    if slot == INSERT_RETRY_SLOT:
+        # MAIN cannot authorize another original receipt, even with a matching digest.
+        _need(original == ORIGINAL_INSERT_SPEND_SHA256, 'FIVE_PREVIOUS_SPEND_MISMATCH')
+        _check_predecessor(directory, INSERT_SLOT, 1, ORIGINAL_INSERT, ORIGINAL_INSERT_TREE,
+                           ORIGINAL_INSERT_SPEND_SHA256, {}, exercise=INSERT_SLOT)
+        return
     _check_predecessor(directory, ORIGINAL_SLOT, 1, ORIGINAL_ORDINARY, ORIGINAL_TREE, original, {})
     if slot == CENSUS_RETRY_SLOT:
         # The v2 receipt must name the same v1 bytes just verified above.
@@ -245,6 +263,8 @@ def read_main(commit, tree, backend, exercise):
           data['version'] == version and _pin_map(data['inputs']) and
           all(_hex(data[key], 64) for key in pins), 'FIVE_MAIN_SCHEMA')
     _need(all(data[key] == expected for key, expected in source.items()), 'FIVE_MAIN_MISMATCH')
+    if slot == INSERT_RETRY_SLOT:
+        _need(data[PREVIOUS_PIN] == ORIGINAL_INSERT_SPEND_SHA256, 'FIVE_MAIN_MISMATCH')
     return Approval(data, _sha(raw), metadata)
 
 

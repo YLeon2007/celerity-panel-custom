@@ -88,7 +88,7 @@ EVIDENCE_KEYS = {
                           'requestedUs','sigtermUs','stoppedUs','observedUs','failure','snapshots'},
     'r2-card-preparation': {'kind','nodeId','anchorLinkId','baselineOperationId','observationOperationId',
                             'previewOperationId','operationId','before','after','r1'},
-    'five-insert-inventory': {'kind','cards','native','links','pppIdentity'},
+    'five-insert-inventory': {'kind','cardSettings','native','links','pppIdentity'},
     'five-insert-cut-arm': {'kind','operationId','deletedLinkId','middleLinkId','inventorySha256'},
     'five-insert-subscriber': INSERT_SAMPLE_FIELDS | INSERT_ORIGIN_FIELDS,
     'five-insert-ppp': INSERT_SAMPLE_FIELDS | INSERT_ORIGIN_FIELDS | INSERT_ATTEMPT_FIELDS | {'rpFilter'},
@@ -102,6 +102,8 @@ EVIDENCE_KEYS = {
 }
 INSERT_EVIDENCE_KINDS = frozenset(k for k in EVIDENCE_KEYS if k.startswith('five-insert-'))
 INSERT_DELETE_CONFIRMED = 'insert-delete-confirmed'
+INSERT_CARD_EVENTS = frozenset(('insert-card-drift','insert-card-telemetry'))
+CARD_FIELD = re.compile(r'(?:[A-Za-z_][A-Za-z0-9_-]{0,47}\.){0,2}(?:[A-Za-z_][A-Za-z0-9_-]{0,47}|\$other)')
 INSERT_MIDDLE_CARRIER = ('R2','R1',25105)  # the insert P seed does not carry vm_fabric.py
 BOOT_ID = r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}'
 INSERT_DELETE_OPERATION = r'[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}'
@@ -205,6 +207,16 @@ def seed_destinations(role, files):
 
 def literal(pattern, value):
     return type(value) is str and re.fullmatch(pattern, value) is not None
+
+
+def five_insert_reason(exc):
+    # Insertion is an optional, pinned exercise. Inspect only the class already
+    # loaded by its dispatcher; diagnostics must not load it in other lanes.
+    hold = getattr(sys.modules.get('vm_five_insert'), 'Hold', None)
+    if (hold is not None and isinstance(exc, hold) and len(exc.args) == 1 and
+            literal(r'FIVE_INSERT_[A-Z0-9_]{1,58}', exc.args[0])):
+        return exc.args[0]
+    return None
 
 
 def lac_xl_stopped(state, invocation):
@@ -757,6 +769,16 @@ def valid_insert_delete(row):
             row['phase'] == 'delete-old' and literal(INSERT_DELETE_OPERATION, row['operationId']))
 
 
+def valid_insert_card_event(row):
+    if type(row) is not dict or row.keys() != {'kind','phase','role','fields'} or (
+            any(type(row[k]) is not str for k in ('kind','phase','role')) or
+            row['kind'] not in INSERT_CARD_EVENTS or row['phase'] not in ('state','bookend') or row['role'] not in ROLES):
+        return False
+    fields = row['fields']
+    return (type(fields) is list and 1 <= len(fields) <= 24 and
+            all(type(k) is str and CARD_FIELD.fullmatch(k) for k in fields) and fields == sorted(set(fields)))
+
+
 def check_insert_timing(row, *, path_type):
     """Closed ProbeWindow timing row. Its sample pin does not admit an evidence body."""
     code = 'PANEL_ACTIVATION_INSERT_TIMING'
@@ -870,6 +892,9 @@ class ActivationContext:
         need(type(row) is dict and self._record_count < ACTIVATION_EVENT_LIMIT, 'PANEL_ACTIVATION_EVENT_BOUND')
         insert_timing = row.get('kind') in INSERT_TIMING_KINDS
         insert_delete = row.get('kind') == INSERT_DELETE_CONFIRMED
+        insert_card = row.get('kind') in INSERT_CARD_EVENTS
+        if insert_card:
+            need(self._insert_scope() and valid_insert_card_event(row), 'PANEL_ACTIVATION_INSERT_CARD_EVENT')
         if insert_delete:
             need(self._insert_scope() and self._insert_deleted is None and valid_insert_delete(row),
                  'PANEL_ACTIVATION_INSERT_DELETE')
@@ -884,7 +909,7 @@ class ActivationContext:
         raw = json.dumps(row, sort_keys=True, separators=(',', ':')).encode()
         need(len(raw) <= 65536, 'PANEL_ACTIVATION_EVENT_BOUND')
         self._record_count += 1
-        if insert_timing or insert_delete:
+        if insert_timing or insert_delete or insert_card:
             public = row  # The exact checked projection is the original row.
         else:
             public = {k: row[k] for k in ('kind', 'phase') if literal(r'[a-z][a-z0-9-]{0,62}', row.get(k))}
@@ -1181,9 +1206,12 @@ def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None,
             try:
                 run_activation(panel, activation, manifest, session, rpc, emit)
             except Exception as exc:
-                code = str(exc)
-                if not literal(r'(?:SIMPLE_FORK|PANEL_ACTIVATION|PANEL_EXERCISE|PPP|R1|SUBSCRIBER|FORK_PPP|FORK_TRAFFIC|SETUP_IDENTITY|WIZARD|FIVE_INSERT|FIVE_TOPOLOGY|FIVE_CLIENT)_[A-Z0-9_]{1,58}', code):
-                    code = 'PANEL_ACTIVATION_FAILED'
+                code = five_insert_reason(exc) if INSERT_ROSTER == {
+                    name for name in manifest['files'] if name.startswith(SOURCE_PREFIX)} else None
+                if code is None:
+                    code = str(exc)
+                    if not literal(r'(?:SIMPLE_FORK|PANEL_ACTIVATION|PANEL_EXERCISE|PPP|R1|SUBSCRIBER|FORK_PPP|FORK_TRAFFIC|SETUP_IDENTITY|WIZARD|FIVE_TOPOLOGY|FIVE_CLIENT)_[A-Z0-9_]{1,58}', code):
+                        code = 'PANEL_ACTIVATION_FAILED'
                 emit(serial_frame('PANEL_CASE_HOLD', {'nonce': nonce, 'reason': code}))
                 raise
         try:

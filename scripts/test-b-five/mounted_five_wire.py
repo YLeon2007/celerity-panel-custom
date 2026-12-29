@@ -80,8 +80,13 @@ state = out/'state'
 state.mkdir(mode=0o700)
 os.environ.update(FIVE_STATE=str(state), FIVE_APP=str(root), TMPDIR=str(state))
 os.environ.pop('FIVE_INSERT_TRACE', None)
+os.environ.pop('FIVE_INSERT_CARD_SOURCE', None)
 if args.insert:
     os.environ['FIVE_INSERT_TRACE'] = '1'
+    code, = (ast.literal_eval(item.value) for item in ast.parse(
+        (root/'scripts/test-b-five/simple_fork_baseline.py').read_bytes()).body if isinstance(item,ast.Assign) and
+        any(isinstance(t,ast.Name) and t.id=='_INSERT_CARD_PROJECTOR' for t in item.targets))
+    os.environ['FIVE_INSERT_CARD_SOURCE'] = code
 host = None
 os.environ.pop('FIVE_HOST_COUNTS', None)
 if args.retained:

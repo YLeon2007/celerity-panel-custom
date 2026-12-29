@@ -404,6 +404,11 @@ def launch(commit, tree, mode, backend='oci', *, exercise=None, pins=None):
         raise Hold(str(exc)) from exc
 
 
+def _print_scope_hold(run, rc):
+    detail = run/'failure.json'
+    print('HOLD:', load(detail)['error'] if detail.exists() else f'NATIVE_SCOPE_EXIT_{rc}', flush=True)
+
+
 def _launch(commit, tree, mode, backend, *, exercise, pins=None, five=None):
     need((five is not None) == (exercise in VM_FIVE_EXERCISES), 'FIVE_ADMISSION_REQUIRED')
     started = time.monotonic()
@@ -508,6 +513,13 @@ def _launch(commit, tree, mode, backend, *, exercise, pins=None, five=None):
             for sig, handler in originals.items():
                 signal.signal(sig, handler)
         save(run/'creator-wait.json', {'code': rc})
+        if rc != 0 and exercise == VM_FIVE_INSERT:
+            # Report the controller's refusal before outer validation can
+            # separately refuse cleanup, gateway, or watch evidence.
+            try:
+                _print_scope_hold(run, rc)
+            except (OSError, ValueError, KeyError, TypeError):
+                print(f'HOLD: NATIVE_SCOPE_EXIT_{rc}', flush=True)
         closed = scope_state(name)
         after = gateway()
         try:
@@ -551,9 +563,8 @@ def _launch(commit, tree, mode, backend, *, exercise, pins=None, five=None):
                 need(mode == 'bootstrap' and result['status'] == 'BOOTSTRAP_ONLY' and set(result['roles']) == set(ROLES) and
                      all(not os.path.lexists(run/r/'root') for r in ROLES), 'BOOTSTRAP_RECEIPTS')
                 print('BOOTSTRAP_ONLY: five private native systemd/Xray roles; not TEST B', flush=True)
-        else:
-            detail = (run/'failure.json')
-            print('HOLD:', load(detail)['error'] if detail.exists() else f'NATIVE_SCOPE_EXIT_{rc}', flush=True)
+        elif exercise != VM_FIVE_INSERT:
+            _print_scope_hold(run, rc)
         return rc
     finally:
         os.close(fd)

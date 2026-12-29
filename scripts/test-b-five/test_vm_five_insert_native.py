@@ -1,18 +1,67 @@
 """Isolated source-contract regressions; not a native five-role traffic proof."""
 from contextlib import contextmanager
+from copy import deepcopy
+import json
 import os
 import http.client
 from queue import Queue
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import vm_five_insert as insert
 from insert_history_model import ProbeWindow, Sample
 import vm_fork_ppp as ppp
 from test_vm_five_insert import PanelModel
+
+
+class NativeCardRead(unittest.TestCase):
+    def bookend(self, group, name):
+        model = PanelModel()
+        role_ids = model.cards
+        pins = model.observe({}, 0).cards
+        ppp_epoch = ppp.LacEpoch(31,41,7,28,(1,2,3,4))
+        observed = insert.NativeRead.__new__(insert.NativeRead)
+        observed.cards = role_ids
+        observed.watch = SimpleNamespace(inventory=Mock(),check=Mock(),epoch=ppp_epoch)
+        observed.install_main, observed.r1_advanced, observed.retained = 'a'*64,False,set()
+        observed.tproxy = object()
+        observed.fixture = SimpleNamespace(insertion_inventory=Mock(return_value={'R1':{'main':{'profile':'a'*64}}}))
+        roles = insert.baseline.ROLES
+        row = {'locks':0,'links':[],'profileSnapshots':[],
+               'cards':[dict(id=role_ids[r],name=r,address=insert.traffic.ADDRESSES[r],kind=k,active=True)
+                        for r,k in zip(roles,('portal','relay','relay','bridge','bridge'))],
+               'insert':{'forbidden':[1,1,0,0],'cardPins':list(zip(role_ids.values(),pins))}}
+        follow = deepcopy(row)
+        changed = follow['insert']['cardPins'][1][1]
+        changed[group][name] = 'b'*43
+        changed[group+'Sha256'] = insert.traffic.digest(insert.traffic.encode(changed[group])[:-1])
+        observed.read = Mock(side_effect=(row, follow))
+        events, evidence = [], []
+        observed.record = events.append
+        observed.retain = lambda pin,raw: evidence.append((pin,json.loads(raw)))
+        return observed, events, evidence
+
+    def test_bookend_telemetry_keeps_settings_inventory_and_never_exports_commitments_for_telemetry(self):
+        observed, events, evidence = self.bookend('telemetry','traffic.tx')
+        state = observed({},time.monotonic()+5)
+        self.assertEqual(events,[dict(kind='insert-card-telemetry',phase='bookend',role='R1',fields=['traffic.tx'])])
+        (pin, row), = evidence
+        self.assertEqual(pin,state.digest)
+        self.assertEqual(row['cardSettings'],dict(zip(observed.cards.values(),(p['settingsSha256'] for p in state.cards))))
+        self.assertNotIn('telemetry',json.dumps(row).lower())
+        self.assertEqual(observed.watch.inventory.call_count,2)
+        self.assertEqual(observed.watch.check.call_count,1)
+
+    def test_bookend_unknown_setting_stops_without_retaining_successor_inventory(self):
+        observed, events, evidence = self.bookend('settings','traffic.futureOption')
+        with self.assertRaisesRegex(insert.CardDrift,'^FIVE_INSERT_CARD_DRIFT$'):
+            observed({},time.monotonic()+5)
+        self.assertEqual(events,[dict(kind='insert-card-drift',phase='bookend',role='R1',fields=['traffic.futureOption'])])
+        self.assertEqual(evidence,[])
+        observed.watch.check.assert_not_called()
 
 
 class NativeProbeContract(unittest.TestCase):

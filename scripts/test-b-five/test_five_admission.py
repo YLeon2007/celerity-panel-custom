@@ -251,8 +251,8 @@ class AdmissionTests(unittest.TestCase):
         winner, = (pid for pid in results if type(pid) is int)
         self.assertEqual(json.loads((self.spent/'five-ordinary.used').read_bytes())['pid'], winner)
         # Separate fixed slot, not shared nor keyed by a user token.
-        self.publish('five-insert')
-        a.claim(self.read('five-insert'), OWNER)
+        self.publish('five-insert', commit=a.ORIGINAL_INSERT, tree=a.ORIGINAL_INSERT_TREE)
+        a.claim(self.read('five-insert', commit=a.ORIGINAL_INSERT, tree=a.ORIGINAL_INSERT_TREE), OWNER)
         self.assertEqual({path.name for path in self.spent.iterdir()}, {'five-ordinary.used', 'five-insert.used'})
 
     def test_claim_dir_fsync_unknown_is_fail_stop_and_retains_marker(self):
@@ -548,7 +548,7 @@ class AdmissionTests(unittest.TestCase):
                        {'previousSpendSha256': 'A'*64}, {'previousRetrySpendSha256': ['a'*64]}):
             with self.subTest(change=change), self.assertRaisesRegex(a.Refusal, '^FIVE_MAIN_SCHEMA$'):
                 self.publish_census(predecessors, **change)
-        self.publish('five-insert', raw=json.dumps({**approval.document, 'exercise': 'five-insert'}).encode())
+        self.publish(a.INSERT_RETRY_SLOT, raw=json.dumps({**approval.document, 'exercise': 'five-insert'}).encode())
         with self.assertRaisesRegex(a.Refusal, '^FIVE_MAIN_SCHEMA$'):
             self.read('five-insert', commit=REPAIR, tree=REPAIR_TREE)
         self.assertEqual(set(self.spent.iterdir()), set(predecessors))

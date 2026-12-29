@@ -628,11 +628,13 @@ def _read_p_link():
 
 
 def _lac_failure_item(exc, unit=None, state=None):
-    code = str(exc)
-    if re.fullmatch(r'PPP_[A-Z0-9_]{1,70}',code):
-        code = 'FORK_'+code
-    if not re.fullmatch(r'(?:FORK_PPP|SIMPLE_FORK|SUBSCRIBER|FORK_TRAFFIC|PANEL_ACTIVATION|R1)_[A-Z0-9_]+',code) or len(code)>80:
-        code = 'FORK_PPP_LOCAL_OR_OBSERVATION'
+    code = vm_guest.five_insert_reason(exc)
+    if code is None:
+        code = str(exc)
+        if re.fullmatch(r'PPP_[A-Z0-9_]{1,70}',code):
+            code = 'FORK_'+code
+        if not re.fullmatch(r'(?:FORK_PPP|SIMPLE_FORK|SUBSCRIBER|FORK_TRAFFIC|PANEL_ACTIVATION|R1)_[A-Z0-9_]+',code) or len(code)>80:
+            code = 'FORK_PPP_LOCAL_OR_OBSERVATION'
     frames = traceback.extract_tb(exc.__traceback__)
     f = next((f for f in reversed(frames) if f.name != 'need'), None)
     frame = {'file':Path(f.filename).name,'function':f.name,'line':f.lineno} if f else {
@@ -652,7 +654,7 @@ def _lac_failure_item(exc, unit=None, state=None):
 
 
 @contextmanager
-def _lac_unwind(stop, snapshot, stop_state, retain):
+def _lac_unwind(stop, snapshot, stop_state, retain, *, insert_failure=None):
     """Snapshot the primary fault before stopping any of the owned units."""
     owned, cleanup = [], []
     cause = None
@@ -661,7 +663,14 @@ def _lac_unwind(stop, snapshot, stop_state, retain):
         yield lambda unit,identity: owned.append((unit,identity))
     except BaseException as fault:
         cause = fault
-        primary = _lac_failure_item(fault)
+        # A nested R1/descriptor close may have replaced the caller's already
+        # latched insertion refusal by the time the LAC sees the exception.
+        if insert_failure is not None and isinstance(fault, Exception):
+            refused = insert_failure()
+            if refused is not fault and vm_guest.five_insert_reason(refused) is not None:
+                cause = refused
+                cleanup.append(_lac_failure_item(fault))
+        primary = _lac_failure_item(cause)
         try:
             snapshot(primary)
         except Exception as diagnostic:
@@ -1024,7 +1033,7 @@ def _lac_epoch(xl, pp, pidfd, process, index):
 
 
 @contextmanager
-def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None, *, insertion=False):
+def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None, *, insertion=False, insert_failure=None):
     gate()
     stock.guest_identity('P', prep.p_boot, prep.p_dmi)
     _p_device(deadline)
@@ -1051,7 +1060,8 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None,
 
     with _memconfigs(password, psk, stage=lambda cfg: ipsec_files.update(_stage_lac_ipsec(cfg))) as paths:
         del password, psk
-        with _lac_unwind(stop, primary_snapshot, _lac_stop_state, retain) as own, ExitStack() as pins:
+        with (_lac_unwind(stop, primary_snapshot, _lac_stop_state, retain, insert_failure=insert_failure) as own,
+              ExitStack() as pins):
             def diagnose(unit, fault):
                 if retain is not None:
                     try:
@@ -1968,7 +1978,8 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
             five.before_dial(password,local)
         with ExitStack() as cleanup:
             dial = cleanup.enter_context(_dial(prep, gate, deadline, password, psk, local, peer, record, retain,
-                                               **({'insertion':True} if insertion else {})))
+                                               **({'insertion':True, 'insert_failure':lambda: caller_failure}
+                                                  if insertion else {})))
             del psk
             if insertion:
                 check, epoch, hard_end = dial
@@ -2045,16 +2056,18 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
         if five is not None:
             five.finish(password,local)
             five.require_clean()
-    except Hold:
+    except Exception as exc:
         session._unknown = True
-        raise
-    except observer.Hold as exc:
-        session._unknown = True
-        code = str(exc)
-        need(stock.literal(r'PPP_[A-Z0-9_]{1,70}', code), 'OBSERVATION')
-        raise Hold('FORK_'+code) from None
-    except Exception:
-        session._unknown = True
+        if insertion and vm_guest.five_insert_reason(caller_failure) is not None:
+            if exc is caller_failure:
+                raise
+            raise caller_failure
+        if isinstance(exc, Hold) or (insertion and vm_guest.five_insert_reason(exc) is not None):
+            raise
+        if isinstance(exc, observer.Hold):
+            code = str(exc)
+            need(stock.literal(r'PPP_[A-Z0-9_]{1,70}', code), 'OBSERVATION')
+            raise Hold('FORK_'+code) from None
         if caller_failure is not None:
             raise caller_failure from None
         raise Hold('FORK_PPP_LOCAL_OR_OBSERVATION') from None

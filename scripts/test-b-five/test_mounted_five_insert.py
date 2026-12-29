@@ -38,6 +38,7 @@ def trace(ready, state, emit):
     owner = get_ident()
     stage = 'native-window'
     force_chunked = False
+    force_card_drift = False
     pending_fence = None
     framing = None
 
@@ -105,6 +106,9 @@ def trace(ready, state, emit):
             if force_chunked:
                 check(method=='GET' and url.endswith('/journal'), 'chunked control scope')
                 headers = {**headers, 'X-Fixture-Framing':'chunked-journal'}
+            if force_card_drift:
+                check(method=='GET' and url.endswith('/journal'), 'settings control scope')
+                headers = {**headers, 'X-Fixture-Card':'settings-drift'}
             return super().request(method, url, body, headers or {}, **kwargs)
 
     class ObserveFixed(stock.panel_wire._FixedResponse):
@@ -219,6 +223,16 @@ def trace(ready, state, emit):
                 window.change(remaining[lid],expected,'delete-chain',remove=True)
                 del remaining[lid]
             window.record(kind='complete',digest=window.current.digest)
+            after=read()[1]
+            effects=json.loads((state/'insert-model.json').read_bytes())['cardEffects']
+            check(effects==[dict(seq=i,kind=kind,side=side) for i,(kind,side) in enumerate(
+                  ((kind,side) for kind in ('apply',)*3+('delete',)*5 for side in ('before','after')),1)],
+                  'telemetry writes surround every Apply and DELETE')
+            telemetry=[r for r in records if r['kind']=='insert-card-telemetry']
+            expected={'agentLastSeen','lastSync','traffic.lastUpdate','traffic.tx','traffic.rx',
+                      'updatedAt','xray.accessLogs.lastBatchAt','xrayVersion','agentVersion'}
+            check(len(telemetry)==16 and all(expected <= set(r['fields']) and r['role']==('P','R1')[i%2]
+                                           for i,r in enumerate(telemetry)), 'telemetry-only events for both cards')
 
             stage = 'framing-negative'
             force_chunked = True
@@ -235,6 +249,24 @@ def trace(ready, state, emit):
                   negative['transferEncoding']==['chunked'] and not negative['contentLength'] and
                   not negative['bodyRead'] and negative['bodyReadCalls']==0, 'journal must refuse before body read')
             emit(negative)
+            force_chunked = False
+            force_card_drift = True
+            stage = 'settings-negative'
+            window.request('GET',negative_path)
+            settings_control = calls.pop()
+            check(settings_control['status']==200 and settings_control['bodyRead'], 'settings control HTTP')
+            try:
+                window.state({},unchanged=True)
+            except insert.CardDrift as exc:
+                settings_control['refusal'] = str(exc)
+            else:
+                check(False,'settings drift did not stop readback')
+            settings_drift=records.pop()
+            check(settings_drift==dict(kind='insert-card-drift',phase='state',role='R1',
+                                       fields=['xray.accessLogs.enabled']), 'settings drift evidence')
+            check(window.current == after, 'settings refusal adopted the drifted card')
+            emit(settings_control)
+            emit(dict(group='settings-negative', **settings_drift))
         except (insert.Hold, stock.Hold) as exc:
             reason = str(exc)
         else:
@@ -299,11 +331,11 @@ def trace(ready, state, emit):
         for journal, request, kind in ((preview_journal,preview,'preview'),(delete_journal,delete,'delete')):
             check((journal['dto']['operationId'],journal['dto']['kind'],journal['dto']['status'])==
                   (request['operationId'],kind,'succeeded') and journal['cacheControl']=='no-store', 'delete journal join')
-    after=read()[1]
     check(len(before.edges)==3 and not after.edges and records[-1]['digest']==after.digest, 'independent model postimage')
     return dict(reason=reason, fenced=session._unknown, windowHttp200=sum(r.get('status')==200 for r in calls),
                 absoluteLengthOnly=len(strict), nativeWindowHttp200=sum(r['stage']=='native-window' for r in calls), dispatchHookWrites=len(hooked),
                 chunkedPrechecks=len(calls)-len(strict), chunkedJournalRefused=negative['refusal'],
-                chunkedJournalBodyReadCalls=negative['bodyReadCalls'], http429=sum(r['status']==429 for r in calls+[negative]),
+                chunkedJournalBodyReadCalls=negative['bodyReadCalls'], http429=sum(r['status']==429 for r in calls+[negative,settings_control]),
+                cardTelemetryWrites=len(effects),cardTelemetryEvents=len(telemetry),settingsDriftRefusal=settings_control['refusal'],
                 journalPollGapNs=poll_ns, deleteAcks=len(deletes), oldLinkStillPresent=False, nativeTrafficObserved=False,
                 modelBeforeSha256=before.digest,modelAfterSha256=after.digest)

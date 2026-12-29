@@ -64,7 +64,7 @@ def inventory_image(*, before=False):
                 active['out'].append([guest.ROLES[listener],port,tag('ingress')])
                 active['refs'].extend((tag('dial'),tag('ingress')))
         active['refs'].sort()
-    return dict(kind='five-insert-inventory', cards={f'{i:024x}':f'{i:064x}' for i in range(5)},
+    return dict(kind='five-insert-inventory', cardSettings={f'{i:024x}':f'{i:064x}' for i in range(5)},
                 native=native, links={lid:dict(sha256=f'{i:064x}',epoch=f'{i:032x}') for i,lid in enumerate(wires.values(),1)},
                 pppIdentity=dict(pid=401,start_ticks=20115,ifindex=8,socket_inode=123456,ids=[1,2,3,4]))
 
@@ -184,6 +184,16 @@ class InsertCut(unittest.TestCase):
                 future.result(timeout=3)
             after_bridge(ends)
             return bridge.receipt(), events
+
+    def test_host_wont_arm_cut_over_settings_drift(self):
+        def produce(context, _ends, emit):
+            post = inventory_image()
+            post['cardSettings'][f'{0:024x}'] = 'f'*64
+            arm = settlement(context,post=post)
+            raw_cut(emit,arm)
+        ledger, events = self.replay(produce,refusal='VM_INSERT_CUT_EVIDENCE')
+        self.assertEqual(ledger['carriers'], [])
+        self.assertFalse(any(row['kind']=='cut' for row in events))
 
     def test_confirmed_delete_arms_one_cut_and_restores_the_exact_carrier(self):
         def produce(context, ends, _emit):

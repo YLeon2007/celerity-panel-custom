@@ -311,7 +311,11 @@ class Points(unittest.TestCase):
             case = dict(schema=insert.SCHEMA,scope=list(insert.SCOPE),teardownVerified=False,writes=w.writes,
                         pppIdentitySha256=identity,**proof)
             guest.insert_case(case,kinds)
-            vm.check_insert_case(case,ledger,root,progress,roles,observer_pin)
+            telemetry = dict(kind='insert-card-telemetry',phase='state',role='R1',fields=['traffic.tx'])
+            vm.check_insert_case(case,ledger,root,[*progress,telemetry],roles,observer_pin)
+            with self.assertRaisesRegex(launcher.Hold,'VM_INSERT_CASE_PROOF'):
+                vm.check_insert_case(case,ledger,root,[*progress,dict(telemetry,kind='insert-card-drift',fields=['active'])],
+                                     roles,observer_pin)
             self.assertEqual(sum(r[0]=='DELETE' for r in model.calls),1)
             for wrong in (dict(ledger,cutPoints={}), dict(ledger,cutObserved=[]), dict(ledger,noDirectBSha256='0'*64)):
                 with self.assertRaisesRegex(launcher.Hold,'VM_INSERT_CASE_PROOF'):

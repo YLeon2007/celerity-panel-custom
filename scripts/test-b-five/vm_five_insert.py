@@ -1,4 +1,5 @@
 """One-shot TEST B insertion on the ordinary, already applied five-role fork."""
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 import time
@@ -8,6 +9,7 @@ import simple_fork_baseline as baseline
 from topology_window import Edge, LINKS, PRECHECK, PREVIEW, TopologyWindow, _StockWire, hexstr
 import vm_fork_ppp as ppp
 import vm_fork_traffic as traffic
+from vm_guest import CARD_FIELD, five_insert_reason
 from vm_timing import max_cut_seconds, scaled
 
 EXERCISE = 'five-insert'
@@ -31,6 +33,65 @@ class Hold(RuntimeError):
 def need(ok, check):
     if not ok:
         raise Hold('FIVE_INSERT_'+check)
+
+
+class CardDrift(Hold):
+    def __init__(self):
+        super().__init__('FIVE_INSERT_CARD_DRIFT')
+
+
+@contextmanager
+def preserve_insert_refusal(context):
+    """Run fixture cleanup, but do not let its exception erase a typed STOP."""
+    primary = None
+    try:
+        with context as owned:
+            try:
+                yield owned
+            except Exception as exc:
+                if five_insert_reason(exc) is not None:
+                    primary = exc
+                raise
+    except Exception:
+        if primary is None:
+            raise
+    if primary is not None:
+        raise primary.with_traceback(primary.__traceback__) from None
+
+
+def card_pin(row):
+    if type(row) is not dict or row.keys() != {'settings','telemetry','settingsSha256','telemetrySha256'}:
+        return False
+    for key, cap in (('settings',160),('telemetry',24)):
+        fields = row[key]
+        if not (type(fields) is dict and len(fields)<=cap and all(
+                type(k) is str and CARD_FIELD.fullmatch(k) and type(v) is str and len(v)==43 and
+                all(c.isascii() and (c.isalnum() or c in '-_') for c in v) for k,v in fields.items()) and
+                row[key+'Sha256']==traffic.digest(traffic.encode(fields)[:-1])):
+            return False
+    return bool(row['settings']) and not row['settings'].keys() & row['telemetry'].keys()
+
+
+def card_changes(before, after, key):
+    return sorted(k for k in before[key].keys() | after[key].keys() if before[key].get(k)!=after[key].get(k))
+
+
+def compare_cards(before, after, record, phase):
+    """Same role order at both ends. Only settings block the next dispatch."""
+    pairs = tuple(zip(baseline.ROLES, before, after, strict=True))
+    drifts = [(role,card_changes(a,b,'settings')) for role,a,b in pairs if a['settingsSha256']!=b['settingsSha256']]
+    def emit(kind, role, fields):
+        for i in range(0,len(fields),24):  # fit the existing serial line bound, even for long field names
+            record(dict(kind=kind,phase=phase,role=role,fields=fields[i:i+24]))
+    if drifts:
+        try:
+            for role, fields in drifts:
+                emit('insert-card-drift',role,fields)
+        finally:
+            raise CardDrift() from None
+    for role, a, b in pairs:
+        if a['telemetrySha256']!=b['telemetrySha256']:
+            emit('insert-card-telemetry',role,card_changes(a,b,'telemetry'))
 
 
 def keep(retain, **proof):
@@ -102,7 +163,7 @@ class Points:
 
 @dataclass(frozen=True)
 class State:
-    cards: tuple           # tuple of complete projected card pins in role order
+    cards: tuple           # separate settings and telemetry commitments in role order
     edges: dict            # id -> (Edge, applied epoch or None, business digest)
     native: dict           # role -> both profile/runtime digests, see Native.read
     digest: str            # separately retained source evidence
@@ -111,10 +172,11 @@ class State:
 class NativeRead:
     """Join the pinned majority view with both native profile slots and listeners."""
 
-    def __init__(self, session, fixture, captured, retain, *, owner, watch, tproxy):
+    def __init__(self, session, fixture, captured, retain, *, owner, watch, tproxy, record):
         self.read = session.bind_observer(baseline.majority_reader,insert=True)
         self.fixture, self.retain = fixture, retain
         self.watch, self.tproxy = watch, tproxy
+        self.record = record
         self.plan = captured.plan
         p = self.plan
         self.cards = dict(zip(baseline.ROLES,(p.portal,p.primary,p.reserve,p.geo,p.default)))
@@ -136,13 +198,24 @@ class NativeRead:
         need(data.get('locks')==0 and data.get('insert',{}).get('forbidden')==[1,1,0,0], 'MAJORITY_SCOPE')
         role_ids = self.cards
         cards = {r['id']:r for r in data['cards']}
-        card_pins = dict(data['insert']['cardPins'])
-        need(len(cards)==len(data['cards'])==len(card_pins)==len(data['insert']['cardPins'])==5 and
-             cards.keys()==card_pins.keys()==set(role_ids.values()), 'CARD_ROSTER')
+        def read_cards(raw):
+            rows = raw['insert']['cardPins']
+            pins = dict(rows)
+            need(len(pins)==len(rows)==5 and pins.keys()==set(role_ids.values()) and all(map(card_pin,pins.values())),
+                 'CARD_ROSTER')
+            return tuple(pins[role_ids[r]] for r in baseline.ROLES)
+        card_pins = read_cards(data)
+        need(len(cards)==len(data['cards'])==5 and cards.keys()==set(role_ids.values()), 'CARD_ROSTER')
         for role, kind in zip(baseline.ROLES,('portal','relay','relay','bridge','bridge')):
             row = cards[role_ids[role]]
-            need((row.get('name'),row.get('address'),row.get('kind'),row.get('active'))==
-                 (role,traffic.ADDRESSES[role],kind,True) and hexstr(card_pins[row['id']],64), 'CARD_IDENTITY')
+            names = sorted(key for key, check in (('name',row.get('name')==role),
+                ('ip',row.get('address')==traffic.ADDRESSES[role]),('cascadeRole',row.get('kind')==kind),
+                ('active',row.get('active') is True)) if not check)
+            if names:
+                try:
+                    self.record(dict(kind='insert-card-drift',phase='bookend',role=role,fields=names))
+                finally:
+                    raise CardDrift() from None
         observed = {r['id']:r for r in data['links']}
         need(len(observed)==len(data['links']) and observed.keys()==expected.keys(), 'LINK_ROSTER')
         roles = {v:k for k,v in role_ids.items()}
@@ -180,14 +253,17 @@ class NativeRead:
             need(stored == live or not self.r1_advanced and self.install_transition.get(lid) == (stored,live),
                  'LIVE_MAIN_PIN')
         follow = read()
+        settled_pins = read_cards(follow)
+        compare_cards(card_pins,settled_pins,self.record,'bookend')
 
         def projection(raw):
-            return (raw['insert'],raw['cards'],raw['locks'],raw['profileSnapshots'],
+            return (raw['insert']['forbidden'],raw['cards'],raw['locks'],raw['profileSnapshots'],
                     {r['id']:{k:v for k,v in r.items() if k!='status'} for r in raw['links']})
         need(projection(data)==projection(follow), 'MAJORITY_DRIFT')
         self.watch.inventory(deadline)
         self.watch.check(deadline)
-        proof = dict(kind='five-insert-inventory', cards=card_pins, native=native,
+        proof = dict(kind='five-insert-inventory', cardSettings={role_ids[r]:pin['settingsSha256']
+                     for r,pin in zip(baseline.ROLES,settled_pins,strict=True)}, native=native,
                      links={lid:{'sha256':r[2],'epoch':r[1]} for lid,r in rows.items()},
                      pppIdentity=asdict(self.watch.epoch))
         raw = traffic.encode(proof)
@@ -195,7 +271,7 @@ class NativeRead:
         if pin not in self.retained:
             self.retain(pin,raw)
             self.retained.add(pin)
-        return State(tuple(card_pins[role_ids[r]] for r in baseline.ROLES),rows,native,pin)
+        return State(settled_pins,rows,native,pin)
 
 
 def choose(report, anchor, edges, *, single=False):
@@ -288,12 +364,12 @@ class Window(TopologyWindow):
         cap = self.left(self.read_cap)
         state = self.observe(expected.copy(), min(self.end,time.monotonic()+cap))
         self.left(self.read_cap)
-        need(type(state) is State and hexstr(state.digest,64) and len(state.cards)==5 and
+        need(type(state) is State and hexstr(state.digest,64) and len(state.cards)==5 and all(map(card_pin,state.cards)) and
              set(state.native)==set(baseline.ROLES) and state.edges.keys()==expected.keys() and
              all(row[0]==edge and (hexstr(row[1],32) if applied else row[1] is None) and hexstr(row[2],64)
                  for lid,(edge,applied) in expected.items() for row in (state.edges[lid],)), 'STATE_SCOPE')
         if self.current is not None:
-            need(state.cards==self.current.cards, 'CARD_DRIFT')
+            compare_cards(self.current.cards,state.cards,self.retain,'state')
             need(all(state.native[r]==self.current.native[r] for r in outside), 'OUTSIDE_DRIFT')
             if unchanged:
                 need(state.edges==self.current.edges and state.native==self.current.native, 'UNEXPECTED_EFFECT')
@@ -532,8 +608,8 @@ def activate(session, context):
             record=record,retain=context.retain)
         lac = ppp.prepare_lac(context.substrate,host_boot=context.host_boot,archive_sha256=archive,
                               gate=gate,deadline=deadline(145),record=record)
-        with traffic.provision(context.roles,gate=gate,retain=context.retain,controller_source=controller,
-                               timeout=budget(790),exercise=EXERCISE) as fixture:
+        with preserve_insert_refusal(traffic.provision(context.roles,gate=gate,retain=context.retain,controller_source=controller,
+                               timeout=budget(790),exercise=EXERCISE)) as fixture:
             assignments = []
             owner = baseline.prepare(session,lambda nonce,timeout:identify(context,nonce,timeout),
                                      read_owned(RUN/'client',0o600,16384).decode('ascii'),read,
@@ -557,7 +633,7 @@ def activate(session, context):
                 watch.checkpoint('after-capture',watch.end)
                 assignment, = assignments
                 login = issue(session,owner,captured,assignment,context)
-                observe = NativeRead(session,fixture,captured,context.retain,owner=owner,watch=watch,tproxy=tproxy)
+                observe = NativeRead(session,fixture,captured,context.retain,owner=owner,watch=watch,tproxy=tproxy,record=record)
                 points = Points(fixture.insertion_probe(captured,login),watch.checkpoint,context.retain,gate)
                 window = Window(session,read=observe,probes=points,keep_proof=context.retain,
                                 retain=record,timeout=min(scaled(790),gate(),traffic.left(watch.end)),

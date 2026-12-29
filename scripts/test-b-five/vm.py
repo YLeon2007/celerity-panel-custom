@@ -24,11 +24,11 @@ import launcher as l
 from vm_timing import KVM, environment as timing_env, kvm_rw, scaled
 from vm_fabric import (Fabric, INSERT_MIDDLE_CARRIER, INSERT_OLD_CARRIER, INSERT_POST_DELETE_CARRIERS,
                        MAX_CUT_SECONDS, TEST_TUNNEL_PORTS, mac)
-from vm_guest import (ACTIVATION_EVENT_LIMIT, EVIDENCE_COUNT, INSERT_DELETE_CONFIRMED, INSERT_EVIDENCE_KINDS,
+from vm_guest import (ACTIVATION_EVENT_LIMIT, EVIDENCE_COUNT, INSERT_CARD_EVENTS, INSERT_DELETE_CONFIRMED, INSERT_EVIDENCE_KINDS,
                        INSERT_TIMING_KINDS, LOG_CHUNK,
                        MAX_ACTIVATION_SECONDS, MAX_PANEL_SECONDS, SERIAL_LIMIT, SEED_SERVICE, check_evidence,
                        check_insert_timing, evidence_bytes, five_case, r1_baseline_fields, serial_frame, timing_fields,
-                       valid_insert_delete)
+                       valid_insert_card_event, valid_insert_delete)
 import vm_panel as panel_runtime
 import vm_panel_seed as panel_seed
 import vm_prepare as prep
@@ -995,11 +995,11 @@ def check_insert_cut_evidence(root, carrier, inventory_pins):
                (carrier['operationId'], carrier['linkId'], after_pin), code)
         before = read_evidence(root, before_pin, 'five-insert-inventory')
         inventory = read_evidence(root, after_pin, 'five-insert-inventory')
-        native, links, cards = (inventory[k] for k in ('native','links','cards'))
+        native, links, settings = (inventory[k] for k in ('native','links','cardSettings'))
         def hex_value(value, width):
             return type(value) is str and re.fullmatch(r'[a-f0-9]{%d}' % width, value)
-        l.need(type(cards) is dict and len(cards) == 5 and
-               all(hex_value(k,24) and hex_value(v,64) for k,v in cards.items()) and
+        l.need(type(settings) is dict and len(settings) == 5 and
+               all(hex_value(k,24) and hex_value(v,64) for k,v in settings.items()) and
                type(native) is dict and native.keys() == l.ROLES.keys() and
                type(links) is dict and len(links) == 4 and arm['deletedLinkId'] not in links and carrier['linkId'] in links and
                all(hex_value(k,24) and type(v) is dict and v.keys() == {'sha256','epoch'} and
@@ -1008,7 +1008,9 @@ def check_insert_cut_evidence(root, carrier, inventory_pins):
         dialer, listener, port = INSERT_OLD_CARRIER
         dial, listen = before['native'][dialer]['bridge'], before['native'][listener]['main']
         bind = l.ROLES[listener]
-        l.need(before['cards'] == cards and before['pppIdentity'] == inventory['pppIdentity'] and
+        # Only settings commitments are carried by the two inventories. A
+        # telemetry tick cannot move the host's before/after arm or hide drift.
+        l.need(before['cardSettings'] == settings and before['pppIdentity'] == inventory['pppIdentity'] and
                before['links'].keys() == links.keys() | {old} and hex_value(before['links'][old]['epoch'],32) and
                [bind,port,'rebuild-rp-ingress-'+old[-8:]] in dial['out'] and
                any([port,'rebuild-rp-egress-'+old[-8:],addr] in listen['in'] for addr in ('0.0.0.0',bind)) and
@@ -1087,6 +1089,7 @@ def check_insert_case(case, ledger, root, progress, roles, observer_pin):
         evidence = {case[k]:read(case[k],kind)['kind'] for k,kind in expected_pins.items()}
         evidence.update({pin:read(pin,'five-insert-write')['kind'] for pin in case['writes'].values()})
         guest.insert_case(case,evidence)
+        need(not any(row.get('kind') == 'insert-card-drift' for row in progress))
         need(ledger['unwound'] is False and len(ledger['carriers'])==len(ledger['restores'])==len(ledger['cutObserved'])==1 and
              ledger['cutPoints']=={'cut-during':case['blockedSha256'],'cut-restored':case['recoveredSha256']} and
              ledger['noDirectBSha256']==case['noDirectBSha256'])
@@ -1650,11 +1653,14 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
                 events += 1
                 envelope = {'nonce','seq','sha256'}
                 insert_delete = row.get('kind') == INSERT_DELETE_CONFIRMED
-                if insert_delete or row.get('kind') in INSERT_TIMING_KINDS:
+                insert_card = type(row.get('kind')) is str and row['kind'] in INSERT_CARD_EVENTS
+                if insert_delete or insert_card or row.get('kind') in INSERT_TIMING_KINDS:
                     l.need(insert and not (identity or managed or continuation), 'VM_ACTIVATION_INSERT_SCOPE')
                     body = {k:v for k,v in row.items() if k not in envelope}
                     if insert_delete:
                         l.need(valid_insert_delete(body), 'VM_ACTIVATION_INSERT_DELETE')
+                    elif insert_card:
+                        l.need(valid_insert_card_event(body), 'VM_ACTIVATION_INSERT_CARD_EVENT')
                     else:
                         try:
                             check_insert_timing(body, path_type=list)
