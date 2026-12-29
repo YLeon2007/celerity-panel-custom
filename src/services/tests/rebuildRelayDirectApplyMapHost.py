@@ -207,6 +207,20 @@ class ApplyMap(unittest.TestCase):
         argv = ' '.join(shlex.split(next(x[10:] for x in self.net.read_text().splitlines() if x.startswith('ExecStart='))))
         self.net_sample['ExecStart'] = '{ path=/usr/bin/python3 ; argv[]=' + argv + ' ; ignore_errors=no ; }'
 
+    def reload_main_guard(self):
+        # Model what systemd has loaded, not whether DIRECT should trust it.
+        # The on-disk record and its generation are read separately by DIRECT.
+        self.main_sample.update(DropInPaths='', After='', ExecStartPre='')
+        path = Path(self.h['account_guard_path']())
+        if not path.exists():
+            return
+        lines = path.read_text(encoding='ascii').splitlines()
+        after, = (line.removeprefix('After=') for line in lines if line.startswith('After='))
+        command, = (line.removeprefix('ExecStartPre=+') for line in lines if line.startswith('ExecStartPre=+'))
+        argv = shlex.split(command)
+        self.main_sample.update(DropInPaths=str(path), After=after,
+                                ExecStartPre=f'{{ path={argv[0]} ; argv[]={" ".join(argv)} ; ignore_errors=no ; }}')
+
     def seed_lifecycle(self):
         h = self.h
         bridge = Path(h['BRIDGE'])
@@ -225,8 +239,16 @@ class ApplyMap(unittest.TestCase):
         for info in self.units.values():
             for key in h['UNIT_DEPENDENCIES']:
                 info.setdefault(key, '')
-        self.backup['before'].update(units=self.units, bridge=h['read'](str(bridge)),
+        self.backup['before'].update(units={name: dict(info) for name, info in self.units.items()},
+                                     bridge=h['read'](str(bridge)),
                                      emptyBridgeGeneration=h['remove_generation'](str(bridge)))
+        if 'accountMapPorts' in self.backup:
+            path = Path(h['account_guard_path']())
+            path.parent.mkdir(mode=0o755)
+            record = h['account_guard_record'](NETWORK, TOKEN)
+            h['write'](str(path), None, record)
+            self.reload_main_guard()
+            self.backup['accountGuard'] = h['file_pin'](*h['apply_profile_read'](str(path)))
         self.backup['currentApply'] = dict(nodeId='a' * 24, bridgeActive=False, bridgeUnit=None,
                                            files={k: h['file_pin'](*h['apply_profile_read'](h[k.upper()]))
                                                   for k in ('main', 'bridge')})
@@ -237,6 +259,7 @@ class ApplyMap(unittest.TestCase):
             self.events.append(args)
             if args == ('daemon-reload',):
                 self.reload_net()
+                self.reload_main_guard()
             else:
                 self.assertEqual(args, ('restart', h['X']))
                 self.main_sample['MainPID'] = str(int(self.main_sample['MainPID']) + 1)
@@ -338,7 +361,9 @@ class ApplyMap(unittest.TestCase):
         self.assertEqual((self.nft.read_bytes(), self.net.read_bytes()), initial)
         self.assertNotIn('accountMapPorts', json.loads(self.manifest.read_bytes()))
         self.assertEqual(self.h['apply_profile_read'](self.h['BRIDGE']), bridge)
-        self.assertEqual(self.events, [('restart', self.h['X']), ('daemon-reload',)] * 2)
+        self.assertNotIn('accountGuard', json.loads(self.manifest.read_bytes()))
+        self.assertFalse(Path(self.h['account_guard_path']()).exists())
+        self.assertEqual(self.events, [('daemon-reload',)] + [('restart', self.h['X']), ('daemon-reload',)] * 2)
         self.assertEqual(len(self.policy_batches), 3)
         self.assertEqual(len(self.batches), 1)
         self.assertEqual(native('/usr/sbin/nft', '-j', '-a', 'list', 'table', 'inet', 'unrelated'), unrelated)
@@ -362,9 +387,82 @@ class ApplyMap(unittest.TestCase):
         self.main_sample.update(MainPID='47', InvocationID='f' * 32)
         self.set_sockets()
         self.assertEqual(self.wire('finalize-apply-profiles', proof=proof)[0], 75)
-        self.assertEqual(self.events, [('restart', self.h['X'])])
+        self.assertEqual(self.events, [('daemon-reload',), ('restart', self.h['X'])])
         self.assertEqual(table_rows(), [])
         self.assertEqual(len(self.policy_batches), 1)  # only the port guard, no elements
+
+    def assert_prewrite_guard_refusal(self, fault):
+        h = self.h
+        rows = [[OTHER, PORTS[1]]]
+        self.seed(rows, lifecycle=True)
+        fields = self.publication(self.prepare(), rows, rows)
+        guard = Path(h['account_guard_path']())
+        expected = self.backup['accountGuard']
+        observe = h['account_guard_loaded']
+        self.assertTrue(observe(h['unit'](h['X']), expected))
+        targets = [str(self.manifest), h['MAIN'], h['BRIDGE'], h['NET'], h['NFT_FILE']]
+        before = [h['apply_profile_read'](path) for path in targets]
+        effects = (tuple(self.events), tuple(self.batches), tuple(self.policy_batches), native(*LIST))
+        observations, writes = [], []
+        actual_write = h['write']
+        actual_sockets = h['sock_rows']
+        fault_reached = []
+
+        def write(path, *args, **kwargs):
+            writes.append(Path(path).name)
+            return actual_write(path, *args, **kwargs)
+
+        def guard_observation(info, pin=None):
+            result = observe(info, pin)
+            if pin is not None:
+                observations.append(result)
+            return result
+
+        def load_other_guard():
+            replacement = h['account_guard_record'](NETWORK, 'c' * 32)
+            self.persist(guard, h['raw'](replacement), replacement['mode'])
+            self.reload_main_guard()
+            info = h['unit'](h['X'])
+            self.assertTrue(observe(info))
+            self.assertFalse(observe(info, expected))
+
+        def sockets():
+            if fault == 'drift' and not fault_reached:
+                # This observer is reached after the real snapshot's guard
+                # check, before the first writer call. Only the fixture moves.
+                self.assertEqual(observations, [True])
+                self.assertEqual(writes, [])
+                load_other_guard()
+                fault_reached.append(True)
+            return actual_sockets()
+
+        if fault == 'unloaded':
+            self.main_sample.update(DropInPaths='', After='', ExecStartPre='')
+            self.assertEqual(h['file_pin'](*h['apply_profile_read'](str(guard))), expected)
+        elif fault == 'other':
+            load_other_guard()
+        else:
+            self.assertEqual(fault, 'drift')
+        with patch.dict(h, write=write, account_guard_loaded=guard_observation, sock_rows=sockets):
+            result = self.wire('publish-apply-profiles', **fields)
+        self.assertEqual(fault_reached, [True] if fault == 'drift' else [])
+        after = [h['apply_profile_read'](path) for path in targets]
+        self.assertEqual((tuple(self.events), tuple(self.batches), tuple(self.policy_batches), native(*LIST)), effects)
+        if fault != 'drift':
+            self.assertEqual(observations, [False])
+        phase = json.loads(self.manifest.read_bytes())['phase']
+        observed = (result, writes, [path for path, a, b in zip(map(os.path.basename, targets), before, after) if a != b])
+        print(f'Guard pre-write witness: {fault}, {observations=}, {phase=}, {observed=}', flush=True)
+        self.assertEqual(observed, ((70, None, 'DIRECT_ROLLBACK_DRIFT\n'), [], []))
+
+    def test_ordinary_unloaded_account_guard_refuses_before_write(self):
+        self.assert_prewrite_guard_refusal('unloaded')
+
+    def test_ordinary_different_account_guard_refuses_before_write(self):
+        self.assert_prewrite_guard_refusal('other')
+
+    def test_ordinary_account_guard_drift_refuses_before_write(self):
+        self.assert_prewrite_guard_refusal('drift')
 
     def wire(self, action=OBSERVE, **fields):
         envelope = dict(action=action, machineId=MACHINE, backupId=TOKEN, network=NETWORK)
