@@ -14,6 +14,7 @@ from unittest.mock import patch
 import launcher as l
 import vm
 import vm_guest as guest
+from insert_product_fixture import inventory
 from test_vm_fabric import ipv4
 from vm_fabric import Fabric, MAX_CUT_SECONDS
 
@@ -43,28 +44,9 @@ def inventory_image(*, before=False):
              ('B','R2',25104):'5'*24, TARGET:MIDDLE}
     if before:
         wires['B','R1',25102] = OLD
-    native = {}
-    for pid, role in enumerate(guest.ROLES, 11):
-        slot = 'bridge' if role in ('A', 'B') else 'main'
-        active = dict(profile=f'{pid:064x}',epoch=[pid, '23456'],in_=[],out=[],refs=[],owners={},
-                      unit=dict(ActiveState='active',SubState='running',MainPID=str(pid),
-                                InvocationID=f'{pid:032x}',NeedDaemonReload='no',ControlPID='0',Job='',LoadState='loaded'))
-        active['in'] = active.pop('in_')
-        inactive = dict(profile=None,epoch=None,in_=[],out=[],refs=[],owners={},
-                        unit=dict(LoadState='not-found',ActiveState='inactive',MainPID='0'))
-        inactive['in'] = inactive.pop('in_')
-        native[role] = {slot:active, ('main' if slot == 'bridge' else 'bridge'):inactive}
-        for (dialer,listener,port), link in wires.items():
-            tag = lambda name: 'rebuild-rp-'+name+'-'+link[-8:]
-            if role == listener:
-                active['in'].append([port,tag('egress'),'0.0.0.0'])
-                active['owners'][str(port)] = ['::',100000+port]
-                active['refs'].extend((tag('conn'),tag('egress')))
-            if role == dialer:
-                active['out'].append([guest.ROLES[listener],port,tag('ingress')])
-                active['refs'].extend((tag('dial'),tag('ingress')))
-        active['refs'].sort()
-    return dict(kind='five-insert-inventory', cardSettings={f'{i:024x}':f'{i:064x}' for i in range(5)},
+    cards = {r:f'{i:024x}' for i,r in enumerate(guest.ROLES)}
+    native = inventory(cards,[[listener,dialer,port,link[-8:]] for (dialer,listener,port),link in wires.items()])
+    return dict(kind='five-insert-inventory', cardSettings={card:f'{i:064x}' for i,card in enumerate(cards.values())},
                 native=native, links={lid:dict(sha256=f'{i:064x}',epoch=f'{i:032x}') for i,lid in enumerate(wires.values(),1)},
                 pppIdentity=dict(pid=401,start_ticks=20115,ifindex=8,socket_inode=123456,ids=[1,2,3,4]))
 

@@ -223,6 +223,9 @@ def five_insert_reason(exc):
     if (hold is not None and isinstance(exc, hold) and len(exc.args) == 1 and
             literal(r'FIVE_INSERT_[A-Z0-9_]{1,58}', exc.args[0])):
         return exc.args[0]
+    diagnostic = getattr(sys.modules.get('vm_fork_traffic'), 'NoDirectConfigHold', None)
+    if hold is not None and diagnostic is not None and isinstance(exc, diagnostic):
+        return 'SIMPLE_FORK_TRAFFIC_INSERT_NO_DIRECT_B_CONFIG'
     return None
 
 
@@ -246,7 +249,7 @@ def check_lac_failure(proof):
                 all(literal(r'[A-Za-z0-9_.,/@: -]{0,170}',v) for v in state.values()))
     for item in [proof['primary'], *cleanup]:
         need(type(item) is dict and {'code','frame','unit','state'} <= item.keys() <=
-             {'code','frame','unit','state','observer','stop','privateRoute','logProbe','reverseInbound'} and
+             {'code','frame','unit','state','observer','stop','privateRoute','logProbe','reverseInbound','noDirectConfig'} and
              literal(r'[A-Z0-9_]{1,80}',item['code']) and item['unit'] in (None,*LAC_DIAG_UNITS), 'PANEL_LAC_FAILURE')
         frame, state = item['frame'], item['state']
         need(type(frame) is dict and frame.keys() == {'file','function','line'} and
@@ -278,6 +281,9 @@ def check_lac_failure(proof):
         if 'reverseInbound' in item:
             from vm_fork_traffic import REVERSE_INBOUND, valid_reverse_inbound
             need(item['code'] == REVERSE_INBOUND and valid_reverse_inbound(item['reverseInbound']), 'PANEL_REVERSE_INBOUND_TRACE')
+        if 'noDirectConfig' in item:
+            from vm_fork_traffic import NO_DIRECT_CONFIG, valid_no_direct_config
+            need(item['code']==NO_DIRECT_CONFIG and valid_no_direct_config(item['noDirectConfig']), 'PANEL_NO_DIRECT_TRACE')
 
 
 EMPTY_BRIDGE_SHA256 = '3f76dce9030ac8ad74b85986721910a1b95f11e499f7694c7dc22c3d499d5d8c'

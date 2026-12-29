@@ -1,8 +1,8 @@
 from contextlib import contextmanager, ExitStack
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
-import re
 import socket
 import tempfile
 import threading
@@ -20,7 +20,7 @@ import vm
 import vm_five_insert as insert
 import vm_fork_ppp as ppp
 import vm_guest as guest
-from test_insert_cut import inventory_image
+from insert_product_fixture import inventory, ProductProbes
 from test_vm_five_insert import PanelModel
 from vm_five_relay import Lifecycle
 
@@ -251,50 +251,59 @@ class Points(unittest.TestCase):
                 (root/(pin+'.json')).write_bytes(payload)
             def keep(**row):
                 return insert.keep(retain,**row)
-            def sample(wires, lane, nonce, _deadline, *, blocked):
-                new = any(edge[:2]==['R1','R2'] for edge in wires)
-                path = (() if blocked else insert.GEO if lane=='geo' else
-                        (insert.NEW_DEFAULT if new else insert.OLD_DEFAULT) if lane=='default' else
-                        (insert.NEW_PPP if new else insert.OLD_PPP))
-                kind = 'five-insert-blocked' if blocked else 'five-insert-ppp' if lane=='ppp' else 'five-insert-subscriber'
-                host, addr = insert.traffic.LANES['geo' if lane=='geo' else 'default']
-                row = dict(kind=kind,lane=lane,nonce=nonce,path=path,epoch={r:[x['boot'],{}] for r,x in roles.items()})
-                empty = dict(accepted=False,nonceSeen=False,receipt=None,error=None)
-                if lane=='ppp' or blocked:
-                    row.update(host=host,target=[addr,24001],arm={},finish={'A':empty,'B':empty},
-                               attempt=dict(transport='tcp-ppp0' if lane=='ppp' else 'stock-vless-socks',
-                                            source=['127.0.0.1',30000],stage='tls',tcp={'sent':512,'received':0},
-                                            error=None,tlsPayloadSent=512,refusal='timeout'))
-                if lane=='ppp':
-                    row['rpFilter'] = dict.fromkeys(('before','after'),dict(all=0,ppp0=0))
-                if not blocked:
-                    row.update(origin=dict(gateway=path[-1],nonce=nonce,host=host,local=[addr,24001]),
-                               tlsSha256='1'*64,access={'R1':[1]},rawWindowSha256={})
-                return path,keep(**row)
-            points = insert.Points(sample,checkpoint,retain,session.check)
+            product = ProductProbes(model.cards,roles,retain,time.monotonic()+500)
+            points = insert.Points(product,checkpoint,retain,session.check)
             w = insert.Window(session,read=model.observe,probes=points,retain=record,timeout=500,
                               ppp_fence=checkpoint,keep_proof=retain)
-            def exercise_cut(op,old,middle,wires,_state,paths):
-                image = inventory_image()
-                expected = {25101:'3'*8,25103:'4'*8,25104:'5'*8,25105:'2'*8}
-                encoded = json.dumps(image['native'])
-                rename = {expected[port]:short for _,_,port,short in wires}
-                image['native'] = json.loads(re.sub(r'(?<=-)[2-5]{8}(?=")',lambda m:rename[m[0]],encoded))
-                image['links'] = {lid:{} for lid in model.edges}
-                inventory = keep(**image)
-                direct = keep(kind='five-insert-no-direct-b',boot=roles['R1']['boot'],wires=wires,r1Main=image['native']['R1']['main'])
-                arm = keep(kind='five-insert-cut-arm',operationId=op,deletedLinkId=old,middleLinkId=middle,inventorySha256=inventory)
-                record(dict(kind='insert-delete-confirmed',phase='delete-old',operationId=op))
-                blocked,_ = points.point('cut-during',wires,dict(default=(),geo=insert.GEO,ppp=()),w.end,blocked=True)
-                restored,_ = points.point('cut-restored',wires,paths,w.end)
-                observed = dict(dialer='R2',listener='R1',port=25105,active=True,activatedNs=100,expiresNs=1000,
-                                releaseRequestedNs=None,ambiguousTCP=0,drops=dict(dialerToListener=1,listenerToDialer=0))
-                counter = dict(observed,active=False,releaseRequestedNs=900)
-                ledger = dict(unwound=False,carriers=[dict(operationId=op,linkId=middle,armEvidenceSha256=arm)],
-                              cutObserved=[observed],restores=[counter],noDirectBSha256=direct,
-                              cutPoints={'cut-during':blocked,'cut-restored':restored})
-                return image['pppIdentity'],ledger,dict(armSha256=arm,noDirectBSha256=direct,blockedSha256=blocked,
-                    recoveredSha256=restored,cutReceiptSha256=insert.traffic.digest(insert.traffic.encode(counter)))
+            def exercise_cut(op,old,middle,wires,state,paths):
+                native = inventory(model.cards,wires)
+                p = dict(pid=401,start_ticks=20115,ifindex=8,socket_inode=123456,ids=[1,2,3,4])
+                image = dict(kind='five-insert-inventory',cardSettings={c:r['settingsSha256'] for c,r in
+                    zip(model.cards.values(),state.cards,strict=True)},native=native,pppIdentity=p,
+                    links={lid:dict(sha256=row[2],epoch=row[1]) for lid,row in state.edges.items()})
+                after_pin = keep(**image)
+                before = {**image,'native':inventory(model.cards,[*wires,['R1','B',25102,old[-8:]]]),
+                          'links':dict(image['links']) | {old:dict(sha256='2'*64,epoch='3'*32)}}
+                before_pin = keep(**before)
+                carriers, observed, restores = [], [], []
+                def arm(operation,deleted,link,pin):
+                    self.assertEqual((operation,deleted,link),(op,old,middle))
+                    carrier = dict(operationId=op,linkId=middle,armEvidenceSha256=pin)
+                    vm.check_insert_cut_evidence(root,carrier,(before_pin,after_pin))
+                    carriers.append(carrier)
+
+                @contextmanager
+                def cut(dialer,listener,port,*,seconds):
+                    tick = time.monotonic_ns()
+                    base = dict(dialer=dialer,listener=listener,port=port,activatedNs=tick,
+                        expiresNs=tick+int(seconds*1e9),releaseRequestedNs=None,active=True,
+                        ambiguousTCP=0,drops=dict(dialerToListener=0,listenerToDialer=0))
+                    product.cut = True
+                    count = 0
+                    def counter():
+                        nonlocal count
+                        count += 1
+                        if not product.cut:
+                            return restores[-1]
+                        if count==1:
+                            return base
+                        observed.append(dict(base,drops=dict(dialerToListener=1,listenerToDialer=0)))
+                        return observed[-1]
+                    try:
+                        yield counter
+                    finally:
+                        product.cut = False
+                        restores.append(dict(observed[-1] if observed else base,active=False,
+                                             releaseRequestedNs=time.monotonic_ns()))
+
+                ctx = SimpleNamespace(record=record, retain=retain, arm_insert=arm, cut_carrier=cut)
+                f = SimpleNamespace(insertion_no_direct_b=product.no_direct)
+                proof = insert.exercise_cut(ctx,w,f,points,op,old,middle,wires,
+                                            replace(state,native=native,digest=after_pin),paths)
+                ledger = dict(unwound=False,carriers=carriers,cutObserved=observed,restores=restores,
+                              noDirectBSha256=proof['noDirectBSha256'],
+                              cutPoints={'cut-during':proof['blockedSha256'],'cut-restored':proof['recoveredSha256']})
+                return p,ledger,proof
             for label in ('opening',*ppp.INSERT_PPP_LABELS[:4]):
                 checkpoint(label)
             p, ledger, proof = w.run(model.cards,model.opening,exercise_cut=exercise_cut)

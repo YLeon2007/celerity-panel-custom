@@ -348,6 +348,7 @@ class InsertionProbeTest(unittest.TestCase):
         self.assertEqual(self.saved,[])
 
     def test_no_direct_b_requires_fresh_exact_r1_inventory(self):
+        self.wires.append(['R1','A',25103,'44444444'])
         main = {'profile':'1'*64,'epoch':[3,'2'],'unit':{'ActiveState':'active','MainPID':'3'},
                 'in':[[25105,'rebuild-rp-egress-22222222','0.0.0.0']],
                 'out':[[v.ADDRESSES['P'],25101,'rebuild-rp-ingress-11111111']],
@@ -364,6 +365,8 @@ class InsertionProbeTest(unittest.TestCase):
             self.f.insertion_no_direct_b(self.wires,{'R1':r1},self.end)
         with self.assertRaisesRegex(v.Refused,'INSERT_NO_DIRECT_B'):
             self.f.insertion_no_direct_b([*self.wires,['R1','B',25102,'12345678']],{'R1':r1},self.end)
+        main['refs'] += ['rebuild-rp-conn-44444444','rebuild-rp-egress-44444444']
+        main['refs'].sort()
         config = {'routing':{'rules':[{'outboundTag':tag} for tag in main['refs']]}}
         self.assertEqual(v.insert_refs(config,'R1',self.wires),main['refs'])
         config['routing']['rules'].append({'outboundTag':'rebuild-rp-egress-12345678'})
@@ -372,6 +375,7 @@ class InsertionProbeTest(unittest.TestCase):
 
     def test_r1_ppp_profile_projection_is_opt_in_and_stays_in_window(self):
         initial = {'op':'insert-inventory','ms':100,'wires':self.wires,
+                   'l2tpTag':'relay-l2tp-'+'a'*24,
                    'tproxy':{'clientCidr':'10.255.193.0/24','routeTable':100,'fwmark':100}}
         mark = {'op':'mark','ms':100,'wires':self.wires,'ppp':True}
         window = {'op':'window','ms':100}

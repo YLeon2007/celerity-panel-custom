@@ -240,7 +240,7 @@ class NativeRead:
             else:
                 need(r.get('status')=='pending' and all(r.get(k) is None for k in ('applied','epoch','mainSha256')), 'LINK_DRAFT')
             rows[lid] = (e,r.get('epoch'),r.get('businessSha256'))
-        native = self.fixture.insertion_inventory(wires,deadline,tproxy=self.tproxy)
+        native = self.fixture.insertion_inventory(wires,deadline,tproxy=self.tproxy,r1_id=role_ids['R1'])
         self.r1_advanced |= native['R1']['main']['profile'] != self.install_main
         for lid,(edge,applied) in expected.items():
             if not applied:
@@ -570,6 +570,31 @@ class Window(TopologyWindow):
             raise
 
 
+def exercise_cut(context, window, fixture, points, op, deleted, middle, wires, state, paths):
+    end = window.end
+    direct = fixture.insertion_no_direct_b(wires,state.native,min(end,time.monotonic()+window.read_cap))
+    arm = keep(context.retain,kind='five-insert-cut-arm',operationId=op,deletedLinkId=deleted,
+               middleLinkId=middle,inventorySha256=state.digest)
+    context.record(dict(kind='insert-delete-confirmed',phase='delete-old',operationId=op))
+    context.arm_insert(op,deleted,middle,arm)
+    seconds = max_cut_seconds()
+    window.dispatch_budget(seconds,following=scaled(3*POINT_SECONDS+CHECKPOINT_SECONDS+10))
+    with context.cut_carrier('R2','R1',INSERT_MIDDLE_PORT,seconds=seconds) as counter:
+        opening = counter()
+        need(cut_row(opening,active=True,require_drops=False), 'CUT_OPENING')
+        cut_end = min(end,time.monotonic()+seconds-scaled(10))
+        blocked, _ = points.point('cut-during',wires,dict(default=(),geo=GEO,ppp=()),cut_end,blocked=True)
+        observed = counter()
+        need(cut_row(observed,active=True,require_drops=True), 'CUT_PROOF')
+    restored = counter()
+    need(cut_row(restored,active=False,require_drops=True) and
+         all(restored[k]==observed[k]==opening[k] for k in ('activatedNs','expiresNs')) and
+         all(restored['drops'][k]>=observed['drops'][k] for k in observed['drops']), 'CUT_RESTORE')
+    recovered, _ = points.point('cut-restored',wires,paths,end)
+    return dict(armSha256=arm,noDirectBSha256=direct,blockedSha256=blocked,recoveredSha256=recovered,
+                cutReceiptSha256=traffic.digest(traffic.encode(restored)))
+
+
 def activate(session, context):
     """Native P exercise on the original PPP and existing fabric owner."""
     need(context is not None and context._insert_scope(), 'ACTIVATION_SCOPE')
@@ -639,31 +664,8 @@ def activate(session, context):
                                 retain=record,timeout=min(scaled(790),gate(),traffic.left(watch.end)),
                                 ppp_fence=watch.checkpoint,deadline=watch.end)
 
-                def exercise_cut(op,deleted,middle,wires,state,paths):
-                    end = window.end
-                    direct = fixture.insertion_no_direct_b(wires,state.native,min(end,time.monotonic()+window.read_cap))
-                    arm = keep(context.retain,kind='five-insert-cut-arm',operationId=op,deletedLinkId=deleted,
-                               middleLinkId=middle,inventorySha256=state.digest)
-                    record(dict(kind='insert-delete-confirmed',phase='delete-old',operationId=op))
-                    context.arm_insert(op,deleted,middle,arm)
-                    seconds = max_cut_seconds()
-                    window.dispatch_budget(seconds,following=scaled(3*POINT_SECONDS+CHECKPOINT_SECONDS+10))
-                    with context.cut_carrier('R2','R1',INSERT_MIDDLE_PORT,seconds=seconds) as counter:
-                        opening = counter()
-                        need(cut_row(opening,active=True,require_drops=False), 'CUT_OPENING')
-                        cut_end = min(end,time.monotonic()+seconds-scaled(10))
-                        blocked, _ = points.point('cut-during',wires,dict(default=(),geo=GEO,ppp=()),cut_end,blocked=True)
-                        observed = counter()
-                        need(cut_row(observed,active=True,require_drops=True), 'CUT_PROOF')
-                    restored = counter()
-                    need(cut_row(restored,active=False,require_drops=True) and
-                         all(restored[k]==observed[k]==opening[k] for k in ('activatedNs','expiresNs')) and
-                         all(restored['drops'][k]>=observed['drops'][k] for k in observed['drops']), 'CUT_RESTORE')
-                    recovered, _ = points.point('cut-restored',wires,paths,end)
-                    return dict(armSha256=arm,noDirectBSha256=direct,blockedSha256=blocked,recoveredSha256=recovered,
-                                cutReceiptSha256=traffic.digest(traffic.encode(restored)))
-
-                proof = window.run(observe.cards,observe.initial,exercise_cut=exercise_cut)
+                proof = window.run(observe.cards,observe.initial,
+                    exercise_cut=lambda *args:exercise_cut(context,window,fixture,points,*args))
             need(hexstr(watch.identity_sha256,64) and tuple(window.writes)==PHASES, 'CASE_PROOF')
             case = dict(schema=SCHEMA,scope=list(SCOPE),teardownVerified=False,writes=window.writes,
                         pppIdentitySha256=watch.identity_sha256, **proof)

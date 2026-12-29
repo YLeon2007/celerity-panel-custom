@@ -17,7 +17,8 @@ import five_admission as admission
 EXERCISE = 'five-insert'
 ORIGINAL = ('32490a63116219ddedb6faf0ab796a4ffca274b3',
             'd905c0654dcc2d1667fcd0913cd557251ec741f9')
-CANDIDATE = ('1' * 40, '2' * 40)
+CANDIDATE = ('16e3d10d25e95341ef727f23ed78ac2c0fb017d0',
+             'fde963370076c672f432d6ff9dc027444d6cf3c7')
 LATER = ('3' * 40, '4' * 40)
 RETRY = 'five-insert-retry'
 PIN = '1f456112b54a6ea1c9b9b42d23ecbd3b50fa078997424907f6e40e705948f32a'
@@ -42,9 +43,10 @@ class SpendOS:
     O_RDWR, O_CREAT, O_EXCL, O_NOFOLLOW, O_CLOEXEC = (os.O_RDWR, os.O_CREAT, os.O_EXCL,
                                                      os.O_NOFOLLOW, os.O_CLOEXEC)
 
-    def __init__(self, case, fault=None):
+    def __init__(self, case, fault=None, *, marker=RETRY_MARKER_NAME):
         self.case = case
         self.fault = fault
+        self.marker = marker
         self.raw = None
         self.mode = None
         self.events = []
@@ -53,7 +55,7 @@ class SpendOS:
 
     def open(self, name, flags, mode, *, dir_fd):
         self.case.assertEqual((name, flags, mode, dir_fd), (
-            RETRY_MARKER_NAME, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            self.marker, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
             0o400, self.case.spent_fd))
         if self.race is not None:
             self.race.wait(timeout=5)
@@ -71,7 +73,7 @@ class SpendOS:
             if self.case.original_spend is None:
                 raise FileNotFoundError(name)
             return SimpleNamespace(st_ino=ORIGINAL_MARKER[1])
-        self.case.assertEqual(name, RETRY_MARKER_NAME)
+        self.case.assertEqual(name, self.marker)
         if self.raw is None:
             raise FileNotFoundError(name)
         return self.fstat(self.fd)
@@ -136,7 +138,7 @@ class InsertRetryAdmissionTests(unittest.TestCase):
                 if self.original_spend is None:
                     raise FileNotFoundError(name)
                 return self.original_spend, ORIGINAL_MARKER
-            self.assertEqual(name, RETRY_MARKER_NAME)
+            self.assertEqual(name, self.spend_os.marker)
             if self.spend_os.raw is None:
                 raise FileNotFoundError(name)
             return self.spend_os.raw, admission._mark(self.spend_os.fstat(self.spend_os.fd))
@@ -178,16 +180,18 @@ class InsertRetryAdmissionTests(unittest.TestCase):
         with self.assertRaisesRegex(admission.Refusal, '^FIVE_MAIN_MISSING$'):
             self.read()
         self.read_mock.assert_called_with(self.main_fd, 'five-insert-retry.json', uid=0, gid=0)
-        for pair in (CANDIDATE, LATER):
-            with self.subTest(pair=pair):
-                expected = self.publish(pair)
-                approval = self.read(pair)
-                self.assertEqual((approval.slot, approval.document), (RETRY, expected))
+        expected = self.publish(CANDIDATE)
+        approval = self.read(CANDIDATE)
+        self.assertEqual((approval.slot, approval.document), (RETRY, expected))
+        for pair in (LATER, ('5'*40, '6'*40)):
+            self.assertEqual(admission._slot(admission._source(*pair, 'vm', EXERCISE)),admission.INSERT_FINAL_SLOT)
         # The historical commit may not enter either slot under a wrong tree.
         self.directory_mock.reset_mock()
         with self.assertRaisesRegex(admission.Refusal, '^FIVE_SOURCE$'):
             self.read((ORIGINAL[0], LATER[1]))
         self.directory_mock.assert_not_called()
+        with self.assertRaisesRegex(admission.Refusal, '^FIVE_SOURCE$'):
+            self.read((CANDIDATE[0], LATER[1]))
         with self.assertRaisesRegex(admission.Refusal, '^FIVE_ALREADY_SPENT$'):
             admission.ensure_unspent(self.read(ORIGINAL))
 
@@ -210,9 +214,10 @@ class InsertRetryAdmissionTests(unittest.TestCase):
             with self.assertRaisesRegex(admission.Refusal, '^FIVE_MAIN_SCHEMA$'):
                 self.read()
         self.publish()
-        for pair in ((CANDIDATE[0], LATER[1]), (LATER[0], CANDIDATE[1])):
-            with self.subTest(pair=pair), self.assertRaisesRegex(admission.Refusal, '^FIVE_MAIN_MISMATCH$'):
-                self.read(pair)
+        with self.assertRaisesRegex(admission.Refusal, '^FIVE_SOURCE$'):
+            self.read((CANDIDATE[0],LATER[1]))
+        with self.assertRaisesRegex(admission.Refusal, '^FIVE_MAIN_MISSING$'):
+            self.read((LATER[0],CANDIDATE[1]))
 
     def test_runtime_requires_original_spend_and_rejects_matching_repin(self):
         self.publish()
@@ -231,6 +236,60 @@ class InsertRetryAdmissionTests(unittest.TestCase):
             approval.document['previousSpendSha256'] = self.model_enrolled_bytes_digest(self.original_spend)
             with self.assertRaisesRegex(admission.Refusal, '^FIVE_PREVIOUS_SPEND_MISMATCH$'):
                 admission.ensure_unspent(approval)
+
+    def test_final_slot_checks_both_predecessors_before_exclusive_create(self):
+        slot = 'five-insert-l2tp-deny-retry'
+        self.spend_os.marker = slot+'.used'
+        retry_pin = '398885bedf42c4d3dfbc27988f81871f2d11b46a5785c092ddbb3c5a037b75f7'
+        retry = encoded(dict(json.loads(PREDECESSOR),version=2,commit=CANDIDATE[0],tree=CANDIDATE[1],
+                             previousSpendSha256=PIN))
+        self.publish(LATER,slot=slot,version=3,previousSpendSha256=PIN,previousRetrySpendSha256=retry_pin)
+        final = self.read(LATER)
+        self.assertEqual(final.slot,slot)
+        self.assertEqual({k:final.receipt(OWNER)[k] for k in ('previousSpendSha256','previousRetrySpendSha256')},
+                         dict(previousSpendSha256=PIN,previousRetrySpendSha256=retry_pin))
+        history = {RETRY_MARKER_NAME:retry}
+        def read(fd,name,**kwargs):
+            if fd==self.spent_fd and name==RETRY_MARKER_NAME:
+                if name not in history:
+                    raise FileNotFoundError(name)
+                return history[name],ORIGINAL_MARKER
+            return self.read_file(fd,name,**kwargs)
+        self.read_mock.side_effect = read
+        def sha(raw):
+            return retry_pin if raw==retry else self.model_enrolled_bytes_digest(raw)
+        with patch.object(admission,'_sha',side_effect=sha):
+            admission.ensure_unspent(final)
+            del history[RETRY_MARKER_NAME]
+            with self.assertRaisesRegex(admission.Refusal,'^FIVE_PREVIOUS_RETRY_SPEND_MISSING$'):
+                admission.claim(final,OWNER)
+            history[RETRY_MARKER_NAME] = retry+b'\n'
+            with self.assertRaisesRegex(admission.Refusal,'^FIVE_PREVIOUS_RETRY_SPEND_MISMATCH$'):
+                admission.claim(final,OWNER)
+            history[RETRY_MARKER_NAME] = retry
+            self.original_spend = None
+            with self.assertRaisesRegex(admission.Refusal,'^FIVE_PREVIOUS_SPEND_MISSING$'):
+                admission.claim(final,OWNER)
+            self.assertEqual(self.spend_os.events,[])
+            self.original_spend = PREDECESSOR
+            source = {'commit':LATER[0],'tree':LATER[1],'exercise':EXERCISE,'backend':'vm',
+                      'archiveSha256':'7'*64,'harness':{'vm.py':'8'*64},'harnessOverlay':{},'inputs':{}}
+            claimed = admission.claim(final,OWNER)
+            self.assertEqual(claimed[0],final.receipt(OWNER))
+            self.assertEqual(self.spend_os.events,
+                             ['exclusive-open','write','file-fsync','directory-fsync','readback','close'])
+            packet = admission.creator_packet(claimed,final,source)
+            self.assertEqual(self.verify_controller(source,lambda _:packet),claimed[0]['inputsSha256'])
+            del history[RETRY_MARKER_NAME]
+            def no_handoff(_pid):
+                self.fail('creator handoff reached without prior retry spend')
+            with self.assertRaisesRegex(admission.Refusal,'^FIVE_PREVIOUS_RETRY_SPEND_MISSING$'):
+                self.verify_controller(source,no_handoff)
+            history[RETRY_MARKER_NAME] = retry
+            another = ('7'*40,'8'*40)
+            self.publish(another,slot=slot,version=3,previousSpendSha256=PIN,previousRetrySpendSha256=retry_pin)
+            with self.assertRaisesRegex(admission.Refusal,'^FIVE_ALREADY_SPENT$'):
+                admission.ensure_unspent(self.read(another))
 
     def test_changed_original_pair_refuses_even_with_the_enrolled_digest(self):
         self.publish()
@@ -282,7 +341,7 @@ class InsertRetryAdmissionTests(unittest.TestCase):
                     self.verify_controller(source, deny_receive)
             self.assertEqual(self.spend_os.raw, encoded(receipt))
 
-    def test_simultaneous_exclusive_contenders_and_changed_candidate_share_the_slot(self):
+    def test_simultaneous_exclusive_contenders_and_changed_approval_share_the_slot(self):
         self.publish()
         approval = self.read()
 
@@ -304,8 +363,8 @@ class InsertRetryAdmissionTests(unittest.TestCase):
             self.assertEqual(self.spend_os.events.count('exclusive-open'), 2)
             self.assertEqual(self.spend_os.events.count('write'), 1)
             saved = self.spend_os.raw
-            self.publish(LATER, inputs={'boot/disk': '5' * 64})
-            later = self.read(LATER)
+            self.publish(inputs={'boot/disk': '5' * 64})
+            later = self.read()
             self.assertNotEqual(later.sha256, approval.sha256)
             for action in (lambda: admission.ensure_unspent(later), lambda: admission.claim(later, OWNER)):
                 with self.assertRaisesRegex(admission.Refusal, '^FIVE_ALREADY_SPENT$'):
@@ -332,9 +391,9 @@ class InsertRetryAdmissionTests(unittest.TestCase):
                     self.assertEqual(fs.events[-1], 'close')
                     if fault == 'short-write':
                         self.assertEqual(saved, encoded(approval.receipt(OWNER))[:9])
-                    self.publish(LATER)
+                    self.publish(inputs={'boot/disk':'5'*64})
                     with self.assertRaisesRegex(admission.Refusal, '^FIVE_ALREADY_SPENT$'):
-                        admission.ensure_unspent(self.read(LATER))
+                        admission.ensure_unspent(self.read())
                     self.assertEqual(fs.raw, saved)
 
 

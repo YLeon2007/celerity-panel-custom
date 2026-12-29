@@ -2,8 +2,9 @@
 """Mounted five-insert: use mounted_five_wire.py --mode fixed --insert.
 
 Run in a private loopback-only netns. The stock Window runs through DELETE
-with the actual absolute reader and hooks. Inventory, PPP checkpoints and
-the cut boundary are modeled. A separate suffix preserves the historical
+with the actual absolute reader and hooks. The stock composer provides the
+post-DELETE profiles; host observations, PPP and the cut remain modeled.
+A separate suffix preserves the historical
 mounted withdrawal roster; it does not exercise native teardown.
 Add --insert-rate-control for an independent stock limiter saturation run.
 """
@@ -17,6 +18,7 @@ from unittest.mock import patch
 
 import topology_window as stock
 import vm_five_insert as insert
+from insert_product_fixture import inventory
 
 
 def check(ok, label):
@@ -197,7 +199,12 @@ def trace(ready, state, emit):
                                                    ('R2','B',25104),('R1','R2',25105)} and
               paths==dict(default=insert.NEW_DEFAULT,geo=insert.GEO,ppp=insert.NEW_PPP), 'modeled cut boundary')
         check(window.operations[-1]==('delete-old',old,op), 'DELETE must settle before the cut boundary')
-        emit(dict(group='model-seam',phase='cut-boundary',nativeTrafficObserved=False))
+        # Use the mounted store's IDs and surviving roster with the unmodified
+        # product composer and a modeled installed R1. Kernel facts stay modeled.
+        native = inventory(cards,wires)
+        check(len(native)==5 and all(slots.keys()=={'main','bridge'} for slots in native.values()) and
+              not any(row[0]==25102 for row in native['R1']['main']['in']), 'stock post-DELETE inventory')
+        emit(dict(group='model-seam',phase='cut-boundary',nativeTrafficObserved=False,stockProfiles=len(native)*2))
         return current
 
     with patch.dict(stock.panel_wire.PORTS, panel=ready['port']), \

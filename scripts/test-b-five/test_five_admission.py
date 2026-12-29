@@ -548,8 +548,12 @@ class AdmissionTests(unittest.TestCase):
                        {'previousSpendSha256': 'A'*64}, {'previousRetrySpendSha256': ['a'*64]}):
             with self.subTest(change=change), self.assertRaisesRegex(a.Refusal, '^FIVE_MAIN_SCHEMA$'):
                 self.publish_census(predecessors, **change)
-        self.publish(a.INSERT_RETRY_SLOT, raw=json.dumps({**approval.document, 'exercise': 'five-insert'}).encode())
+        self.publish(a.INSERT_RETRY_SLOT, raw=json.dumps({**approval.document, 'exercise': 'five-insert',
+                     'commit': a.RETRY_INSERT, 'tree': a.RETRY_INSERT_TREE}).encode())
         with self.assertRaisesRegex(a.Refusal, '^FIVE_MAIN_SCHEMA$'):
+            self.read('five-insert', commit=a.RETRY_INSERT, tree=a.RETRY_INSERT_TREE)
+        self.publish(a.INSERT_FINAL_SLOT, raw=json.dumps({**approval.document, 'exercise': 'five-insert'}).encode())
+        with self.assertRaisesRegex(a.Refusal, '^FIVE_MAIN_MISMATCH$'):
             self.read('five-insert', commit=REPAIR, tree=REPAIR_TREE)
         self.assertEqual(set(self.spent.iterdir()), set(predecessors))
 

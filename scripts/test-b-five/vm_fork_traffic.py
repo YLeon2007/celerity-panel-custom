@@ -290,6 +290,8 @@ def refusal_frame(exc):
         frame['logProbe'] = exc.detail
     if isinstance(exc,ReverseInboundHold):
         frame['reverseInbound'] = exc.detail
+    if isinstance(exc,NoDirectConfigHold):
+        frame['noDirectConfig'] = exc.detail
     return frame
 
 
@@ -774,7 +776,39 @@ def insert_refs(config, role, wires):
     return sorted(seen)
 
 
-def insert_inventory(role, wires, end):
+INSERT_POST_DELETE = {('P','R1'),('R1','A'),('R1','R2'),('R2','B')}
+NO_DIRECT_CONFIG = 'SIMPLE_FORK_TRAFFIC_INSERT_NO_DIRECT_B_CONFIG'
+L2TP_BLOCK = 'rebuild-l2tp-block'
+L2TP_HANDOFF = 'rebuild-relay-ingress'
+# Untrusted labels (even identifier-shaped strings) can carry credentials.
+_NO_DIRECT_FIELDS = frozenset(('type','inboundTag','outboundTag','ip','domain','network',
+    'port','source','sourcePort','user','protocol','attrs','ruleTag','balancerTag','tag',
+    'settings','streamSettings','proxySettings','sendThrough','address','server',
+    'sockopt','enabled','extra','protocols','rules','routing','outbounds','<other>'))
+_NO_DIRECT_TAGS = frozenset((L2TP_BLOCK,'block','direct','freedom','rebuild-l2tp-handoff','API','<other>'))
+_NO_DIRECT_PROTOCOLS = frozenset(('blackhole','freedom','vless','vmess','socks','shadowsocks',
+    'trojan','http','dns','loopback','wireguard','<other>'))
+
+
+def valid_no_direct_config(row):
+    return (type(row) is dict and row.keys()=={'slot','rule','outboundTag','protocol','fields'} and
+            row['slot'] in ('main','bridge') and
+            (row['rule'] is None or type(row['rule']) is int and 0<=row['rule']<=1_000_000) and
+            (row['outboundTag'] is None or type(row['outboundTag']) is str and row['outboundTag'] in _NO_DIRECT_TAGS) and
+            (row['protocol'] is None or type(row['protocol']) is str and row['protocol'] in _NO_DIRECT_PROTOCOLS) and
+            type(row['fields']) is list and len(row['fields'])<=len(_NO_DIRECT_FIELDS) and
+            all(type(x) is str and x in _NO_DIRECT_FIELDS for x in row['fields']) and
+            row['fields']==sorted(set(row['fields'])))
+
+
+class NoDirectConfigHold(Refused):
+    def __init__(self, detail):
+        need(valid_no_direct_config(detail),'INSERT_NO_DIRECT_B_FRAME')
+        self.detail = detail
+        super().__init__(NO_DIRECT_CONFIG)
+
+
+def insert_inventory(role, wires, end, *, l2tp_tag=None):
     """Both stock profile slots and all TEST carrier sockets, even after DELETE."""
     need(insert_wires(wires), 'INSERT_WIRES')
     rows = {}
@@ -789,11 +823,10 @@ def insert_inventory(role, wires, end):
         except FileNotFoundError:
             raw = meta = None
         config = decode(raw) if raw is not None else {'inbounds':[],'outbounds':[]}
+        if role=='R1' and {tuple(w[:2]) for w in wires}==INSERT_POST_DELETE:
+            _insert_no_direct_config(config, slot=slot, l2tp_tag=l2tp_tag)
         incoming, outgoing = project_profile(config, role, want)
         refs = insert_refs(config,role,want)
-        if role=='R1' and slot=='main' and {tuple(w[:2]) for w in wires}=={
-                ('P','R1'),('R1','A'),('R1','R2'),('R2','B')}:
-            _insert_no_direct_config(config)
         ports = {row[0] for row in incoming}
         need(not ports.intersection(owned), 'INSERT_LISTENER_DUPLICATE')
         owned.update(ports)
@@ -825,9 +858,9 @@ def insert_inventory(role, wires, end):
     return rows
 
 
-def _insert_no_direct_config(config):
-    # Reverse tags are checked by insert_refs. Also refuse a separate outbound
-    # to B, even if it is not a reverse link, and rules naming B as next hop.
+def _insert_no_direct_config(config, *, slot, l2tp_tag):
+    # A control-plane destination in a scoped, unambiguous blackhole is
+    # evidence of a deny. Do not exempt the whole rule or any wildcard scope.
     def strings(row):
         if type(row) is dict:
             for val in row.values():
@@ -837,13 +870,87 @@ def _insert_no_direct_config(config):
                 yield from strings(val)
         elif type(row) is str:
             yield row
+    def label(value, allowed):
+        return value if type(value) is str and value in allowed else '<other>' if value is not None else None
+
+    def refuse(row, *, index=None, tag=None, protocol=None):
+        raise NoDirectConfigHold(dict(slot=slot,rule=index,outboundTag=label(tag,_NO_DIRECT_TAGS),
+            protocol=label(protocol,_NO_DIRECT_PROTOCOLS),
+            fields=sorted({k if k in _NO_DIRECT_FIELDS else '<other>' for k in row} if type(row) is dict else set())))
+
     b = ADDRESSES['B']
     addr = re.compile(r'(?<![0-9.])'+re.escape(b)+r'(?![0-9.])')
+    def names_b(value):
+        if addr.search(value) or value.lower()=='b':
+            return True
+        # Xray accepts IPv4-mapped IPv6 as an address. Scan both a bare
+        # literal and bracketed endpoints without loosening the IPv4 check.
+        for candidate in re.findall(r'[0-9A-Fa-f:]{3,}',value):
+            try:
+                if str(ipaddress.IPv6Address(candidate).ipv4_mapped)==b:
+                    return True
+            except ValueError:
+                pass
+        return False
+
     routing = config.get('routing',{})
-    need(type(routing) is dict and type(routing.get('rules',[])) is list and
-         all(not addr.search(v) for v in strings(config['outbounds'])) and
-         all(not addr.search(v) and v.lower()!='b' for rule in routing.get('rules',[]) for v in strings(rule)),
-         'INSERT_NO_DIRECT_B_CONFIG')
+    out = config.get('outbounds')
+    rules = routing.get('rules',[]) if type(routing) is dict else None
+    if type(out) is not list or type(rules) is not list:
+        refuse(config)
+    for row in out:
+        if type(row) is not dict or any(names_b(v) for v in strings(row)):
+            refuse(row,tag=row.get('tag') if type(row) is dict else None,
+                   protocol=row.get('protocol') if type(row) is dict else None)
+    block = [row for row in out if row.get('tag')==L2TP_BLOCK]
+    reverse = config.get('reverse',{})
+    unique = (block==[{'tag':L2TP_BLOCK,'protocol':'blackhole'}] and type(reverse) is dict and all(
+        type(reverse.get(k,[])) is list and all(type(x) is dict and x.get('tag')!=L2TP_BLOCK for x in reverse.get(k,[]))
+        for k in ('portals','bridges')))
+
+    def deny(rule):
+        if (slot!='main' or not unique or not matches(r'relay-l2tp-[a-f0-9]{24}',l2tp_tag) or
+                rule.keys()!={'type','inboundTag','outboundTag','ip'} or rule['type']!='field' or
+                rule['outboundTag']!=L2TP_BLOCK or rule['inboundTag'] not in ([l2tp_tag],[L2TP_HANDOFF]) or
+                type(rule['ip']) is not list or b not in rule['ip'] or
+                not all(type(v) is str and (not names_b(v) or v==b) for v in rule['ip'])):
+            return False
+        try:
+            for v in rule['ip']:
+                if v!='geoip:private':
+                    ipaddress.ip_network(v,strict=False)
+            scope = _ppp_profile(config)
+        except (Refused,ValueError,TypeError,AttributeError,KeyError):
+            return False
+        scope_tag, = [t for t in scope['ingress'] if not t.startswith('relay-l2tp-x-')]
+        return scope_tag==l2tp_tag and (rule['inboundTag']==[l2tp_tag] or
+            _stock_insert_handoff(config, scope['handoff'], l2tp_tag.removeprefix('relay-l2tp-')))
+
+    for i, rule in enumerate(rules):
+        if type(rule) is not dict or (any(names_b(v) for v in strings(rule)) and not deny(rule)):
+            tag = rule.get('outboundTag') if type(rule) is dict else None
+            selected = [r for r in out if tag is not None and r.get('tag')==tag]
+            protocol = selected[0].get('protocol') if len(selected)==1 else None
+            refuse(rule,index=i,tag=tag,protocol=protocol)
+
+
+def _stock_insert_handoff(config, port, r1_id):
+    # Same reserved port as attachLocalFollowRelay/cascadePathIngressPort.
+    # A mutually consistent but relocated SOCKS pair is not this ingress.
+    pin = sha256(f'cascade-path-ingress:{r1_id}:follow-relay-v1'.encode('ascii')).digest()
+    if port != 18000 + int.from_bytes(pin[:4], 'big') % 2000:
+        return False
+    inlet, = [row for row in config['inbounds'] if row['tag']==L2TP_HANDOFF]
+    settings, sniff = inlet.get('settings'), inlet.get('sniffing')
+    if not (inlet.keys()=={'tag','port','protocol','listen','settings','sniffing'} and
+            type(settings) is dict and settings=={'auth':'noauth','udp':True,'ip':'127.0.0.1'} and
+            settings['udp'] is True and type(sniff) is dict and
+            sniff.keys()=={'enabled','destOverride','routeOnly'} and sniff['enabled'] is True and
+            sniff['destOverride']==['http','tls','quic'] and type(sniff['routeOnly']) is bool):
+        return False
+    # _ppp_profile has already checked the unique inlet and exact outbound pair.
+    handoff, = [row for row in config['outbounds'] if row.get('tag')=='rebuild-l2tp-handoff']
+    return type(handoff['settings']['servers'][0]['port']) is int
 
 
 def project_profile(config, role, wires):
@@ -1361,7 +1468,7 @@ def remote(frame):
             origin = (stack.enter_context(exit_fixture(role,materials,min(lease_end,time.monotonic()+scaled(15))))
                       if role in EXIT_ROLES else None)
             emit({'ready':nonce,'role':role,'boot':row['boot'],'dmi':row['dmi']})
-            opening = tproxy = reserve_main = opening_phase = None
+            opening = tproxy = reserve_main = opening_phase = l2tp_tag = None
             reserve_phase = 'before'
             while True:
                 data = sys.stdin.buffer.readline(4097)
@@ -1379,11 +1486,16 @@ def remote(frame):
                     # Install. Arm once, with the initial R1 observation only.
                     need(role == 'R1' and (op == 'mark' or insert and op == 'insert-inventory') and
                          opening is None and tproxy is None and
-                         request.keys() == {'op','ms','wires','tproxy'} | ({'phase'} if managed else set()), 'TPROXY_WIRE')
+                         request.keys() == {'op','ms','wires','tproxy'} | ({'phase'} if managed else set()) |
+                         ({'l2tpTag'} if insert and op=='insert-inventory' else set()), 'TPROXY_WIRE')
                     tproxy = TproxyPolicy.from_wire(request.pop('tproxy'))
+                    if insert and op=='insert-inventory':
+                        l2tp_tag = request.pop('l2tpTag')
+                        need(matches(r'relay-l2tp-[a-f0-9]{24}',l2tp_tag),'INSERT_L2TP_TAG')
                 guest(row,end,tproxy=tproxy)
                 if insert and op == 'insert-inventory' and request.keys()=={'op','ms','wires'}:
-                    result = insert_inventory(role, request['wires'], end)
+                    need(role!='R1' or l2tp_tag is not None,'INSERT_L2TP_TAG')
+                    result = insert_inventory(role, request['wires'], end, l2tp_tag=l2tp_tag)
                     guest(row,end,tproxy=tproxy)
                 elif managed and role == 'R2' and opening is None and op == 'agent-store' and request.keys() == {'op','ms'}:
                     result = {'state': managed_agent_store(role)}
@@ -1483,6 +1595,11 @@ class Wire:
             need(result.keys() == {'refused','reverseInbound'} and valid_reverse_inbound(detail) and
                  detail['role'] == self.role,'REVERSE_INBOUND_FRAME')
             raise ReverseInboundHold(detail)
+        if type(result) is dict and result.get('refused') == NO_DIRECT_CONFIG:
+            detail = result.get('noDirectConfig')
+            need(self.role=='R1' and result.keys()=={'refused','noDirectConfig'} and
+                 valid_no_direct_config(detail),'INSERT_NO_DIRECT_B_FRAME')
+            raise NoDirectConfigHold(detail)
         if type(result) is dict and result.keys()=={'refused'} and matches(r'SIMPLE_FORK_TRAFFIC_[A-Z_]{1,38}',result['refused']):
             raise Refused(result['refused'])
         return result
@@ -2175,16 +2292,19 @@ class Fixture:
         need(type(timeout) in (int,float) and 0<timeout<=scaled(20),'CALLER_DEADLINE')
         return min(self.end,time.monotonic()+min(timeout,self.gate()))
 
-    def insertion_inventory(self,wires,deadline,*,tproxy):
+    def insertion_inventory(self,wires,deadline,*,tproxy,r1_id):
         need(getattr(self,'exercise',None)=='five-insert' and insert_wires(wires), 'INSERT_INVENTORY_SCOPE')
         need(type(tproxy) is TproxyPolicy, 'INSERT_TPROXY_SCOPE')
         previous = getattr(self,'_insert_tproxy',None)
-        need(previous is None or previous == tproxy, 'INSERT_TPROXY_SCOPE')
+        need(matches(r'[a-f0-9]{24}',r1_id) and (previous is None or
+             (previous == tproxy and self._insert_l2tp_tag=='relay-l2tp-'+r1_id)), 'INSERT_TPROXY_SCOPE')
         end = min(deadline,self.end,time.monotonic()+self.gate())
         req = dict(op='insert-inventory',ms=min(scaled(20000),max(1,int(left(end)*1000))),wires=wires)
         self._insert_tproxy = tproxy  # never re-arm this once-only R1 wire
+        self._insert_l2tp_tag = 'relay-l2tp-'+r1_id
         for role in REMOTE:
-            self.wires[role].send(dict(req,tproxy=asdict(tproxy)) if role=='R1' and previous is None else req,end)
+            self.wires[role].send(dict(req,tproxy=asdict(tproxy),l2tpTag=self._insert_l2tp_tag)
+                                  if role=='R1' and previous is None else req,end)
         guest(self.rows['P'],end)
         result = {'P':insert_inventory('P',wires,end)}
         guest(self.rows['P'],end)
@@ -2200,7 +2320,7 @@ class Fixture:
         need(getattr(self,'exercise',None)=='five-insert' and type(getattr(self,'_insert_tproxy',None)) is TproxyPolicy
              and insert_wires(wires),'INSERT_NO_DIRECT_B_SCOPE')
         pairs = {(a,b) for a,b,_,_ in wires}
-        need({('P','R1'),('R1','R2'),('R2','B')}<=pairs and ('R1','B') not in pairs,'INSERT_NO_DIRECT_B_WIRES')
+        need(pairs==INSERT_POST_DELETE,'INSERT_NO_DIRECT_B_WIRES')
         expected = inventory['R1']
         end = min(deadline,self.end,time.monotonic()+self.gate())
         req = dict(op='insert-inventory',ms=min(scaled(20000),max(1,int(left(end)*1000))),wires=wires)
