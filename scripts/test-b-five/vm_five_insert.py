@@ -218,8 +218,7 @@ class ProbeWindow:
             collect()
             writing = settled = None
 
-            def dispatch():
-                nonlocal writing
+            def before_dispatch():
                 if self.ppp_epoch is not None:
                     # The original R1/P fence can take time. Do not submit
                     # while an already delivered sampler failure is pending.
@@ -228,6 +227,10 @@ class ProbeWindow:
                             break
                     else:
                         raise Hold('FIVE_INSERT_FLOW_BACKLOG')
+
+            def dispatch():
+                nonlocal writing
+                # Timestamp only after the original request bytes were sent.
                 need(writing is None and time.monotonic() < deadline, 'FLOW_DISPATCH')
                 writing = time.monotonic()
 
@@ -241,13 +244,20 @@ class ProbeWindow:
                 write()
                 reply()
             else:
-                write(on_dispatch=dispatch, on_reply=reply)
+                write(before_dispatch=before_dispatch, on_dispatch=dispatch, on_reply=reply)
                 need(settled is not None, 'FLOW_REPLY')
             collect(writing,settled)
-        # Keep the raw samples, but no window totals if original producer
-        # disposal/identity failed. These are bounds, not inferred downtime.
+        # The original context has joined its producer. Consume its final
+        # queued frames, including a STOP queued after the first three OKs.
+        # No tail may leave an open interruption or advance the writer.
         if self.ppp_epoch is not None:
-            need(time.monotonic() < deadline, 'FLOW_NOT_RESTORED')
+            for _ in range(64):
+                if next_one(writing,settled,ready_only=True) is None:
+                    break
+            else:
+                raise Hold('FIVE_INSERT_FLOW_BACKLOG')
+            need(all(row[-1] is not None for episodes in interruptions.values() for row in episodes),
+                 'FLOW_NOT_RESTORED')
             need(ppp_during, 'PPP_DURING_UNPROVED')
         for lane in lanes:
             self.record(dict(kind='insert-interruption',phase=phase,lane=lane,
@@ -313,6 +323,17 @@ class Window(TopologyWindow):
     def record(self, **row):
         self.retain(dict(windowId=self.window, **row))
 
+    def wire_hooks(self, phase, *, before_dispatch=None, on_dispatch=None, on_reply=None):
+        if self.ppp_fence is None:
+            return None
+
+        def before_send():
+            self.ppp_fence('before-'+phase, self.end)
+            if before_dispatch is not None:
+                before_dispatch()
+
+        return before_send, on_dispatch, on_reply
+
     def state(self, expected, *, unchanged=False, outside=()):
         cap = self.left(self.read_cap)
         state = self.observe(expected.copy(), min(self.end,time.monotonic()+cap))
@@ -335,7 +356,7 @@ class Window(TopologyWindow):
         op = self.intent(phase, edge.id or None)
         body = {'priority':edge.priority,'autoDeploy':False} if edge.id else edge.save_body()
         ack = self.request('PUT' if edge.id else 'POST', LINKS+('/'+edge.id if edge.id else ''),
-                           body=body, op=op, cap=scaled(20))
+                           body=body, op=op, cap=scaled(20), wire_hooks=self.wire_hooks(phase))
         lid = ack.get('linkId')
         need(hexstr(lid,24) and (lid==edge.id if edge.id else lid not in expected) and
              ack.get('executionMode')=='rebuild' and ack.get('desiredSaved') is True and ack.get('status')=='saved'
@@ -367,7 +388,7 @@ class Window(TopologyWindow):
                     component.update((other.source,other.target))
         preview = self.intent(phase+'-preview',edge.id)
         report = self.request('POST',PREVIEW,body={'linkId':edge.id,**({'remove':True} if remove else {})},
-                              op=preview,cap=scaled(30))
+                              op=preview,cap=scaled(30),wire_hooks=self.wire_hooks('preview-'+phase))
         ticket, nodes = report.get('previewId'), report.get('nodes')
         need(report.get('allowed') is True and report.get('noChanges') is not True and
              (hexstr(ticket,64) or hexstr(ticket,128)) and ticket not in self.tickets and
@@ -428,17 +449,15 @@ class Window(TopologyWindow):
         from threading import get_ident
         owner = get_ident()
 
-        def write(*, on_dispatch=None, on_reply=None):
+        def write(*, before_dispatch=None, on_dispatch=None, on_reply=None):
             nonlocal attempted, settled
             need(not attempted and active and get_ident()==owner, 'NO_REPLAY')
             if self.ppp_fence is not None:
-                need(callable(on_dispatch) and callable(on_reply), 'FLOW_WIRE_SCOPE')
-                self.ppp_fence('before-'+phase, self.end)
+                need(all(callable(hook) for hook in (before_dispatch,on_dispatch,on_reply)), 'FLOW_WIRE_SCOPE')
             attempted = True
-            if on_dispatch is not None:
-                on_dispatch()
             ack = self.request('DELETE' if remove else 'POST',path,body={'expectedPreview':ticket},
-                               op=operation,cap=self.change_cap)
+                               op=operation,cap=self.change_cap,wire_hooks=self.wire_hooks(
+                                   phase,before_dispatch=before_dispatch,on_dispatch=on_dispatch,on_reply=on_reply))
             need(ack.get('allowed') is True and ack.get('operationId')==operation and ack.get('previewId')==ticket and
                  ack.get('executionMode')=='rebuild' and not {'error','removalRefusal'}.intersection(ack) and
                  ack.get('noChanges') is not True and ack.get('transitBlocked') is not True and
@@ -446,8 +465,6 @@ class Window(TopologyWindow):
                  ((ack.get('kind'),ack.get('deleted'),ack.get('deleteOutcome'))==('delete',edge.id,'applied')
                   and ack.get('status') in (None,'applied','succeeded')
                   if remove else ack.get('status')=='succeeded'), 'EFFECT_ACK')
-            if on_reply is not None:
-                on_reply()
             if self.ppp_fence is not None:
                 self.ppp_fence('after-'+phase, self.end)
             self.record(kind='ack',phase=phase,linkId=edge.id,operationId=operation,status='applied')

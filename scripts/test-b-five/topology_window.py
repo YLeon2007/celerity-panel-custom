@@ -37,6 +37,18 @@ def hexstr(s, n):
     return type(s) is str and re.fullmatch(f'[a-f0-9]{{{n}}}', s) is not None
 
 
+class _WireHookError(Exception):
+    def __init__(self, error):
+        self.error = error
+
+
+def _run_hook(hook):
+    try:
+        hook()
+    except Exception as exc:
+        raise _WireHookError(exc) from None
+
+
 class _StockWire:
     """Same scoped operator as PanelSession; no generic route/host override.
 
@@ -53,7 +65,7 @@ class _StockWire:
     def fence(self):
         self.session._unknown |= self.wrote
 
-    def request(self, method, path, *, body, op, timeout):
+    def request(self, method, path, *, body, op, timeout, wire_hooks=None):
         s = self.session
         allowed = {'POST': (LINKS, PREVIEW, LINKS + '/[a-f0-9]{24}/deploy'),
                    'PUT': (LINKS + '/[a-f0-9]{24}',), 'DELETE': (LINKS + '/[a-f0-9]{24}',),
@@ -90,6 +102,14 @@ class _StockWire:
             need(time.monotonic() < deadline, 'HTTP_DEADLINE')
             need(status == 200, 'HTTP_STATUS_' + str(status))
             return json.loads(raw, object_pairs_hook=self.unique, parse_constant=self.bad_constant)
+        after_send = after_reply = None
+        if wire_hooks is not None:
+            before_send, after_send, after_reply = wire_hooks
+            need(self.fixed_precheck and write and callable(before_send) and
+                 ((after_send is after_reply is None) or callable(after_send) and callable(after_reply)), 'WIRE_HOOK_SCOPE')
+            _run_hook(before_send)
+            timeout = deadline - time.monotonic()
+            need(timeout > 0, 'DEADLINE')
         if write:
             # Spend the exact original request before connect. No generic recovery.
             s._spent.add(intent)
@@ -99,6 +119,8 @@ class _StockWire:
         conn = http.client.HTTPConnection(panel_wire.LO, panel_wire.PORTS['panel'], timeout=timeout)
         try:
             conn.request(method, path, data, headers)
+            if after_send is not None:
+                _run_hook(after_send)
             with conn.getresponse() as response:
                 lengths = response.headers.get_all('Content-Length', [])
                 need(len(lengths) == 1 and re.fullmatch(r'[1-9][0-9]{0,6}', lengths[0])
@@ -110,6 +132,8 @@ class _StockWire:
                 except http.client.IncompleteRead:
                     raise Hold('HTTP_FRAMING') from None
                 need(len(raw) == int(lengths[0]), 'HTTP_FRAMING')
+                if after_reply is not None:
+                    _run_hook(after_reply)
                 need(time.monotonic() < deadline, 'HTTP_DEADLINE')
                 need(response.status == 200, 'HTTP_STATUS_' + str(response.status))
                 need(len(response.headers.get_all('Content-Type', [])) == 1
@@ -400,10 +424,13 @@ class TopologyWindow:
         need(left > 0, 'DEADLINE')
         return left
 
-    def request(self, method, path, *, body=None, op=None, cap=None):
+    def request(self, method, path, *, body=None, op=None, cap=None, wire_hooks=None):
         try:
             reply = self.panel.request(method, path, body=body, op=op,
-                                       timeout=self.left(cap or self.read_cap))
+                                       timeout=self.left(cap or self.read_cap),
+                                       **({'wire_hooks':wire_hooks} if wire_hooks is not None else {}))
+        except _WireHookError as exc:
+            raise exc.error from None
         except Hold:
             raise
         except Exception:

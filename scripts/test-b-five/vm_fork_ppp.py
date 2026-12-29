@@ -1951,9 +1951,12 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
             del psk
             if insertion:
                 check, epoch = dial
-                phases = ('apply-priority','apply-tail','apply-middle','delete-old')
+                phases = (('save-priority','apply-priority'),('save-tail','apply-tail'),
+                          ('save-middle','apply-middle'),(None,'delete-old'))
                 labels = ('census-before','census-after','before-capture','after-capture',
-                          *(prefix+phase for phase in phases for prefix in ('before-','after-')), 'verified')
+                          *(label for save,phase in phases for label in
+                            (('before-'+save,) if save else ()) +
+                            ('before-preview-'+phase,'before-'+phase,'after-'+phase)), 'verified')
                 seconds = runner.bounded_window_seconds(deadline-time.monotonic())
                 watch_end = time.monotonic()+seconds
                 with runner.window_from_substrate(gate, r1_source, r1_source_sha256, prep.runtime,
