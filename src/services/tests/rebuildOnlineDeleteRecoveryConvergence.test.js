@@ -221,6 +221,7 @@ async function joinedFixture(t) {
     const trace = [], ioFailures = [];
     const staged = [];
     let dropAction, cutBefore, loseCommitReply, unprovedExitRuntime=false, exitEpoch=100, invalidations = 0, bridgeNotFound;
+    let hotExitPreimage=false, hotExitAfter=false;
     const ok = (stdout = '') => ({ code: 0, stdout, stderr: '' });
     const stagePath = `(?:${MAIN.replaceAll('.', '\\.')}|${BRIDGE.replaceAll('.', '\\.')})\\.rebuild-[a-f0-9-]{36}\\.json`;
     const stageCommand = new RegExp(`cat > (${stagePath})\\); /usr/local/bin/xray run -test -config \\1 >/dev/null 2>&1$`);
@@ -236,8 +237,11 @@ async function joinedFixture(t) {
         if(command.startsWith('exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c ')){
             assert.equal(node,exit);
             assert.ok(command.endsWith(` ${MAIN} ${BRIDGE}`) && command.includes('def serve(') && opts.stdin===undefined);
-            if(unprovedExitRuntime)return {code:70,stdout:'',stderr:''};
-            const files=[MAIN,BRIDGE].map((path,i)=>exitFiles.has(path)?[sha(exitFiles.get(path)),['1',String(i+2),'3','4',
+            const after=command.endsWith(` after ${MAIN} ${BRIDGE}`);
+            assert.ok(after||command.endsWith(` before ${MAIN} ${BRIDGE}`));
+            if(unprovedExitRuntime||hotExitPreimage&&exitEpoch===100&&after||hotExitAfter&&after)return {code:70,stdout:'',stderr:''};
+            const modified=hotExitPreimage&&exitEpoch===100?'1999999999999':'4';
+            const files=[MAIN,BRIDGE].map((path,i)=>exitFiles.has(path)?[sha(exitFiles.get(path)),['1',String(i+2),modified,modified,
                 String(Buffer.byteLength(exitFiles.get(path)))]]:null);
             const bridge=JSON.parse(exitFiles.get(BRIDGE)??'null');
             const active=bridge&&(bridge.inbounds.length>0||bridge.outbounds.some(o=>o.protocol==='vless'&&o.settings?.reverse?.tag));
@@ -391,6 +395,8 @@ async function joinedFixture(t) {
         commands: mongo.commands, operation: id => operationsRows.findOne({ _id: id }, majority),
         setExitCard: changes => Node.collection.updateOne({_id:oid(exit)},{$set:changes},majority),exitPin,
         unprovedExitRuntime: value => {unprovedExitRuntime=value;},
+        hotExitPreimage: () => {hotExitPreimage=true;},
+        hotExitAfter: (value=true) => {hotExitAfter=value;},
         bridgeNotFound: reply => {bridgeNotFound=reply;},
         shiftExitEpoch: amount => {exitEpoch+=amount;},
         setWriter: (writer,drained) => lockStore.updateOne({_id:'apply'},{$set:{'onlineDelete.writer':writer,
@@ -445,16 +451,20 @@ test('emitted ordinary peer observer checks stock absence and the exact running 
     const fixture=String.raw`import builtins,io,json,os,shlex,stat,subprocess,sys,time
 from types import SimpleNamespace as S
 from unittest.mock import patch
-case=sys.argv[1]; argv=shlex.split(sys.stdin.read()); main,bridge=argv[-2:]
-assert argv[:-3]==['exec','/usr/bin/timeout','-k','1s','10s','/usr/bin/env','-i','LC_ALL=C','/usr/bin/python3','-I','-B','-c']
+case=sys.argv[1]; argv=shlex.split(sys.stdin.read()); phase,main,bridge=argv[-3:]
+assert argv[:-4]==['exec','/usr/bin/timeout','-k','1s','10s','/usr/bin/env','-i','LC_ALL=C','/usr/bin/python3','-I','-B','-c']
 binary='/usr/local/bin/xray'; payload=b'{"inbounds":[],"outbounds":[]}'
 file_stat=S(st_mode=stat.S_IFREG|0o640,st_uid=0,st_nlink=1,st_dev=1,st_ino=20,st_ctime_ns=1,st_mtime_ns=1,st_size=len(payload))
+if case in ('late-ctime','agent-rewrite'): file_stat.st_ctime_ns=2*10**12
+if case=='agent-rewrite': file_stat.st_mtime_ns=2*10**12
 class Profile(io.BytesIO):
     def fileno(self): return 5
 def readlink(path):
-    if path=='/proc/7/exe': return binary
+    if path=='/proc/7/exe': return binary if case!='foreign-exe' else '/fixture/xray'
     assert path in {f'/proc/{pid}/ns/{kind}' for pid in ('1','7','self') for kind in ('mnt','net','time')}
-    return 'other' if case=='foreign-mount' and path=='/proc/7/ns/mnt' else path.rsplit('/',1)[-1]
+    if path.endswith('/ns/time') and (case=='no-time-ns' or case=='partial-time-ns' and path!='/proc/1/ns/time'):
+        raise FileNotFoundError(path)
+    return 'other' if case=='foreign-mount' and path=='/proc/7/ns/mnt' or case=='foreign-net' and path=='/proc/7/ns/net' else path.rsplit('/',1)[-1]
 def stat_path(path,**kwargs):
     assert path in (main,'/proc/1/root'+main,'/proc/7/root'+main)
     return file_stat
@@ -464,8 +474,8 @@ def open_fd(path,flags):
     return 5
 def proc(path,*args,**kwargs):
     if path=='/proc/sys/kernel/random/boot_id': return io.StringIO('12345678-1234-4234-8234-123456789abc\n')
-    if path=='/proc/7/stat': return io.BytesIO(b'7 (xray) '+b'0 '*19+b'1000 ')
-    if path=='/proc/7/cmdline': return io.BytesIO(b'\0'.join([binary.encode(),b'run',b'-config',main.encode(),b'']))
+    if path=='/proc/7/stat': return io.BytesIO(b'7 (xray) '+b'0 '*19+(b'2000 ' if case=='restarted' else b'1000 '))
+    if path=='/proc/7/cmdline': return io.BytesIO(b'\0'.join([binary.encode(),b'run',b'-config',(main if case!='wrong-path' else bridge).encode(),b'']))
     assert path=='/proc/7/environ'
     env={'confdir-upper':b'XRAY_LOCATION_CONFDIR=/fixture-only\0','confdir-lower':b'xray.location.confdir=/fixture-only\0'}
     return io.BytesIO(env.get(case,b'LANG=C\0'))
@@ -480,15 +490,16 @@ def show(args,**options):
          'InvocationID':'a'*32 if is_main else 'b'*32 if case in ('loaded-historical','loaded-busy-cgroup','absent-historical') else '',
          'NeedDaemonReload':'no','ControlGroup':('/system.slice/'+name) if is_main or case=='loaded-busy-cgroup' else ''}
     if loaded: row.update(RootDirectory='',RootImage='',BindPaths='',BindReadOnlyPaths='')
-    if loaded: row['ExecStart']='{ path='+binary+' ; argv[]='+binary+' run -config '+(main if is_main else bridge)+' ; ignore_errors=no ; }'
+    if loaded: row['ExecStart']='{ path='+binary+' ; argv[]='+binary+' run -config '+(main if is_main else bridge)+' ; ignore_errors=no ; start_time=[Tue 2026-12-29 00:00:00 UTC] ; stop_time=[n/a] ; pid=7 ; code=(null) ; status=0/0 }'
     elif case not in ('absent-exit0','absent-exit1'): row['ExecStart']=''
+    if case=='busy-job': row['Job']='42'
     keys={arg[2:] for arg in args[3:-2]}
     rc=(1 if not is_main and case=='absent-exit1' else 0)
     if is_main and case=='failed-loaded': rc=1
     if rc and options.get('check'): raise subprocess.CalledProcessError(rc,args)
     raw=''.join(k+'='+v+'\n' for k,v in row.items() if k in keys).encode()
     return S(stdout=raw,stderr=b'',returncode=rc)
-sys.argv=['probe',main,bridge]
+sys.argv=['probe',phase,main,bridge]
 with patch.object(subprocess,'run',show),patch.object(builtins,'open',proc),patch.object(os,'readlink',readlink),\
      patch.object(os,'open',open_fd),patch.object(os,'fstat',lambda fd:file_stat),\
      patch.object(os,'fdopen',lambda fd,mode:Profile(payload)),patch.object(os,'stat',stat_path),\
@@ -499,7 +510,7 @@ with patch.object(subprocess,'run',show),patch.object(builtins,'open',proc),patc
             seen.append((frame.f_code.co_name,frame.f_lineno,value[0].__name__))
         return trace
     sys.settrace(trace)
-    try: exec(compile(argv[-3],'<emitted probe>','exec'),{})
+    try: exec(compile(argv[-4],'<emitted probe>','exec'),{})
     except SystemExit:
         if seen: print(json.dumps(seen),file=sys.stderr)
         raise
@@ -510,25 +521,33 @@ with patch.object(subprocess,'run',show),patch.object(builtins,'open',proc),patc
         assert.equal(exact,true);
         return config;
     };
-    function observe(caseName,accepted){
+    function observe(caseName,accepted,phase='before'){
         return observeDeletePeer({verifyMainConnection:async()=>true,read,observeMain:async command=>{
-            const result=spawnSync('/usr/bin/python3',['-I','-B','-c',fixture,caseName],{input:command,encoding:'utf8',timeout:5000});
+            const result=spawnSync(process.env.C3_TEST_PEER_PYTHON||'/usr/bin/python3',['-I','-B','-c',fixture,caseName],{input:command,encoding:'utf8',timeout:5000});
             assert.equal(result.error,undefined);
             assert.equal(result.status,accepted?0:70,`${caseName}: ${result.stderr}`);
             if(accepted) assert.equal(result.stderr,'',caseName);
             else {
                 assert.equal(result.stdout,'',caseName);
                 const assertion=JSON.parse(result.stderr).find(([, ,kind])=>kind==='AssertionError');
-                const origin=caseName==='failed-loaded'?'unit':caseName.startsWith('confdir-')||caseName==='foreign-mount'?'serve':'active';
+                const origin=['failed-loaded','busy-job'].includes(caseName)?'unit':
+                    ['loaded-busy-cgroup','absent-historical'].includes(caseName)?'active':'serve';
                 assert.equal(assertion?.[0],origin,caseName);
             }
             return {code:result.status,stdout:result.stdout,stderr:''};
-        }},profileDigest(config,null));
+        }},profileDigest(config,null),phase);
     }
-    for(const scenario of ['absent-exit0','absent-exit1','loaded-historical'])
+    for(const scenario of ['absent-exit0','absent-exit1','loaded-historical','no-time-ns','late-ctime','agent-rewrite'])
         await t.test(scenario,()=>observe(scenario,true));
-    for(const scenario of ['failed-loaded','confdir-upper','confdir-lower','foreign-mount','loaded-busy-cgroup','absent-historical'])
+    for(const scenario of ['failed-loaded','confdir-upper','confdir-lower','foreign-mount','foreign-net','foreign-exe','wrong-path',
+        'partial-time-ns','busy-job','loaded-busy-cgroup','absent-historical'])
         await t.test(scenario,()=>assert.rejects(observe(scenario,false),{code:'REBUILD_DELETE_RECOVERY_UNPROVED'},scenario));
+    await t.test('old kernel also permits AFTER with the strict chronology intact',()=>observe('no-time-ns',true,'after'));
+    for(const scenario of ['late-ctime','agent-rewrite'])
+        await t.test(`${scenario} still excluded in AFTER`,()=>assert.rejects(observe(scenario,false,'after'),{code:'REBUILD_DELETE_RECOVERY_UNPROVED'}));
+    await t.test('same file after an unrelated restart cannot reproduce BEFORE',async()=>{
+        assert.notEqual(await observe('restarted',true),await observe('no-time-ns',true));
+    });
 });
 
 test('original DELETE joins real DIRECT publication to one majority business transaction and releases its owner', { timeout: 30000 }, async t => {
@@ -576,6 +595,7 @@ for (const [action, peerAhead] of [['complete', false], ['return', true], ['rest
         const f = await joinedFixture(t), opening = await f.preview();
         assert.equal(opening.allowed, true, opening.removalRefusal?.code ?? opening.transitRefusal);
         const original = await f.links(), originalStates = await f.states(), id = randomUUID(), since = f.commands.length;
+        if (action === 'return') f.hotExitPreimage();
         const target = peerAhead ? f.second : f.first;
         if (action === 'restart') f.cutBefore(target, 'restart-apply-network');
         else await f.host(target, 'cut', action);
@@ -693,11 +713,20 @@ for (const committed of [false,true]) test(`original transaction ${committed?'co
         else{assert.deepEqual(after,original);assert.deepEqual(afterInstallations,installations);}
         if(!committed){
             const {spawnSync}=require('node:child_process');
+            const {mkdtempSync}=require('node:fs');
+            const {join}=require('node:path');
+            const lifetime=require('../rebuildDeletePanelLifetime');
             const {processGone}=require('../rebuildOnlineDeleteRecovery');
-            const child=spawnSync(process.execPath,['-e',`process.stdout.write(JSON.stringify(require(${JSON.stringify(
-                require.resolve('../rebuildOnlineDeleteRecovery'))}).processPin()))`],{encoding:'utf8'});
-            assert.equal(child.status,0);
+            const data=mkdtempSync(join(process.env.TMPDIR,'commit-guard-'));
+            const child=spawnSync('/usr/bin/unshare',['-Urpf','--mount-proc',process.execPath,'-e',`
+                require(process.argv[1]).startPanelLifetime(process.argv[3]).then(ok=>{
+                    if(!ok||process.pid!==1)process.exit(2);
+                    process.stdout.write(JSON.stringify(require(process.argv[2]).processPin()));
+                })`,require.resolve('../rebuildDeletePanelLifetime'),require.resolve('../rebuildOnlineDeleteRecovery'),data],
+                {encoding:'utf8',timeout:8000});
+            assert.equal(child.status,0,child.stderr);
             const dead=JSON.parse(child.stdout), retained=await f.lockRow();
+            assert.equal(await lifetime.startPanelLifetime(data),true);
             assert.equal(processGone(dead),true);
             assert.equal(retained.onlineDelete.db,'committing');
             // Model death at the earlier durable boundary, before the live
@@ -707,8 +736,15 @@ for (const committed of [false,true]) test(`original transaction ${committed?'co
             assert.equal(uncertain.linkState,'unproved');
             assert.equal(uncertain.nodes.length,3);
             assert.ok(uncertain.nodes.every(node=>node.profileState==='after'&&!node.confirmation));
-            assert.equal(uncertain.releaseConfirmation,undefined);
-            await f.setWriter(retained.onlineDelete.writer,true);
+            assert.equal(uncertain.fencePending,true);
+            assert.equal(typeof uncertain.releaseConfirmation,'string');
+            const recovery=f.recovery(), current=async()=>true;
+            const offer=await recovery.inspect(id,binding);
+            assert.deepEqual(await recovery.release(id,binding,offer.releaseConfirmation,current,()=>true),{state:'commit-fenced'});
+            assert.equal((await f.lockRow()).onlineDelete.db,'commit-fenced');
+            assert.equal((await f.operation(id)).deleteRelease,undefined);
+            assert.deepEqual(await f.links(),original);
+            assert.deepEqual(await recovery.release(id,binding,offer.releaseConfirmation,current,()=>true),{state:'stop',reason:'CONFIRMATION_STALE'});
         }
         const panel=f.recovery(), outcome=committed?'committed':'not-committed';
         const view=await panel.inspect(id,binding);
@@ -728,6 +764,13 @@ for (const committed of [false,true]) test(`original transaction ${committed?'co
         assert.equal((await panel.release(id,binding,view.releaseConfirmation,async()=>true,()=>true)).state,'stop');
         assert.deepEqual(await f.lockRow(),held);
         f.unprovedExitRuntime(false);
+        f.hotExitAfter();
+        const postWrite=await panel.inspect(id,binding);
+        assert.equal(postWrite.linkState,outcome);
+        assert.equal(postWrite.nodes.find(node=>node.nodeId===f.exit).reason,'DELETE_PEER_UNPROVED');
+        assert.equal(postWrite.releaseConfirmation,undefined);
+        // Restore the modeled witness to isolate the unrelated-restart case.
+        f.hotExitAfter(false);
         f.shiftExitEpoch(1);
         const changedRuntime=await panel.inspect(id,binding);
         assert.equal(changedRuntime.nodes.find(node=>node.nodeId===f.exit).reason,'DELETE_PEER_UNPROVED');

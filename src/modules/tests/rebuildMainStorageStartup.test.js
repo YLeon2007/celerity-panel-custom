@@ -16,6 +16,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const [entry, data, enabled] = process.argv.slice(1);
 const load = Module._load;
+let lifetimeStarted = false;
 Module._load = function(id, parent) {
     if (id === 'dotenv') return { config() {
         if (enabled === 'on' || enabled === 'classic') process.env.C3_REBUILD_CHAIN_APPLY = '1';
@@ -28,7 +29,16 @@ Module._load = function(id, parent) {
             return value.initializeRebuildMainStorage(data);
         } };
     }
+    if (parent?.filename === entry && id === './src/services/rebuildDeletePanelLifetime') {
+        const value=load.apply(this, arguments);
+        return { startPanelLifetime(...args) {
+            assert.deepEqual(args, [], 'shipping startup must use the fixed data directory');
+            lifetimeStarted = true;
+            return enabled === 'contended' ? new Promise(() => {}) : value.startPanelLifetime(data);
+        } };
+    }
     if (parent?.filename === entry && id === 'mongoose') {
+        if (enabled === 'contended') assert.equal(lifetimeStarted, true);
         for (const leaf of ['journal', 'artifacts']) {
             const st = fs.lstatSync(path.join(data, 'rebuild-main', leaf), { throwIfNoEntry: false });
             if (enabled === 'on') {
@@ -91,3 +101,9 @@ for (const enabled of ['off', 'classic']) {
         assert.match(result.stdout, /MONGO_IMPORT_REACHED/);
     });
 }
+
+test('startup continues before a pending DELETE lifetime acquisition resolves', t => {
+    const result = run(t, 'contended');
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /MONGO_IMPORT_REACHED/);
+});

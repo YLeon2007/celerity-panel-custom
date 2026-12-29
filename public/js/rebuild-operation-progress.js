@@ -219,8 +219,10 @@
             data.released !== undefined && (data.released !== true || !releasedLinkState(data.linkState)) ||
             view.suppressed.has('released') && data.released !== true) return;
         const { linkState, linkId, released, releaseConfirmation: confirmation } = data;
-        return { linkState, linkId, released, confirmation: !released && data.nodes?.length > 0 && releasedLinkState(linkState) &&
-            !view.suppressed.has('release') && uuid(confirmation) ? confirmation : undefined };
+        const fencePending = !released && linkState === 'unproved' && data.fencePending === true;
+        return { linkState, linkId, released, fencePending, confirmation: !released && data.nodes?.length > 0 &&
+            (fencePending || releasedLinkState(linkState)) &&
+            !view.suppressed.has(fencePending ? 'fence-commit' : 'release') && uuid(confirmation) ? confirmation : undefined };
     }
 
     function confirmDeleteReleased(view) {
@@ -254,7 +256,7 @@
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'btn btn-sm btn-outline';
-        button.textContent = deleteCopy.release;
+        button.textContent = info.fencePending ? deleteCopy.fenceCommit : deleteCopy.release;
         button.onclick = event => {
             if (event.detail > 1 || !canUseRecovery(view) || view.deleteInfo !== info) return;
             return submitDeleteRecovery(view, { action: 'release', confirmation: info.confirmation });
@@ -386,8 +388,9 @@
     async function submitDeleteRecovery(view, { nodeId, nodeName, action, confirmation }) {
         const opening = journalOpening, session = window._networkCsrfToken, info = view.deleteInfo;
         const current = () => activeRecovery(view) && journal.open && journalOpening === opening && session === window._networkCsrfToken;
-        const release = action === 'release', key = release ? 'release' : actionKey(nodeId, action);
-        const question = release ? format(deleteCopy.confirmRelease, { id: view.id })
+        const release = action === 'release', fenceCommit = release && info.fencePending;
+        const key = release ? fenceCommit ? 'fence-commit' : 'release' : actionKey(nodeId, action);
+        const question = release ? format(fenceCommit ? deleteCopy.confirmFenceCommit : deleteCopy.confirmRelease, { id: view.id })
             : format(deleteCopy.confirm[action], { id: nodeName ? `${nodeName} (${nodeId})` : nodeId });
         if (view.suppressed.has(key) || !window.confirm(question) || !current() || view.busy) return;
         Object.assign(view, { busy: true, message: localCopy.sending, nodes: withoutOffers(view.nodes), deleteInfo: { ...info, confirmation: undefined } });
@@ -399,7 +402,7 @@
                 // DELETE recovery actions are one-shot for this page, even after a close or an explicit refusal.
                 view.suppressed.add(key);
                 const suffix = release ? 'release' : `${nodeId}/${action}`;
-                message = release ? deleteCopy.releaseUnknown : '';
+                message = release ? fenceCommit ? deleteCopy.fenceCommitUnknown : deleteCopy.releaseUnknown : '';
                 if (!release) result = { state: 'unknown' };
                 const { status, data } = await view.request(`${recoveryPath(view)}/${suffix}`, {
                     method: 'POST', csrf, body: { confirmed: true, confirmation }, timeout: 120000,
@@ -408,13 +411,17 @@
                 if (status === 200 && data?.operationId === view.id) {
                     const { state, reason, profileState } = data;
                     if (release) {
-                        if (state === 'released' && exactKeys(data, 'operationId', 'state', 'linkState') && data.linkState === info.linkState) {
+                        if (fenceCommit && state === 'commit-fenced' && exactKeys(data, 'operationId', 'state')) {
+                            message = deleteCopy.commitFenced;
+                        } else if (!fenceCommit && state === 'released' && exactKeys(data, 'operationId', 'state', 'linkState') && data.linkState === info.linkState) {
                             confirmDeleteReleased(view);
                             view.deleteInfo.released = true;
                             message = '';
                         } else if (state === 'stop' && exactKeys(data, 'operationId', 'state', 'reason') &&
-                            ['CONFIRMATION_STALE', 'RETAINED_LOCK', 'WRITER_BUSY', 'DELETE_RELEASE_UNPROVED'].includes(reason)) {
-                            message = [deleteCopy.releaseRefused, label(deleteCopy.reason, reason), format(localCopy.reason, { code: reason })].filter(Boolean).join(' ');
+                            ['CONFIRMATION_STALE', 'RETAINED_LOCK', 'WRITER_BUSY', 'DELETE_RELEASE_UNPROVED',
+                                'DELETE_PANEL_LIFETIME_UNPROVED', 'DELETE_PANEL_UNGUARDED', 'DELETE_PANEL_BOOT_CHANGED'].includes(reason)) {
+                            message = [fenceCommit ? deleteCopy.fenceCommitUnknown : deleteCopy.releaseRefused,
+                                label(deleteCopy.reason, reason), format(localCopy.reason, { code: reason })].filter(Boolean).join(' ');
                         }
                     } else if (data.nodeId === nodeId && (exactKeys(data, 'operationId', 'nodeId', 'state', 'reason') ||
                         label(deleteCopy.profileState, profileState) && exactKeys(data, 'operationId', 'nodeId', 'state', 'reason', 'profileState'))) {

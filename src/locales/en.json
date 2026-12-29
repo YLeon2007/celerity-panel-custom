@@ -2162,6 +2162,10 @@
         "unavailable": "Recovery status is unavailable for this DELETE.",
         "peerPreflightUnproved": "Deletion stopped: the neighboring node's starting state could not be verified. Check its stored identity, profiles, and Xray service state.",
         "release": "Release this DELETE operation lock",
+        "fenceCommit": "Resolve the pending DELETE transaction",
+        "confirmFenceCommit": "Try to prevent any still-pending DELETE transaction for operation {id} from committing? This does not change nodes or release the operation lock. Refresh the result before taking any further action.",
+        "fenceCommitUnknown": "Could not confirm the transaction barrier. Refresh the result. The operation lock was not released by this request.",
+        "commitFenced": "The original transaction can no longer commit. The operation lock remains. Refresh to verify the link state and check whether release is available.",
         "confirmRelease": "Release the lock for DELETE operation {id}? This will not delete the link or change any node.",
         "released": "The DELETE operation lock has been released.",
         "releaseSent": "Release was already requested in this tab. Check the status again; do not repeat the request.",
@@ -2185,7 +2189,10 @@
           "DELETE_PEER_BEFORE": "This node matches the profile before deletion.",
           "DELETE_PEER_UNPROVED": "Could not verify this node's identity, profiles, or Xray service state.",
           "DELETE_DATABASE_UNPROVED": "Could not verify the link's state in the database.",
-          "DELETE_RELEASE_UNPROVED": "Could not confirm that it was safe to release the operation lock."
+          "DELETE_RELEASE_UNPROVED": "Could not confirm that it was safe to release the operation lock.",
+          "DELETE_PANEL_UNGUARDED": "The previous writer or recoverer did not record a lifetime lock. Its exit cannot be verified.",
+          "DELETE_PANEL_LIFETIME_UNPROVED": "The current panel has not exclusively locked the same local file as the previous writer or recoverer. Its exit cannot be verified.",
+          "DELETE_PANEL_BOOT_CHANGED": "The previous writer or recoverer ran under a different kernel boot ID. Its exit cannot be verified; the operation stays locked."
         },
         "confirm": {
           "return": "Restore the previous state on node {id}? This does not change the link in the database.",

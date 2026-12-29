@@ -107,7 +107,8 @@ async function withOwnedChild(mongo, request, work) {
             once(child, 'message').then(([message]) => message),
             exit.then(result => { throw new Error(`disposable writer exited during setup: ${JSON.stringify(result)}`); }),
         ]), 'disposable writer did not acknowledge the intent');
-        assert.deepEqual(message.writer, { ...processPin(), pid: child.pid, birth: start });
+        assert.deepEqual(message.writer, { ...processPin(), pid: child.pid, birth: start, instance: message.writer.instance });
+        assert.notEqual(message.writer.instance, processPin().instance);
         assert.equal(child.exitCode, null);
         assert.equal(child.signalCode, null);
         return await work(message.writer, async () => {
@@ -230,7 +231,7 @@ function registerTests() {
         return outcome;
     };
 
-    test('live child is refused; reaping that exact writer permits read-only recovery of its old retained lock', async () => {
+    test('an unguarded writer is refused even after its PID has exited in the same namespace', async () => {
         const f = await setup();
         await withOwnedChild(mongo, f.intent, async (pin, reap) => {
             const retained = await lockRow();
@@ -239,20 +240,16 @@ function registerTests() {
             assert.ok(+retained.heartbeat < Date.now() - 120_000);
             assert.equal((await locks().status()).stale, false);
             await assert.rejects(locks().unlock(retained.token), { code: 'REBUILD_LOCK_NOT_STALE' });
-            for (const mutate of [false, true]) await assert.rejects(locked(f, mutate, () => assert.fail('live writer admitted')), busy);
+            const unguarded = { code: 'DELETE_PANEL_UNGUARDED' };
+            for (const mutate of [false, true]) await assert.rejects(locked(f, mutate, () => assert.fail('live writer admitted')), unguarded);
             assert.deepEqual(await lockRow(), retained);
             await reap();
             const since = mongo.commands.length;
-            assert.equal(await locked(f, false, async fence => {
-                await fence.verify();
-                assert.equal(fence.now(), true);
-                assert.deepEqual(fence.intent, retained.onlineDelete);
-                return 'observed';
-            }), 'observed');
+            await assert.rejects(locked(f, false, () => assert.fail('unguarded writer admitted')), unguarded);
             const inspected = mongo.commands.slice(since);
             assert.deepEqual(nativeWrites(inspected), []);
             const lockReads = inspected.filter(row => row.name === 'find' && row.collection === REBUILD_LOCK_COLLECTION);
-            assert.ok(lockReads.length >= 2);
+            assert.equal(lockReads.length, 1);
             assert.ok(lockReads.every(row => row.readConcern?.level === 'majority' &&
                 (row.readPreference === undefined || row.readPreference.mode === 'primary')));
             assert.deepEqual(await lockRow(), retained);
@@ -263,7 +260,7 @@ function registerTests() {
             const foreignPin = { ...pin, namespace: pin.namespace === 'pid:[1]' ? 'pid:[2]' : 'pid:[1]' };
             const foreign = { ...retained, onlineDelete: { ...retained.onlineDelete, writer: foreignPin } };
             assert.equal((await lockStore.replaceOne({ ...lockId, token: retained.token }, foreign, majority)).modifiedCount, 1);
-            await assert.rejects(locked(f, true, () => assert.fail('foreign namespace admitted')), busy);
+            await assert.rejects(locked(f, true, () => assert.fail('foreign namespace admitted')), unguarded);
             assert.deepEqual(await lockRow(), foreign);
         });
     });

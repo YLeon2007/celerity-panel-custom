@@ -37,10 +37,12 @@ if (showOrdinaryApplyRecovery) {
     const deletion = words.deleteRecovery = Object.fromEntries([
         'operation', 'inspect', 'recordRunning', 'recordUnknown', 'link', 'empty', 'unavailable', 'confirmRelease', 'release',
         'released', 'releaseSent', 'releaseUnknown', 'releaseRefused', 'waitForRelease', 'nextPreview', 'nextNoRepeat', 'nextUnproved',
+        'fenceCommit', 'confirmFenceCommit', 'fenceCommitUnknown', 'commitFenced',
     ].map(key => [key, d(key)]));
     for (const [group, keys] of Object.entries({
         linkState: ['committed', 'not-committed', 'unproved'], profileState: ['before', 'after'],
-        reason: ['DELETE_PEER_AFTER', 'DELETE_PEER_BEFORE', 'DELETE_PEER_UNPROVED', 'DELETE_DATABASE_UNPROVED', 'DELETE_RELEASE_UNPROVED'],
+        reason: ['DELETE_PEER_AFTER', 'DELETE_PEER_BEFORE', 'DELETE_PEER_UNPROVED', 'DELETE_DATABASE_UNPROVED', 'DELETE_RELEASE_UNPROVED',
+            'DELETE_PANEL_LIFETIME_UNPROVED', 'DELETE_PANEL_UNGUARDED', 'DELETE_PANEL_BOOT_CHANGED'],
         confirm: ['return', 'complete', 'restart'],
     })) deletion[group] = Object.fromEntries(keys.map(key => [key, d(group + '.' + key)]));
 }
@@ -113,4 +115,4 @@ if (maintenanceMode) {
     <% } %>
     <form method="dialog"><button class="btn btn-outline" type="submit"><%= t('common.close') %></button></form>
 </dialog>
-<script src="/js/rebuild-operation-progress.js?v=e6481055ffc2bddb"></script>
+<script src="/js/rebuild-operation-progress.js?v=27941a925d557e0b"></script>

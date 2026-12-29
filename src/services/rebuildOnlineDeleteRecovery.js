@@ -66,15 +66,19 @@ def file(path):
         return [hashlib.sha256(data).hexdigest(),[str(n) for n in stamp]]
 def offset():
     return time.time_ns()-time.clock_gettime_ns(time.CLOCK_BOOTTIME)
-def serve(fields,path,stamp,clock):
+def namespace(root,kind):
+    try: return os.readlink(root+'/ns/'+kind)
+    except FileNotFoundError:
+        if kind!='time': raise
+        return None
+def serve(fields,path,stamp,clock,after):
     assert fields['LoadState']=='loaded' and fields['ActiveState']=='active' and fields['SubState']=='running'
     assert stamp and re.fullmatch('[1-9][0-9]{0,9}',fields['MainPID'])
     inv=fields['InvocationID']; root='/proc/'+fields['MainPID']
     assert re.fullmatch('[a-f0-9]{32}',inv) and inv!='0'*32
     assert os.readlink(root+'/exe')==binary
     for kind in ('mnt','net','time'):
-        ns='/ns/'+kind
-        assert os.readlink('/proc/1'+ns)==os.readlink('/proc/self'+ns)==os.readlink(root+ns)
+        assert namespace('/proc/1',kind)==namespace('/proc/self',kind)==namespace(root,kind)
     for proc in ('/proc/1',root):
         assert stamp[1]==[str(n) for n in generation(os.stat(proc+'/root'+path,follow_symlinks=False))]
     with open(root+'/environ','rb') as f: env=f.read((1<<20)+1)
@@ -85,18 +89,22 @@ def serve(fields,path,stamp,clock):
     prefix='{ path='+binary+' ; argv[]='+b' '.join(args[:-1]).decode('ascii')+' ; ignore_errors=no ; '
     assert re.fullmatch(re.escape(prefix)+r'[^{}]*}',fields['ExecStart'])
     with open(root+'/stat','rb') as f: ticks=int(f.read(4096).rsplit(b') ',1)[1].split()[19])
-    assert ticks>0 and max(int(stamp[1][2]),int(stamp[1][3]))<=clock+ticks*10**9//os.sysconf('SC_CLK_TCK')
+    assert ticks>0
+    if after:
+        assert max(int(stamp[1][2]),int(stamp[1][3]))<=clock+ticks*10**9//os.sysconf('SC_CLK_TCK')
     return [fields['MainPID'],inv,str(ticks)]
 def main():
-    paths=sys.argv[1:]; names=('xray.service','xray-bridge.service')
+    mode,*paths=sys.argv[1:]; names=('xray.service','xray-bridge.service')
+    assert mode in ('before','after') and len(paths)==2
+    after=mode=='after'
     start=offset()
     fields=[unit(name) for name in names]
     files=[file(path) for path in paths]
     clock=min(start,offset())
     bridge=fields[1]
     def active(clock):
-        runtime=[serve(fields[0],paths[0],files[0],clock)]
-        if bridge['ActiveState']=='active': runtime.append(serve(bridge,paths[1],files[1],clock))
+        runtime=[serve(fields[0],paths[0],files[0],clock,after)]
+        if bridge['ActiveState']=='active': runtime.append(serve(bridge,paths[1],files[1],clock,after))
         else:
             assert bridge['ActiveState']=='inactive' and bridge['SubState']=='dead' and bridge['MainPID']=='0'
             assert not bridge.get('ControlGroup')
@@ -119,15 +127,16 @@ try: main()
 except Exception: sys.exit(70)
 `;
 const {MAIN,BRIDGE}=require('./classicAppliedConfig');
-const peerProbeCommand=`exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c '${peerProbe.replaceAll("'","'\\''")}' ${MAIN} ${BRIDGE}`;
+const peerProbeCommand=`exec /usr/bin/timeout -k 1s 10s /usr/bin/env -i LC_ALL=C /usr/bin/python3 -I -B -c '${peerProbe.replaceAll("'","'\\''")}'`;
 const decimal=value=>typeof value==='string'&&/^[0-9]{1,24}(?![\s\S])/.test(value);
 const filePin=row=>Array.isArray(row)&&row.length===2&&sha(row[0])&&Array.isArray(row[1])&&row[1].length===5&&row[1].every(decimal);
 const runtimePin=row=>Array.isArray(row)&&row.length===3&&decimal(row[0])&&typeof row[1]==='string'&&
     /^[a-f0-9]{32}(?![\s\S])/.test(row[1])&&decimal(row[2]);
-async function observeDeletePeer(transport,expected){
+async function observeDeletePeer(transport,expected,phase){
+    if(!['before','after'].includes(phase))throw unproved();
     const observe=async()=>{
         if(await transport.verifyMainConnection()!==true)throw unproved();
-        const result=await transport.observeMain(peerProbeCommand);
+        const result=await transport.observeMain(`${peerProbeCommand} ${phase} ${MAIN} ${BRIDGE}`);
         if(result?.code!==0||result.stderr!==''||typeof result.stdout!=='string'||result.stdout.length>1024)throw unproved();
         const row=JSON.parse(result.stdout);
         if(!Array.isArray(row)||row.length!==3||!uuid(row[0])||!Array.isArray(row[1])||row[1].length!==2||
@@ -144,9 +153,11 @@ async function observeDeletePeer(transport,expected){
     return hash(before);
 }
 
-// Prove death only in the same kernel and /proc PID namespace with the exact
-// process birth. A container move, unavailable /proc or a different boot is
-// not a process-death certificate. No heartbeat/age heuristic is used.
+const {panelLifetimePin,validPanelLifetime}=require('./rebuildDeletePanelLifetime');
+const instance=randomUUID();
+// The same kernel must arbitrate both flocks. A volume copy may preserve file
+// metadata across hosts, so a different boot cannot prove the old panel exited.
+// PID fields are diagnostic; they are not a liveness heuristic.
 function kernel(){
     const boot=readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim();
     const namespace=readlinkSync('/proc/self/ns/pid');
@@ -160,28 +171,24 @@ function processBirth(pid){
     if(!/^\d+$/.test(match))throw unproved();
     return match;
 }
-const processPin=()=>({...kernel(),pid:process.pid,birth:processBirth(process.pid)});
+const processPin=()=>{
+    const lifetime=panelLifetimePin();
+    return {...kernel(),pid:process.pid,birth:processBirth(process.pid),instance,...(lifetime&&{lifetime})};
+};
 const validProcess=owner=>owner&&uuid(owner.boot)&&/^pid:\[\d+\]$/.test(owner.namespace)&&
-    Number.isSafeInteger(owner.pid)&&owner.pid>0&&typeof owner.birth==='string'&&/^\d+$/.test(owner.birth);
+    Number.isSafeInteger(owner.pid)&&owner.pid>0&&typeof owner.birth==='string'&&/^\d+$/.test(owner.birth)&&
+    (owner.instance===undefined||uuid(owner.instance))&&
+    (owner.lifetime===undefined||uuid(owner.instance)&&validPanelLifetime(owner.lifetime));
 function processGone(owner){
-    if(!validProcess(owner))return false;
-    try{
-        const {boot,namespace}=kernel();
-        if(boot!==owner.boot||namespace!==owner.namespace)return false;
-        try{return processBirth(owner.pid)!==owner.birth;}
-        catch(error){
-            if(error.code!=='ENOENT')return false;
-            // hidepid can present a live process as ENOENT in /proc. Signal
-            // zero checks existence without sending a signal to that process.
-            try{process.kill(owner.pid,0);return false;}
-            catch(probe){return probe.code==='ESRCH'&&isDeepStrictEqual(kernel(),{boot,namespace});}
-        }
-    }catch{return false;}
+    if(!validProcess(owner)||owner.instance===instance||!owner.lifetime||
+        !isDeepStrictEqual(owner.lifetime,panelLifetimePin()))return false;
+    try{return owner.boot===kernel().boot;}catch{return false;}
 }
 
 function validIntent(value){
     return value&&uuid(value.operationId)&&nodeId(value.linkId)&&sha(value.linkVersion)&&sha(value.stageDigest)&&validProcess(value.writer)&&
-        typeof value.drained==='boolean'&&['open','committing','committed'].includes(value.db)&&
+        typeof value.drained==='boolean'&&['open','committing','commit-fenced','committed'].includes(value.db)&&
+        (value.db!=='commit-fenced'||value.recoverer!==undefined)&&
         (value.recoverer===undefined||validProcess(value.recoverer))&&
         Array.isArray(value.nodes)&&value.nodes.length>1&&value.nodes.length<=16&&
         value.nodes.every(node=>node&&nodeId(node.nodeId)&&sha(node.before)&&sha(node.after)&&sha(node.card)&&
@@ -191,7 +198,8 @@ function validIntent(value){
             (value.db==='open'||node.phase==='done'))&&
         new Set(value.nodes.map(node=>node.nodeId)).size===value.nodes.length&&value.nodes.some(node=>node.bound);
 }
-const sameProcess=(a,b)=>isDeepStrictEqual(a,b);
+const sameProcess=(a,b)=>validProcess(a)&&validProcess(b)&&a.instance!==undefined&&a.instance===b.instance&&
+    a.boot===b.boot&&a.namespace===b.namespace&&a.pid===b.pid&&a.birth===b.birth;
 
 // Session-bound confirmation is for release only. Stage confirmations and
 // one-use node claims continue through the existing ordinary recovery panel.

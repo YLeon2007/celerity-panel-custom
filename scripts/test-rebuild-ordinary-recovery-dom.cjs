@@ -113,7 +113,7 @@ async function fixture({ lang = 'en', storage = new Map(), token = csrf, mainten
                 assert.equal(headers['X-Rebuild-Operation-Journal'], '1');
                 throw new Error('lost original Apply response');
             } else if (/\/(?:ordinary|delete)-recovery$/.test(path) && method === 'GET') reply = await recoveryGet?.(path);
-            else if (/\/(?:ordinary|delete)-recovery\//.test(path) && method === 'POST') reply = await recoveryPost?.(path);
+            else if (/\/(?:ordinary|delete)-recovery\//.test(path) && method === 'POST') reply = await recoveryPost?.(path,JSON.parse(body));
             else if (method !== 'GET' || !path.startsWith('/api/cascade/rebuild/operations/')) assert.fail(`unexpected request: ${method} ${path}`);
             const { data, status, type = 'application/json' } = reply ?? response({}, 404);
             return { status, url, redirected: false, headers: { get: () => type }, json: async () => data };
@@ -408,6 +408,41 @@ test('DELETE recovery shows original status, DB outcome and every named node in 
     }
 });
 
+test('a pending COMMIT has its own confirmation, leaves the tab guard, and cannot be mistaken for release', async () => {
+    for (const lang of ['ru','en']) {
+        const ui=await fixture({lang}), id=randomUUID(), fence=randomUUID(), unlock=randomUUID();
+        const record=deleteRecord(id,[{nodeId:one,state:'stop',reason:'DELETE_PANEL_UNGUARDED'}]);
+        let projection={...record,linkState:'unproved'};
+        assert.notEqual(fence,unlock);
+        await openDeleteRecovery(ui,record,()=>response(projection),(_path,body)=>{
+            if(body.confirmation===fence)return response({operationId:id,state:'commit-fenced'});
+            assert.equal(body.confirmation,unlock);
+            return response({operationId:id,state:'released',linkState:'not-committed'});
+        });
+        const {read,release,nodes,next,status}=ui.deleteUi;
+        assert.ok(nodes.textContent.includes(deleteCopy(lang,'reason.DELETE_PANEL_UNGUARDED')));
+        assert.equal(release.buttons.length,0);
+        projection={...projection,nodes:[{nodeId:one,state:'stop',reason:'DELETE_PANEL_BOOT_CHANGED'}]};
+        read.click(); await tick();
+        assert.ok(nodes.textContent.includes(deleteCopy(lang,'reason.DELETE_PANEL_BOOT_CHANGED')));
+        assert.equal(release.buttons.length,0);
+        projection={...record,linkState:'unproved',fencePending:true,releaseConfirmation:fence,
+            nodes:[{nodeId:one,state:'stop',reason:'DELETE_PEER_AFTER',profileState:'after'}]};
+        read.click(); await tick();
+        assert.equal(release.buttons[0].textContent,deleteCopy(lang,'fenceCommit'));
+        await release.buttons[0].click();
+        assert.equal(status.textContent,deleteCopy(lang,'commitFenced'));
+        assert.equal(release.buttons.length,0);
+        assert.ok(!next.textContent.includes(deleteCopy(lang,'released')));
+        projection={...projection,linkState:'not-committed',fencePending:undefined,releaseConfirmation:unlock};
+        read.click(); await tick();
+        assert.equal(release.buttons[0].textContent,deleteCopy(lang,'release'));
+        await release.buttons[0].click();
+        assert.ok(next.textContent.includes(deleteCopy(lang,'nextPreview')));
+        assert.deepEqual(ui.posts().map(x=>[x.path,x.body.confirmation]),[[`${deleteTarget(id)}/release`,fence],[`${deleteTarget(id)}/release`,unlock]]);
+    }
+});
+
 test('DELETE recovery rejects stale or unbound offers and reopens lost node and release replies with GET only', async () => {
     const ui = await fixture(), id = randomUUID(), linkState = 'not-committed';
     const record = deleteRecord(id, [{ nodeId: one, nodeName: 'Relay One' }, { nodeId: two, nodeName: 'Bridge Two' }]);
@@ -469,6 +504,7 @@ test('DELETE release withholds follow-up on a typed unknown, stop, wrong ID or c
     for (const [properties, refused] of [
         [{ state: 'unknown', reason: 'DELETE_RELEASE_UNKNOWN' }, false],
         [{ state: 'stop', reason: 'DELETE_RELEASE_UNPROVED' }, true],
+        [{ state: 'stop', reason: 'DELETE_PANEL_BOOT_CHANGED' }, true],
         [{ operationId: randomUUID(), state: 'released', linkState: 'not-committed' }, false],
         [{ state: 'released', linkState: 'committed' }, false],
     ]) {
@@ -487,6 +523,7 @@ test('DELETE release withholds follow-up on a typed unknown, stop, wrong ID or c
         inspect.click(); await tick();
         await release.buttons[0].click();
         assert.ok(status.textContent.includes(deleteCopy('en', refused ? 'releaseRefused' : 'releaseUnknown')));
+        if (refused) assert.ok(status.textContent.includes(deleteCopy('en', `reason.${properties.reason}`)));
         assert.ok(!next.textContent.includes(deleteCopy('en', 'nextPreview')));
         ui.journal.close(); await tick();
         inspect.click(); await tick();

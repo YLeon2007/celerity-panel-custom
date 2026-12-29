@@ -259,9 +259,15 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         if(!validDelete(first,id))return null;
         const {token,onlineDelete:intent}=first;
         const busy=()=>error('REBUILD_BUSY');
-        if(active.has(token)||recoveringDeletes.has(token)||!intent.drained&&!processGone(intent.writer))throw busy();
+        if(active.has(token)||recoveringDeletes.has(token))throw busy();
         const here=processPin();
-        if(intent.recoverer&&!sameProcess(intent.recoverer,here)&&!processGone(intent.recoverer))throw busy();
+        const requireExited=owner=>{
+            if(!owner.lifetime)throw error('DELETE_PANEL_UNGUARDED');
+            if(owner.boot!==here.boot)throw error('DELETE_PANEL_BOOT_CHANGED');
+            if(!processGone(owner))throw error('DELETE_PANEL_LIFETIME_UNPROVED');
+        };
+        if(!intent.drained)requireExited(intent.writer);
+        if(intent.recoverer&&!sameProcess(intent.recoverer,here))requireExited(intent.recoverer);
         recoveringDeletes.add(token);
         try{
             return await withIdleNodes(intent.nodes.map(row=>row.nodeId),async()=>{
@@ -282,8 +288,22 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                             row=await writeDelete(row,{...row.onlineDelete,recoverer:here});
                         await verify();
                         if(current()!==true)throw unproved();
+                    },async fenceCommit(current){
+                        if(!mutate||row.onlineDelete.db!=='committing'||row.onlineDelete.drained||
+                            !now()||current?.()!==true)throw unproved();
+                        // DELETE's transaction must write committed into this
+                        // exact singleton document. A majority-acknowledged
+                        // opposing write either wins the write conflict or
+                        // does not match a committed winner. Never infer abort
+                        // from a read of committing or from a timed-out write.
+                        await verify();
+                        if(current()!==true)throw unproved();
+                        row=await writeDelete(row,{...row.onlineDelete,db:'commit-fenced',recoverer:here});
+                        await verify();
+                        if(current()!==true)throw unproved();
                     },async remove(session){
-                        if(!mutate||!sameProcess(row.onlineDelete.recoverer,here)||!session?.inTransaction())throw unproved();
+                        if(!mutate||!sameProcess(row.onlineDelete.recoverer,here)||!session?.inTransaction()||
+                            row.onlineDelete.db==='committing'&&!row.onlineDelete.drained)throw unproved();
                         await verify(session);
                         if(!one(await store.deleteMany(exactLock(row),{session,collation}),'deletedCount'))throw unproved();
                     }});
@@ -591,7 +611,8 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         let completed=false, retained=false, callbackResult, noDispatchProof, terminalProof, unreachableRecord, releaseNodeQueues;
         const retain=()=>{retained=true;};
         if(onlineDelete===true&&!row.allowStaleUnlock&&!health)deleteOwners.set(retain,async(db,input)=>{
-            if(!sameDb(db)||!live||lost||retained||openingDelete||!validIntent(input)||!sameProcess(input.writer,processPin())||
+            const writer=processPin();
+            if(!sameDb(db)||!live||lost||retained||openingDelete||!validIntent(input)||!sameProcess(input.writer,writer)||
                 input.drained||input.db!=='open'||input.recoverer||input.nodes.some(node=>node.phase!=='ready'))throw unproved();
             const owns=input.nodes.map(node=>nodeLockVerifier(node.nodeId));
             const assert=()=>{if(!live||lost||retained||!owns.every(check=>check()))throw unproved();};
@@ -601,7 +622,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
             try{
                 await heartbeat;
                 assert();
-                deletePin=await writeDelete({...row,heartbeat:lastBeat},input);
+                deletePin=await writeDelete({...row,heartbeat:lastBeat},{...input,writer});
                 assert();
             }catch(error){retain();throw error;}
             const change=async(next,session)=>{

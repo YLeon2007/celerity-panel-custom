@@ -15,7 +15,7 @@ WORKDIR /app
 
 # Install runtime tools for Mongo backup/restore and TEST client proof.
 # Git, Bash and Docker CLI/Compose intentionally live only in the isolated updater image.
-RUN apk add --no-cache mongodb-tools libstdc++ libgcc curl
+RUN apk add --no-cache mongodb-tools libstdc++ libgcc curl flock
 
 # Копируем зависимости
 COPY package*.json ./

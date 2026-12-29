@@ -354,10 +354,13 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         const fromRecord=(id,record)=>({operationId:id,kind:'delete',status:record.status,updatedAt:record.updatedAt});
         const blocked=(id,record,reason)=>({...fromRecord(id,record),linkState:'unproved',
             nodes:record.nodes.map(({nodeId})=>({nodeId,state:'stop',reason}))});
+        const recoveryReason=(error,fallback)=>error.code==='REBUILD_BUSY'?'WRITER_BUSY':
+            ['DELETE_PANEL_LIFETIME_UNPROVED','DELETE_PANEL_UNGUARDED','DELETE_PANEL_BOOT_CHANGED'].includes(error.code)?error.code:fallback;
         async function database(intent,session){
             // If the writer died after arming but before a proved drain,
             // a Mongo commit can still be in flight. Absence of the marker
-            // alone is not evidence of an abort.
+            // alone is not evidence of an abort. An exact majority write of
+            // commit-fenced in the same row excludes a later original COMMIT.
             if(intent.db==='committing'&&!intent.drained)return null;
             if(intent.db==='committed'){
                 const query=Link.findById(intent.linkId).select('_id').read('primary').maxTimeMS(5000);
@@ -406,7 +409,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                             await usingTransports(transports,async()=>{
                                 if(!bound){
                                     await openDeletePeer(card,transports,verify);
-                                    peerProof=await observeDeletePeer(transports.get(nodeId),expectation);
+                                    peerProof=await observeDeletePeer(transports.get(nodeId),expectation,terminal);
                                     if(peerProof!==(terminal==='after'?row.peerAfter:row.peerBefore))throw unproved();
                                     await verify();
                                     return;
@@ -432,13 +435,15 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             }
             await verify();
             const known=outcome&&await database(intent).catch(()=>null)===outcome;
-            const proof=known&&hints.every(row=>row.terminal&&(outcome!=='committed'||row.terminal==='after'))?{outcome,linkId:intent.linkId,generation:fence.generation,
-                stageDigest:intent.stageDigest,profiles:hints.map(row=>[row.node.nodeId,row.terminal,row.peerProof??null])}:null;
+            const fencePending=!known&&intent.db==='committing'&&!intent.drained;
+            const proof=fencePending?{fenceCommit:true,generation:fence.generation,stageDigest:intent.stageDigest,linkId:intent.linkId}:
+                known&&hints.every(row=>row.terminal&&(outcome!=='committed'||row.terminal==='after'))?{outcome,linkId:intent.linkId,generation:fence.generation,
+                    stageDigest:intent.stageDigest,profiles:hints.map(row=>[row.node.nodeId,row.terminal,row.peerProof??null])}:null;
             return {...fromRecord(id,record),nodes:hints.map(({node})=>{
                 if(known)return node;
                 const {action,confirmation,...shown}=node;
                 return shown;
-            }),linkState:known?outcome:'unproved',linkId:intent.linkId,proof};
+            }),linkState:known?outcome:'unproved',linkId:intent.linkId,...(fencePending&&{fencePending}),proof};
         }
         const tickets=deleteReleaseTickets({
             async inspect(id,binding){
@@ -446,16 +451,21 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 if(!record)return null;
                 if(record.deleteRelease)return {...fromRecord(id,record),nodes:[],linkState:record.deleteRelease,released:true};
                 try{return await locked(id,false,fence=>census(id,record,fence,binding))??blocked(id,record,'RETAINED_LOCK');}
-                catch(error){return blocked(id,record,error.code==='REBUILD_BUSY'?'WRITER_BUSY':'OBSERVATION_UNPROVED');}
+                catch(error){return blocked(id,record,recoveryReason(error,'OBSERVATION_UNPROVED'));}
             },
             async release(id,proof,current,isCurrent,binding){
-                let commitAttempted=false;
+                let commitAttempted=false,fenceAttempted=false;
                 try{
                     return await locked(id,true,async fence=>{
                         const record=await readStages(id);
                         if(!record||!await current())throw unproved();
                         const fresh=await census(id,record,fence,binding);
                         if(!fresh||!isDeepStrictEqual(fresh.proof,proof)||!await current())throw unproved();
+                        if(proof.fenceCommit===true){
+                            fenceAttempted=true;
+                            await fence.fenceCommit(isCurrent);
+                            return {state:'commit-fenced'};
+                        }
                         await fence.claim(isCurrent);
                         await transactOnce(Link,Node,async session=>{
                             await fence.verify(session);
@@ -467,7 +477,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         return {state:'released',linkState:proof.outcome};
                     })??{state:'stop',reason:'RETAINED_LOCK'};
                 }catch(error){return commitAttempted?{state:'unknown',reason:'DELETE_RELEASE_UNKNOWN'}:
-                    {state:'stop',reason:error.code==='REBUILD_BUSY'?'WRITER_BUSY':'DELETE_RELEASE_UNPROVED'};}
+                    fenceAttempted?{state:'unknown',reason:'DELETE_COMMIT_FENCE_UNKNOWN'}:
+                    {state:'stop',reason:recoveryReason(error,'DELETE_RELEASE_UNPROVED')};}
             },
         });
         return {inspect:tickets.inspect,release:tickets.act,async act(id,binding,nodeId,action,confirmation,current,isCurrent){
@@ -475,7 +486,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 assertSelector(await readStages(id),fence.intent);
                 if(fence.intent.db!=='open'||await database(fence.intent)!=='not-committed'||!await current())throw unproved();
                 return scope.run({...fence,outcome:'not-committed'},()=>panel.act(id,binding,nodeId,action,confirmation,current,isCurrent));
-            });}catch(error){return {operationId:id,nodeId,state:'stop',reason:error.code==='REBUILD_BUSY'?'WRITER_BUSY':'OBSERVATION_UNPROVED'};}
+            });}catch(error){return {operationId:id,nodeId,state:'stop',reason:recoveryReason(error,'OBSERVATION_UNPROVED')};}
         }};
     }
     const ordinaryRelayPeers = (id, states, bindings, roles) => !states.has(id) && !bindings.has(id) &&
@@ -3318,7 +3329,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         if(bound)continue;
                         const card=removalCards.find(card=>String(card._id)===nodeId);
                         await openDeletePeer(card,peers,verifyApply);
-                        entry.peerBefore=await observeDeletePeer(peers.get(nodeId),before);
+                        entry.peerBefore=await observeDeletePeer(peers.get(nodeId),before,'before');
                         deletePeers.set(nodeId,{expected:entry.after});
                     }
                     for(const [nodeId,transport] of peers){
@@ -3403,7 +3414,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     await verifyApply();
                     await (bound?transport.putOrdinaryPair(pair,deleteId):transport.putPair(pair));
                     const peer=deletePeers.get(id);
-                    if(peer)peer.proof=await observeDeletePeer(transport,peer.expected);
+                    if(peer)peer.proof=await observeDeletePeer(transport,peer.expected,'after');
                     await deleteWriter.step(id,'sending','done',peer?.proof);
                     return;
                 }
@@ -3520,7 +3531,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 }else if(exactRemoval){
                     if(deleteWriter){
                         for(const [id,peer] of deletePeers){
-                            if(await observeDeletePeer(transports.get(id),peer.expected)!==peer.proof)throw unproved();
+                            if(await observeDeletePeer(transports.get(id),peer.expected,'after')!==peer.proof)throw unproved();
                         }
                         await deleteWriter.arm();
                     }
