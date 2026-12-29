@@ -20,8 +20,8 @@ import stat
 import struct
 
 
-RECOVERY_SLOT = 'five-recovery'
-EXERCISES = ('five-ordinary', 'five-insert', RECOVERY_SLOT)
+RECOVERY_SLOTS = ('five-recovery-apply', 'five-recovery-delete')
+EXERCISES = ('five-ordinary', 'five-insert', *RECOVERY_SLOTS)
 MAIN_DIR = Path('/etc/celerity/test-b-five/MAIN')
 SPENT_DIR = Path('/var/lib/celerity-test-b-five/spent')
 ROOT_UID = 0
@@ -174,8 +174,8 @@ def _source(commit, tree, backend, exercise):
 
 def _slot(source):
     exercise = source['exercise']
-    if exercise == RECOVERY_SLOT:
-        return RECOVERY_SLOT
+    if exercise in RECOVERY_SLOTS:
+        return exercise
     if exercise == INSERT_SLOT:
         if source['commit'] == ORIGINAL_INSERT:
             _need(source['tree'] == ORIGINAL_INSERT_TREE, 'FIVE_SOURCE')

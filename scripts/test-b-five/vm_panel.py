@@ -959,6 +959,36 @@ def health_ps(children):
         return b'guest ps unavailable\n'
 
 
+def recovery_cleanup(cleanup, code, children, owner, paths, waits, progress):
+    from vm_recovery_panel import reap_owned
+
+    cleanup.attempt('progress', progress, 'CLEANUP')
+    if owner is not None:
+        # A partially constructed owner may not yet be in `children`.
+        if code is None and cleanup.attempt('panel-poll', owner.poll) is not None:
+            code = 'FIVE_RECOVERY_PROCESS_GONE'
+        rc = cleanup.attempt('panel-owner-close', owner.close, cleanup=cleanup)
+        if type(rc) is int:
+            waits['panel'] = rc
+    stores = {name: children[name] for name in ('mongo', 'redis') if name in children}
+    forced, reaped = reap_owned(cleanup, stores, min(scaled(5), max(0, cleanup.left()-scaled(2))))
+    waits.update(reaped)
+    for name, was_running in forced.items():
+        if not was_running and code is None:
+            code = 'PANEL_CHILD_EXIT_'+name.upper()
+
+    closed = cleanup.attempt('listeners', lambda: not any(listeners(PORTS.values()).values())) is True
+    for path in paths:
+        cleanup.attempt('remove-directory', shutil.rmtree, path)
+    remaining = [cleanup.attempt('stat-directory', path.exists) for path in paths]
+    removed = all(exists is False for exists in remaining)
+    # Only actual creator waits count. Never replace a missing wait with zero.
+    all_waited = waits.keys() == children.keys()
+    if cleanup.errors or not all_waited:
+        code = code or 'FIVE_RECOVERY_CLEANUP_UNKNOWN'
+    return code, closed and removed and all_waited and not cleanup.errors
+
+
 def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: None, cancelled=lambda: False,
           exercise=None, exercise_environment=None, report_log=None, report_http_error=None, setup_identity=False,
           onboarding_wizard=False, release_environment=None, recovery=False):
@@ -976,6 +1006,8 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
     need(not onboarding_wizard or setup_identity, 'PANEL_WIZARD_SCOPE')
     need(type(recovery) is bool and (not recovery or (exercise is not None and not setup_identity and
          release_environment is None and app == Path('/app') and os.geteuid() == 0)), 'FIVE_RECOVERY_SCOPE')
+    if recovery:
+        from vm_recovery_panel import Cleanup, NamespaceChild, RecoveryPanel, Volume, refresh_auth
     agent_env = {'CC_AGENT_OFFLINE_KIT_DIR': '/var/lib/c3-testb-agent'}
     need((setup_identity and exercise is not None and exercise_environment == agent_env) or
          (not setup_identity and (exercise_environment is None or (exercise is not None and exercise_environment == {
@@ -996,6 +1028,7 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
     state.mkdir(mode=0o700)
     children, waits, writable = {}, {}, []
     end = time.monotonic() + timeout
+    cleanup = Cleanup(end) if recovery else None
     phase_end = end
     stage = 'STATE'
     health_state = 'NO_REPLY'
@@ -1032,6 +1065,8 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
             child = sp.Popen([runtime/path, *args], cwd=app, env=env, umask=0o077,
                              user=run_uid, group=run_uid, extra_groups=() if run_uid is not None else None,
                              stdin=sp.PIPE if data is not None else sp.DEVNULL, stdout=out, stderr=out)
+            if recovery:
+                children[name] = child  # register before the log's close
         children[name] = child
         if data is not None:
             assert child.stdin is not None
@@ -1066,8 +1101,14 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
         state.chmod(0o711)
         mongo_dir, redis_dir, home, tmp = [directory(state/key) for key in ('mongo', 'redis', 'home', 'tmp')]
         for path in (app/'data', app/'logs', app/'backups'):
-            directory(path)
-            writable.append(path)
+            if recovery:
+                path.mkdir(mode=0o700)
+                writable.append(path)  # register before chown can fail
+                if run_uid is not None:
+                    os.chown(path, run_uid, run_uid)
+            else:
+                directory(path)
+                writable.append(path)
         env = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'HOME': str(home), 'TMPDIR': str(tmp)}
         member, identity = f"{LO}:{PORTS['mongo']}", secrets.token_hex(12)
         rs, db = 'testb_'+identity, 'c3_testb_'+identity
@@ -1116,8 +1157,6 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
                **({'C3_REBUILD_RELAY_RESERVE': '1'} if exercise is not None and not setup_identity else {}),
                **(exercise_environment or {}), **release_env}
         if recovery:
-            from vm_recovery_panel import NamespaceChild, RecoveryPanel, Volume, refresh_auth
-
             volume = Volume(app/'data', run_uid)
             def open_panel():
                 return NamespaceChild([runtime/'bin/node', runtime/'bootstrap.cjs', 'serve'], app, run_uid,
@@ -1126,7 +1165,7 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
                 for name in ('mongo', 'redis'):
                     owned(children[name], name)
             recovery_panel = RecoveryPanel(open_panel, volume, budget, lambda child: owned(child, 'panel'),
-                                           lambda: not listeners([PORTS['panel']])[PORTS['panel']], peers, cuts=2)
+                                           lambda: not listeners([PORTS['panel']])[PORTS['panel']], peers, cuts=1)
             recovery_panel.start()
             children['panel'] = recovery_panel
         else:
@@ -1267,75 +1306,80 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
             except _ExerciseRefusal as exc:
                 code = str(exc) if re.fullmatch(r'PANEL_EXERCISE_[A-Z_]+', str(exc)) else 'PANEL_EXERCISE_FAILED'
             finally:
-                session._close()
+                if cleanup is not None:
+                    cleanup.attempt('session-close', session._close)
+                    session._recovery_panel = session._recovery_remaining = session._recovery_bind_observer = None
+                else:
+                    session._close()
     except Exception as exc:
         # No arbitrary exception or process output in the terminal receipt.
         code = (str(exc) if type(exc) is RuntimeError and (re.fullmatch(r'PANEL_[A-Z0-9_]+', str(exc)) or
                  recovery and re.fullmatch(r'FIVE_RECOVERY_[A-Z0-9_]{1,66}', str(exc)))
                 else f'PANEL_{stage}_{type(exc).__name__.upper()}')
     finally:
-        HTTP_ERRORS.reset(http_capture)
-        if code and not cancelled() and stage in ('BOOTSTRAP', 'HEALTH') and report_log is not None:
-            if stage == 'HEALTH' and code.startswith('PANEL_TIMEOUT_HEALTH'):
+        if cleanup is not None:
+            cleanup.limit(scaled(EXERCISE_CLEANUP_RESERVE))
+            cleanup.attempt('http-context', HTTP_ERRORS.reset, http_capture)
+            if report_log is not None and cleanup.attempt('cancelled', cancelled) is not True:
+                if code and stage in ('BOOTSTRAP', 'HEALTH'):
+                    if code.startswith('PANEL_TIMEOUT_HEALTH') and cleanup.left() >= scaled(3):
+                        cleanup.attempt('health-log', lambda: report_log('health-ps', health_ps(children)))
+                    for name in ('bootstrap', 'panel'):
+                        cleanup.attempt(name+'-log', lambda: report_log(name, log_tail(state/(name+'.log'), private)))
+                if stage == 'EXERCISE':
+                    cleanup.attempt('exercise-log', lambda: report_log('panel', log_tail(state/'panel.log', private, prefix=TRACE_MARKERS)))
+            code, disposed = recovery_cleanup(cleanup, code, children, recovery_panel, (*writable, state), waits, progress)
+        else:
+            HTTP_ERRORS.reset(http_capture)
+            if code and not cancelled() and stage in ('BOOTSTRAP', 'HEALTH') and report_log is not None:
+                if stage == 'HEALTH' and code.startswith('PANEL_TIMEOUT_HEALTH'):
+                    try:
+                        report_log('health-ps', health_ps(children))
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+                for name in ('bootstrap', 'panel'):
+                    try:
+                        report_log(name, log_tail(state/(name+'.log'), private))
+                    except (OSError, RuntimeError, ValueError):
+                        # Log export must never erase the original refusal or skip reaping.
+                        pass
+            if not cancelled() and stage == 'EXERCISE' and report_log is not None:
                 try:
-                    report_log('health-ps', health_ps(children))
+                    report_log('panel', log_tail(state/'panel.log', private, prefix=TRACE_MARKERS))
                 except (OSError, RuntimeError, ValueError):
                     pass
-            for name in ('bootstrap', 'panel'):
-                try:
-                    report_log(name, log_tail(state/(name+'.log'), private))
-                except (OSError, RuntimeError, ValueError):
-                    # Log export must never erase the original refusal or skip reaping.
-                    pass
-        if not cancelled() and stage == 'EXERCISE' and report_log is not None:
-            try:
-                report_log('panel', log_tail(state/'panel.log', private, prefix=TRACE_MARKERS))
-            except (OSError, RuntimeError, ValueError):
-                pass
-        try:
             progress('CLEANUP')
-        except Exception:
-            if not recovery:
-                raise
-            code = code or 'FIVE_RECOVERY_CLEANUP_REPORT'
-        panel_closed = True
-        if recovery_panel is not None:
-            try:
-                if code is None and recovery_panel.poll() is not None:
-                    code = 'FIVE_RECOVERY_PROCESS_GONE'
-                panel_wait = recovery_panel.close()
-                if panel_wait is not None:
-                    waits['panel'] = panel_wait
-            except Exception:
-                panel_closed = False
-                code = code or 'FIVE_RECOVERY_CLEANUP_UNKNOWN'
-        # Stop the app before its stores, but give the stores one shared
-        # grace rather than stacking identical waits against the serial cutoff.
-        batches = (('mongo', 'redis'),) if recovery_panel is not None else (('panel',), ('mongo', 'redis'))
-        for names in batches:
-            batch = {name: children[name] for name in names if name in children}
-            for name, child in batch.items():
-                if child.poll() is None:
-                    child.terminate()
-                elif code is None:
-                    code = 'PANEL_CHILD_EXIT_'+name.upper()
-            cutoff = time.monotonic() + scaled(5)
-            while time.monotonic() < cutoff and any(child.poll() is None for child in batch.values()):
-                time.sleep(.05)
-            for child in batch.values():
-                if child.poll() is None:
-                    child.kill()
-            cutoff = time.monotonic() + scaled(2)
-            for name, child in batch.items():
-                waits[name] = child.wait(timeout=max(0, cutoff-time.monotonic()))
-        closed = panel_closed and not any(listeners(PORTS.values()).values())
-        for path in (*writable, state):
-            try:
-                shutil.rmtree(path)
-            except OSError:
-                closed = False
-        disposed = closed and not any(path.exists() for path in (*writable, state))
-    if code or not disposed or any(waits.values()):
+            # Stop the app before its stores, but give the stores one shared
+            # grace rather than stacking identical waits against the serial cutoff.
+            for names in (('panel',), ('mongo', 'redis')):
+                batch = {name: children[name] for name in names if name in children}
+                for name, child in batch.items():
+                    if child.poll() is None:
+                        child.terminate()
+                    elif code is None:
+                        code = 'PANEL_CHILD_EXIT_'+name.upper()
+                cutoff = time.monotonic() + scaled(5)
+                while time.monotonic() < cutoff and any(child.poll() is None for child in batch.values()):
+                    time.sleep(.05)
+                for child in batch.values():
+                    if child.poll() is None:
+                        child.kill()
+                cutoff = time.monotonic() + scaled(2)
+                for name, child in batch.items():
+                    waits[name] = child.wait(timeout=max(0, cutoff-time.monotonic()))
+            closed = not any(listeners(PORTS.values()).values())
+            for path in (*writable, state):
+                try:
+                    shutil.rmtree(path)
+                except OSError:
+                    closed = False
+            disposed = closed and not any(path.exists() for path in (*writable, state))
+    if cleanup is not None:
+        if code or not disposed or any(waits.values()):
+            refused = Refusal(code or 'PANEL_DISPOSAL', waits, disposed)
+            cleanup.finish(refused)
+            raise refused
+    elif code or not disposed or any(waits.values()):
         raise Refusal(code or 'PANEL_DISPOSAL', waits, disposed)
     assert result is not None
     return {**result, 'waits': waits, 'disposed': disposed}

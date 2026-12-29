@@ -46,7 +46,8 @@ RECOVERY_SOURCES = frozenset(SOURCE_PREFIX + name + '.py' for name in (
     'vm_five_recovery vm_recovery_wire vm_recovery_panel').split())
 RECOVERY_ROSTER = FIVE_P_ROSTER | RECOVERY_SOURCES
 RECOVERY_KINDS = frozenset(('five-recovery-book', 'five-recovery-step'))
-RECOVERY_SCHEMA = 'c3-test-b-five-recovery/v1'
+RECOVERY_SCHEMA = 'c3-test-b-five-recovery/v2'
+RECOVERY_OPERATIONS = ('apply','delete')
 MANAGED_R2_UNIT = 'managed_r2_unit'
 # The boot worker cannot import from the exercise directory before verifying it.
 MANAGED_SOURCES = {SOURCE_PREFIX + name + '.py' for name in (
@@ -777,7 +778,7 @@ def activation_args(line, manifest, ssh_challenge=None):
     recovery = type(data) is dict and 'fiveRecovery' in data
     if recovery or RECOVERY_SOURCES.intersection(manifest['files']):
         data = recovery_object(line[9:])
-        need(recovery and data['fiveRecovery'] is True and not continuation and recovery_scope(manifest),
+        need(recovery and data['fiveRecovery'] in RECOVERY_OPERATIONS and not continuation and recovery_scope(manifest),
              'FIVE_RECOVERY_SCOPE')
     fields = {'nonce', 'budget', 'roles', 'seeds', 'sshChallenge', 'relay', 'hostBoot'}
     need(type(data) is dict and data.keys() == fields | ({'l2tpInstallContinuation'} if continuation else set()) |
@@ -1226,8 +1227,9 @@ def insert_case(case, evidence):
     return case
 
 
-def recovery_case(case, evidence):
-    need(type(case) is dict and case.keys() == {'schema', 'bookSha256'} and
+def recovery_case(case, evidence, *, operation):
+    need(operation in RECOVERY_OPERATIONS and type(case) is dict and
+         case.keys() == {'schema', 'bookSha256', 'operation'} and case['operation'] == operation and
          case['schema'] == RECOVERY_SCHEMA and literal(SHA, case['bookSha256']) and
          [pin for pin, kind in evidence.items() if kind == 'five-recovery-book'] == [case['bookSha256']],
          'FIVE_RECOVERY_CASE')
@@ -1250,7 +1252,7 @@ def run_activation(panel, data, manifest, session, rpc, emit):
     insertion = bool(INSERT_SOURCES.intersection(files))
     recovery = bool(RECOVERY_SOURCES.intersection(files))
     if recovery or 'fiveRecovery' in data:
-        need(data.get('fiveRecovery') is True and recovery_scope(manifest) and not context.l2tp_install_continuation,
+        need(data.get('fiveRecovery') in RECOVERY_OPERATIONS and recovery_scope(manifest) and not context.l2tp_install_continuation,
              'FIVE_RECOVERY_SCOPE')
     if insertion:
         need(manifest['role'] == 'P' and INSERT_ROSTER == {name for name in files if name.startswith(SOURCE_PREFIX)} and
@@ -1258,7 +1260,9 @@ def run_activation(panel, data, manifest, session, rpc, emit):
     if recovery:
         expose_exercise_sources(panel, manifest)
         context._recovery_verified = True
-        case = recovery_case(importlib.import_module('vm_five_recovery').activate(session, context), context._evidence)
+        operation = data['fiveRecovery']
+        case = recovery_case(importlib.import_module('vm_five_recovery').activate(session, context, operation),
+                             context._evidence, operation=operation)
         need(not context._spent, 'FIVE_RECOVERY_FABRIC')
         emit(serial_frame('PANEL_CASE', {'nonce': data['nonce'], 'case': case}))
         return
@@ -1322,7 +1326,7 @@ def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None,
 
     try:
         if recovery or (activation is not None and 'fiveRecovery' in activation):
-            need(activation is not None and activation.get('fiveRecovery') is True and recovery_scope(manifest) and
+            need(activation is not None and activation.get('fiveRecovery') in RECOVERY_OPERATIONS and recovery_scope(manifest) and
                  not activation.get('l2tpInstallContinuation', False), 'FIVE_RECOVERY_SCOPE')
         need(not managed or (activation is not None and not identity), 'PANEL_ACTIVATION_MODE')
         if activation is not None:

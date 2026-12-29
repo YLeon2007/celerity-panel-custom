@@ -1,19 +1,43 @@
-"""Only the admitted five-recovery worker owns this two-cut exercise."""
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as JoinTimeout
+"""Each admitted recovery worker runs one cut on one original PPP session."""
+from concurrent.futures import Future, TimeoutError as JoinTimeout
 import json
-from threading import get_ident
+from threading import Thread, get_ident
 import time
 from uuid import uuid4
 
 from vm_recovery_panel import valid_pin
 from vm_recovery_wire import PHASES, Wire, encode, sha, literal, UUID, SHA, OID
 from vm_timing import scaled
+from vm_guest import RECOVERY_SCHEMA as SCHEMA
 
-SCHEMA = 'c3-test-b-five-recovery/v1'
-STEPS = ('opening','edited',*(kind+'-'+step for kind in ('apply','delete') for step in
-         ('preview','down','restarted','action','released','new-preview','settled')))
-PPP_LABELS = ('census-before','census-after','before-capture','after-capture',*STEPS,'verified')
+PHASE_STEPS = ('preview','down','restarted','action','released','new-preview','settled')
+EPISODE_SECONDS = {'apply':449, 'delete':353}
+PPP_RESERVE = 30
+
+
+def steps_for(kind):
+    need(kind in EPISODE_SECONDS, 'CASE_OPERATION')
+    prefix = ('opening','edited') if kind=='apply' else ('opening',)
+    return (*prefix, *(kind+'-'+step for step in PHASE_STEPS))
+
+
+def ppp_step(label):
+    return 'scenario-opening' if label=='opening' else label
+
+
+def ppp_labels(kind):
+    return ('census-before','census-after','before-capture','after-capture',
+            *(ppp_step(label) for label in steps_for(kind)), 'verified')
+
+
+def admit_window(operations, remaining):
+    need(len(operations) in (1,2) and all(k in EPISODE_SECONDS for k in operations), 'CASE_OPERATION')
+    need(remaining >= scaled(PPP_RESERVE+sum(EPISODE_SECONDS[k] for k in operations)),
+         'BUDGET_BEFORE_SECOND_CUT' if len(operations)==2 else 'BUDGET_BEFORE_CUT')
+
+
 LANES = ('default','geo','ppp')
+PROBE_STEPS = ('opening','down','action','settled')
 EFFECTS = {'opening':set(),'edited':{'edit'},'preview':{'preview'},'down':{'cut','journal','eof','sentNs','eofNs','cutBeforeNs','cutAfterNs'},
            'restarted':{'panel','report'},'action':{'actions','seen','unlock'},'released':{'release'},
            'new-preview':{'preview'},'settled':{'ack'}}
@@ -56,20 +80,47 @@ def result_of(future, remaining=None):
         raise RuntimeError('FIVE_RECOVERY_RECEIPT_LOST') from None
 
 
+def dispatch_worker(handle):
+    result = Future()
+
+    def work():
+        try:
+            result.set_result(handle())
+        except BaseException as exc:
+            result.set_exception(exc)
+
+    thread = Thread(target=work, name='five-recovery-http', daemon=True)
+    thread.start()
+    return result, thread
+
+
+def cancel_dispatch(handle, thread, deadline):
+    # Closing the original socket is never an EOF witness. No executor exit
+    # waiting on the transport's much longer default HTTP timeout.
+    try:
+        handle.abort()
+    finally:
+        thread.join(max(0,min(scaled(2),deadline-time.monotonic())))
+
+
+def expect_pending(handle, received):
+    need(getattr(handle,'eof_ns',None) is None, 'CUT_UNPROVED')
+    if received.done():
+        reply = result_of(received)
+        need(type(reply) is dict and reply.get('status')=='succeeded','RECEIPT_LOST')
+        need(False,'FINISHED_BEFORE_CUT')
+
+
 def acquire_journal(wire, handle, received, gate, end):
     while True:
         gate()
-        if received.done():
-            reply = result_of(received)
-            need(type(reply) is dict and reply.get('status')=='succeeded','RECEIPT_LOST')
-            need(False,'FINISHED_BEFORE_CUT')
+        expect_pending(handle, received)
         if time.monotonic() >= end:
             need(False,'JOURNAL_MISSING')
         if handle.sent_ns is not None:
             proof = wire.journal(handle.operation_id)
             if proof is not None and proof['state'] in PHASES[:4] and proof.get('writer') is not None:
-                if received.done():
-                    continue
+                expect_pending(handle, received)
                 return proof
         time.sleep(.035)
 
@@ -129,85 +180,94 @@ def check_traffic(rows, xray, read_end):
 def validate_proof(row):
     need(type(row) is dict,'EVIDENCE_SHAPE')
     if row.get('kind')=='five-recovery-book':
-        need(row.keys()=={'kind','schema','steps','ppp','target','r1'} and row['schema']==SCHEMA and
+        need(row.keys()=={'kind','schema','steps','ppp','target','r1','operation'} and row['schema']==SCHEMA and
+             row['operation'] in EPISODE_SECONDS and
              literal(OID,row['target']) and literal(OID,row['r1']) and row['r1']!=row['target'] and
-             type(row['steps']) is list and len(row['steps'])==len(STEPS) and
-             all(literal(SHA,x) for x in row['steps']) and len(set(row['steps']))==len(STEPS),'BOOK_SHAPE')
+             type(row['steps']) is list and len(row['steps'])==len(steps_for(row['operation'])) and
+             all(literal(SHA,x) for x in row['steps']) and len(set(row['steps']))==len(row['steps']),'BOOK_SHAPE')
         return True
     need(row.get('kind')=='five-recovery-step' and row.keys()=={'kind','label','state','effect','traffic','atNs'} and
-         row['label'] in STEPS and type(row['effect']) is dict and row['effect'].keys()==EFFECTS[form(row['label'])] and
+         any(row['label'] in steps_for(k) for k in EPISODE_SECONDS) and type(row['effect']) is dict and row['effect'].keys()==EFFECTS[form(row['label'])] and
          timed(row['atNs']),'STEP_SHAPE')
     check_state(row['state'])
     times = wire_ns(row['state']['readNs'])
-    last = check_traffic(row['traffic'],row['state']['xray'],times[1])
+    last = times[1]
+    if form(row['label']) in PROBE_STEPS:
+        last = check_traffic(row['traffic'],row['state']['xray'],last)
+    else:
+        need(row['traffic']==[], 'TRAFFIC_ROSTER')
     need(row['atNs'][0]<=times[0] and last<=row['atNs'][1],'STEP_ORDER')
     return True
 
 
 def validate_book(case, load):
     from r1_ppp_runner import validate_identity
-    need(type(case) is dict and case.keys()=={'schema','bookSha256'} and case['schema']==SCHEMA and
+    need(type(case) is dict and case.keys()=={'schema','bookSha256','operation'} and case['schema']==SCHEMA and
+         case['operation'] in EPISODE_SECONDS and
          literal(SHA,case['bookSha256']),'CASE_SHAPE')
     book=load(case['bookSha256'],'five-recovery-book')
     validate_proof(book)
+    kind = case['operation']
+    need(book['operation']==kind, 'CASE_OPERATION')
     rows=[load(pin,'five-recovery-step') for pin in book['steps']]
     nonces=set(); last=0
-    for name,row in zip(STEPS,rows):
+    for name,row in zip(steps_for(kind),rows):
         validate_proof(row)
         need(row['label']==name and last<row['atNs'][0] and not any(x['nonce'] in nonces for x in row['traffic']), 'STEP_ORDER')
         last=row['atNs'][1]
         nonces.update(x['nonce'] for x in row['traffic'])
         if row['state']['link'] is not None:
             need(row['state']['link']['id']==book['target'] and row['state']['link']['source']==book['r1'],'LINK_SCOPE')
-    opening,edit=rows[:2]
-    need(opening['effect']=={} and edit['effect']['edit']['operationId']==edit['state']['status']['operationId'] and
-         edit['state']['link']['edited'] is True and opening['state']['xray']==edit['state']['xray'],'EDIT_JOIN')
-    footprints=[]; operations=set()
+    opening=rows[0]
+    need(opening['effect']=={} and opening['state']['link'] and opening['state']['link']['edited'] is False and
+         opening['state']['lock']=={'locked':False} and opening['state']['status']['status']=='succeeded', 'OPENING_JOIN')
+    prior=opening
+    if kind=='apply':
+        prior=rows[1]
+        need(prior['effect']['edit']['operationId']==prior['state']['status']['operationId'] and
+             prior['state']['link']['edited'] is True and opening['state']['xray']==prior['state']['xray'],'EDIT_JOIN')
     ppp=book['ppp']; checkpoints=ppp['checkpoints']
-    for i,kind in enumerate(('apply','delete')):
-        prior=edit if i==0 else rows[8]
-        preview,down,restart,action,release,new,final=rows[2+i*7:9+i*7]
-        effect=down['effect']; kill=effect['cut']; old=kill['old']; current=restart['effect']['panel']
-        kill_guard(kill,old)
-        need(valid_pin(current) and old['boot']==current['boot']==ppp['pBoot'] and
-             old['data']==current['data'] and old['lock']==current['lock'] and
-             all(old[k]!=current[k] for k in ('pid','namespace')) and old['start']<current['start'], 'SUCCESSOR')
-        footprints.append((old,current))
-        op=down['state']['status']['operationId']; end_op=final['state']['status']['operationId']; j=effect['journal']
-        if down['state']['lock']['locked'] is not True:
-            need(False,'EARLY_UNLOCK')
-        need(j['operationId']==op and j['stageId']==down['state']['journal']['stageId'] and
-             j['boot']==down['state']['journal']['boot']==ppp['r1Boot'] and j['state'] in PHASES[:4] and j['writer'] and
-             effect['sentNs']<effect['cutBeforeNs']<=kill['signalNs'][0]<kill['signalNs'][1]<=effect['eofNs']<=down['atNs'][0] and
-             kill['signalNs'][1]<=effect['cutAfterNs']<=down['atNs'][0] and
-             down['state']['status']['status'] in ('running','unknown') and
-             restart['state']['journal']['originalWriterGone'] is True and
-             restart['effect']['report']['operationId']==op and
-             all(x['state']['status']['operationId']==op for x in (restart,action,release,new)), 'CUT_JOIN')
-        ack(effect['eof'],kind,op,'eof'); ack(final['effect']['ack'],kind,end_op,'succeeded')
-        further={op,end_op,preview['effect']['preview']['operationId'],new['effect']['preview']['operationId']}
-        need(len(further)==4 and operations.isdisjoint(further) and
-             all(literal(UUID,x) for x in further) and all(x['effect']['preview']['linkId']==book['target'] for x in (preview,new)), 'PREVIEW_JOIN')
-        operations |= further
-        need(action['effect']['actions'] and len(action['effect']['actions'])<=2 and
-             len(action['effect']['seen'])==len(action['effect']['actions']) and
-             all(x['operationId']==op and x['nodeId']==book['r1'] for x in action['effect']['actions']) and
-             action['state']['journal']['state'] in PHASES[4:] and
-             release['state']['lock']==new['state']['lock']==final['state']['lock']=={'locked':False} and
-             final['state']['status']['status']=='succeeded','ACTION_RELEASE_JOIN')
-        need(all(x['state']['link']==prior['state']['link'] for x in (preview,down,restart,action,release,new)), 'EARLY_LINK_CHANGE')
-        if kind=='delete':
-            lock=down['state']['lock']; require_retained(action['state'])
-            need(lock.get('kind')=='online-delete' and lock.get('operationId')==op and lock.get('linkId')==book['target'] and
-                 all(x['lock']==action['state']['lock'] for x in action['effect']['seen']) and
-                 action['state']['lock']['ownerSha256']==restart['state']['lock']['ownerSha256']==lock['ownerSha256'] and
-                 release['effect']['release']==dict(operationId=op,state='released',linkState='not-committed') and
-                 final['state']['link'] is None and final['state']['xray']['geoListener']=='absent','DELETE_JOIN')
-        else:
-            need(release['effect']['release']==dict(operationId=op,state='locally-settled') and
-                 action['effect']['unlock']=={'locked':False} and final['state']['link']['edited'] is False,'APPLY_JOIN')
-    need(footprints[0][1]==footprints[1][0] and footprints[0][0]['namespace']!=footprints[1][1]['namespace'], 'PANEL_CHAIN')
-    labels=('opening',*PPP_LABELS,'closing')
+    preview,down,restart,action,release,new,final=rows[-len(PHASE_STEPS):]
+    effect=down['effect']; kill=effect['cut']; old=kill['old']; current=restart['effect']['panel']
+    kill_guard(kill,old)
+    need(valid_pin(current) and old['boot']==current['boot']==ppp['pBoot'] and
+         old['data']==current['data'] and old['lock']==current['lock'] and
+         all(old[k]!=current[k] for k in ('pid','namespace')) and old['start']<current['start'], 'SUCCESSOR')
+    op=down['state']['status']['operationId']; end_op=final['state']['status']['operationId']; j=effect['journal']
+    if down['state']['lock']['locked'] is not True:
+        need(False,'EARLY_UNLOCK')
+    need(effect['sentNs']<effect['cutBeforeNs']<=kill['signalNs'][0]<kill['signalNs'][1]<=effect['eofNs']<=down['atNs'][0],
+         'CUT_UNPROVED')
+    need(j['operationId']==op and j['stageId']==down['state']['journal']['stageId'] and
+         j['boot']==down['state']['journal']['boot']==ppp['r1Boot'] and j['state'] in PHASES[:4] and j['writer'] and
+         kill['signalNs'][1]<=effect['cutAfterNs']<=down['atNs'][0] and
+         down['state']['status']['status'] in ('running','unknown') and
+         restart['state']['journal']['originalWriterGone'] is True and
+         restart['effect']['report']['operationId']==op and
+         all(x['state']['status']['operationId']==op for x in (restart,action,release,new)), 'CUT_JOIN')
+    ack(effect['eof'],kind,op,'eof'); ack(final['effect']['ack'],kind,end_op,'succeeded')
+    further={op,end_op,preview['effect']['preview']['operationId'],new['effect']['preview']['operationId']}
+    need(len(further)==4 and opening['state']['status']['operationId'] not in further
+         and prior['state']['status']['operationId'] not in further and
+         all(literal(UUID,x) for x in further) and all(x['effect']['preview']['linkId']==book['target'] for x in (preview,new)), 'PREVIEW_JOIN')
+    need(action['effect']['actions'] and len(action['effect']['actions'])<=2 and
+         len(action['effect']['seen'])==len(action['effect']['actions']) and
+         all(x['operationId']==op and x['nodeId']==book['r1'] for x in action['effect']['actions']) and
+         action['state']['journal']['state'] in PHASES[4:] and
+         release['state']['lock']==new['state']['lock']==final['state']['lock']=={'locked':False} and
+         final['state']['status']['status']=='succeeded','ACTION_RELEASE_JOIN')
+    need(all(x['state']['link']==prior['state']['link'] for x in (preview,down,restart,action,release,new)), 'EARLY_LINK_CHANGE')
+    if kind=='delete':
+        lock=down['state']['lock']; require_retained(action['state'])
+        need(lock.get('kind')=='online-delete' and lock.get('operationId')==op and lock.get('linkId')==book['target'] and
+             all(x['lock']==action['state']['lock'] for x in action['effect']['seen']) and
+             action['state']['lock']['ownerSha256']==restart['state']['lock']['ownerSha256']==lock['ownerSha256'] and
+             release['effect']['release']==dict(operationId=op,state='released',linkState='not-committed') and
+             final['state']['link'] is None and final['state']['xray']['geoListener']=='absent','DELETE_JOIN')
+    else:
+        need(release['effect']['release']==dict(operationId=op,state='locally-settled') and
+             action['effect']['unlock']=={'locked':False} and final['state']['link']['edited'] is False,'APPLY_JOIN')
+    labels=('opening',*ppp_labels(kind),'closing')
     need(tuple(x['label'] for x in checkpoints)==labels and type(ppp['sshExit']) is int and ppp['sshExit']==0 and
          literal(SHA,ppp['r1SourceSha256']) and ppp['callerIntentNs']<checkpoints[0]['callerBeforeNs'] and
          checkpoints[-1]['callerAfterNs']<=ppp['callerJoinedNs'],'PPP_BOOK')
@@ -216,7 +276,7 @@ def validate_book(case, load):
          all(a['guestNs']<b['guestNs'] and a['callerBeforeNs']<=a['callerAfterNs']<b['callerBeforeNs']
              for a,b in zip(checkpoints,checkpoints[1:])), 'PPP_ORDER')
     for x,y in zip(rows,checkpoints[5:-2]):
-        need(x['label']==y['label'] and x['atNs'][0]<=y['callerBeforeNs']<=y['callerAfterNs']<=x['atNs'][1],'PPP_STEP')
+        need(ppp_step(x['label'])==y['label'] and x['atNs'][0]<=y['callerBeforeNs']<=y['callerAfterNs']<=x['atNs'][1],'PPP_STEP')
     return True
 
 
@@ -251,35 +311,40 @@ def recovery_probe(traffic, fixture, captured, login, tproxy):
 
 
 class Scenario:
-    def __init__(self, wire, panel, watch, sample, context, wires):
+    def __init__(self, wire, panel, watch, sample, context, wires, operation):
         self.wire,self.panel,self.watch,self.sample,self.context = wire,panel,watch,sample,context
         self.wires=wires
+        self.operation=operation
+        self.steps=steps_for(operation)
+        self.end=self.watch.end
+        self.episode_started=False
         self.pins=[]; self.local={}
 
     def gate(self):
-        remain=min(self.context.recovery_remaining(),self.watch.end-time.monotonic())
+        remain=min(self.context.recovery_remaining(),self.end-time.monotonic())
         need(remain>0,'BUDGET')
         return remain
 
     def point(self,label,kind,op,effect,*,state=None):
         self.gate(); start=time.monotonic_ns() if state is None else int(state['readNs'][0])
-        need(len(self.pins)<len(STEPS) and STEPS[len(self.pins)]==label, 'STEP_ORDER')
+        need(len(self.pins)<len(self.steps) and self.steps[len(self.pins)]==label, 'STEP_ORDER')
         status=self.wire.observe(kind,op) if state is None else state
         if form(label) in ('down','restarted') or label=='delete-action':
             require_retained(status)
         roster=self.wires if status['xray']['geoListener']=='main' else [r for r in self.wires if r[:2]!=['R1','A']]
         samples=[]
-        for lane in LANES:
+        for lane in LANES if form(label) in PROBE_STEPS else ():
             before=time.monotonic_ns()
             try:
-                datum=self.sample(roster,lane,uuid4().hex,min(self.watch.end,time.monotonic()+min(scaled(12),self.gate())))
+                datum=self.sample(roster,lane,uuid4().hex,min(self.end,time.monotonic()+min(scaled(12),self.gate())))
             except RuntimeError as exc:
                 if str(exc) in ('SIMPLE_FORK_TRAFFIC_SUBSCRIBER_ROUTE','SIMPLE_FORK_TRAFFIC_FLOW_TAG_PEER',
                                 'SIMPLE_FORK_TRAFFIC_INSERT_PPP_CARRIER'):
                     need(False,'DIRECT_EXIT')
                 raise RuntimeError('FIVE_RECOVERY_TRAFFIC_UNPROVED') from None
             samples.append(dict(datum,atNs=[before,time.monotonic_ns()]))
-        self.watch.checkpoint(label,self.watch.end)
+        self.watch.checkpoint(ppp_step(label),self.end)
+        self.gate()
         if form(label)=='down':
             self.panel.down()
         row=dict(kind='five-recovery-step',label=label,state=status,effect=effect,traffic=samples,atNs=[start,time.monotonic_ns()])
@@ -293,7 +358,7 @@ class Scenario:
         return pin
 
     def join_report(self,kind,op):
-        watch_end=min(self.watch.end,time.monotonic()+scaled(45))
+        watch_end=min(self.end,time.monotonic()+scaled(45))
         while True:
             state=self.wire.observe(kind,op)
             require_retained(state)
@@ -304,42 +369,51 @@ class Scenario:
 
     def episode(self,kind,parent_kind,parent_op):
         wire = self.wire
+        need(kind==self.operation and not self.episode_started,'CASE_OPERATION')
+        admit_window((kind,),self.gate())
+        self.episode_started=True
+        self.end=min(self.end,time.monotonic()+scaled(EPISODE_SECONDS[kind]))
+        wire.deadline=self.end
         first=wire.preview(kind)
         self.point(kind+'-preview',parent_kind,parent_op,{'preview':first})
         old=self.panel.pin()
-        send=wire.dispatch(kind,first)
+        cut_end=min(self.end,time.monotonic()+scaled(30))
+        send=wire.dispatch(kind,first,deadline=cut_end)
         op=send.operation_id
-        # Only the reserved HTTP dispatch crosses threads. All PID and guest
-        # observers remain on their original owner; the worker has its own deadline.
-        with ThreadPoolExecutor(max_workers=1) as worker:
-            future=worker.submit(send)
-            j=acquire_journal(wire,send,future,self.gate,time.monotonic()+min(scaled(42),self.gate()))
+        future,thread=dispatch_worker(send)
+        try:
+            j=acquire_journal(wire,send,future,self.gate,cut_end)
+            need(time.monotonic()<cut_end,'JOURNAL_MISSING')
             cut_before=time.monotonic_ns()
+
             def still_pending():
-                if future.done():
-                    value=result_of(future)
-                    need(type(value) is dict and value.get('status')=='succeeded','RECEIPT_LOST')
-                    need(False,'FINISHED_BEFORE_CUT')
-                need(send.returned_ns is None,'CUT_UNPROVED')
+                expect_pending(send,future)
+                send.require_pending()
+
             cut=kill_guard(self.panel.cut(old,pending=still_pending),old)
             cut_after=time.monotonic_ns()
-            response=result_of(future,min(scaled(5),self.gate()))
+            response=result_of(future,max(0,min(scaled(5),cut_end-time.monotonic())))
             if type(response) is dict and response.get('status')=='succeeded':
                 need(False,'FINISHED_BEFORE_CUT')
+            if send.eof_ns is None:
+                need(False,'CUT_UNPROVED')
+            eof_ns=send.require_cut(cut['signalNs'])
             ack(response,kind,op,'eof')
-            need(send.sent_ns<cut_before<=cut['signalNs'][0]<cut['signalNs'][1]<=send.returned_ns,'CUT_UNPROVED')
+            need(send.sent_ns<cut_before<=cut['signalNs'][0]<cut['signalNs'][1]<=eof_ns,'CUT_UNPROVED')
+        finally:
+            cancel_dispatch(send,thread,min(self.end,cut_end))
         after=wire.observe(kind,op)
         require_retained(after)
         wire.confirm_cut(kind,op,kill=cut,journal=j,after=after)
         self.point(kind+'-down',kind,op,dict(cut=cut,journal=j,eof=response,sentNs=send.sent_ns,
-                   eofNs=send.returned_ns,cutBeforeNs=cut_before,cutAfterNs=cut_after),state=after)
+                   eofNs=eof_ns,cutBeforeNs=cut_before,cutAfterNs=cut_after),state=after)
         new=self.panel.restart()
         wire.rebind(wire.session)
         report,restarted=self.join_report(kind,op)
         self.point(kind+'-restarted',kind,op,dict(panel=new,report=report),state=restarted)
         unlock=None
         if kind=='apply':
-            wait_end=min(self.watch.end,time.monotonic()+scaled(124))
+            wait_end=min(self.end,time.monotonic()+scaled(124))
             while unlock is None:
                 need(time.monotonic()<wait_end,'ORDINARY_UNLOCK_TIMEOUT')
                 unlock=wire.unlock(kind,op,report)
@@ -364,7 +438,7 @@ class Scenario:
         self.point(kind+'-released',kind,op,{'release':receipt})
         fresh=wire.preview(kind)
         self.point(kind+'-new-preview',kind,op,{'preview':fresh})
-        second=wire.dispatch(kind,fresh)
+        second=wire.dispatch(kind,fresh,deadline=min(self.end,time.monotonic()+scaled(30 if kind=='apply' else 35)))
         try:
             reply=second()
         except RuntimeError:
@@ -375,7 +449,7 @@ class Scenario:
         return second.operation_id
 
 
-def activate(session, context):
+def activate(session, context, operation):
     import simple_fork_baseline as baseline
     import vm_fork_ppp as ppp
     import vm_fork_traffic as traffic
@@ -417,26 +491,32 @@ def activate(session, context):
         relay_read=session.bind_observer(ppp.majority_reader,node_id=owner.plan.primary,ordinary=True)
         with ppp.active(session,owner,lac,r1,readback=relay_read,r1_source=observer,r1_source_sha256=observer_sha,
                         deadline=min(fixture.end,deadline(790)),record=record,retain=context.retain,
-                        ordinary=True,recovery=PPP_LABELS) as (watch,tproxy):
+                        ordinary=True,recovery=ppp_labels(operation)) as (watch,tproxy):
             watch.checkpoint('before-capture',watch.end)
             captured=baseline.capture_snapshot(session,owner,read,timeout=min(scaled(110),budget(110),
                 watch.end-time.monotonic()-scaled(4)),record=record)
             watch.checkpoint('after-capture',watch.end)
             login=issue(session,owner,captured,assignments[0],context)
             target,=(lid for dial,listen,_,lid,_ in captured.links if (listen,dial)==('R1','A'))
-            wire=Wire(session,context,captured,target)
+            wire=Wire(session,context,captured,target,operation=operation)
             wires=[[listen,dial,port,lid[-8:]] for dial,listen,port,lid,_ in captured.links]
             need(traffic.recovery_wires(wires) and len(wires)==3,'CARRIER_SCOPE')
-            s=Scenario(wire,session._recovery_panel,watch,recovery_probe(traffic,fixture,captured,login,tproxy),context,wires)
-            opening=captured.apply_operation_id
-            s.point('opening','apply',opening,{},state=wire.preflight())
-            edited=wire.edit()
-            s.point('edited','link-draft',edited['operationId'],{'edit':edited})
-            applied=s.episode('apply','link-draft',edited['operationId'])
-            s.episode('delete','apply',applied)
-    book=dict(kind='five-recovery-book',schema=SCHEMA,steps=s.pins,ppp=watch.recovery_identity,target=target,r1=owner.plan.primary)
+            s=Scenario(wire,session._recovery_panel,watch,recovery_probe(traffic,fixture,captured,login,tproxy),
+                       context,wires,operation)
+            wire.deadline=watch.end
+            # Refuse before the scenario's draft/dispatch if the independent window is too small.
+            admit_window((operation,),s.gate())
+            parent_kind,parent_op='apply',captured.apply_operation_id
+            s.point('opening',parent_kind,parent_op,{},state=wire.preflight())
+            if operation=='apply':
+                edited=wire.edit()
+                parent_kind,parent_op='link-draft',edited['operationId']
+                s.point('edited',parent_kind,parent_op,{'edit':edited})
+            s.episode(operation,parent_kind,parent_op)
+    book=dict(kind='five-recovery-book',schema=SCHEMA,steps=s.pins,ppp=watch.recovery_identity,target=target,
+              r1=owner.plan.primary,operation=operation)
     raw=encode(book); pin=sha(raw); s.local[pin]=json.loads(raw)
-    case=dict(schema=SCHEMA,bookSha256=pin)
+    case=dict(schema=SCHEMA,bookSha256=pin,operation=operation)
     validate_book(case,lambda h,k:s.local[h])
     need(wire.settled(),'WIRE_UNSETTLED')
     s.keep(book)

@@ -1,5 +1,5 @@
 """Five independent Debian TEST B kernels with a private stock SSH and P app probe."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import base64
 import binascii
 import hashlib
@@ -352,6 +352,77 @@ def vm_exec_argv(role, args):
     return [sys.executable, '-IB', '-c', code, str(l.HERE), role, *args]
 
 
+def recovery_sandbox(work, output, owner, args, groups, deadline, stopped):
+    from vm_recovery_panel import Cleanup
+
+    # Anchor the creator's reap reserve before birth; it does not renew the
+    # original inner deadline or the cancellation window.
+    cleanup = Cleanup(deadline+scaled(5))
+    listener = log = child = rc = cancel = primary = None
+    bound = False
+    try:
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        old_dir = os.open('.', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            os.chdir(output)
+            listener.bind(PID_SOCKET)
+            bound = True
+        finally:
+            cleanup.attempt('restore-cwd', os.fchdir, old_dir)
+            cleanup.attempt('cwd-close', os.close, old_dir)
+        cleanup.finish()
+        listener.listen(len(l.ROLES))
+        listener.setblocking(False)
+        log = (work/'vm-sandbox.log').open('xb')
+        child = sp.Popen(args, stdin=sp.DEVNULL, stdout=log, stderr=sp.STDOUT)
+        while child.poll() is None:
+            try:
+                problem = stopped()
+                l.need(problem is None and time.monotonic() < deadline, problem or 'VM_CONTROLLER_DEADLINE')
+                fence(work, owner)
+                before = len(groups.joined)
+                groups.handle(listener, child.pid)
+                if len(groups.joined) != before:
+                    live = work/'vm-pids-live.next'
+                    l.save(live, groups.readback())
+                    live.replace(work/'vm-pids-live.json')
+            except (l.Hold, OSError) as exc:
+                primary = exc
+                cancel = str(exc) if isinstance(exc, l.Hold) else f'{type(exc).__name__}:{exc.errno}'
+                cutoff = min(time.monotonic()+scaled(9), cleanup.end-scaled(2))
+                cleanup.attempt('cancel-save', l.save, output/'cancel', {'reason': cancel})
+                while cleanup.left(cutoff-time.monotonic()) and cleanup.attempt(
+                        'sandbox-cancel-poll', lambda: child.poll() is None) is True:
+                    time.sleep(min(.15, cleanup.left(cutoff-time.monotonic())))
+                break
+            time.sleep(min(.15, max(0, deadline-time.monotonic())))
+    except BaseException as exc:
+        if primary is None:
+            primary = exc
+    finally:
+        if child is not None:
+            if cleanup.attempt('sandbox-poll', lambda: child.poll() is None) is not False:
+                cleanup.attempt('sandbox-kill', child.kill)
+            rc = cleanup.attempt('sandbox-wait', child.wait, timeout=cleanup.left(scaled(5)))
+        if log is not None:
+            cleanup.attempt('sandbox-log-close', log.close)
+        if listener is not None:
+            cleanup.attempt('controller-listener-close', listener.close)
+        if bound:
+            cleanup.attempt('controller-socket-unlink', (output/PID_SOCKET).unlink)
+        if child is not None and type(rc) is int:
+            cleanup.attempt('sandbox-wait-save', l.save, work/'vm-sandbox-wait.json', {'code': rc, 'cancel': cancel, 'pid': child.pid})
+        if child is not None and type(rc) is not int:
+            cleanup.attempt('sandbox-wait-unproved', l.need, False, 'FIVE_RECOVERY_CLEANUP_UNKNOWN')
+    signalled = stopped()
+    if primary is None and signalled is not None:
+        primary = l.Hold(signalled)
+    cleanup.finish(primary)
+    if primary is not None:
+        raise primary
+    return rc
+
+
 def scope_run(work, owner, cg, source, five_pin):
     exercise = source.get('exercise')
     accel = owner['accel']
@@ -384,44 +455,49 @@ def scope_run(work, owner, cg, source, five_pin):
     groups = VmCgroups(cg, five_pin)
     with (work/'vm-passwd').open('xb') as passwd:
         passwd.write(SANDBOX_PASSWD)  # only for ssh-keygen getpwuid; never expose host NSS or credentials
-    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener, ExitStack() as stack:
-        # Avoid sockaddr_un's path bound: the new owned output dir and cwd are
-        # fixed, and the same socket inode is visible inside bwrap at /work.
-        old_dir = os.open('.', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        try:
-            os.chdir(output)
-            listener.bind(PID_SOCKET)
-        finally:
-            os.fchdir(old_dir)
-            os.close(old_dir)
-        listener.listen(len(l.ROLES))
-        listener.setblocking(False)
-        log = stack.enter_context((work/'vm-sandbox.log').open('xb'))
-        child = stack.enter_context(sp.Popen(args, stdin=sp.DEVNULL, stdout=log, stderr=sp.STDOUT))
-        while child.poll() is None:
-            if cancel is None:
-                try:
-                    l.need(stopped is None and time.monotonic() < deadline, stopped or 'VM_CONTROLLER_DEADLINE')
-                    fence(work, owner)
-                    before = len(groups.joined)
-                    groups.handle(listener, child.pid)
-                    if len(groups.joined) != before:
-                        live = work/'vm-pids-live.next'
-                        l.save(live, groups.readback())
-                        live.replace(work/'vm-pids-live.json')
-                except (l.Hold, OSError) as exc:
-                    cancel = str(exc) if isinstance(exc, l.Hold) else f'{type(exc).__name__}:{exc.errno}'
-                    l.save(output/'cancel', {'reason': cancel})
-                    deadline = time.monotonic() + scaled(9)
-            elif time.monotonic() >= deadline:
-                child.kill()
-                break
-            time.sleep(.15)
-        rc = child.wait(timeout=scaled(5))
-    (output/PID_SOCKET).unlink()
-    pids = groups.readback()
-    l.save(work/'vm-pids.json', pids)
-    l.save(work/'vm-sandbox-wait.json', {'code': rc, 'cancel': cancel, 'pid': child.pid})
+    if exercise in l.VM_FIVE_RECOVERY:
+        rc = recovery_sandbox(work, output, owner, args, groups, deadline, lambda: stopped)
+        pids = groups.readback()
+        l.save(work/'vm-pids.json', pids)
+    else:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener, ExitStack() as stack:
+            # Avoid sockaddr_un's path bound: the new owned output dir and cwd are
+            # fixed, and the same socket inode is visible inside bwrap at /work.
+            old_dir = os.open('.', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                os.chdir(output)
+                listener.bind(PID_SOCKET)
+            finally:
+                os.fchdir(old_dir)
+                os.close(old_dir)
+            listener.listen(len(l.ROLES))
+            listener.setblocking(False)
+            log = stack.enter_context((work/'vm-sandbox.log').open('xb'))
+            child = stack.enter_context(sp.Popen(args, stdin=sp.DEVNULL, stdout=log, stderr=sp.STDOUT))
+            while child.poll() is None:
+                if cancel is None:
+                    try:
+                        l.need(stopped is None and time.monotonic() < deadline, stopped or 'VM_CONTROLLER_DEADLINE')
+                        fence(work, owner)
+                        before = len(groups.joined)
+                        groups.handle(listener, child.pid)
+                        if len(groups.joined) != before:
+                            live = work/'vm-pids-live.next'
+                            l.save(live, groups.readback())
+                            live.replace(work/'vm-pids-live.json')
+                    except (l.Hold, OSError) as exc:
+                        cancel = str(exc) if isinstance(exc, l.Hold) else f'{type(exc).__name__}:{exc.errno}'
+                        l.save(output/'cancel', {'reason': cancel})
+                        deadline = time.monotonic() + scaled(9)
+                elif time.monotonic() >= deadline:
+                    child.kill()
+                    break
+                time.sleep(.15)
+            rc = child.wait(timeout=scaled(5))
+        (output/PID_SOCKET).unlink()
+        pids = groups.readback()
+        l.save(work/'vm-pids.json', pids)
+        l.save(work/'vm-sandbox-wait.json', {'code': rc, 'cancel': cancel, 'pid': child.pid})
     counters = {k: (cg/k).read_text().strip() for k in ('cpu.stat', 'memory.events', 'pids.events', 'memory.peak')}
     l.save(work/'vm-scope-counters.json', counters)
     l.need(cancel is None and stopped is None, cancel or stopped)
@@ -519,10 +595,10 @@ def scope_run(work, owner, cg, source, five_pin):
                 if exercise == l.VM_FIVE_INSERT:
                     check_insert_case(joined['case'],ledger,output/'native-evidence',progress,runtime['ssh'],
                                       source['harness']['r1_ppp.py'])
-                elif exercise == l.VM_FIVE_RECOVERY:
+                elif exercise in l.VM_FIVE_RECOVERY:
                     check_recovery_case(joined['case'], ledger, output/'native-evidence', joined['recoveryEvidence'],
                                         boots=(opening['guests']['P']['boot'], opening['guests']['R1']['boot']),
-                                        ppp_source=source['harness']['r1_ppp.py'])
+                                        ppp_source=source['harness']['r1_ppp.py'], operation=exercise.rsplit('-',1)[-1])
                 else:
                     check_five_case(joined['case'], ledger, output/'native-evidence', progress, runtime['ssh'])
                 case_path = output/f'{exercise}-case.json'
@@ -641,7 +717,7 @@ def qemu_file_caps(*, managed):
     return VM_FILE_CAP | ({'R2': 320 << 20} if managed else {})
 
 
-def start_guest(role, overlays, seed, fabric, accel, *, file_cap):
+def start_guest(role, overlays, seed, fabric, accel, *, file_cap, recovery=None):
     overlay = WORK/(role+'.qcow2')
     l.absent(overlay, 'VM_OVERLAY_EXISTS')
     try:
@@ -666,6 +742,28 @@ def start_guest(role, overlays, seed, fabric, accel, *, file_cap):
             '-chardev', f'socket,id=att,path={serial},server=on,wait=off', '-serial', 'stdio', '-serial', 'chardev:att',
             '-qmp', f'unix:{qmp_path},server=on,wait=off', *QEMU_SECCOMP]
     l.verify(seed['disk'], seed['diskSha256'])
+    if recovery is not None:
+        cleanup, guests = recovery
+        guest = dict(role=role, dmi=gid, serial=serial, qmp=qmp_path, buffer=b'', overlay=overlays[overlay])
+        endpoint = fabric.take(role)
+        log = None
+        try:
+            log = (WORK/(role+'.console')).open('xb')
+            args += [*fabric.backend(endpoint), '-device', f'virtio-net-pci,id=fixture-nic,netdev=fixture,addr=0x8,romfile=,mac={mac(role)}']
+            limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+            try:
+                resource.setrlimit(resource.RLIMIT_FSIZE, (file_cap, limits[1]))
+                guest['proc'] = sp.Popen(vm_exec_argv(role, args), stdin=sp.DEVNULL, stdout=log, stderr=log,
+                                         pass_fds=(endpoint.fileno(),))
+                guests.append(guest)
+            finally:
+                cleanup.attempt('restore-file-limit', resource.setrlimit, resource.RLIMIT_FSIZE, limits)
+        finally:
+            if log is not None:
+                cleanup.attempt('close-guest-log', log.close)
+            cleanup.attempt('close-guest-endpoint', endpoint.close)
+        cleanup.finish()  # a cleanup-only failure stops further starts
+        return
     with fabric.take(role) as endpoint, (WORK/(role+'.console')).open('xb') as log:
         args += [*fabric.backend(endpoint), '-device', f'virtio-net-pci,id=fixture-nic,netdev=fixture,addr=0x8,romfile=,mac={mac(role)}']
         limits = resource.getrlimit(resource.RLIMIT_FSIZE)
@@ -1007,7 +1105,7 @@ class FaultBridge:
 
 def activation_fault_bridge(fabric, nonce, deadline, exercise, *, record):
     return FaultBridge(fabric, nonce, deadline, record=record,
-                       allow_cuts=exercise not in (l.VM_FIVE_ORDINARY, l.VM_FIVE_RECOVERY), exercise=exercise)
+                       allow_cuts=exercise not in (l.VM_FIVE_ORDINARY, *l.VM_FIVE_RECOVERY), exercise=exercise)
 
 
 def read_evidence(root, pin, kind):
@@ -1019,7 +1117,7 @@ def read_evidence(root, pin, kind):
     return row
 
 
-def check_recovery_case(case, ledger, evidence_root, evidence, *, boots=None, ppp_source=None):
+def check_recovery_case(case, ledger, evidence_root, evidence, *, boots=None, ppp_source=None, operation):
     l.need(ledger['carriers'] == ledger['restores'] == [] and ledger['unwound'] is False, 'FIVE_RECOVERY_FABRIC')
     l.need(type(evidence) is dict and 1 <= len(evidence) <= EVIDENCE_COUNT and all(
         type(pin) is str and re.fullmatch(r'[a-f0-9]{64}', pin) and type(kind) is str and kind in RECOVERY_KINDS
@@ -1049,7 +1147,7 @@ def check_recovery_case(case, ledger, evidence_root, evidence, *, boots=None, pp
     try:
         from vm_five_recovery import validate_book
 
-        recovery_case(case, evidence)
+        recovery_case(case, evidence, operation=operation)
         book = load(case['bookSha256'], 'five-recovery-book')
         if boots is not None or ppp_source is not None:
             ppp = book['ppp']
@@ -1519,14 +1617,15 @@ def check_l2tp_install_progress(progress, mode):
            'VM_L2TP_INSTALL_PROGRESS')
 
 
-def activation_command(nonce, budget, rows, seeds, runtime, relay, host_boot, *, continuation=False, recovery=False):
+def activation_command(nonce, budget, rows, seeds, runtime, relay, host_boot, *, continuation=False, recovery=None):
+    l.need(recovery is None or recovery in ('apply','delete'), 'FIVE_RECOVERY_SCOPE')
     fields = ('role','nonce','boot','dmi','release','pid1','address','mac','slot','filesSha256')
     return serial_frame('ACTIVATE', {'nonce': nonce, 'budget': budget,
         'roles': {r: {k: row[k] for k in fields} for r,row in rows.items()}, 'seeds': seeds,
         'hostBoot': host_boot, 'sshChallenge': runtime['challenge'],
         'relay': None if relay is None else {k: relay[k] for k in ('role','archiveSha256')},
         **({'l2tpInstallContinuation': True} if continuation else {}),
-        **({'fiveRecovery': True} if recovery else {})})
+        **({'fiveRecovery': recovery} if recovery else {})})
 
 
 class SetupIdentityBridge:
@@ -1565,6 +1664,18 @@ class SetupIdentityBridge:
         return {'nonce': self.nonce, 'seq': seq, 'op': row['op'], 'result': reply['snapshot']}
 
 
+def recovery_hold_reason(reason):
+    return recovery_reason(reason) or (type(reason) is str and re.fullmatch(
+        r'(?:SIMPLE_FORK|PANEL|PPP|R1|SUBSCRIBER|FORK_PPP|FORK_TRAFFIC|SETUP_IDENTITY|WIZARD|FIVE_TOPOLOGY|FIVE_CLIENT)_[A-Z0-9_]{1,74}', reason) is not None)
+
+
+def retain_recovery_hold(nonce, reason):
+    try:
+        l.save(WORK/'recovery-hold.json', {'nonce': nonce, 'reason': reason, 'atNs': time.monotonic_ns()})
+    except OSError as exc:
+        raise l.Hold(reason) from exc
+
+
 def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, managed=False, continuation=False):
     portal, = (vm for vm in vms if vm['role'] == 'P')
     l.need((activation is None) == (bridge is None), 'VM_ACTIVATION_BRIDGE')
@@ -1578,7 +1689,9 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
     joined = {'nonce': nonce, 'case': None, 'reason': None}
     identity = isinstance(bridge, SetupIdentityBridge)
     insert = getattr(bridge, 'exercise', None) == l.VM_FIVE_INSERT
-    recovery = getattr(bridge, 'exercise', None) == l.VM_FIVE_RECOVERY
+    exercise = getattr(bridge, 'exercise', None)
+    recovery = exercise in l.VM_FIVE_RECOVERY
+    recovery_kind = exercise.rsplit('-',1)[-1] if recovery else None
     l.need(not recovery or (activation is not None and not (identity or managed or continuation)), 'FIVE_RECOVERY_SCOPE')
     l.need(not managed or (activation is not None and not identity), 'VM_MANAGED_MODE')
     l.need(not continuation or (activation is not None and not identity and not managed), 'VM_L2TP_INSTALL_PATH')
@@ -1607,7 +1720,7 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
         gate()
         portal['socket'].sendall(f'PANEL {nonce} {budget}\n'.encode() if activation is None else
                                  activation_command(nonce, budget, rows, *activation,
-                                                    **({'recovery': True} if recovery else {}),
+                                                    **({'recovery': recovery_kind} if recovery else {}),
                                                     **({'continuation': True} if continuation else {})))
         while not (line := serial_line(portal, deadline)).startswith('PANEL '):
             if line.startswith('PANEL_PHASE '):
@@ -1802,7 +1915,7 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
                     check_projection(row['case'])
                 elif recovery:
                     try:
-                        recovery_case(row['case'], recovery_evidence)
+                        recovery_case(row['case'], recovery_evidence, operation=recovery_kind)
                     except RuntimeError as exc:
                         raise l.Hold('FIVE_RECOVERY_CASE') from exc
                 joined['case'] = row['case']
@@ -1810,16 +1923,16 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
                 l.need(tag == 'PANEL_CASE_HOLD' and row.keys() == {'nonce','reason'} and row['nonce'] == nonce and
                        type(row['reason']) is str and re.fullmatch(r'[A-Z0-9_]{1,80}', row['reason']), 'VM_NATIVE_CASE_FRAME')
                 joined['reason'] = row['reason']
-                if recovery and recovery_reason(row['reason']):
+                if recovery and recovery_hold_reason(row['reason']):
                     # Preserve the first functional refusal even if the panel
                     # terminal is lost or a later owner/cleanup check fails.
-                    l.save(WORK/'recovery-hold.json', {'nonce': nonce, 'reason': row['reason'], 'atNs': time.monotonic_ns()})
+                    retain_recovery_hold(nonce, row['reason'])
     l.need(line.startswith('PANEL ') and progress['phase'] is not None, 'VM_PANEL_TERMINAL_FRAME')
     progress['pending'] = False
     reply = decode_panel(line)
     check_panel(reply, plan, rows['P']['boot'], nonce)
-    if recovery and reply['status'] == 'HOLD' and recovery_reason(reply['reason']) and not recovery_reason(joined['reason']):
-        l.save(WORK/'recovery-hold.json', {'nonce': nonce, 'reason': reply['reason'], 'atNs': time.monotonic_ns()})
+    if recovery and reply['status'] == 'HOLD' and recovery_hold_reason(reply['reason']) and not recovery_hold_reason(joined['reason']):
+        retain_recovery_hold(nonce, reply['reason'])
     l.need(not exported_logs or exercise_log or reply['status'] == 'HOLD', 'VM_PANEL_LOG_WITH_READY')
     l.need(reply['status'] != panel_runtime.READY or tuple(phases) == catalogue, 'VM_PANEL_PHASE_ROSTER')
     if activation is not None:
@@ -1984,6 +2097,165 @@ def dispose(vms, overlays, seeds, attested):
     return result
 
 
+class RecoveryFabric(Fabric):
+    def __init__(self, cleanup, *, exercise):
+        super().__init__(exercise=exercise)
+        self._cleanup = cleanup
+
+    def close(self):
+        cleanup = self._cleanup
+        self._stop.set()
+        if self._thread.ident is not None:
+            cleanup.attempt('fabric-join', self._thread.join, cleanup.left(2))
+        cleanup.attempt('fabric-stopped', lambda: l.need(not self._thread.is_alive(), 'FABRIC_SWITCH_DID_NOT_REAP'))
+        ends = (*self._guest.values(), *self._ports.values())
+        self._guest.clear()
+        self._ports.clear()
+        for end in ends:
+            cleanup.attempt('fabric-close', end.close)
+
+
+def dispose_recovery(vms, overlays, seeds, attested, cleanup):
+    from vm_recovery_panel import reap_owned
+
+    started = time.monotonic_ns()
+    sent, acknowledged = [], set()
+    ack_end = time.monotonic()+cleanup.left(scaled(12))
+    io_cap = scaled(.25)
+
+    def poweroff(vm):
+        left = cleanup.left(min(io_cap, ack_end-time.monotonic()))
+        l.need(left > 0, 'FIVE_RECOVERY_POWEROFF_DEADLINE')
+        vm['socket'].settimeout(left)
+        vm['socket'].sendall(b'POWEROFF\n')
+        return True
+
+    if attested:
+        for vm in vms:
+            if cleanup.attempt('poweroff-'+vm['role'], poweroff, vm):
+                sent.append(vm)
+        for vm in sorted(sent, key=lambda vm: vm['role'] == 'P'):
+            # serial_line may already be inside its final recv when its
+            # deadline expires. Reserve the per-socket timeout within ack_end.
+            count = len(cleanup.errors)
+            cleanup.attempt('poweroff-ack-'+vm['role'], powerdown_ack, vm, ack_end-io_cap)
+            if len(cleanup.errors) == count:
+                acknowledged.add(vm['role'])
+        cutoff = min(time.monotonic()+scaled(65), cleanup.end-scaled(5))
+        pending = {vm['role']: vm['proc'] for vm in sent}
+        while pending:
+            left = cleanup.left(cutoff-time.monotonic())
+            if not left:
+                break
+            pending = {role: proc for role, proc in pending.items()
+                       if cleanup.attempt('poweroff-poll-'+role, lambda: proc.poll() is None) is True}
+            if pending:
+                time.sleep(min(.1, cleanup.left(cutoff-time.monotonic())))
+    for vm in vms:
+        if sock := vm.pop('socket', None):
+            cleanup.attempt('serial-close-'+vm['role'], sock.close)
+    procs = {vm['role']: vm['proc'] for vm in vms}
+    forced, reaped = reap_owned(cleanup, procs, min(scaled(3), max(0, cleanup.left()-scaled(2))))
+
+    def console_down(role):
+        with (WORK/(role+'.console')).open('rb') as console:
+            console.seek(max(0, os.fstat(console.fileno()).st_size-262144))
+            return b'reboot: Power down' in console.read(262144)
+
+    waits = {}
+    for vm in vms:
+        role = vm['role']
+        row = waits[role] = {'forcedTeardown': forced[role]}
+        if role in reaped:
+            row['exit'] = reaped[role]
+        row['kernelPoweredDown'] = cleanup.attempt('console-'+role, console_down, role) is True
+        row['qemuSocketsRemoved'] = cleanup.attempt('socket-status-'+role, lambda: not any(
+            os.path.lexists(vm[k]) for k in ('serial', 'qmp'))) is True
+
+    overlay_sizes = {}
+
+    def remove(fd, path, identity, overlay):
+        st = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+        l.need(stat.S_ISREG(st.st_mode) and l.ident(st) == identity, 'VM_MEDIA_REPLACED:' + path.name)
+        if overlay:
+            overlay_sizes[path.stem] = st.st_size
+        os.unlink(path.name, dir_fd=fd)
+
+    unreaped = procs.keys() - reaped.keys()
+    if unreaped:
+        cleanup.attempt('media-retained', l.need, False, 'FIVE_RECOVERY_CLEANUP_UNKNOWN')
+    fd = cleanup.attempt('media-open', os.open, WORK, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    if fd is not None:
+        for path, identity in (*overlays.items(), *seeds.items()):
+            # The constructor owns one role-named overlay and seed per guest.
+            # Leave any still-unproved guest's media, not its reaped siblings'.
+            if path.stem not in unreaped and (not unreaped or path.stem in l.ROLES):
+                cleanup.attempt('media-remove', remove, fd, path, identity, path in overlays)
+        cleanup.attempt('media-sync', os.fsync, fd)
+        cleanup.attempt('media-close', os.close, fd)
+
+    def gone(paths):
+        return not any(os.path.lexists(path) for path in paths)
+
+    overlays_gone = cleanup.attempt('overlays-status', gone, overlays) is True
+    seeds_gone = cleanup.attempt('seeds-status', gone, seeds) is True
+    errors = {step: 'FIVE_RECOVERY_CLEANUP_UNKNOWN' for step, _ in cleanup.errors}
+    result = {'waits': waits, 'overlayBytesBeforeDisposal': overlay_sizes,
+              'powerdownAcknowledgedByAll': acknowledged == set(l.ROLES) and not errors,
+              'powerdownError': next(iter(errors.values()), None), 'powerdownErrors': errors,
+              'allOverlaysRemoved': overlays_gone, 'allSeedsRemoved': seeds_gone,
+              'powerdownStartedNs': started, 'atNs': time.monotonic_ns()}
+    cleanup.attempt('waits-save', l.save, WORK/'waits.json', result)
+    return result
+
+
+@contextmanager
+def recovery_disposal(fabric, vms, overlays, seeds, attested, end, *, cleanup=None, nonce=None):
+    from vm_recovery_panel import Cleanup
+
+    cleanup = Cleanup(end) if cleanup is None else cleanup
+    primary = None
+    try:
+        entered = fabric.__enter__()
+        try:
+            yield entered
+        except BaseException as exc:
+            primary = exc
+        finally:
+            cleanup.limit(scaled(DISPOSAL_SECONDS))
+            receipt = cleanup.attempt('vm-dispose', dispose_recovery, vms, overlays, seeds, attested(), cleanup)
+            if receipt is not None and primary is None and not cleanup.errors:
+                cleanup.attempt('vm-waits-clean', l.need, clean_disposal(receipt), 'VM_ORIGINAL_WAITS_NOT_CLEAN')
+            cleanup.attempt('fabric-exit', fabric.__exit__, type(primary) if primary is not None else None,
+                            primary, primary.__traceback__ if primary is not None else None)
+    except BaseException as exc:
+        if primary is None:
+            primary = exc
+    if nonce is not None and (primary is not None or cleanup.errors):
+        first = primary if primary is not None else cleanup.errors[0][1]
+        cleanup_only = primary is None or any(first is exc for _, exc in cleanup.errors)
+        code = str(first) if isinstance(first, l.Hold) and re.fullmatch(r'[A-Z0-9_:.]{1,120}', str(first)) else (
+            'FIVE_RECOVERY_CLEANUP_UNKNOWN' if cleanup_only else f'FIVE_RECOVERY_SANDBOX_{type(first).__name__.upper()}')
+        cleanup.attempt('failure-save', l.save, WORK/'recovery-disposal.json', {
+            'nonce': nonce, 'reason': code, 'cleanup': bool(cleanup.errors), 'atNs': time.monotonic_ns()})
+    cleanup.finish(primary)
+    if primary is not None:
+        raise primary
+
+
+@contextmanager
+def recovery_context(cleanup, label, context):
+    """Use an existing resource's exit, but never let it replace the body fault."""
+    value = context.__enter__()
+    try:
+        yield value
+    except BaseException as exc:
+        cleanup.attempt(label, context.__exit__, type(exc), exc, exc.__traceback__)
+        raise
+    else:
+        cleanup.attempt(label, context.__exit__, None, None, None)
+
+
 def check_sandbox_routes(links, routes):
     # bwrap may bring up lo. Admit only its intrinsic kernel-local routes,
     # never a gateway or other entry in any routing table.
@@ -2023,7 +2295,7 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel, exer
     # The staged inner CLI cannot self-admit; the host controller issues this
     # once to its own bwrap child after verifying the durable MAIN claim.
     five = exercise in l.VM_FIVE_EXERCISES
-    if exercise in (l.VM_FIVE_INSERT, l.VM_FIVE_RECOVERY):
+    if exercise in (l.VM_FIVE_INSERT, *l.VM_FIVE_RECOVERY):
         l.need(nonce is not None and accel == 'kvm',
                'VM_ACTIVATION_INSERT_SCOPE' if exercise == l.VM_FIVE_INSERT else 'FIVE_RECOVERY_SCOPE')
         check_harness(harness,True,exercise)
@@ -2046,7 +2318,7 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel, exer
     seeded_mode = (l.VM_ONBOARDING if l.VM_WIZARD_MODULE in harness else
                    l.VM_SETUP_IDENTITY if identity else l.VM_MANAGED_FORK if managed else
                    l.VM_FIVE_INSERT if 'vm_five_insert.py' in harness else
-                   l.VM_FIVE_RECOVERY if 'vm_five_recovery.py' in harness else
+                   exercise if 'vm_five_recovery.py' in harness and exercise in l.VM_FIVE_RECOVERY else
                    l.VM_FIVE_ORDINARY if 'vm_five_client.py' in harness else l.VM_EXERCISE)
     l.need(exercise is None if not activation else (exercise == seeded_mode or
            (exercise == l.VM_FORK_CONTINUATION and seeded_mode == l.VM_EXERCISE)), 'VM_EXERCISE_MODE')
@@ -2084,9 +2356,22 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel, exer
            'VM_INNER_DEADLINE')
     # Reserve time for the original shutdown ACKs/waits, even on a slow probe.
     observation_end = deadline-scaled(DISPOSAL_SECONDS)
-    with Fabric(exercise=exercise) as fabric:
+    cleanup = None
+    if exercise in l.VM_FIVE_RECOVERY:
+        from vm_recovery_panel import Cleanup
+
+        cleanup = Cleanup(deadline)
+        fabric_scope = recovery_disposal(RecoveryFabric(cleanup, exercise=exercise),
+                                         vms, overlays, media, lambda: attested, deadline, cleanup=cleanup, nonce=nonce)
+    else:
+        fabric_scope = Fabric(exercise=exercise)
+
+    def resource_scope(label, context):
+        return context if cleanup is None else recovery_context(cleanup, label, context)
+
+    with fabric_scope as fabric:
         try:
-            with tempfile.TemporaryDirectory(prefix='p-payload-', dir=WORK) as staging:
+            with resource_scope('seed-stage-close', tempfile.TemporaryDirectory(prefix='p-payload-', dir=WORK)) as staging:
                 payload = Path(staging)/'P.zip'
                 plan = panel_seed.build(payload, Path(prep.ARCHIVE),
                                         {key: Path('/panel-input')/key for key in panel_seed.INPUTS}, l.HERE, gate,
@@ -2101,13 +2386,18 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel, exer
                 selected = prep.exercise_inputs(Path(prep.ARCHIVE), exercise_sources) if exercise_sources is not None else None
                 seeds = prep.prepare(WORK, Path(prep.ARCHIVE), Path(prep.XRAY_ZIP), media, gate, panel=payload, relay=relay,
                                      exercise=selected, **({'managed': True} if managed else {}))
+            if cleanup is not None:
+                cleanup.finish()
             resource.setrlimit(resource.RLIMIT_FSIZE, (96*1024**2, 1024*1024**2))
             seed_pins = {role: {k: seed[k] for k in ('diskSha256', 'slot', 'filesSha256')} for role, seed in seeds.items()}
             l.save(WORK/'seed-plan.json', seed_pins)
             for role in l.ROLES:
                 gate()
                 fabric.snapshot()
-                vms.append(start_guest(role, overlays, seeds[role], fabric, accel, file_cap=file_caps[role]))
+                if cleanup is not None:
+                    start_guest(role, overlays, seeds[role], fabric, accel, file_cap=file_caps[role], recovery=(cleanup, vms))
+                else:
+                    vms.append(start_guest(role, overlays, seeds[role], fabric, accel, file_cap=file_caps[role]))
             rows = attest(vms, seeds, host_boot, started+149)
             l.need(l.independent_boots(rows, host_boot) and all(v['proc'].poll() is None for v in vms), 'VM_BOOT_ROSTER')
             attested = True
@@ -2130,7 +2420,8 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel, exer
                 elif activation:
                     initial = live_admission(vms, rows, host_boot, runtime, deadline=panel_deadline)
                     l.save(WORK/'activation-live.json', {'nonce': nonce, 'guests': rows, 'atNs': initial['atNs']})
-                    with (WORK/'fabric-progress.jsonl').open('x', encoding='ascii') as log, l.directory_fd(WORK) as directory:
+                    with resource_scope('fabric-log-close', (WORK/'fabric-progress.jsonl').open('x', encoding='ascii')) as log, \
+                         resource_scope('fabric-dir-close', l.directory_fd(WORK)) as directory:
                         os.fsync(directory)
                         def record(event):
                             log.write(json.dumps({'nonce': nonce, 'atNs': time.monotonic_ns(), **event})+'\n')
@@ -2138,18 +2429,27 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel, exer
                             os.fsync(log.fileno())
                         bridge = activation_fault_bridge(fabric, nonce, panel_deadline, exercise, record=record)
                         try:
-                            with bridge:
+                            with resource_scope('bridge-close', bridge):
                                 panel = qualify_panel(vms, rows, plan, panel_deadline,
                                                      activation=(seed_pins, runtime, relay_plan, host_boot), bridge=bridge,
                                                      managed=managed, continuation=exercise == l.VM_FORK_CONTINUATION)
                         finally:
-                            l.save(WORK/'fabric-control.json', bridge.receipt())
+                            if cleanup is None:
+                                l.save(WORK/'fabric-control.json', bridge.receipt())
+                            else:
+                                cleanup.attempt('fabric-control-save', lambda: l.save(WORK/'fabric-control.json', bridge.receipt()))
+                    if cleanup is not None:
+                        cleanup.finish()
                 else:
                     panel = qualify_panel(vms, rows, plan, panel_deadline)
             except (l.Hold, OSError, UnicodeError) as exc:
                 portal, = (vm for vm in vms if vm['role'] == 'P')
-                l.save(WORK/'panel-attempt-error.json', {'reason': str(exc) if isinstance(exc, l.Hold) else type(exc).__name__,
-                       'phase': portal.get('panelProgress', {}).get('phase'), 'atNs': time.monotonic_ns()})
+                error = {'reason': str(exc) if isinstance(exc, l.Hold) else type(exc).__name__,
+                         'phase': portal.get('panelProgress', {}).get('phase'), 'atNs': time.monotonic_ns()}
+                if cleanup is not None:
+                    cleanup.attempt('panel-attempt-save', l.save, WORK/'panel-attempt-error.json', error)
+                else:
+                    l.save(WORK/'panel-attempt-error.json', error)
                 raise
             l.need(host_routes(observation_end) == opening, 'VM_NAMESPACE_PANEL_ESCAPE')
             l.save(WORK/'panel-readiness.json', panel)
@@ -2157,24 +2457,43 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel, exer
             l.save(WORK/'live-admission.json', admission)
             gate()
         finally:
-            receipt = dispose(vms, overlays, media, attested)
-    l.need(clean_disposal(receipt), 'VM_ORIGINAL_WAITS_NOT_CLEAN')
+            if cleanup is None:
+                receipt = dispose(vms, overlays, media, attested)
+    if cleanup is None:
+        l.need(clean_disposal(receipt), 'VM_ORIGINAL_WAITS_NOT_CLEAN')
 
 
 def failure_receipt(work, code, frames, *, recovery_nonce=None):
     outer = {'code':code,'frame':frames[-1] if frames else {'file':'vm.py','function':'controller','line':0},
              'unit':None,'state':None}
     if recovery_nonce is not None:
+        inner = None
+        try:
+            candidate = l.load(work/'vm'/'recovery-disposal.json')
+            l.need(candidate.keys() == {'nonce', 'reason', 'cleanup', 'atNs'} and candidate['nonce'] == recovery_nonce and
+                   type(candidate['reason']) is str and re.fullmatch(r'[A-Z0-9_:.]{1,120}', candidate['reason']) and
+                   type(candidate['cleanup']) is bool and type(candidate['atNs']) is int and
+                   0 < candidate['atNs'] <= time.monotonic_ns(), 'FIVE_RECOVERY_DISPOSAL_RECEIPT')
+            inner = candidate
+        except (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
         try:
             saved = l.load(work/'vm'/'recovery-hold.json')
             l.need(saved.keys() == {'nonce', 'reason', 'atNs'} and saved['nonce'] == recovery_nonce and
-                   recovery_reason(saved['reason']) and type(saved['atNs']) is int and
+                   recovery_hold_reason(saved['reason']) and type(saved['atNs']) is int and
                    0 < saved['atNs'] <= time.monotonic_ns(), 'FIVE_RECOVERY_HOLD_RECEIPT')
         except (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError):
+            saved = None
+        if saved is None and inner is None:
             return {'error':code,'frames':frames,'primary':outer,'cleanup':[]}
-        primary = {**outer, 'code':saved['reason'], 'frame':{'file':'vm.py','function':'qualify_panel','line':0}}
+        function = 'qualify_panel' if saved is not None else 'recovery_disposal'
+        primary = {**outer, 'code':(saved or inner)['reason'], 'frame':{'file':'vm.py','function':function,'line':0}}
+        cleanup = [] if code == primary['code'] else [outer]
+        if inner is not None and inner['cleanup'] and primary['code'] != 'FIVE_RECOVERY_CLEANUP_UNKNOWN':
+            cleanup.append({**outer, 'code':'FIVE_RECOVERY_CLEANUP_UNKNOWN',
+                            'frame':{'file':'vm.py','function':'recovery_disposal','line':0}})
         return {'error':primary['code'],'frames':[primary['frame']],'primary':primary,
-                'cleanup':[] if code == primary['code'] else [outer]}
+                'cleanup':cleanup}
     path = work/'vm'/'fork-ppp-failure.json'
     if not path.is_file():
         return {'error':code,'frames':frames,'primary':outer,'cleanup':[]}
@@ -2206,7 +2525,7 @@ def controller(work, mode, launch_exercise=None):
                                                     lambda pid: admission.receive_creator(work, pid))
         except admission.Refusal as exc:
             raise l.Hold(str(exc)) from exc
-        if owner['exercise'] in (l.VM_FIVE_INSERT, l.VM_FIVE_RECOVERY):
+        if owner['exercise'] in (l.VM_FIVE_INSERT, *l.VM_FIVE_RECOVERY):
             check_harness(source['harness'], True, owner['exercise'])
     cg = fence(work, owner)
     l.save(work/'isolation.json', {'backend': 'vm', 'scope': str(cg), 'limits': l.VM_CAPS,
@@ -2218,7 +2537,7 @@ def controller(work, mode, launch_exercise=None):
         code = str(exc) if isinstance(exc, l.Hold) else f'{type(exc).__name__}:{getattr(exc, "errno", None)}'
         frames = [{'file': Path(f.filename).name, 'function': f.name, 'line': f.lineno} for f in traceback.extract_tb(exc.__traceback__)]
         receipt = failure_receipt(work, code, frames, **(
-            {'recovery_nonce': owner['nonce']} if launch_exercise == l.VM_FIVE_RECOVERY else {}))
+            {'recovery_nonce': owner['nonce']} if launch_exercise in l.VM_FIVE_RECOVERY else {}))
         l.save(work/'failure.json', receipt)
         print('HOLD', receipt['error'], receipt['frames'], flush=True)
         return 78

@@ -137,6 +137,43 @@ class RecoveryOwnerModel(unittest.TestCase):
         old.close.assert_called_once()
         new.close.assert_called_once()
 
+    def test_kill_wait_fault_stays_unknown_and_cleanup_visits_every_retained_generation(self):
+        kids = [Mock(), Mock(), Mock()]
+        for index, child in enumerate(kids):
+            child.identity.return_value = pin(index)
+            child.wait.return_value = -signal.SIGKILL
+        volume = Mock()
+        launch = Mock(side_effect=kids)
+        owner = RecoveryPanel(launch, volume, lambda _: 2, lambda child: str(kids.index(child)),
+                              lambda: True, lambda: None, cuts=2)
+        owner.start()
+        healthy = Mock(side_effect=['1', '2'])
+        owner.admit(healthy, lambda: None)
+        for index in range(2):
+            owner.cut(pin(index))
+            owner.restart()
+        # The failed wait models the separate one-shot kill-unknown branch.
+        failed, old, _, failed_open, *_ = self.make()
+        old.wait.side_effect = sp.TimeoutExpired('original panel', 0)
+        with self.assertRaisesRegex(RuntimeError, '^FIVE_RECOVERY_KILL_UNKNOWN$'):
+            failed.cut(pin())
+        with self.assertRaisesRegex(RuntimeError, '^FIVE_RECOVERY_ORDER$'):
+            failed.restart()
+        failed.close()
+        old.send.assert_called_once_with(signal.SIGKILL)
+        self.assertEqual(failed_open.call_count, 1)
+
+        fault = OSError('stop acknowledgement lost')
+        kids[-1].stop.side_effect = fault
+        kids[0].close.side_effect = OSError('retired close acknowledgement lost')
+        with self.assertRaises(OSError) as caught:
+            owner.close()
+        self.assertIs(caught.exception, fault)
+        for child in kids:
+            child.close.assert_called_once()
+        volume.close.assert_called_once()
+        self.assertEqual(launch.call_count, 3)
+
     def test_opt_in_requires_an_exercise_before_process_birth(self):
         progress = Mock()
         with self.assertRaisesRegex(RuntimeError, '^FIVE_RECOVERY_SCOPE$'):

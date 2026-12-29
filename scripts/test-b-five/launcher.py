@@ -58,8 +58,8 @@ VM_FORK_CONTINUATION = 'simple-fork-continuation'
 VM_SIMPLE_FORKS = (VM_EXERCISE, VM_FORK_CONTINUATION)
 VM_FIVE_ORDINARY = 'five-ordinary'
 VM_FIVE_INSERT = 'five-insert'
-VM_FIVE_RECOVERY = 'five-recovery'
-VM_FIVE_EXERCISES = (VM_FIVE_ORDINARY, VM_FIVE_INSERT, VM_FIVE_RECOVERY)
+VM_FIVE_RECOVERY = ('five-recovery-apply', 'five-recovery-delete')
+VM_FIVE_EXERCISES = (VM_FIVE_ORDINARY, VM_FIVE_INSERT, *VM_FIVE_RECOVERY)
 VM_MANAGED_FORK = 'managed-fork'
 VM_SETUP_IDENTITY = 'setup-identity'
 VM_ONBOARDING = 'onboarding-wizard'
@@ -254,7 +254,8 @@ def harness_modules(exercise):
 
 def exercise_modules(harness, exercise=VM_EXERCISE):
     if exercise in VM_FIVE_EXERCISES:
-        names = {VM_FIVE_INSERT: VM_INSERT_MODULES, VM_FIVE_RECOVERY: VM_RECOVERY_MODULES}.get(exercise, VM_FIVE_MODULES)
+        names = (VM_RECOVERY_MODULES if exercise in VM_FIVE_RECOVERY else
+                 VM_INSERT_MODULES if exercise == VM_FIVE_INSERT else VM_FIVE_MODULES)
         need(set(harness) <= {*harness_modules(exercise), *names}, 'VM_FIVE_ROSTER')
         return names
     if exercise in VM_IDENTITY_EXERCISES:
@@ -403,7 +404,7 @@ def launch(commit, tree, mode, backend='oci', *, exercise=None, pins=None):
     need(backend == 'vm' and mode == 'test-b', 'VM_EXERCISE_MODE')
     need(pins is None, 'FIVE_HARNESS_OVERLAY_FORBIDDEN')
     import five_admission as admission
-    recovery_clock = {'recovery_started': time.monotonic()} if exercise == VM_FIVE_RECOVERY else {}
+    recovery_clock = {'recovery_started': time.monotonic()} if exercise in VM_FIVE_RECOVERY else {}
     try:
         opening = admission.read_main(commit, tree, backend, exercise)
         # _launch reopens the same MAIN file and checks the full committed
@@ -421,7 +422,7 @@ def _print_scope_hold(run, rc):
 def _launch(commit, tree, mode, backend, *, exercise, pins=None, five=None, recovery_started=None):
     need((five is not None) == (exercise in VM_FIVE_EXERCISES), 'FIVE_ADMISSION_REQUIRED')
     started = time.monotonic()
-    recovery = exercise == VM_FIVE_RECOVERY
+    recovery = exercise in VM_FIVE_RECOVERY
     if recovery and recovery_started is not None:
         started = recovery_started
     accel = timing.host_accel() if backend == 'vm' else None
@@ -538,7 +539,7 @@ def _launch(commit, tree, mode, backend, *, exercise, pins=None, five=None, reco
             for sig, handler in originals.items():
                 signal.signal(sig, handler)
         save(run/'creator-wait.json', {'code': rc})
-        if rc != 0 and exercise in (VM_FIVE_INSERT, VM_FIVE_RECOVERY):
+        if rc != 0 and exercise in (VM_FIVE_INSERT, *VM_FIVE_RECOVERY):
             # Report the controller's refusal before outer validation can
             # separately refuse cleanup, gateway, or watch evidence.
             try:
@@ -589,7 +590,7 @@ def _launch(commit, tree, mode, backend, *, exercise, pins=None, five=None, reco
                 need(mode == 'bootstrap' and result['status'] == 'BOOTSTRAP_ONLY' and set(result['roles']) == set(ROLES) and
                      all(not os.path.lexists(run/r/'root') for r in ROLES), 'BOOTSTRAP_RECEIPTS')
                 print('BOOTSTRAP_ONLY: five private native systemd/Xray roles; not TEST B', flush=True)
-        elif exercise not in (VM_FIVE_INSERT, VM_FIVE_RECOVERY):
+        elif exercise not in (VM_FIVE_INSERT, *VM_FIVE_RECOVERY):
             _print_scope_hold(run, rc)
         return rc
     finally:

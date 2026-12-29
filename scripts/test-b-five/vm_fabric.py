@@ -41,7 +41,7 @@ def mac(role):
 class Fabric:
     def __init__(self, *, exercise=None):
         self._insert = exercise == l.VM_FIVE_INSERT
-        self._ordinary = exercise in (l.VM_FIVE_ORDINARY, l.VM_FIVE_RECOVERY)
+        self._ordinary = exercise in (l.VM_FIVE_ORDINARY, *l.VM_FIVE_RECOVERY)
         self._ports, self._guest = {}, {}
         self._mac = {r: bytes.fromhex(mac(r).replace(':', '')) for r in l.ROLES}
         self._by_mac = {m: r for r, m in self._mac.items()}

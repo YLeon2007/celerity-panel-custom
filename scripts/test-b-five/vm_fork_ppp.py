@@ -1925,8 +1925,8 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
         need(ordinary and not insertion and not continuation and isinstance(session, PanelSession) and
              getattr(session, '_recovery_panel', None) is not None and type(recovery) is tuple and
              callable(getattr(session, '_recovery_remaining', None)), 'RECOVERY_SCOPE')
-        from vm_five_recovery import PPP_LABELS
-        need(recovery == PPP_LABELS, 'RECOVERY_LABELS')
+        from vm_five_recovery import ppp_labels
+        need(any(recovery == ppp_labels(kind) for kind in ('apply','delete')), 'RECOVERY_LABELS')
     long_watch = insertion or recovering
     need(type(continuation) is bool and type(ordinary) is bool and type(insertion) is bool and
          (not insertion or ordinary) and isinstance(session, PanelSession) and

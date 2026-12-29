@@ -25,6 +25,72 @@ def need(ok, label):
         raise RuntimeError('FIVE_RECOVERY_'+label)
 
 
+class Cleanup:
+    """One recovery disposal deadline; failed steps never gate other owners."""
+    def __init__(self, end):
+        self.end, self.errors = end, []
+
+    def left(self, cap=float('inf')):
+        return max(0, min(cap, self.end-time.monotonic()))
+
+    def limit(self, cap):
+        self.end = min(self.end, time.monotonic()+cap)
+
+    def attempt(self, step, action, *args, **kwargs):
+        try:
+            return action(*args, **kwargs)
+        except Exception as exc:
+            self.errors.append((step, exc))
+            return None
+
+    def finish(self, primary=None):
+        if self.errors:
+            first = self.errors[0][1] if primary is None else primary
+            BaseException.add_note(first, 'Recovery cleanup: '+', '.join(step for step, _ in self.errors))
+            if primary is None:
+                raise first
+
+
+def reap_owned(cleanup, children, grace):
+    """Signal all original Popen owners before any bounded wait on one."""
+    running, forced, waits = {}, {}, {}
+    for name, child in children.items():
+        status = cleanup.attempt(name+'-poll', lambda: child.poll() is None)
+        forced[name] = status is not False
+        if forced[name]:
+            before = len(cleanup.errors)
+            cleanup.attempt(name+'-term', child.terminate)
+            if status is True and len(cleanup.errors) == before:
+                running[name] = child
+    cutoff = time.monotonic()+cleanup.left(grace)
+    while running:
+        running = {n: c for n, c in running.items()
+                   if cleanup.attempt(n+'-grace-poll', lambda: c.poll() is None) is True}
+        remaining = cleanup.left(cutoff-time.monotonic())
+        if not remaining or not running:
+            break
+        time.sleep(min(.05, remaining))
+    for name, child in children.items():
+        if cleanup.attempt(name+'-kill-poll', lambda: child.poll() is None) is not False:
+            cleanup.attempt(name+'-kill', child.kill)
+    for name, child in children.items():
+        before = len(cleanup.errors)
+        rc = cleanup.attempt(name+'-wait', child.wait, timeout=cleanup.left())
+        if type(rc) is int:
+            waits[name] = rc
+        elif len(cleanup.errors) == before:
+            cleanup.attempt(name+'-wait-status', need, False, 'CLEANUP_UNKNOWN')
+    return forced, waits
+
+
+def close_fds(owner, attrs, cleanup):
+    for attr in attrs:
+        fd = getattr(owner, attr)
+        setattr(owner, attr, None)  # never retry an uncertain numeric FD
+        if fd is not None:
+            cleanup.attempt('close'+attr, os.close, fd)
+
+
 def bounded(path, length=4096):
     with path.open('rb') as stream:
         raw = stream.read(length+1)
@@ -139,12 +205,12 @@ class Volume:
         except (OSError, ValueError):
             raise RuntimeError('FIVE_RECOVERY_VOLUME_READ') from None
 
-    def close(self):
-        for attr in ('_lock', '_dir'):
-            fd = getattr(self, attr)
-            setattr(self, attr, None)
-            if fd is not None:
-                os.close(fd)
+    def close(self, *, cleanup=None):
+        own = cleanup is None
+        cleanup = Cleanup(time.monotonic()) if own else cleanup
+        close_fds(self, ('_lock', '_dir'), cleanup)
+        if own:
+            cleanup.finish()
 
 
 def held_flock(proc, lock):
@@ -212,11 +278,11 @@ class NamespaceChild:
             args += [SETPRIV, '--reuid', str(self.uid), '--regid', str(self.uid), '--clear-groups', '--pdeathsig', 'SIGKILL', '--']
         try:
             with self.log.open('ab') as out:
-                self._proc = sp.Popen([*args, *self.argv], cwd=self.app, env=self.env, stdin=sp.PIPE,
+                self._proc = sp.Popen([*args, *self.argv], cwd=self.app, env=self.env, stdin=sp.PIPE, bufsize=0,
                                       stdout=out, stderr=out, umask=0o077)
                 self._wrapper_fd = os.pidfd_open(self._proc.pid)
             with self._proc.stdin as inp:
-                inp.write(self.body)
+                need(inp.write(self.body) == len(self.body), 'NAMESPACE_LAUNCH')
             while not self._discover():
                 need(self._proc.poll() is None, 'NAMESPACE_LAUNCH')
                 time.sleep(min(.025, budget(.025)))
@@ -292,47 +358,63 @@ class NamespaceChild:
         need(self._node_fd is not None and is_dead(self._node_fd), 'ORIGINAL_WAIT')
         return rc
 
-    def stop(self):
+    def stop(self, *, cleanup=None):
+        own = cleanup is None
+        cleanup = Cleanup(time.monotonic()+scaled(8)) if own else cleanup
+        rc = self._stop(cleanup)
+        if own:
+            cleanup.finish()
+        return rc
+
+    def _stop(self, cleanup):
         if self._proc is None:
             return None
-        if self.poll() is None:
-            cutoff = time.monotonic() + scaled(1)
-            while not self._discover() and self.poll() is None and time.monotonic() < cutoff:
-                time.sleep(.025)
-            if self._node_fd is None and self.poll() is None:
-                # Setup failed before a child could be identified. Stop only the
-                # original launcher, with its kernel --kill-child policy.
-                try:
-                    if self._wrapper_fd is None:
-                        self._wrapper_fd = os.pidfd_open(self._proc.pid)
-                    signal.pidfd_send_signal(self._wrapper_fd, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                self._proc.wait(timeout=scaled(2))
-                need(False, 'CLEANUP_UNKNOWN')
+
+        def running():
+            return cleanup.attempt('namespace-poll', lambda: self.poll() is None)
+
+        if self._node_fd is None and running() is True:
+            cutoff = time.monotonic()+cleanup.left(scaled(1))
+            while self._node_fd is None:
+                if cleanup.attempt('namespace-discover', self._discover) is not False or running() is not True:
+                    break
+                remaining = cleanup.left(cutoff-time.monotonic())
+                if not remaining:
+                    break
+                time.sleep(min(.025, remaining))
         if self._node_fd is None:
-            # A util-linux setup refusal before there was an exec/health pin.
-            return self._proc.wait(timeout=scaled(2))
-        if not is_dead(self._node_fd):
+            if running() is not False:
+                # No Node authority. Stop only the original launcher, with
+                # --kill-child; the unreaped Popen also covers partial pinning.
+                if self._wrapper_fd is not None:
+                    cleanup.attempt('namespace-wrapper-kill', signal.pidfd_send_signal, self._wrapper_fd, signal.SIGKILL)
+                else:
+                    cleanup.attempt('namespace-wrapper-kill', self._proc.kill)
+                cleanup.attempt('namespace-unpinned', need, False, 'CLEANUP_UNKNOWN')
+            return cleanup.attempt('namespace-wrapper-wait', self._proc.wait, timeout=cleanup.left(scaled(2)))
+
+        def send(sig):
+            try:
+                signal.pidfd_send_signal(self._node_fd, sig)
+            except ProcessLookupError:
+                pass  # only the following pidfd check and wait establish death
+
+        if cleanup.attempt('namespace-death-check', is_dead, self._node_fd) is not True:
             # Even an unexpectedly lost launcher does not dispose of the
             # child for us. Keep using only the original pinned descriptor.
-            try:
-                signal.pidfd_send_signal(self._node_fd, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            if not is_dead(self._node_fd, scaled(5)):
-                try:
-                    signal.pidfd_send_signal(self._node_fd, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-        return self.wait(scaled(2))
+            cleanup.attempt('namespace-term', send, signal.SIGTERM)
+            if cleanup.attempt('namespace-term-wait', is_dead, self._node_fd, cleanup.left(scaled(5))) is not True:
+                cleanup.attempt('namespace-kill', send, signal.SIGKILL)
+        return cleanup.attempt('namespace-wait', self.wait, cleanup.left(scaled(2)))
 
-    def close(self):
-        for attr in ('_ns_fd', '_node_fd', '_wrapper_fd'):
-            fd = getattr(self, attr)
-            setattr(self, attr, None)
-            if fd is not None:
-                os.close(fd)
+    def close(self, *, cleanup=None):
+        own = cleanup is None
+        cleanup = Cleanup(time.monotonic()) if own else cleanup
+        if self._proc is not None and self._proc.stdin is not None and not self._proc.stdin.closed:
+            cleanup.attempt('namespace-stdin-close', self._proc.stdin.close)
+        close_fds(self, ('_ns_fd', '_node_fd', '_wrapper_fd'), cleanup)
+        if own:
+            cleanup.finish()
 
 
 class RecoveryPanel:
@@ -445,17 +527,20 @@ class RecoveryPanel:
         need(len(self._retired) == self._quota, 'CUT_QUOTA')
         self.pin()
 
-    def close(self):
+    def close(self, *, cleanup=None):
+        need(self._phase != 'closed', 'ORDER')
+        own = cleanup is None
+        cleanup = Cleanup(time.monotonic()+scaled(8)) if own else cleanup
         self._phase = 'closed'
         self._health = self._auth = None
-        try:
-            return self._child.stop() if self._child is not None else None
-        finally:
-            try:
-                if self._child is not None:
-                    self._child.close()
-                for child in self._retired:
-                    if child is not self._child:
-                        child.close()
-            finally:
-                self._volume.close()
+        wait = None
+        if self._child is not None:
+            wait = cleanup.attempt('panel-stop', self._child.stop, cleanup=cleanup)
+            cleanup.attempt('panel-close', self._child.close, cleanup=cleanup)
+        for child in self._retired:
+            if child is not self._child:
+                cleanup.attempt('panel-retired-close', child.close, cleanup=cleanup)
+        cleanup.attempt('panel-volume-close', self._volume.close, cleanup=cleanup)
+        if own:
+            cleanup.finish()
+        return wait

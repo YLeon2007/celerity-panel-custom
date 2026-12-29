@@ -4,7 +4,9 @@ from pathlib import Path
 import runpy
 import shutil
 import socket
+import struct
 import subprocess
+from threading import Event, Thread
 import time
 from types import SimpleNamespace
 import unittest
@@ -75,12 +77,21 @@ class RecoveryWireModel(unittest.TestCase):
         if not node or not (os.getenv('NODE_PATH') or (Path(__file__).resolve().parents[2]/'node_modules').is_dir()):
             self.skipTest('stock Node dependencies are not mounted')
         pins=dict(uri='mongodb://127.0.0.1:27157/testb_model',name='testb_model',replica='a'*24,
-                  member='127.0.0.1:27157',op=OP,r1=R1,target='3'*24,ids=['2'*24,'3'*24,'4'*24],ms=900)
+                  member='127.0.0.1:27157',op=OP,r1=R1,target='3'*24,ids=['2'*24,'3'*24,'4'*24],ms=900,snapshot=True)
         mongo_model=r'''
 const a=require('node:assert/strict'),mod=require('node:module'),seen=[];
 const {ObjectId}=require('mongoose').mongo;
 const targetId='3'.repeat(24), r='1'.repeat(24), stage='aaaa0000-0000-4000-8000-000000000002';
 const modelIds=['2','3','4'].map(v=>v.repeat(24));
+const nodeIds=[r,...['5','6','7'].map(v=>v.repeat(24))];
+const [base,installed,portal]=['c','d','e'].map(v=>v.repeat(64));
+const opening={_id:modelIds[0],version:'rebuild-short-link-scope-v2',nodes:nodeIds.map(id=>[id]),
+    links:modelIds.map((id,i)=>[id,'b'.repeat(32),i===0?portal:base]),profiles:nodeIds.flatMap(nodeId=>
+        ['main','bridge'].map(profile=>({nodeId,profile,sha256:nodeId===r&&profile==='main'?installed:portal,
+            ...(nodeId===r&&profile==='main'&&{installBaseMainSha256:base})})))};
+const mode=process.env.FIXTURE_MODE;
+if (mode==='missing-base') delete opening.profiles[0].installBaseMainSha256;
+if (mode==='link-epoch') opening.links[1][1]='a'.repeat(32);
 const lock={_id:'apply',token:'bbbb0000-0000-4000-8000-000000000003',heartbeat:new Date(1000),allowStaleUnlock:true};
 function majority(o){a.equal(o.readConcern.level,'majority');a.equal(o.readPreference,'primary');a.equal(o.timeoutMS,900);}
 const model={MongoClient:class{
@@ -95,31 +106,46 @@ const model={MongoClient:class{
         a.equal(c,'rebuild_operations');
         return {_id:q._id,kind:'apply',status:'running',current:{step:'publish'},updatedAt:new Date(1000),
             ordinaryRecoveryStages:[{stageId:stage,nodeId:r,authority:'e'.repeat(64)}]};
-    },find(q,o){majority(o);seen.push(c);a.deepEqual(q,{});a.equal(o.limit,4);a.equal(c,'cascadelinks');
+    },find(q,o){majority(o);seen.push(c);a.deepEqual(q,{});
+        if(c==='c3_rebuild_applied_profile_snapshots'){
+            a.equal(o.limit,2);
+            a.deepEqual(Object.keys(o.projection).sort(),['_id','links','nodes','profiles.installBaseMainSha256',
+                'profiles.nodeId','profiles.profile','profiles.sha256','version']);
+            return {async toArray(){return mode==='multiple'? [opening,opening] : [opening];}};
+        }
+        a.equal(o.limit,4);a.equal(c,'cascadelinks');
         return {sort(key){a.deepEqual(key,{_id:1});return {async toArray(){return modelIds.map((id,i)=>({
-            _id:new ObjectId(id),portalNode:new ObjectId(r),bridgeNode:new ObjectId('5'.repeat(24)),
+            _id:new ObjectId(id),portalNode:new ObjectId(i===0?nodeIds[1]:r),bridgeNode:new ObjectId(i===0?r:nodeIds[i+1]),
             active:true,status:'online',priority:50,mode:'reverse',tunnelProtocol:'vless',tunnelPort:25101+i,tunnelUuid:stage,
-            rebuildApplied:{listener:new ObjectId(r),mode:'reverse',protocol:'vless',port:25101+i,uuid:stage},
+            rebuildApplied:{listener:new ObjectId(i===0?nodeIds[1]:r),mode:'reverse',protocol:'vless',port:25101+i,uuid:stage},
+            rebuildAppliedMainSha256:i===0?portal:base,
             rebuildApplyEpoch:'b'.repeat(32),privateField:'SYNTHETIC_MATERIAL_NOT_OUTPUT',
             ...(id===targetId&&{geoRouting:{enabled:true,domains:['full:geo.testb.invalid'],geoip:[]}}),
         }));}}; }};
     }})};}
-    async close(){a.deepEqual(seen,Array(2).fill(['c3_rebuild_locks','rebuild_operations','cascadelinks']).flat());}
+    async close(){a.deepEqual(seen,Array(mode==='positive'?2:1).fill([
+        'c3_rebuild_locks','rebuild_operations','cascadelinks','c3_rebuild_applied_profile_snapshots']).flat());}
 }};
 const old=mod._load;
 mod._load=function(name,...args){return name==='mongodb'?model:old.call(this,name,...args);};
 '''
-        proc=subprocess.run([node,'-e',mongo_model+wire._MONGO],input=wire.encode(pins),
-                            cwd=Path(__file__).resolve().parents[2],
-                            env={'PATH':'/usr/bin:/bin','NODE_PATH':os.getenv('NODE_PATH','')},
-                            capture_output=True,timeout=10)
+        def observe(mode):
+            return subprocess.run([node,'-e',mongo_model+wire._MONGO],input=wire.encode(pins),
+                                cwd=Path(__file__).resolve().parents[2],env={'PATH':'/usr/bin:/bin',
+                                'NODE_PATH':os.getenv('NODE_PATH',''),'FIXTURE_MODE':mode},capture_output=True,timeout=10)
+        proc = observe('positive')
         self.assertEqual(proc.returncode,0,proc.stderr.decode())
         result=json.loads(proc.stdout)
         self.assertEqual((result['status']['operationId'],result['status']['stageId']),(OP,TICKET))
         self.assertEqual(result['lock']['kind'],'ordinary')
         self.assertEqual([link['id'] for link in result['links']],pins['ids'])
+        self.assertEqual(result['snapshot'],dict(nodeId=R1,profile='main',sha256='d'*64,installBaseMainSha256='c'*64))
         self.assertNotIn(b'SYNTHETIC_MATERIAL_NOT_OUTPUT',proc.stdout)
         self.assertNotIn(b'bbbb0000-0000-4000-8000-000000000003',proc.stdout)
+        for mode in ('missing-base','link-epoch','multiple'):
+            with self.subTest(mode=mode):
+                refused = observe(mode)
+                self.assertEqual((refused.returncode,refused.stdout,refused.stderr),(1,b'',b''))
 
     def test_receipt_requires_stock_stage_manifest_and_original_birth(self):
         product=runpy.run_path(str(Path(__file__).resolve().parents[2]/'src/services/rebuildRelayDirectHost.py'))
@@ -215,7 +241,7 @@ mod._load=function(name,...args){return name==='mongodb'?model:old.call(this,nam
         with self.assertRaisesRegex(Hold,'PREVIEW_DELETE_PORTAL_DELTA'):
             book._validate_preview('delete',removal,1)
 
-    def test_expected_eof_keeps_one_shot_handle_and_session_fenced(self):
+    def test_io_failure_keeps_one_shot_handle_and_session_fenced(self):
         book=wire.Wire.__new__(wire.Wire)
         session=wire.panel.PanelSession(lambda:1,'test-cookie','test-csrf')
         book._session,book._thread=session,wire.get_ident()
@@ -226,25 +252,155 @@ mod._load=function(name,...args){return name==='mongodb'?model:old.call(this,nam
         preview=dict(kind='apply',linkId=LINK)
         book._preview=preview,'apply',1,'0'*128,wire.encode(preview)
 
-        def no_reply(method,path,headers,data,end,sent):
+        def no_reply(method,path,headers,data,end,sent,*,request):
             self.assertEqual((method,path), ('POST',f'{wire.LINKS}/{LINK}/deploy'))
             self.assertEqual(json.loads(data),{'expectedPreview':'0'*128})
             self.assertEqual(headers['X-Rebuild-Operation-Id'],OP)
             self.assertGreater(end,time.monotonic())
             sent()
-            raise wire._WireReply('eof')
+            raise wire._WireReply('io')
 
         with patch.object(wire,'_http',side_effect=no_reply) as connector, patch.object(wire,'uuid4',return_value=OP):
             handle=book.dispatch('apply',preview)
             self.assertTrue(session._unknown)
-            self.assertEqual(handle(),{'operationId':OP,'kind':'apply','status':'eof'})
+            with self.assertRaisesRegex(Hold,'FIVE_RECOVERY_HTTP_IO'):
+                handle()
             self.assertLessEqual(handle.sent_ns,handle.returned_ns)
+            self.assertIsNone(handle.eof_ns)
             with self.assertRaisesRegex(Hold,'DISPATCH_REPLAY'):
                 handle()
             with self.assertRaisesRegex(Hold,'WRITE_UNKNOWN'):
                 book._send(('unlock',OP),'POST',f'{wire.REBUILD}/unlock',{'token':TICKET})
             self.assertEqual(connector.call_count,1)
             self.assertIn(OP,session._operations)
+
+    def test_owned_http_records_empty_recv_before_cleanup_and_rejects_late_signal(self):
+        self._exercise_original_http('early-eof')
+
+    def test_owned_http_joins_pending_then_signal_then_original_recv_eof(self):
+        self._exercise_original_http('ordered-eof')
+
+    def test_local_abort_wakes_only_the_original_request_without_eof(self):
+        self._exercise_original_http('abort')
+
+    def test_owned_http_uses_one_absolute_deadline_even_after_partial_reply(self):
+        self._exercise_original_http('timeout')
+
+    def test_tcp_reset_does_not_mint_original_eof(self):
+        self._exercise_original_http('reset')
+
+    def _exercise_original_http(self, outcome):
+        book = wire.Wire.__new__(wire.Wire)
+        session = wire.panel.PanelSession(lambda:10,'test-cookie','test-csrf')
+        book._session,book._thread,session._five_recovery_wire = session,wire.get_ident(),book
+        book._lease,book._spent,book._pending = lambda:10,set(),None
+        book._baseline_fenced=book._wire_error=False
+        book._op,book._dispatches,book.target,book._phase = {},{},LINK,'apply-ready'
+        preview = dict(kind='apply',linkId=LINK)
+        book._preview = preview,'apply',1,'0'*128,wire.encode(preview)
+        returned, received, permit_return = Event(), Event(), Event()
+        result = []
+        def dispatch():
+            try:
+                result.append(handle())
+            except Hold as exc:
+                result.append(str(exc))
+            finally:
+                returned.set()
+
+        close = wire.http.client.HTTPConnection.close
+        def pause_close(conn):
+            if outcome=='early-eof':
+                received.set()
+                if not permit_return.wait(2):
+                    raise AssertionError('test did not release the close hook')
+            close(conn)
+
+        left,right = socket.socketpair()
+        with socket.socket() as listener, left, right:
+            listener.bind(('127.0.0.1',0))
+            listener.listen(1)
+            listener.settimeout(2)
+            with patch.dict(wire.panel.PORTS,panel=listener.getsockname()[1]), patch.object(wire,'uuid4',return_value=OP), \
+                 patch.object(wire.http.client.HTTPConnection,'close',pause_close):
+                deadline = time.monotonic()+(0.6 if outcome=='timeout' else 3)
+                handle = book.dispatch('apply',preview,deadline=deadline)
+                self.assertEqual(handle.deadline,deadline)
+                worker = Thread(target=dispatch,daemon=True)
+                worker.start()
+                try:
+                    peer,_ = listener.accept()
+                    with peer:
+                        peer.settimeout(1)
+                        incoming = b''
+                        while not incoming.endswith(b'}'):
+                            chunk = peer.recv(8192)
+                            self.assertTrue(chunk)
+                            incoming += chunk
+                        self.assertIn(b'POST /api/cascade/links/',incoming)
+                        end = time.monotonic()+0.5
+                        while handle.sent_ns is None and time.monotonic()<end:
+                            time.sleep(0.001)
+                        boot = '1a0d345a-7c6f-4ceb-a898-123400000001'
+                        journal = dict(operationId=OP,stageId=TICKET,boot=boot,state='intent',writer={'pid':21})
+                        sampled = time.monotonic_ns()
+                        handle.require_pending()
+                        if outcome=='early-eof':
+                            peer.shutdown(socket.SHUT_WR)
+                            self.assertTrue(received.wait(1))
+                            self.assertIsNotNone(handle.eof_ns)
+                            self.assertIsNone(handle.returned_ns)
+                            started = time.monotonic_ns()
+                        else:
+                            started = time.monotonic_ns()
+                        signal_ns = [started,time.monotonic_ns()]
+                        if outcome=='early-eof':
+                            self.assertLess(handle.eof_ns,started)
+                            permit_return.set()
+                        elif outcome=='ordered-eof':
+                            peer.shutdown(socket.SHUT_WR)
+                        elif outcome=='abort':
+                            handle.abort()
+                            self.assertEqual(peer.recv(1),b'')
+                            left.sendall(b'independent')
+                            right.settimeout(0.5)
+                            self.assertEqual(right.recv(11),b'independent')
+                        elif outcome=='timeout':
+                            peer.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n')
+                        elif outcome=='reset':
+                            peer.setsockopt(socket.SOL_SOCKET,socket.SO_LINGER,struct.pack('ii',1,0))
+                            peer.close()
+                        self.assertTrue(returned.wait(1))
+                        if outcome.endswith('eof'):
+                            self.assertEqual(result,[dict(operationId=OP,kind='apply',status='eof')])
+                            self.assertLessEqual(handle.eof_ns,handle.returned_ns)
+                            after = dict(status=dict(stageId=TICKET,operationId=OP,kind='apply',status='running'),
+                                         journal=dict(journal),readNs=[str(time.monotonic_ns())],
+                                         lock=dict(locked=True,kind='ordinary',staleEligible=True,ownerSha256='5'*64),
+                                         link={'id':LINK},neighbors={})
+                            book._journal_open = {OP:(journal,wire.encode(journal),sampled)}
+                            book._observed = {OP:(after,wire.encode(after))}
+                            book._edited,book._role,book._cut = after,{'boot':boot},{}
+                            cut = dict(signal=9,wait=-9,signalNs=signal_ns)
+                            if outcome=='early-eof':
+                                self.assertGreater(handle.returned_ns,signal_ns[1])
+                                with self.assertRaisesRegex(Hold,'FIVE_RECOVERY_CUT_UNPROVED'):
+                                    book.confirm_cut('apply',OP,kill=cut,journal=journal,after=after)
+                                self.assertEqual(book._cut,{})
+                            else:
+                                self.assertEqual(handle.require_cut(signal_ns),handle.eof_ns)
+                                book.confirm_cut('apply',OP,kill=cut,journal=journal,after=after)
+                                self.assertEqual(book._phase,'apply-cut')
+                        else:
+                            self.assertEqual(result,['FIVE_RECOVERY_HTTP_'+{'abort':'ABORTED','timeout':'TIMEOUT','reset':'IO'}[outcome]])
+                            self.assertIsNone(handle.eof_ns)
+                            with self.assertRaisesRegex(Hold,'FIVE_RECOVERY_CUT_UNPROVED'):
+                                handle.require_cut(signal_ns)
+                finally:
+                    permit_return.set()
+                    handle.abort()
+                    worker.join(0.5)
+                    self.assertFalse(worker.is_alive())
 
     def test_lost_release_ack_cannot_open_a_fresh_write(self):
         book=wire.Wire.__new__(wire.Wire)
@@ -309,11 +465,85 @@ mod._load=function(name,...args){return name==='mongodb'?model:old.call(this,nam
             with self.assertRaisesRegex(Hold,'JOIN_CUT_STAGE'):
                 book.observe('apply',OP)
 
+    def test_opening_joins_marker_and_live_main_to_distinct_accepted_snapshot_fields(self):
+        book = wire.Wire.__new__(wire.Wire)
+        base, installed = 'a'*64, 'b'*64
+        book.node_id, book._opening, book._opening_hashes = R1, OP, (base, installed)
+        book.target, book._port, book._geo_domain = LINK, 25103, 'full:geo.testb.invalid'
+        book._phase, book._thread, book._lease = 'fresh', wire.get_ident(), lambda: 1
+        book._session = SimpleNamespace(_five_recovery_wire=book)
+        book._role, book._op, book._cut, book._observed = {}, {OP:'apply'}, {}, {}
+        book._links = {id:(R1,'6'*24,port) for id,port in zip((LINK,'4'*24,'5'*24),(25103,25101,25102))}
+        status = dict(operationId=OP,kind='apply',status='succeeded',nodeIds=[],stageId=None)
+        slot = dict(nodeId=R1,profile='main',sha256=installed,installBaseMainSha256=base)
+        xray = dict(bridge=dict(active='inactive',sub='dead',pid=0,job=0,reload=False),
+                    main={'profileSha256':installed},geoPort=25103,geoListener='main')
+        links = [dict(id=id,source=s,destination=d,port=p,mainSha256=base,applied=True,geo=[book._geo_domain])
+                 for id,(s,d,p) in book._links.items()]
+        db = dict(status=status,lock={'locked':False},links=links,snapshot=slot)
+        book._mongo = lambda *_a, **_kw: db
+        with patch.object(wire,'_native_read',return_value=dict(journal=None,xray=xray)):
+            state = book.preflight()
+            self.assertEqual(state['link']['mainSha256'],base)
+            self.assertEqual(state['xray']['main']['profileSha256'],installed)
+            self.assertNotIn('snapshot',state)  # established sealed state grammar is unchanged
+            for bad in (dict(slot,installBaseMainSha256=installed),dict(slot,sha256=base),
+                        dict(slot,nodeId='9'*24),{k:v for k,v in slot.items() if k!='installBaseMainSha256'}):
+                db['snapshot'] = bad
+                with self.assertRaisesRegex(Hold,'FIVE_RECOVERY_OPENING_MAIN'):
+                    book.preflight()
+            db['snapshot'] = slot
+            for row,wrong in ((links[0],installed),(links[1],installed),(xray['main'],base)):
+                key = 'mainSha256' if 'mainSha256' in row else 'profileSha256'
+                good,row[key] = row[key],wrong
+                with self.assertRaisesRegex(Hold,'FIVE_RECOVERY_OPENING_MAIN'):
+                    book.preflight()
+                row[key] = good
+
     def test_stock_preview_selects_only_exact_link(self):
         self.assertEqual(preview_body('apply', LINK), {'linkId': LINK})
         self.assertEqual(preview_body('delete', LINK), {'linkId': LINK, 'remove': True})
         with self.assertRaises(Hold):
             preview_body('delete', LINK+'\n')
+
+    def test_stock_scoped_preview_blocks_without_leaking_detail_or_reserving_dispatch(self):
+        class Peer:
+            def __init__(self, status, raw):
+                body=wire.encode(raw)
+                self.data = f'HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n'.encode()+body
+            def reply(self):
+                client,peer = socket.socketpair()
+                self.add_close(client,peer)
+                peer.sendall(self.data)
+                peer.shutdown(socket.SHUT_WR)
+                conn=SimpleNamespace(sock=client,connect=lambda:None,close=client.close,send=client.sendall)
+                conn.request=lambda *_a: conn.send(b'one request')
+                return conn
+            add_close = staticmethod(lambda *_: None)
+
+        for status,raw,reason in ((409,{'error':{'code':'REBUILD_SHORT_LINK_SCOPE_UNPROVED',
+                    'previewGuidance':{'kind':'short-link-scope','reason':'predecessor-profile-mismatch'},
+                    'message':'SYNTHETIC_PRIVATE'}},'predecessor-profile-mismatch'),
+                (200,{'allowed':False,'transitBlocked':True,'transitRefusal':{
+                    'code':'REBUILD_ORDINARY_SCOPED_NATIVE_READINESS','detail':{'nodeId':R1,'code':'SYNTHETIC_PRIVATE'}}},
+                    'REBUILD_ORDINARY_SCOPED_NATIVE_READINESS')):
+            with self.subTest(status=status):
+                book=wire.Wire.__new__(wire.Wire)
+                session=wire.panel.PanelSession(lambda:1,'test-cookie','test-csrf')
+                book._session,book._thread,session._five_recovery_wire=session,wire.get_ident(),book
+                book._lease,book._spent,book._pending,book._preview=lambda:1,set(),None,None
+                book._baseline_fenced=book._wire_error=False
+                book._op,book._phase,book.target={},'apply-ready',LINK
+                peer=Peer(status,raw)
+                peer.add_close=lambda *sockets: [self.addCleanup(s.close) for s in sockets]
+                with patch.object(wire.http.client,'HTTPConnection',side_effect=lambda *_a,**_kw: peer.reply()), \
+                     patch.object(wire,'uuid4',return_value=OP):
+                    with self.assertRaises(wire.ScopedPreviewHold) as exc:
+                        book.preview('apply')
+                    self.assertEqual(exc.exception.reason,reason)
+                    self.assertNotIn('SYNTHETIC_PRIVATE',str(exc.exception))
+                    self.assertIsNone(book._preview)
+                    self.assertIsNone(book._pending)
 
     def test_typed_recovery_projection_excludes_confirmation(self):
         result = recovery_report('apply', OP, {R1}, {
