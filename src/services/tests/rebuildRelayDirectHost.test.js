@@ -64,6 +64,7 @@ network_fixture = runpy.run_path(str(pathlib.Path(source).parent / 'tests/helper
 os.umask(0o077)
 h = {'__name__': 'fixture'}
 exec(compile(pathlib.Path(source).read_bytes(), source, 'exec'), h)
+h['C3_PACKAGE_GUARD'] = runpy.run_path(str(pathlib.Path(source).with_name('rebuildRelayPackageGuard.py')))
 root = pathlib.Path(root)
 h['NETWORK_RUN'] = str(root / 'run')
 for k in ('MAIN', 'BRIDGE', 'SYSTEM', 'NET', 'DROP_DIR', 'DROP', 'NFT_DIR', 'NFT_FILE', 'VAULT'):
@@ -103,7 +104,9 @@ class FixtureOS:
 h['os'] = FixtureOS()
 @contextlib.contextmanager
 def directory(path, private=False):
-    if path in ('/etc', '/etc/ipsec.d', '/etc/strongswan.d', '/etc/nftables.d', '/etc/modules-load.d'):
+    if path in ('/etc', '/etc/ipsec.d', '/etc/strongswan.d', '/etc/nftables.d', '/etc/modules-load.d',
+                '/usr', '/usr/sbin', '/var/lib', '/var/lib/systemd/deb-systemd-helper-masked',
+                h['C3_PACKAGE_GUARD']['ARCHIVE_PARENT']):
         path = str(root) + path
     assert pathlib.Path(path).is_relative_to(root)
     fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
@@ -114,7 +117,7 @@ def directory(path, private=False):
     finally:
         os.close(fd)
 h['directory'] = directory
-h['boot'] = lambda: 'boot-fixture'
+h['boot'] = lambda: '00000000-0000-4000-8000-000000000001'
 h['preflight'] = lambda machine, **kwargs: {'machineId': machine, 'ppp': True, 'unitsLoaded': True, 'masked': False}
 h['vpn_empty'] = lambda **kw: True
 h['working'] = lambda u: u['ActiveState'] == 'active'
@@ -126,7 +129,7 @@ for name in (XL, IKE, X, B, NET):
         NeedDaemonReload='no', FragmentPath='' if name == NET else '/fixture/' + name)
 units[X].update(ActiveState='active', SubState='running', MainPID='1', InvocationID='original')
 original_units = {k: dict(v) for k, v in units.items()}
-before = dict(boot='boot-fixture', files={k: h['read'](p) for k, p in names.items()},
+before = dict(boot=h['boot'](), files={k: h['read'](p) for k, p in names.items()},
               units=original_units, bridge=None, globalFiles={}, sockets=[['tcp', '127.0.0.1', 8080]])
 h['unit'] = lambda name: (dict(units[name]) if name in units else
                           dict(LoadState='not-found', ActiveState='inactive'))
@@ -233,7 +236,9 @@ finally:
     h['write'] = write
 if scenario == 'protection-lost-ack':
     assert not any(policy.values()) and not any(args[0] in ('start', 'restart', 'daemon-reload') for args in commands)
-assert h['read'](names['main']) != before['files']['main']
+    assert {k: h['read'](p) for k,p in names.items()} == before['files']
+else:
+    assert h['read'](names['main']) != before['files']['main']
 assert h['read'](h['NETWORKD_PATH']) == h['networkd_protection_record'](token)
 assert not any('systemd-networkd.service' in args for args in commands)
 assert os.stat(h['manifest_path'](token)).st_mode & 0o777 == 0o600
@@ -267,7 +272,10 @@ if scenario in ('same-bytes-drift', 'changed-file'):
         raise AssertionError('later file generation was overwritten')
     assert len(commands) == count
 else:
+    count = len(commands)
     assert h['dispatch'](dict(req, action='rollback')) == {'ok': True, 'backupId': token}
+    if scenario == 'protection-lost-ack':
+        assert not any(args[0] in ('start', 'restart', 'stop', 'daemon-reload') for args in commands[count:])
     assert not os.path.exists(h['NETWORKD_PATH'])
     assert {k: h['read'](p) for k,p in names.items()} == before['files']
     assert not any(policy.values())

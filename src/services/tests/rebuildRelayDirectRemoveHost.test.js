@@ -532,11 +532,24 @@ if scenario == 'chap-inspect-active' or kernel_census:
                     'require authentication = yes\npppoptfile = /etc/ppp/options.xl2tpd\nlength bit = yes\n')
     files['options'] = ('auth\nrefuse-pap\nrefuse-chap\nrefuse-mschap\nrequire-mschap-v2\nrefuse-eap\nname l2tpd\n'
                         'mtu 1400\nmru 1400\nnoipv6\nnodefaultroute\nms-dns 192.0.2.53\n')
+if scenario.startswith('networkd-'):
+    networkd_dir = Path(h['NETWORKD_DIRS'][0])
+    assert not networkd_dir.exists()
+    if scenario == 'networkd-preexisting':
+        networkd_dir.mkdir(mode=0o755)
+        networkd_dir.chmod(0o1755)
+        networkd_preexisting = h['directory_pin'](networkd_dir.stat())
 baseline = h['dispatch'](dict(req, action='prepare'))['baseline']
 payload = {k:h['b64'](v.encode()) for k,v in files.items()}
 assert h['dispatch'](dict(req, action='check', files=payload, baseline=baseline))['ok']
 assert not Path(h['NET']).exists() and not any(policy.values()) and not changes
 assert h['dispatch'](dict(req, action='install', files=payload, baseline=baseline))['ok']
+if scenario.startswith('networkd-'):
+    assert Path(h['NETWORKD_PATH']).is_file()
+    if scenario == 'networkd-foreign':
+        (networkd_dir / '99-foreign.conf').write_bytes(b'# keep this file\n')
+    elif scenario == 'networkd-mode-changed':
+        networkd_dir.chmod(0o1755)
 assert Path(h['NET']).read_bytes() == h['network_unit'](network, False, backup_id=token, nft_sha256=h['digest'](nft.encode()))
 manifest = Path(h['manifest_path'](token))
 if scenario == 'epoch-remove-reboot-historical-pinned':
@@ -1728,6 +1741,16 @@ else:
         assert not Path(h['DROP_DIR']).exists() and not Path(h['NFT_DIR']).exists()
         if 'NETWORKD_PATH' in h:
             assert not Path(h['NETWORKD_PATH']).exists()
+        if scenario == 'networkd-created':
+            assert not networkd_dir.exists(), 'ordinary Remove left the directory created by Install'
+        elif scenario == 'networkd-preexisting':
+            assert h['directory_pin'](networkd_dir.stat()) == networkd_preexisting
+            assert list(networkd_dir.iterdir()) == [] and not os.listxattr(networkd_dir)
+        elif scenario == 'networkd-foreign':
+            assert list(networkd_dir.iterdir()) == [networkd_dir / '99-foreign.conf']
+            assert (networkd_dir / '99-foreign.conf').read_bytes() == b'# keep this file\n'
+        elif scenario == 'networkd-mode-changed':
+            assert networkd_dir.stat().st_mode & 0o7777 == 0o1755 and list(networkd_dir.iterdir()) == []
         assert not list((root / 'run').glob('celerity-rebuild-l2tp-network-*'))
         assert all(B not in cmd for cmd in changes) and ('restart',X) in changes
         if scenario == 'xtls-apply-remove':
@@ -1737,7 +1760,8 @@ else:
 print('ok')
 `;
 
-for (const scenario of ['normal', 'legacy-account-drift-during-remove', 'xtls-apply-remove', 'xtls-rollback', 'apply', 'apply-quiescent-dependent',
+for (const scenario of ['normal', 'networkd-created', 'networkd-preexisting', 'networkd-foreign', 'networkd-mode-changed',
+    'legacy-account-drift-during-remove', 'xtls-apply-remove', 'xtls-rollback', 'apply', 'apply-quiescent-dependent',
     'stale-main', 'stale-manifest', 'apply-stale-bridge', 'vpn-generation', 'chap-epoch',
     'chap-legacy-replaced', 'chap-sync-remove', 'chap-sync-drift', 'chap-sync-guards', 'chap-sync-unknown', 'chap-sync-revoke',
     'chap-unterminated-clean', 'chap-unterminated-legacy-suffix', 'chap-unterminated-list-suffix', 'chap-unterminated-separated',

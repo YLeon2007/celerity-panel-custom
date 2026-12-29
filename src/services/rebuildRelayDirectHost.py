@@ -44,6 +44,8 @@ NETWORKD_DIRS = tuple(prefix + '/systemd/networkd.conf.d' for prefix in ('/etc',
 NETWORKD_NAME = '90-celerity-rebuild-l2tp.conf'
 NETWORKD_PATH = NETWORKD_DIRS[0] + '/' + NETWORKD_NAME
 NETWORKD_KEYS = (b'ManageForeignRoutingPolicyRules', b'ManageForeignRoutes')
+NETWORKD_DIR_CREATOR = 'user.celerity-rebuild-l2tp-created'
+NETWORKD_PRELUDE = 'networkd-prelude.json'
 DROP_DIR = SYSTEM + '/xl2tpd.service.d'
 DROP = DROP_DIR + '/50-celerity-rebuild-l2tp.conf'
 NFT_DIR = '/etc/celerity-rebuild-l2tp'
@@ -1649,6 +1651,91 @@ def networkd_protection_check(token=None, *, fresh=False):
     return owner
 
 
+def networkd_directory_proof(token, pin):
+    return encode([1, token, *pin])
+
+
+def make_networkd_directory(token, *, install):
+    path = NETWORKD_DIRS[0]
+    if not install:
+        # Runtime repair is not the original Install, even with its backup ID.
+        mkdir(path, 0o755, exist_ok=True)
+        return
+    parent, name = os.path.split(path)
+    with directory(parent) as parent_fd:
+        try:
+            os.mkdir(name, 0o755, dir_fd=parent_fd)
+        except FileExistsError:
+            # Never tag a pre-existing leaf, including an interrupted mkdir
+            # for which we did not commit a witness.
+            return
+        observed = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        fd = os.open(name, flags, dir_fd=parent_fd)
+        try:
+            pin = directory_pin(os.fstat(fd))
+            if pin != directory_pin(observed) or pin[2:] != [stat.S_IFDIR | 0o755, 0, 0]:
+                return
+            try:
+                # Conservatively keep inherited ACLs and other extensions
+                # rather than claiming ownership of their access policy.
+                if os.listxattr(fd):
+                    return
+                os.setxattr(fd, NETWORKD_DIR_CREATOR, networkd_directory_proof(token, pin), os.XATTR_CREATE)
+            except OSError:
+                # A filesystem without usable xattrs still supports the old
+                # Install; its directory is intentionally not reclaimable.
+                return
+            os.fsync(fd)
+            os.fsync(parent_fd)
+        finally:
+            os.close(fd)
+
+
+def release_networkd_directory(token, *, rejoin_unlink):
+    parent, name = os.path.split(NETWORKD_DIRS[0])
+    with directory(parent) as parent_fd:
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        except FileNotFoundError:
+            # Rejoin a prior rmdir whose parent sync may have been interrupted.
+            os.fsync(parent_fd)
+            return
+        except OSError:
+            if rejoin_unlink:
+                raise
+            return
+        try:
+            if rejoin_unlink:
+                # A prior process may have unlinked the drop-in before its
+                # directory sync, even in an administrator-owned directory.
+                os.fsync(fd)
+            try:
+                pin = directory_pin(os.fstat(fd))
+                if (pin[2:] != [stat.S_IFDIR | 0o755, 0, 0]
+                        or os.listxattr(fd) != [NETWORKD_DIR_CREATOR]
+                        or os.getxattr(fd, NETWORKD_DIR_CREATOR) != networkd_directory_proof(token, pin)):
+                    return
+                # Parent is root-owned/non-writable and the DIRECT flock is
+                # held. Compare the name to the still-held inode at the effect
+                # boundary. rmdir itself refuses nonempty directories.
+                if directory_pin(os.stat(name, dir_fd=parent_fd, follow_symlinks=False)) != pin:
+                    return
+            except OSError:
+                return
+            try:
+                os.rmdir(name, dir_fd=parent_fd)
+            except (FileNotFoundError, NotADirectoryError):
+                return
+            except OSError as error:
+                if error.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.EBUSY):
+                    return
+                raise
+            os.fsync(parent_fd)
+        finally:
+            os.close(fd)
+
+
 def ensure_networkd_protection(backup, *, fresh=False):
     """Use only on a mutating path under the DIRECT host flock and a bound manifest."""
     token = backup['backupId']
@@ -1657,7 +1744,7 @@ def ensure_networkd_protection(backup, *, fresh=False):
         if owner is None:
             old_umask = os.umask(0o022)
             try:
-                mkdir(NETWORKD_DIRS[0], 0o755, exist_ok=True)
+                make_networkd_directory(token, install=fresh)
             finally:
                 os.umask(old_umask)
             networkd_protection_check(fresh=True)
@@ -1678,6 +1765,16 @@ def release_networkd_protection(token, owner):
     need(networkd_protection_owner(token) == owner, 'ROLLBACK_DRIFT')
     if owner is not None:
         write(NETWORKD_PATH, networkd_protection_record(token), None, generation=owner)
+    # The xattr is independent of the drop-in: a crash before publication
+    # or after unlink can still reclaim the same proven empty directory.
+    if not directory_absent(os.path.dirname(NETWORKD_DIRS[0])):
+        release_networkd_directory(token, rejoin_unlink=owner is None)
+
+
+def networkd_prelude(path, backup):
+    record = entry(encode({**backup, 'phase': 'preparing-native'}))
+    marker = entry(encode({'beforeFiles': digest(raw(record))}))
+    return os.path.join(os.path.dirname(path), NETWORKD_PRELUDE), marker, record
 
 
 def sock_rows():
@@ -3872,7 +3969,19 @@ def install(request, before, after, lock_fd=None, *, cleanup_edits=None):
     if cleanup_edits:
         old_manifest = cleanup_install_files(request, path, old_manifest, backup, lock_fd, after,
                                              can_undo_modules=can_undo_modules)
+        networkd_owner = ensure_networkd_protection(backup, fresh=True)
     else:
+        # Preparations above have joined their children; none of the Install
+        # config files or service jobs below have been dispatched. Keep old
+        # helpers fenced by their existing preparing-native phase as well.
+        prelude, witness, preparing = networkd_prelude(path, backup)
+        write(path, old_manifest, preparing)
+        sync_rollback_receipt(path, preparing)
+        write(prelude, None, witness)
+        networkd_owner = ensure_networkd_protection(backup, fresh=True)
+        # Retire recovery authority durably before entering any later stage.
+        write(prelude, witness, None)
+        write(path, preparing, old_manifest)
         if 'swan' in after:
             old_manifest = write_swan_profile(path, old_manifest, backup, after)
         mkdir(NFT_DIR, 0o755)
@@ -3881,9 +3990,8 @@ def install(request, before, after, lock_fd=None, *, cleanup_edits=None):
         for key in (*ORDER, 'bridge') if 'bridge' in after else ORDER:
             if originals[key] != after[key]:
                 write(paths[key], originals[key], after[key])
-    # The shipped NET installs a foreign RPDB rule and a proto boot route.
-    # networkd reads the drop-in on startup. Leave the running manager alone.
-    networkd_owner = ensure_networkd_protection(backup, fresh=True)
+    # The drop-in protects the shipped NET rule/route on networkd startup.
+    # Leave the running manager alone.
     if before.get('installBoot'):
         target = before['units'][XL]['FragmentPath']
         checkpoint(False)
@@ -9529,7 +9637,7 @@ def recovery_empty(request):
     no_jobs(watched)
 
 
-def recovery_manifest(request, scope):
+def recovery_manifest(request, scope, *, networkd_preparing=False):
     path, record, backup = read_manifest(request['backupId'])
     keys = {'phase', 'backupId', 'machineId', 'network', 'before', 'after'}
     need(type(backup) is dict and keys <= backup.keys(), 'IN_FLIGHT')
@@ -9563,6 +9671,7 @@ def recovery_manifest(request, scope):
                  and isinstance(item['data'], str) and re.fullmatch(r'[a-f0-9]{64}', item['data'])
                  for item in after.values()), 'IN_FLIGHT')
     need(phase in ('installed', 'applying', 'rolled-back')
+         or phase == 'preparing-native' and networkd_preparing and 'foreignJournal' not in backup
          or phase in ('cleaning-foreign', 'projected-rollback', 'rolling-back') and 'foreignJournal' in backup, 'IN_FLIGHT')
     # The legacy applying manifest precedes all native effects. The flock
     # alone doesn't join an orphaned systemctl client. The stock swanStart
@@ -9583,6 +9692,42 @@ def recovery_manifest(request, scope):
     return path, record, backup
 
 
+def recovery_package_quiescence(request, scope):
+    package = recovery_package_receipt(request, scope)
+    recovery_package_artifacts()
+    recovery_scan(VAULT, lambda name: name.startswith('.direct-'), private=True)
+    return package
+
+
+def recover_networkd_prelude(d, token, path, record, backup):
+    marker_path, expected, preparing = networkd_prelude(path, backup)
+    live = read(marker_path, 1024)
+    need(live == expected and 'foreignJournal' not in backup and 'swanStart' not in backup
+         and 'swanGeneration' not in backup and 'bootEnrollment' not in backup
+         and backup['phase'] in ('preparing-native', 'rolled-back'), 'IN_FLIGHT')
+    foreign_no_pending()
+    owner = module_boot_owner(backup)
+    if backup['phase'] == 'preparing-native':
+        need(record == preparing, 'IN_FLIGHT')
+        sync_rollback_receipt(path, record)
+        release_networkd_protection(token, networkd_protection_owner(token))
+        verify_rollback(d, token, backup)
+        if owner is not None and read(PPP_PATH, 4096) != owner[0]:
+            release_module_boot(owner)
+        backup['phase'] = 'rolled-back'
+        terminal = entry(encode(backup))
+        write(path, record, terminal)
+    else:
+        verify_rollback(d, token, backup)
+        terminal = record
+    if owner is not None:
+        need(read(PPP_PATH, 4096) == owner[0], 'IN_FLIGHT')
+        with directory(PPP_DIRS[0]) as fd:
+            os.fsync(fd)
+    sync_rollback_receipt(path, terminal)
+    write(marker_path, live, None)
+
+
 def reconcile_install(request):
     keys = {'action', 'machineId', 'nodeId', 'backupId', 'network', 'challenge'}
     need(keys <= set(request) <= keys | {'packagePreparation'} and all(
@@ -9597,9 +9742,7 @@ def reconcile_install(request):
     with directory(SYSTEM) as fd:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         scope = package_scope(machine, fd)
-        package = recovery_package_receipt(request, scope)
-        recovery_package_artifacts()
-        recovery_scan(VAULT, lambda name: name.startswith('.direct-'), private=True)
+        package = recovery_package_quiescence(request, scope)
         token_exists = package_entry_exists(token)
         if not token_exists or recovery_stat(manifest_path(token)) is None:
             foreign_no_pending()
@@ -9628,9 +9771,13 @@ def reconcile_install(request):
         else:
             require_network_observers()  # A manifest requires full rollback/readback proof.
             need(package is None or package['phase'] == 'ready', 'IN_FLIGHT')
-            recovery_scan(token_dir, lambda name: name != 'manifest.json', private=True)
-            path, record, backup = recovery_manifest(request, scope)
-            if 'foreignJournal' in backup:
+            recovery_scan(token_dir, lambda name: name not in ('manifest.json', NETWORKD_PRELUDE), private=True)
+            prelude = recovery_stat(token_dir + '/' + NETWORKD_PRELUDE) is not None
+            path, record, backup = (recovery_manifest(request, scope, networkd_preparing=True) if prelude
+                                    else recovery_manifest(request, scope))
+            if prelude:
+                recover_networkd_prelude(d, token, path, record, backup)
+            elif 'foreignJournal' in backup:
                 cleanup_rollback(request, path, record, backup, fd)
             elif backup['phase'] == 'rolled-back':
                 foreign_no_pending()
@@ -9642,7 +9789,7 @@ def reconcile_install(request):
                 rollback(request, path, record, backup)
             terminal = entry(encode(backup))
             need(backup['phase'] == 'rolled-back' and read(path, 2 * MAX_FILE) == terminal, 'IN_FLIGHT')
-            if 'foreignJournal' not in backup:
+            if not prelude and 'foreignJournal' not in backup:
                 sync_rollback_receipt(path, terminal)
             result = 'rolled_back'
         need(package_scope(machine, fd) == scope and recovery_package_receipt(request, scope) == package, 'IN_FLIGHT')
@@ -9899,8 +10046,19 @@ def dispatch(request: dict[str, Any]):
                     need(not modules['missing'] and not modules['persist'], 'RUNTIME_UNPROVED')
                 files = load_after(backup, require_all=True)
                 need(installed_runtime(d, token, runtime_before(backup), files) == backup['runtime'], 'RUNTIME_UNPROVED')
+            elif backup['phase'] == 'preparing-native':
+                try:
+                    scope = package_scope(machine, fd)
+                    need(backup['before'].get('installLock') == scope['installLock'], 'IN_FLIGHT')
+                    package = recovery_package_quiescence(request, scope)
+                    need(package is None or package['phase'] == 'ready', 'IN_FLIGHT')
+                    recovery_scan(os.path.dirname(path), lambda name: name not in ('manifest.json', NETWORKD_PRELUDE), private=True)
+                    recover_networkd_prelude(d, token, path, record, backup)
+                except Exception:
+                    # A partially joined cleanup (including an unproved sync)
+                    # cannot be reported as a settled command refusal.
+                    raise Refusal('IN_FLIGHT') from None
             else:
-                need(backup['phase'] != 'preparing-native', 'IN_FLIGHT')
                 if 'foreignJournal' in backup:
                     cleanup_rollback(request, path, record, backup, fd)
                 else:

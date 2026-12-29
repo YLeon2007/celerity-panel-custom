@@ -1379,6 +1379,9 @@ const accountProfileReceivers = new Map([
     // DIRECT counting PPP sessions by the address assigned after CHAP.
     ['a256fe666cc70dbcb6a6b137c650f3e34523558c85e2137c14e5a0cd0bb2b634',
         'd522ce7dd4484b354f4888a72d1e123a551d7a23cd4f3d4e8955ceef1049a7e4'],
+    // DIRECT reclaims only the networkd directory proved to be created by Install.
+    ['fb407b6c6cb94e65acbb995684a2ea3d5f9bf60acb6889bc19f25e02f768cce3',
+        '64b1b82a4a1c6b6ef500be47f27e73e382ffdbc229a282f69419a1cb3ee16f56'],
 ]);
 function supportsAccountProfileApply() {
     try {
