@@ -1389,6 +1389,9 @@ const accountProfileReceivers = new Map([
     // Ordinary Apply recovery journal, compatible installed format.
     ['086ded91a539400df160f7d1ecb182e500a425f75784437c035be53f8d5590a6',
         '28de5ae216b8d8d50f5d18e168fd058094f2cc20f9c0084a975b2ae8cdafc354'],
+    // Explicit same-boot return only for an untouched preimage with absent BRIDGE.
+    ['28dadc4ec5910177273a4b8eb73ce2a7bbb6e4521ed1bc18ac6f82ebdf8abc5b',
+        'f2c4df1c903279e4e8fd641aec8537053ebfc2e215115922d365c977526c3bbd'],
 ]);
 function supportsAccountProfileApply() {
     try {

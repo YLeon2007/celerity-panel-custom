@@ -4146,6 +4146,10 @@ APPLY_PROFILES_PHASE = 'apply-profiles-pending'
 # The old receiver gates pending restart/finalize on this inner phase.
 ORDINARY_APPLY_PHASE = 'ordinary-apply-recovery-v1'
 ORDINARY_APPLY_OBSERVE = 'observe-apply-recovery'
+ORDINARY_APPLY_RETURN = 'return-apply-recovery'
+ORDINARY_APPLY_COMPLETE = 'complete-apply-recovery'
+ORDINARY_RECOVERY_ACTIONS = (ORDINARY_APPLY_OBSERVE, ORDINARY_APPLY_RETURN, ORDINARY_APPLY_COMPLETE)
+ORDINARY_PREIMAGE_KEYS = ('priorFiles', 'priorBridgeUnit', 'priorBridge', 'priorMain', 'mainInvocation', 'vpn')
 APPLY_UUID4 = r'[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}'
 # generateBridgeSystemdService at 5adbf1e5 (427 bytes): only this exact fragment may be created.
 APPLY_BRIDGE_UNIT_SHA = '8419e3b8dc8345ed8f7c1ce585a1e8bd6300134d040fef2de70535aee773696a'
@@ -6607,17 +6611,24 @@ def ordinary_boot_receipt():
     return record, generation, value
 
 
-def ordinary_receipt(backup, binding, manifest, generation, state):
-    return dict(backupId=backup['backupId'], operationId=binding['operationId'], stageId=binding['stageId'],
-                boot=binding['boot'], manifest=file_pin(manifest, generation), state=state)
+def ordinary_receipt(backup, binding, manifest, generation, state, applied_units=None):
+    value = dict(backupId=backup['backupId'], operationId=binding['operationId'], stageId=binding['stageId'],
+                 boot=binding['boot'], manifest=file_pin(manifest, generation), state=state)
+    if state == 'returned':
+        value['preimage'] = {key: binding[key] for key in ORDINARY_PREIMAGE_KEYS}
+    if state == 'applied':
+        value['units'] = applied_units
+    return value
 
 
-def record_ordinary_receipt(backup, binding, manifest, generation, state):
+def record_ordinary_receipt(backup, binding, manifest, generation, state, *, predecessor=None, applied_units=None):
     path = manifest_path(backup['backupId'])
     need(remove_generation(path) == generation and read(path, 2 * MAX_FILE) == manifest and boot() == binding['boot'],
          'ROLLBACK_DRIFT')
-    value = ordinary_receipt(backup, binding, manifest, generation, state)
+    value = ordinary_receipt(backup, binding, manifest, generation, state, applied_units)
     old, old_gen, _ = ordinary_boot_receipt()
+    if predecessor is not None:
+        need((old, old_gen) == predecessor, 'ROLLBACK_DRIFT')
     write(ordinary_recovery_path(), old, entry(encode(value)), generation=old_gen, witness=True)
 
 
@@ -6633,8 +6644,9 @@ def ordinary_profile_pins():
     return {key: ordinary_file_pin(path) for key, path in (('main', MAIN), ('bridge', BRIDGE))}
 
 
-def ordinary_unit_pin(name):
+def ordinary_unit_pin(name, expected=None):
     info = unit(name)
+    need(expected is None or info == expected, 'RUNTIME_UNPROVED')
     need(info['ActiveState'] == 'active' or rollback_quiescent(info), 'RUNTIME_UNPROVED')
     ticks = None
     if info['ActiveState'] == 'active':
@@ -6674,7 +6686,46 @@ def ordinary_preimage_state(backup, binding):
     return None
 
 
-def inspect_ordinary_recovery(request):
+def ordinary_staging_residue(path, own_stage):
+    journal = os.path.dirname(path)
+    locations = (journal, os.path.dirname(MAIN), os.path.dirname(BRIDGE), SYSTEM,
+                 os.path.dirname(ordinary_recovery_path()))
+    for parent in dict.fromkeys(locations):
+        with directory(parent, private=parent == journal) as fd, os.scandir(fd) as rows:
+            for count, row in enumerate(rows):
+                need(count < 4096 and time.monotonic() < DEADLINE, 'IN_FLIGHT')
+                if row.name.startswith('.direct-') and (parent != journal or row.name != own_stage):
+                    return True
+    return False
+
+
+def ordinary_applied_state(backup, pinned_units):
+    current = backup['currentApply']
+    unit_path = SYSTEM + '/' + B
+    if encode(ordinary_file_pin(unit_path)) != encode(current['bridgeUnit']):
+        return 'BRIDGE_UNIT_CHANGED'
+    if encode(pinned_units) != encode([ordinary_unit_pin(n) for n in (X, B)]):
+        return 'RUNTIME_CHANGED'
+    records = read_apply_profiles(current['files'])
+    token, d = backup['backupId'], backup['network']
+    networkd_protection_check(token)
+    record, generation = apply_profile_read(NET)
+    need(after_match(record, backup['after']['net']) and generation == backup['runtime']['files']['net'], 'ROLLBACK_DRIFT')
+    legacy, _, invocation, _ = apply_network_snapshot(d, token, backup, record, generation)
+    x, b = unit(X), unit(B)
+    need(not legacy and x['InvocationID'] == invocation
+         and apply_bridge_state(b, current['bridgeActive']) == current['bridgeUnit'], 'RUNTIME_UNPROVED')
+    rows = sock_rows()
+    xray_users(records['main'], x, rows, apply_transit(records['main']))
+    apply_udp_check(records, rows, x, b, d['tproxyPort'])
+    if (apply_tcp_pin(rows, x, b) != current['tcp']
+            or encode(pinned_units) != encode([ordinary_unit_pin(X, x), ordinary_unit_pin(B, b)])):
+        return 'RUNTIME_CHANGED'
+    read_apply_profiles(current['files'])
+    return None
+
+
+def inspect_ordinary_recovery(request, *, own_stage=None):
     def result(reason, state='stop', context=None):
         return {'state': state, 'reason': reason}, context
 
@@ -6705,6 +6756,8 @@ def inspect_ordinary_recovery(request):
         binding = None
     else:
         return result('OUT_OF_SCOPE')
+    if ordinary_staging_residue(path, own_stage):
+        return result('JOURNAL_RESIDUE')
     witness, witness_gen, value = ordinary_boot_receipt()
     if binding is None:
         if not value or value.get('backupId') != token:
@@ -6713,12 +6766,27 @@ def inspect_ordinary_recovery(request):
             return result('OPERATION_MISMATCH')
         if boot() != value.get('boot') or installed_boot(backup) != value.get('boot'):
             return result('BOOT_CHANGED')
-        if encode(value) != encode(ordinary_receipt(backup, value, manifest, generation, 'applied')):
+        state = value.get('state')
+        if state not in ('applied', 'returned'):
             return result('NO_BOUND_OUTCOME')
-        read_apply_profiles(backup['currentApply']['files'])
-        if remove_generation(path) != generation or ordinary_boot_receipt()[:2] != (witness, witness_gen):
+        pinned_units = value.get('units')
+        if state == 'applied' and (type(pinned_units) is not list or len(pinned_units) != 2):
+            return result('NO_BOUND_OUTCOME')
+        receipt_binding = value
+        if state == 'returned':
+            if type(value.get('preimage')) is not dict or set(value['preimage']) != set(ORDINARY_PREIMAGE_KEYS):
+                return result('NO_BOUND_OUTCOME')
+            receipt_binding = {**value, **value['preimage']}
+        if encode(value) != encode(ordinary_receipt(backup, receipt_binding, manifest, generation, state, pinned_units)):
+            return result('NO_BOUND_OUTCOME')
+        reason = (ordinary_applied_state(backup, pinned_units) if state == 'applied'
+                  else ordinary_preimage_state(backup, receipt_binding))
+        if reason:
+            return result(reason)
+        if (boot() != value['boot'] or remove_generation(path) != generation
+                or ordinary_boot_receipt()[:2] != (witness, witness_gen)):
             return result('JOURNAL_GENERATION')
-        return result('APPLIED_LOCALLY', 'completed')
+        return result('APPLIED_LOCALLY' if state == 'applied' else 'RETURNED_LOCALLY', 'completed')
     state = value.get('state')
     if state not in ('intent', 'pair') or encode(value) != encode(ordinary_receipt(backup, binding, manifest, generation, state)):
         return result('JOURNAL_GENERATION')
@@ -6736,7 +6804,40 @@ def inspect_ordinary_recovery(request):
     if (boot() != binding['boot'] or remove_generation(path) != generation
             or read(path, 2 * MAX_FILE) != manifest or ordinary_boot_receipt()[:2] != (witness, witness_gen)):
         return result('JOURNAL_GENERATION')
+    # DIRECT excludes its own writers, not systemd. Do not strip the journal
+    # for an installed BRIDGE (even disabled) that the manager could start.
+    # An absent unit with no job, cgroup or invocation cannot auto-restart.
+    no_jobs((B,))
+    bridge = unit(B)
+    if (binding['priorBridgeUnit'] is not None or not bridge_unit_absent(bridge)
+            or ordinary_unit_pin(B, bridge) != binding['priorBridge']):
+        return result('BRIDGE_TRANSITION_UNFENCED')
     return result('EXACT_PREIMAGE', 'can-return', (path, manifest, generation, prior, binding, witness, witness_gen))
+
+
+def return_ordinary_apply(request, original):
+    global NETWORK_UPGRADE_ENTERED
+    path, manifest, generation, prior, binding, receipt, receipt_generation = original
+    replacement = entry(encode(prior))
+
+    def before_replace(_fd, stage):
+        require_machine(request['machineId'])
+        foreign_no_pending()
+        response, fresh = inspect_ordinary_recovery(request, own_stage=stage)
+        need(response['state'] == 'can-return' and fresh == original, 'ROLLBACK_DRIFT')
+
+    # The lock is held by the caller. The preimage must still be exact at the
+    # actual staged rename, not merely when the transition was selected.
+    need(time.monotonic() < DEADLINE, 'IN_FLIGHT')
+    NETWORK_UPGRADE_ENTERED = True
+    installed = write(path, manifest, replacement, generation=generation, witness=True, staged_check=before_replace)
+    require_machine(request['machineId'])
+    foreign_no_pending()
+    need(ordinary_preimage_state(prior, binding) is None and time.monotonic() < DEADLINE, 'ROLLBACK_DRIFT')
+    record_ordinary_receipt(prior, binding, replacement, installed, 'returned', predecessor=(receipt, receipt_generation))
+    response, _ = inspect_ordinary_recovery(request)
+    need(response == {'state': 'completed', 'reason': 'RETURNED_LOCALLY'} and time.monotonic() < DEADLINE, 'IN_FLIGHT')
+    return response
 
 
 def ordinary_recovery_wire(request):
@@ -6745,17 +6846,34 @@ def ordinary_recovery_wire(request):
                  (('machineId', r'[a-f0-9]{32}'), ('backupId', r'[a-f0-9]{32}'),
                   ('operationId', APPLY_UUID4), ('stageId', APPLY_UUID4))), 'CANDIDATE_INVALID')
     routing(request['network'])
+    action = request['action']
     try:
         with directory(SYSTEM) as fd:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            lock = fcntl.LOCK_EX if action == ORDINARY_APPLY_RETURN else fcntl.LOCK_SH
+            try:
+                fcntl.flock(fd, lock | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return {'state': 'stop', 'reason': 'WRITER_BUSY'}
             require_machine(request['machineId'])
             foreign_no_pending()
-            response, _ = inspect_ordinary_recovery(request)
+            response, context = inspect_ordinary_recovery(request)
             need(time.monotonic() < DEADLINE, 'IN_FLIGHT')
+            if action == ORDINARY_APPLY_RETURN:
+                if response['state'] == 'can-return':
+                    return return_ordinary_apply(request, context)
+                if response['reason'] == 'APPLIED_LOCALLY':
+                    return {'state': 'stop', 'reason': 'ALREADY_APPLIED'}
+            if action == ORDINARY_APPLY_COMPLETE:
+                # A matching live MAIN and file generations after I2 cannot
+                # establish who launched it. Do not restart or call Finalize.
+                if response['state'] == 'can-return':
+                    return {'state': 'stop', 'reason': 'RETURN_NOT_REQUESTED'}
+                if response['reason'] == 'RETURNED_LOCALLY':
+                    return {'state': 'stop', 'reason': 'ALREADY_RETURNED'}
             return response
-    except BlockingIOError:
-        return {'state': 'stop', 'reason': 'WRITER_BUSY'}
     except (Refusal, OSError, ValueError, TypeError, KeyError, IndexError, subprocess.TimeoutExpired):
+        if NETWORK_UPGRADE_ENTERED:
+            raise Refusal('IN_FLIGHT') from None
         return {'state': 'stop', 'reason': 'OBSERVATION_UNPROVED'}
 
 
@@ -7241,8 +7359,9 @@ def apply_network(request, action):
         need(len(raw(replacement)) <= 2 * MAX_FILE, 'ROLLBACK_DRIFT')
         if binding is not None:
             need(bound_generation == manifest_generation, 'ROLLBACK_DRIFT')
+            applied_units = [ordinary_unit_pin(X, x), ordinary_unit_pin(B, b)]
             generation = write(path, manifest, replacement, generation=bound_generation, witness=True)
-            record_ordinary_receipt(backup, binding, replacement, generation, 'applied')
+            record_ordinary_receipt(backup, binding, replacement, generation, 'applied', applied_units=applied_units)
         elif account is None:
             write(path, manifest, replacement, generation=manifest_generation)
         else:
@@ -10274,7 +10393,7 @@ def dispatch(request: dict[str, Any]):
         return reattest_main(request)
     if action == RULE_REPAIR:
         return repair_missing_rule(request)
-    if action == ORDINARY_APPLY_OBSERVE:
+    if action in ORDINARY_RECOVERY_ACTIONS:
         return ordinary_recovery_wire(request)
     if action == SCOPED_AUTHORITY_READ:
         return observe_ordinary_scoped_authority(request)
@@ -10531,7 +10650,7 @@ def main():
         account_publication = action == 'publish-apply-profiles' and 'accountMap' in request
         account_layout = action in ACCOUNT_LAYOUT_CHECKS and 'account' in request
         if action in ('preflight', 'prove-applied-main', 'prepare-packages', 'reconcile-install', 'reattest-runtime', 'reattest-main',
-                      SCOPED_AUTHORITY_READ, SCOPED_RUNTIME_COMPLETE, RULE_REPAIR, ORDINARY_APPLY_OBSERVE) + ACCOUNT_MAP_ACTIONS \
+                      SCOPED_AUTHORITY_READ, SCOPED_RUNTIME_COMPLETE, RULE_REPAIR) + ORDINARY_RECOVERY_ACTIONS + ACCOUNT_MAP_ACTIONS \
                 or account_publication or account_layout or type(request) is dict and 'foreignCleanup' in request \
                 or action == 'publish-apply-profiles' and 'operationId' in request:
             def exact(condition):
