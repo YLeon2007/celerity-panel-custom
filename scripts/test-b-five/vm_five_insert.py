@@ -1,4 +1,5 @@
 """One-shot TEST B insertion on the ordinary, already applied five-role fork."""
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from queue import Empty
@@ -150,14 +151,28 @@ class ProbeWindow:
         self.ppp_epoch = ppp_epoch
         self.nonces = set()
 
+    @contextmanager
+    def _joined_samples(self, phase, deadline):
+        failure = None
+        with self.open_samples(phase, deadline) as receipts:
+            try:
+                yield receipts
+            except BaseException as exc:
+                failure = exc
+                raise
+        # The producer owns its cleanup, not the consumer's STOP decision.
+        if failure is not None:
+            raise failure
+
     def __call__(self, phase, before, after, write, deadline):
         lanes = ('default','geo','ppp')
         need(set(before)==set(after)==set(lanes) and all(before[lane] and after[lane] for lane in lanes),
              'FLOW_SCOPE')
         last_ok, interruptions, stamps, switched = {}, {}, {}, set()
         ppp_during = False
+        receipt_floor = None
         opening = time.monotonic()
-        with self.open_samples(phase,deadline) as receipts:
+        with self._joined_samples(phase,deadline) as receipts:
             def next_one(writing=None, settled=None, *, ready_only=False):
                 nonlocal ppp_during
                 left = deadline-time.monotonic()
@@ -195,7 +210,7 @@ class ProbeWindow:
                         episodes[-1][2] = at
                     else:
                         episodes.append([last_ok.get(lane),at,at,None])
-                if epoch is not None and writing is not None and writing < at < settled:
+                if epoch is not None and writing is not None and writing < at < receipt_floor:
                     ppp_during = True
                 self.record(dict(kind='insert-flow',phase=phase,lane=lane,status=s.status,path=s.path,
                                  evidenceSha256=s.digest,observedNs=round(at*1e9)))
@@ -234,15 +249,17 @@ class ProbeWindow:
                 need(writing is None and time.monotonic() < deadline, 'FLOW_DISPATCH')
                 writing = time.monotonic()
 
-            def reply():
-                nonlocal settled
-                need(writing is not None and settled is None and time.monotonic() < deadline, 'FLOW_REPLY')
-                settled = time.monotonic()
+            def reply(body_read_start):
+                nonlocal settled, receipt_floor
+                now = time.monotonic()
+                need(writing is not None and settled is None and type(body_read_start) is float and
+                     writing <= body_read_start <= now < deadline, 'FLOW_REPLY')
+                receipt_floor, settled = body_read_start, now
 
             if self.ppp_epoch is None:
                 dispatch()
                 write()
-                reply()
+                reply(time.monotonic())
             else:
                 write(before_dispatch=before_dispatch, on_dispatch=dispatch, on_reply=reply)
                 need(settled is not None, 'FLOW_REPLY')

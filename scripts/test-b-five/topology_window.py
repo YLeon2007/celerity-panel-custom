@@ -42,9 +42,9 @@ class _WireHookError(Exception):
         self.error = error
 
 
-def _run_hook(hook):
+def _run_hook(hook, *args):
     try:
-        hook()
+        hook(*args)
     except Exception as exc:
         raise _WireHookError(exc) from None
 
@@ -128,12 +128,15 @@ class _StockWire:
                      and 'Transfer-Encoding' not in response.headers and 'Content-Encoding' not in response.headers,
                      'HTTP_FRAMING')
                 try:
+                    # read() can finish the body before it returns to us. Use
+                    # its entry for in-flight credit and its return for recovery.
+                    body_read_start = time.monotonic() if after_reply is not None else None
                     raw = response.read()  # no size argument: premature EOF raises IncompleteRead
                 except http.client.IncompleteRead:
                     raise Hold('HTTP_FRAMING') from None
                 need(len(raw) == int(lengths[0]), 'HTTP_FRAMING')
                 if after_reply is not None:
-                    _run_hook(after_reply)
+                    _run_hook(after_reply, body_read_start)
                 need(time.monotonic() < deadline, 'HTTP_DEADLINE')
                 need(response.status == 200, 'HTTP_STATUS_' + str(response.status))
                 need(len(response.headers.get_all('Content-Type', [])) == 1

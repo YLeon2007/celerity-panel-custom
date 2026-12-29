@@ -19,7 +19,7 @@ class NativeProbeContract(unittest.TestCase):
         epoch = ppp.LacEpoch(31, 41, 7, 28, (1, 2, 3, 4))
         real = http.client.HTTPConnection
         paths = {'default': insert.OLD_DEFAULT, 'geo': insert.GEO, 'ppp': insert.OLD_PPP}
-        for when in ('before-send', 'after-reply', 'in-flight'):
+        for when in ('before-send', 'after-body', 'after-reply', 'in-flight'):
             with self.subTest(when=when):
                 rows, events = Queue(), []
                 session = SimpleNamespace(check=lambda:3, _unknown=False, _spent=set(), _operations=set(),
@@ -46,9 +46,22 @@ class NativeProbeContract(unittest.TestCase):
                     if label=='before-save-tail':
                         raise terminal
 
+                class Response(http.client.HTTPResponse):
+                    def read(self, *args, **kwargs):
+                        body = super().read(*args, **kwargs)
+                        if self.is_apply and when=='after-body':
+                            push('ppp')  # Body complete, but the caller has not decoded it.
+                        return body
+
                 class Wire(real):
                     def request(self, method, url, *args, **kwargs):
                         self.is_apply = url.endswith('/deploy')
+                        response_class = Response
+                        def response(*args, **kwargs):
+                            reply = response_class(*args, **kwargs)
+                            reply.is_apply = self.is_apply
+                            return reply
+                        self.response_class = response
                         if self.is_apply and when=='before-send':
                             push('ppp')  # Client has not sent any bytes.
                         return super().request(method, url, *args, **kwargs)
@@ -75,6 +88,65 @@ class NativeProbeContract(unittest.TestCase):
                         window.run(model.cards,model.opening)
                     self.assertEqual(sum(r['kind']=='insert-interruption' for r in events), 3 if is_during else 0)
                     self.assertTrue(session._unknown)
+
+    def test_sampler_context_cannot_suppress_consumed_stop_and_advance(self):
+        epoch = ppp.LacEpoch(31, 41, 7, 28, (1, 2, 3, 4))
+        paths = {'default': insert.OLD_DEFAULT, 'geo': insert.GEO, 'ppp': insert.OLD_PPP}
+        real = http.client.HTTPConnection
+        stop = ppp.Hold('FORK_PPP_P_SESSION_CHANGED')
+        for suppress_stop in (False, True):
+            with self.subTest(suppress_stop=suppress_stop):
+                rows, events, caught, fences = Queue(), [], [], []
+                session = SimpleNamespace(check=lambda:3, _unknown=False, _spent=set(), _operations=set(),
+                    _setup_identity=False, _onboarding_wizard=False, _broadcast_wire=None,
+                    _cookie='offline-session', _csrf='offline-csrf')
+
+                def push(lane):
+                    rows.put((lane, time.monotonic(), insert.Sample(uuid4().hex, paths[lane], 'ok',
+                              'a' * 64, epoch if lane == 'ppp' else None)))
+
+                @contextmanager
+                def opened(_phase, _deadline):
+                    for lane in paths:
+                        push(lane)
+                    try:
+                        yield rows
+                    except ppp.Hold as exc:
+                        caught.append(exc)
+                        if not suppress_stop or exc is not stop:
+                            raise
+
+                def fence(label, _deadline):
+                    fences.append(label)
+                    if label=='after-apply-priority':
+                        for lane in paths:
+                            push(lane)
+                    if label=='before-preview-apply-tail':
+                        self.fail('sampler STOP did not fence the next Save')
+
+                class Wire(real):
+                    def request(self, method, url, *args, **kwargs):
+                        self.is_apply = url.endswith('/deploy')
+                        return super().request(method, url, *args, **kwargs)
+
+                    def getresponse(self):
+                        if self.is_apply:
+                            push('ppp')  # The valid in-flight sample precedes the STOP.
+                            rows.put(stop)
+                        return super().getresponse()
+
+                with (model := PanelModel()).serve(), patch.object(http.client, 'HTTPConnection', Wire):
+                    window = insert.Window(session, read=model.observe, probes=insert.ProbeWindow(
+                        opened,events.append,ppp_epoch=epoch), retain=events.append, timeout=2,ppp_fence=fence)
+                    with self.assertRaises(ppp.Hold) as result:
+                        window.run(model.cards,model.opening)
+                    self.assertIs(result.exception, stop)
+                    self.assertEqual(caught, [stop])
+                    self.assertNotIn('before-save-tail', fences)
+                    self.assertEqual([method for method,*_ in model.calls if method!='GET'],
+                                     ['PUT', 'POST', 'POST'])
+                    self.assertTrue(session._unknown)
+                    self.assertFalse(any(r['kind']=='insert-interruption' for r in events))
 
     def test_r1_checkpoint_precedes_save_and_preview_even_without_p_loss(self):
         for label, mutation_count in (('before-save-priority', 0), ('before-preview-apply-priority', 1)):
@@ -115,7 +187,7 @@ class NativeProbeContract(unittest.TestCase):
         def write(*, before_dispatch, on_dispatch, on_reply):
             before_dispatch()
             on_dispatch()
-            on_reply()
+            on_reply(time.monotonic())
             push_ok()
 
         probe = insert.ProbeWindow(opened, events.append, ppp_epoch=epoch)
@@ -156,7 +228,7 @@ class NativeProbeContract(unittest.TestCase):
             on_dispatch()
             sent.append(True)
             push('ppp', (), status='miss', ppp_epoch=replacement)
-            on_reply()
+            on_reply(time.monotonic())
 
         probe = insert.ProbeWindow(opened, events.append, ppp_epoch=epoch)
         with self.assertRaisesRegex(insert.Hold, 'FIVE_INSERT_PPP_SESSION_CHANGED'):
@@ -184,7 +256,7 @@ class NativeProbeContract(unittest.TestCase):
             before_dispatch()
             on_dispatch()
             rows.put(('ppp', time.monotonic(), insert.Sample(uuid4().hex, (), 'miss', 'a' * 64, epoch)))
-            on_reply()
+            on_reply(time.monotonic())
             push_ok()
 
         probe = insert.ProbeWindow(opened, events.append, ppp_epoch=epoch)
@@ -276,7 +348,7 @@ class NativeProbeContract(unittest.TestCase):
             before_dispatch()
             on_dispatch()
             rows.put(('ppp', time.monotonic(), insert.Sample(uuid4().hex, (), 'miss', 'a' * 64, epoch)))
-            on_reply()
+            on_reply(time.monotonic())
             push_ok()
 
         probe = insert.ProbeWindow(opened, events.append, ppp_epoch=epoch)
@@ -304,7 +376,7 @@ class NativeProbeContract(unittest.TestCase):
             before_dispatch()
             on_dispatch()
             rows.put(('ppp', time.monotonic(), insert.Sample(uuid4().hex, (), 'miss', 'a' * 64, epoch)))
-            on_reply()
+            on_reply(time.monotonic())
             push_ok()
 
         probe = insert.ProbeWindow(opened, events.append, ppp_epoch=epoch)
