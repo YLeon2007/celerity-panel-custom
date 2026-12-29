@@ -1455,7 +1455,11 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             const active=profile==='main'||config.inbounds.length>0||config.outbounds.some(o=>o.protocol==='vless' && o.settings?.reverse?.tag);
             attemptedStage=true;
             const bytes=profileBytes(config);
-            const layout=account?`test -d ${dir}; test -f ${path}`:`if ! test -d ${dir}; then install -d -m 0755 ${dir}; fi`;
+            // A loaded DIRECT profile has an installed preimage. Don't let
+            // delayed staging recreate its parent. The first not-found BRIDGE
+            // may still need its directory to stage for a legacy receiver.
+            const layout=account?`test -d ${dir}; test -f ${path}`:
+                authority?.installation&&state==='loaded'?`test -d ${dir}`:`if ! test -d ${dir}; then install -d -m 0755 ${dir}; fi`;
             await check(`set -eu; umask 077; test ! -L ${dir}; test ! -L ${path}; ${layout}; (set -C; cat > ${file}); /usr/local/bin/xray run -test -config ${file} >/dev/null 2>&1`,bytes,true,account);
             staged.set(profile,{active,state,sha256:profileSha256(bytes)});
         }
@@ -1550,9 +1554,16 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
                 profiles:Object.fromEntries(['main','bridge'].map(key=>[key,staged.get(key).sha256])),
                 bridgeUnit:generateBridgeSystemdService(),bridgeActive:side.active,
                 ...(operationId!==undefined&&{operationId}),...(account&&{accountMap})},account});
+            if(published.ordinaryTail!==undefined&&published.ordinaryTail!==`direct-only-v1:${side.state}`)
+                throw Object.assign(fail('REBUILD_L2TP_APPLY_NETWORK_OUTCOME_UNKNOWN'),{remoteOutcomeUncertain:true});
             networkProof=published.proof;
             bridgeUnchanged=published.bridgeUnchanged===true;
             completedDirect=undefined;
+            if(published.ordinaryTail!==undefined){
+                await measure('xray-restart-rpc',node,()=>relayNetwork('restart',networkProof),{incomplete:true});
+                await measure('xray-readiness',node,()=>relayNetwork('verify_after_restart',networkProof),{incomplete:true});
+                return;
+            }
         }
         if(account){
             if(!bridgeUnchanged)throw fail('REBUILD_L2TP_APPLY_NETWORK_REFUSED');

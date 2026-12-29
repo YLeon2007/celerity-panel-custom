@@ -42,6 +42,12 @@ class Host(Fixture):
         x = self.watch[0]
         h['in_cgroup'] = lambda pid, u: pid == self.units[x]['MainPID'] if u['ControlGroup'] == '/xray' else pid in u['ModelCgroup']
         original_command = h['command']
+        original_unit = h['unit']
+
+        def unit(name, *, ordinary=False):
+            # This coordinator fixture models the legacy lane; it has no
+            # native launch-origin properties. Missing properties fail closed.
+            return original_unit(name)
 
         def command(*argv, **opts):
             if argv == (h['XRAY'], 'api', 'inbounduser', '--server=127.0.0.1:10085', '-tag=vless-in'):
@@ -70,7 +76,7 @@ class Host(Fixture):
                     raise OSError('modeled terminal manifest write failure')
             return original_write(path, before, after, *args, **kw)
 
-        h.update(command=command, sc=sc, write=write)
+        h.update(command=command, sc=sc, unit=unit, write=write)
 
     def listeners(self, pid):
         for row in json.loads(self.physical(self.h['MAIN']).read_bytes())['inbounds']:

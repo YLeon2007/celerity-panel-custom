@@ -38,11 +38,16 @@ module.exports = ({ root, records, writeRecords, mainPath, bridgePath }) => {
                 if (stdin === undefined && command === `systemctl show -p ${property} --value ${unit}`) return ok((units[unit][property] ?? '') + '\n');
             }
             const dir = dirname(path), file = temp(path);
-            if (ids.length && command === `set -eu; umask 077; test ! -L ${dir}; test ! -L ${path}; if ! test -d ${dir}; then install -d -m 0755 ${dir}; fi; (set -C; cat > ${file}); /usr/local/bin/xray run -test -config ${file} >/dev/null 2>&1`) {
+            const stage = layout => `set -eu; umask 077; test ! -L ${dir}; test ! -L ${path}; ${layout}; (set -C; cat > ${file}); /usr/local/bin/xray run -test -config ${file} >/dev/null 2>&1`;
+            const existingDir = command === stage(`test -d ${dir}`);
+            if (ids.length && (existingDir || command === stage(`if ! test -d ${dir}; then install -d -m 0755 ${dir}; fi`))) {
                 assert.equal(typeof stdin, 'string');
                 const config = JSON.parse(stdin);
                 assert.ok(Array.isArray(config.inbounds) && Array.isArray(config.outbounds) && Array.isArray(config.routing?.rules));
-                fs.mkdirSync(at(dir), { recursive: true, mode: 0o755 });
+                if (existingDir) {
+                    assert.equal(units[unit].LoadState, 'loaded');
+                    if (!exists(dir)) return { status: 1, stdout: '', stderr: '' };
+                } else fs.mkdirSync(at(dir), { recursive: true, mode: 0o755 });
                 fs.writeFileSync(at(file), stdin, { flag: 'wx', mode: 0o600 });
                 staged.add(file);
                 return change('stage', unit);

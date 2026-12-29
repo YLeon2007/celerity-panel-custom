@@ -1235,12 +1235,16 @@ async function applyRelayNetwork(run, machineId, state, action, proof, merged = 
         if (finalizing) throw unknown();
         throw fail('APPLY_NETWORK_REFUSED');
     }
-    if (result?.code !== 0 || result.stderr !== '' || typeof result.stdout !== 'string' || result.stdout.length > (publishing ? 163 : 140)) throw unknown();
+    if (result?.code !== 0 || result.stderr !== '' || typeof result.stdout !== 'string' || result.stdout.length > (publishing ? 198 : 140)) throw unknown();
     let reply;
     try { reply = JSON.parse(result.stdout); } catch { throw unknown(); }
     const bridgeUnchanged = publishing && publication.bridgeActive === false && reply?.bridgeUnchanged === true;
+    const ordinaryTail = publishing && !account && !Object.hasOwn(publication, 'accountMap') && publication.bridgeActive === false
+        && tokenMatches(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\s\S])/, publication.operationId)
+        && (reply?.ordinaryTail === 'direct-only-v1:loaded' || reply?.ordinaryTail === 'direct-only-v1:not-found')
+        ? reply.ordinaryTail : undefined;
     if (reply?.ok !== true || reply.backupId !== backupId || reply.proof?.length !== 64 || !tokenMatches(PIN, reply.proof)
-        || result.stdout !== `${JSON.stringify({ ok: true, backupId, proof: reply.proof, ...(bridgeUnchanged && { bridgeUnchanged }) })}\n`
+        || result.stdout !== `${JSON.stringify({ ok: true, backupId, proof: reply.proof, ...(bridgeUnchanged && { bridgeUnchanged }), ordinaryTail })}\n`
         || (proof !== undefined && (publishing ? proof === reply.proof : proof !== reply.proof))) throw unknown();
     return publishing ? reply : reply.proof;
 }
@@ -1392,6 +1396,9 @@ const accountProfileReceivers = new Map([
     // Explicit same-boot return only for an untouched preimage with absent BRIDGE.
     ['28dadc4ec5910177273a4b8eb73ce2a7bbb6e4521ed1bc18ac6f82ebdf8abc5b',
         'f2c4df1c903279e4e8fd641aec8537053ebfc2e215115922d365c977526c3bbd'],
+    // Ordinary Apply same-boot, DIRECT-only completion.
+    ['1a25b25e3427228a8080b53706aa8213dae6eb91c0fcea95ee1780c215347902',
+        'd63c3894d78f2268288a5bf101b4d9cac036ffadcac6d633555b297a70a5fe1a'],
 ]);
 function supportsAccountProfileApply() {
     try {
