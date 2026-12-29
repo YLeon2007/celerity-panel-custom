@@ -36,6 +36,11 @@ WIZARD_SOURCE = 'exercise-vm_onboarding_wizard.py'
 MANAGED_SOURCE = 'exercise-vm_fork_managed.py'
 FIVE_SOURCES = frozenset(SOURCE_PREFIX + name for name in ('vm_five_client.py','vm_five_relay.py','acceptance_170.py'))
 INSERT_SOURCES = frozenset(SOURCE_PREFIX + name for name in ('vm_five_insert.py','topology_window.py'))
+# Unlike ordinary, insertion does not stage the launcher or fabric module.
+# Keep this exact guest roster tied to the host projection by SeedScope.
+INSERT_ROSTER = FIVE_SOURCES | INSERT_SOURCES | frozenset(SOURCE_PREFIX + name + '.py' for name in (
+    'vm_fork_entry simple_fork_baseline simple_fork_scenario subscriber_flow r1_ppp '
+    'r1_ppp_runner r1_ppp_provision vm_fork_ppp vm_fork_traffic vm_fork_controller').split())
 MANAGED_R2_UNIT = 'managed_r2_unit'
 # The boot worker cannot import from the exercise directory before verifying it.
 MANAGED_SOURCES = {SOURCE_PREFIX + name + '.py' for name in (
@@ -166,7 +171,10 @@ def seed_destinations(role, files):
         need(role == 'P' and 'panel_worker' in files and WIZARD_SOURCE not in sources and SOURCE_PREFIX+'vm_fork_entry.py' in sources and
              len(sources) <= 15 and all(re.fullmatch(r'exercise-[a-z0-9_]{1,48}\.py', k) for k in sources),
              'SEED_EXERCISE_ROSTER')
-        need(not FIVE_SOURCES.intersection(sources) or FIVE_SOURCES.issubset(sources), 'SEED_FIVE_ROSTER')
+        if INSERT_SOURCES.intersection(sources):
+            need(INSERT_ROSTER == set(sources), 'SEED_FIVE_ROSTER')
+        else:
+            need(not FIVE_SOURCES.intersection(sources) or FIVE_SOURCES.issubset(sources), 'SEED_FIVE_ROSTER')
     targets.update({k: (str(EXERCISE_ROOT/k.removeprefix(SOURCE_PREFIX)), 0o400) for k in sources})
     if 'lac_debs' in files:
         need(role == 'P' and sources, 'SEED_LAC_ROLE')
@@ -651,7 +659,7 @@ def activation_args(line, manifest, ssh_challenge=None):
     fields = {'nonce', 'budget', 'roles', 'seeds', 'sshChallenge', 'relay', 'hostBoot'}
     need(type(data) is dict and data.keys() == fields | ({'l2tpInstallContinuation'} if continuation else set()) and
          (not continuation or (data['l2tpInstallContinuation'] is True and not identity and MANAGED_SOURCE not in manifest['files']
-                               and not FIVE_SOURCES.intersection(manifest['files']))) and
+                               and not (FIVE_SOURCES | INSERT_SOURCES).intersection(manifest['files']))) and
          literal(NONCE, data['nonce']) and literal(NONCE, data['sshChallenge']) and data['nonce'] != data['sshChallenge'] and
          (ssh_challenge is None or data['sshChallenge'] == ssh_challenge) and
          literal(BOOT_ID, data['hostBoot']) and
@@ -801,8 +809,7 @@ class ActivationContext:
         insert_timing = row.get('kind') in INSERT_TIMING_KINDS
         if insert_timing:
             files = self._manifest['files']
-            need(self._manifest['role'] == 'P' and INSERT_SOURCES.issubset(files) and
-                 not (FIVE_SOURCES - {SOURCE_PREFIX+'vm_five_client.py'}).intersection(files) and
+            need(self._manifest['role'] == 'P' and (FIVE_SOURCES | INSERT_SOURCES).issubset(files) and
                  SETUP_SOURCE not in files and MANAGED_SOURCE not in files and
                  not self.l2tp_install_continuation, 'PANEL_ACTIVATION_INSERT_SCOPE')
             # Check before encoding (including very large integers and nested values).
@@ -986,12 +993,22 @@ def five_case(case):
 
 def run_activation(panel, data, manifest, session, rpc, emit):
     context = ActivationContext(data, manifest, session, rpc, emit)
-    for name in manifest['files']:
+    files = manifest['files']
+    insertion = bool(INSERT_SOURCES.intersection(files))
+    if insertion:
+        need(manifest['role'] == 'P' and INSERT_ROSTER == {name for name in files if name.startswith(SOURCE_PREFIX)} and
+             not context.l2tp_install_continuation, 'PANEL_ACTIVATION_INSERT_SCOPE')
+    for name in files:
         if name.startswith(SOURCE_PREFIX):
             context.source(name.removeprefix(SOURCE_PREFIX))
     sys.modules['vm_panel'] = panel
     sys.modules['vm_guest'] = sys.modules[__name__]
     sys.path.insert(0, str(EXERCISE_ROOT))
+    if insertion:
+        # Route to the real entry, which still refuses absent native evidence.
+        # No ordinary fallback or success frame is allowed for this exercise.
+        importlib.import_module('vm_five_insert').activate(session, context)
+        raise RuntimeError('PANEL_ACTIVATION_INSERT_TERMINAL_UNQUALIFIED')
     if SETUP_SOURCE in manifest['files']:
         entry = importlib.import_module('vm_setup_identity')
         emit(serial_frame('PANEL_CASE', {'nonce': data['nonce'], 'case': entry.activate(session, context, manifest)}))

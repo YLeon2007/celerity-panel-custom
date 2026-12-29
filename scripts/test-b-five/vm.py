@@ -1654,6 +1654,7 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel, exer
     l.need(not identity or activation, 'VM_SETUP_IDENTITY_ACTIVATION')
     seeded_mode = (l.VM_ONBOARDING if l.VM_WIZARD_MODULE in harness else
                    l.VM_SETUP_IDENTITY if identity else l.VM_MANAGED_FORK if managed else
+                   l.VM_FIVE_INSERT if 'vm_five_insert.py' in harness else
                    l.VM_FIVE_ORDINARY if 'vm_five_client.py' in harness else l.VM_EXERCISE)
     l.need(exercise is None if not activation else (exercise == seeded_mode or
            (exercise == l.VM_FORK_CONTINUATION and seeded_mode == l.VM_EXERCISE)), 'VM_EXERCISE_MODE')
@@ -1691,7 +1692,7 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel, exer
            'VM_INNER_DEADLINE')
     # Reserve time for the original shutdown ACKs/waits, even on a slow probe.
     observation_end = deadline-scaled(DISPOSAL_SECONDS)
-    with Fabric() as fabric:
+    with Fabric(exercise=exercise) as fabric:
         try:
             with tempfile.TemporaryDirectory(prefix='p-payload-', dir=WORK) as staging:
                 payload = Path(staging)/'P.zip'

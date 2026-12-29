@@ -15,12 +15,12 @@ import subprocess
 import time
 from uuid import uuid4
 
-from launcher import ROLES as ADDRESSES
 import simple_fork_scenario as scenario
 import vm_guest
 import vm_panel
 from vm_timing import environment as timing_env, scaled
 
+ADDRESSES = vm_guest.ROLES
 ROLES = ('P', 'R1', 'R2', 'A', 'B')
 KINDS = dict(zip(ROLES, ('portal', 'relay', 'relay', 'bridge', 'bridge')))
 EDGES = (('P', 'R1', 25101), ('R1', 'B', 25102), ('R1', 'A', 25103))

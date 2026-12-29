@@ -14,9 +14,9 @@ from uuid import uuid4
 
 import r1_ppp_runner
 import vm_panel
-from vm_fabric import MAX_CUT_SECONDS, TEST_TUNNEL_PORTS
-from vm_timing import scaled
+from vm_timing import TEST_TUNNEL_PORTS, max_cut_seconds, scaled
 
+MAX_CUT_SECONDS = max_cut_seconds()
 NS = 1_000_000_000
 RECOVERY_SAMPLE_GAP_NS = 1_250_000_000  # two periods of the stock grouped controller
 ROLES = {'P', 'R1', 'R2', 'A', 'B'}

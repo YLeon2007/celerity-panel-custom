@@ -2,8 +2,12 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import json
+import os
+from pathlib import Path
 from queue import Queue
 import socket
+import subprocess
+import tempfile
 import threading
 import time
 from types import SimpleNamespace
@@ -11,10 +15,13 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+import launcher
 import topology_window as stock
 import vm_fabric as fabric
 import vm_five_insert as insert
 import vm_fork_traffic as traffic
+import vm_guest as guest
+import vm_prepare as prep
 
 
 class InsertPath(unittest.TestCase):
@@ -68,6 +75,81 @@ class FabricScope(unittest.TestCase):
         self.assertNotIn(frozenset(('R1','R2')),fabric.PRIMARY_PAIRS)
         self.assertTrue(traffic.insert_wires([['R1','R2',25105,'1'*8]]))
         self.assertFalse(traffic.insert_wires([['R1','R2',25104,'1'*8]]))
+
+
+class SeedScope(unittest.TestCase):
+    root = Path(__file__).resolve().parent
+    controller = root.parents[1]/'src/services/rebuildPathControllerRuntime.py'
+
+    def sources(self):
+        exercise = launcher.VM_FIVE_INSERT
+        names = (*launcher.harness_modules(exercise), *launcher.exercise_modules({}, exercise))
+        pins = {name: launcher.digest(self.root/name) for name in names}
+        return {**prep.exercise_sources(pins, self.root, exercise),
+                'exercise-vm_fork_controller.py': self.controller.read_bytes()}
+
+    def test_insert_seed_packs_the_relay_dependencies_within_stock_member_cap(self):
+        sources = self.sources()
+        self.assertTrue({'exercise-vm_five_relay.py', 'exercise-acceptance_170.py',
+                         'exercise-topology_window.py', 'exercise-vm_five_insert.py'} <= sources.keys())
+        self.assertFalse({'exercise-vm_fabric.py','exercise-launcher.py'}.intersection(sources))
+        files = {**sources, 'panel_worker': 1, 'panel_payload': 1}
+        self.assertEqual(len([name for name in guest.seed_destinations('P', files) if name.startswith('exercise-')]), 15)
+        with self.assertRaisesRegex(RuntimeError, '^SEED_EXERCISE_ROSTER$'):
+            guest.seed_destinations('P', {**files, 'exercise-unexpected.py': b'extra'})
+        for missing in ('exercise-vm_five_relay.py', 'exercise-acceptance_170.py', 'exercise-topology_window.py'):
+            with self.subTest(missing=missing), self.assertRaisesRegex(RuntimeError, '^SEED_FIVE_ROSTER$'):
+                guest.seed_destinations('P', {name: value for name, value in files.items() if name != missing})
+
+    def test_insert_seed_rejects_missing_controller_and_same_count_foreign_replacement(self):
+        files = {**self.sources(), 'panel_worker': 1, 'panel_payload': 1}
+        missing = {name: value for name, value in files.items() if name != 'exercise-vm_fork_controller.py'}
+        for row in (missing, {**missing, 'exercise-foreign.py': b'pass'}):
+            with self.subTest(members=len(row)), self.assertRaisesRegex(RuntimeError, '^SEED_FIVE_ROSTER$'):
+                guest.seed_destinations('P', row)
+
+    def test_insert_guest_dispatch_reaches_existing_hold_before_any_panel_action(self):
+        # Only bootstrap modules and the staged P sources are importable.
+        # Use the real source reader/dispatcher; model only seed-file owner UID.
+        code = '''
+import hashlib, os, sys, types
+from pathlib import Path
+root, stage = map(Path, sys.argv[1:3])
+for name in ('vm_timing', 'vm_guest', 'vm_panel'):
+    module = sys.modules[name] = types.ModuleType(name)
+    path = root/(name+'.py')
+    module.__file__ = str(path)
+    exec(compile(path.read_bytes(), str(path), 'exec'), module.__dict__)
+guest, panel = sys.modules['vm_guest'], sys.modules['vm_panel']
+guest.EXERCISE_ROOT, guest.EXERCISE_SOURCE_UID = stage, os.getuid()
+files = {'exercise-'+p.name: [len(raw),hashlib.sha256(raw).hexdigest()]
+         for p in stage.iterdir() for raw in (p.read_bytes(),)}
+expected = sys.argv[3]
+if expected == 'PANEL_ACTIVATION_INSERT_SCOPE':
+    del files['exercise-vm_fork_controller.py']
+data = dict(nonce='a'*32, roles={}, seeds={}, relay={}, hostBoot='b'*32, sshChallenge='c'*32)
+def unexpected(_):
+    raise AssertionError('terminal frame from an unqualified insert')
+try:
+    guest.run_activation(panel, data, {'role':'P', 'files':files}, None, None, unexpected)
+except RuntimeError as exc:
+    assert str(exc) == expected, str(exc)
+    assert ('vm_five_insert' in sys.modules) == (expected.startswith('FIVE_INSERT_'))
+else:
+    raise AssertionError('missing native gate')
+assert not {'launcher', 'vm_fabric'}.intersection(sys.modules)
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            stage = Path(temp)
+            for name, data in self.sources().items():
+                target = stage/name.removeprefix('exercise-')
+                target.write_bytes(data)
+                target.chmod(0o400)
+            for expected in ('FIVE_INSERT_NATIVE_SAMPLER_NOT_QUALIFIED', 'PANEL_ACTIVATION_INSERT_SCOPE'):
+                with self.subTest(expected=expected):
+                    proc = subprocess.run(['/usr/bin/python3','-IB','-c', code, str(self.root), temp, expected],
+                                          env={'PATH':'/usr/bin:/bin','LC_ALL':'C.UTF-8'}, capture_output=True, timeout=4)
+                    self.assertEqual(proc.returncode, 0, proc.stderr.decode())
 
 
 class InventoryScope(unittest.TestCase):

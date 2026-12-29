@@ -7,16 +7,13 @@ import threading
 import time
 
 import launcher as l
-from vm_timing import scaled
+from vm_timing import TEST_TUNNEL_PORTS, max_cut_seconds
 
 PRIMARY_PAIRS = {frozenset(('R1', other)) for other in ('P', 'A', 'B')}
-# Dedicated test tunnel range; stock management/store/HTTPS control listeners
-# must be kept out of it by the enrolling runner.
-TEST_TUNNEL_PORTS = range(25000, 25200)
 INSERT_TAIL_PORT, INSERT_MIDDLE_PORT = 25104, 25105
 INSERT_CARRIERS = {INSERT_TAIL_PORT: ('B', 'R2'), INSERT_MIDDLE_PORT: ('R2', 'R1')}
 _INSERT_WIRES = {25101: ('R1','P'), 25102: ('B','R1'), 25103: ('A','R1'), **INSERT_CARRIERS}
-MAX_CUT_SECONDS = scaled(90)
+MAX_CUT_SECONDS = max_cut_seconds()
 
 
 @dataclass(slots=True)
@@ -182,8 +179,16 @@ class Fabric:
         if (len(ip) < 20 or ip[0] >> 4 != 4 or ip[12:20] != self._ip[src]+self._ip[dst]
                 or int.from_bytes(ip[6:8], 'big') & 0x3fff):
             return False  # no off-fabric IPv4 or unclassifiable fragments
+        if ip[9] == 17:
+            # Reuse the stock P/R1 IKE counter's pair, fragment and port
+            # checks. No NAT here: both UDP ports must be the same stock port.
+            if packet[:6] != self._mac[dst] or self._ike_counter(src, dst, packet) is None:
+                return False
+            start, total = (ip[0] & 15)*4, int.from_bytes(ip[2:4], 'big')
+            return (ip[start:start+2] == ip[start+2:start+4] and
+                    int.from_bytes(ip[start+4:start+6], 'big') == total-start)
         if ip[9] != 6:
-            return ip[9] == 1  # no UDP (including IKE) on the insertion fabric
+            return ip[9] == 1
         start = (ip[0] & 15)*4
         if not 20 <= start <= int.from_bytes(ip[2:4], 'big')-20 <= len(ip)-20:
             return False

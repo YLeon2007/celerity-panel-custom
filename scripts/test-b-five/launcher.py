@@ -70,7 +70,7 @@ VM_EXERCISE_MODULES = ('vm_fork_entry.py', 'simple_fork_baseline.py', 'simple_fo
                        'subscriber_flow.py', 'r1_ppp.py', 'r1_ppp_runner.py', 'r1_ppp_provision.py',
                        'vm_fork_ppp.py', 'vm_fork_traffic.py')
 VM_FIVE_MODULES = (*VM_EXERCISE_MODULES, 'vm_five_client.py', 'vm_five_relay.py', 'acceptance_170.py')
-VM_INSERT_MODULES = (*VM_EXERCISE_MODULES, 'vm_five_client.py', 'topology_window.py', 'vm_five_insert.py')
+VM_INSERT_MODULES = (*VM_FIVE_MODULES, 'topology_window.py', 'vm_five_insert.py')
 VM_MANAGED_MODULE = 'vm_fork_managed.py'
 VM_MANAGED_MODULES = (*VM_EXERCISE_MODULES, VM_MANAGED_MODULE, 'vm_fork_snapshot.py',
                       'vm_fork_broadcast.py', 'vm_fork_release.py')

@@ -94,6 +94,13 @@ class AdmissionTests(unittest.TestCase):
                     l.launch(COMMIT, TREE, 'test-b', 'vm', exercise=exercise)
         self.assertEqual(list(self.spent.iterdir()), [])
 
+    def test_insert_with_matching_fixture_main_still_does_not_reach_spend_or_runtime(self):
+        self.publish(l.VM_FIVE_INSERT)
+        with patch.object(l, '_launch', side_effect=AssertionError('entered runtime or spend')):
+            with self.assertRaisesRegex(l.Hold, '^FIVE_INSERT_NATIVE_SAMPLER_NOT_QUALIFIED$'):
+                l.launch(COMMIT, TREE, 'test-b', 'vm', exercise=l.VM_FIVE_INSERT)
+        self.assertEqual(list(self.spent.iterdir()), [])
+
     def test_cli_rejects_overlays_before_reading_caller_paths(self):
         for exercise in a.EXERCISES:
             stderr = io.StringIO()

@@ -25,6 +25,25 @@ def ipv4(source, target, sport, dport, proto=6, fragment=0, source_ip=None):
 
 
 class FabricTests(unittest.TestCase):
+    def test_insert_forwards_only_stock_p_r1_ike_tuples(self):
+        with Fabric(exercise=l.VM_FIVE_INSERT) as fabric, fabric.take('P') as p, fabric.take('R1') as r, fabric.take('A') as a:
+            for endpoint in (p, r, a):
+                endpoint.settimeout(.5)
+            for sender, receiver, src, dst in ((p, r, 'P', 'R1'), (r, p, 'R1', 'P')):
+                for port in (500, 4500):
+                    pkt = ipv4(src, dst, port, port, proto=17)
+                    sender.send(pkt)
+                    self.assertEqual(receiver.recv(2048), pkt)
+            for packet in (ipv4('P','R1',1234,500,proto=17), ipv4('P','R1',500,4500,proto=17),
+                           ipv4('P','R1',1701,1701,proto=17), ipv4('P','R1',500,500,proto=17,fragment=1),
+                           ipv4('P','R1',500,500,proto=17,source_ip=l.ROLES['A']),
+                           ipv4('P','R1',500,500,proto=17)[:-1]):
+                self.assertFalse(fabric._insert_packet('P','R1',packet))
+            self.assertFalse(fabric._insert_packet('P','A',ipv4('P','A',500,500,proto=17)))
+            self.assertEqual(fabric.ike_snapshot(), {f'{src}>{dst}':{
+                str(port):{'forwarded':1,'undelivered':0} for port in (500,4500)}
+                for src,dst in (('P','R1'),('R1','P'))})
+
     def test_ike_udp_crosses_fixed_pair_and_is_counted_separately(self):
         with Fabric() as fabric, fabric.take('P') as p, fabric.take('R1') as r, fabric.take('A') as a:
             for endpoint in (p,r,a):

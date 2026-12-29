@@ -8,7 +8,6 @@ from uuid import uuid4
 
 import simple_fork_baseline as baseline
 from topology_window import Edge, LINKS, PRECHECK, PREVIEW, TopologyWindow, _StockWire, hexstr
-from vm_fabric import INSERT_TAIL_PORT, INSERT_MIDDLE_PORT
 import vm_fork_ppp as ppp
 import vm_fork_traffic as traffic
 from vm_timing import scaled
@@ -16,6 +15,7 @@ from vm_timing import scaled
 EXERCISE = 'five-insert'
 STOCK = (('P','R1'), ('R1','B'), ('R1','A'))
 TAIL, MIDDLE = ('R2','B'), ('R1','R2')
+INSERT_TAIL_PORT, INSERT_MIDDLE_PORT = (traffic.INSERT_PORTS[pair] for pair in (TAIL, MIDDLE))
 OLD_DEFAULT, NEW_DEFAULT, GEO = ('P','R1','B'), ('P','R1','R2','B'), ('P','R1','A')
 OLD_PPP, NEW_PPP = ('R1','B'), ('R1','R2','B')
 
