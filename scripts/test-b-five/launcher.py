@@ -58,7 +58,8 @@ VM_FORK_CONTINUATION = 'simple-fork-continuation'
 VM_SIMPLE_FORKS = (VM_EXERCISE, VM_FORK_CONTINUATION)
 VM_FIVE_ORDINARY = 'five-ordinary'
 VM_FIVE_INSERT = 'five-insert'
-VM_FIVE_EXERCISES = (VM_FIVE_ORDINARY, VM_FIVE_INSERT)
+VM_FIVE_RECOVERY = 'five-recovery'
+VM_FIVE_EXERCISES = (VM_FIVE_ORDINARY, VM_FIVE_INSERT, VM_FIVE_RECOVERY)
 VM_MANAGED_FORK = 'managed-fork'
 VM_SETUP_IDENTITY = 'setup-identity'
 VM_ONBOARDING = 'onboarding-wizard'
@@ -71,6 +72,7 @@ VM_EXERCISE_MODULES = ('vm_fork_entry.py', 'simple_fork_baseline.py', 'simple_fo
                        'vm_fork_ppp.py', 'vm_fork_traffic.py')
 VM_FIVE_MODULES = (*VM_EXERCISE_MODULES, 'vm_five_client.py', 'vm_five_relay.py', 'acceptance_170.py')
 VM_INSERT_MODULES = (*VM_FIVE_MODULES, 'topology_window.py', 'vm_five_insert.py')
+VM_RECOVERY_MODULES = (*VM_FIVE_MODULES, 'vm_five_recovery.py', 'vm_recovery_wire.py', 'vm_recovery_panel.py')
 VM_MANAGED_MODULE = 'vm_fork_managed.py'
 VM_MANAGED_MODULES = (*VM_EXERCISE_MODULES, VM_MANAGED_MODULE, 'vm_fork_snapshot.py',
                       'vm_fork_broadcast.py', 'vm_fork_release.py')
@@ -80,6 +82,8 @@ VM_OLD_XRAY_INPUT = Path('/input/xray-old')
 VM_EXERCISE_CONTROLLER_SECONDS = 1980
 VM_EXERCISE_WATCHDOG_SECONDS = VM_EXERCISE_CONTROLLER_SECONDS + 20
 VM_EXERCISE_SCOPE_SECONDS = VM_EXERCISE_WATCHDOG_SECONDS + 10
+VM_RECOVERY_RUN_SECONDS = 34 * 60
+VM_RECOVERY_OUTER_RESERVE = 12  # original scope/gateway/watch readback and result publication
 SCOPERE = r'/[^\s]+/hermes-testb-five-[a-f0-9]{16}\.scope'
 NS = ('net', 'mnt', 'pid', 'uts', 'cgroup', 'ipc')
 
@@ -89,6 +93,10 @@ def vm_seconds(exercise, factor=None, cap=timing.MAX_RUN_SECONDS):
     base = VM_EXERCISE_CONTROLLER_SECONDS if exercise else VM_CONTROLLER_SECONDS
     scope = min((base + 30) * factor, cap)
     return scope - 30 * factor, scope - 10 * factor, scope
+
+
+def recovery_scope_cap(started):
+    return VM_RECOVERY_RUN_SECONDS - VM_RECOVERY_OUTER_RESERVE - int(time.monotonic()-started+.999999)
 
 
 class Hold(RuntimeError):
@@ -246,7 +254,7 @@ def harness_modules(exercise):
 
 def exercise_modules(harness, exercise=VM_EXERCISE):
     if exercise in VM_FIVE_EXERCISES:
-        names = VM_INSERT_MODULES if exercise == VM_FIVE_INSERT else VM_FIVE_MODULES
+        names = {VM_FIVE_INSERT: VM_INSERT_MODULES, VM_FIVE_RECOVERY: VM_RECOVERY_MODULES}.get(exercise, VM_FIVE_MODULES)
         need(set(harness) <= {*harness_modules(exercise), *names}, 'VM_FIVE_ROSTER')
         return names
     if exercise in VM_IDENTITY_EXERCISES:
@@ -395,11 +403,12 @@ def launch(commit, tree, mode, backend='oci', *, exercise=None, pins=None):
     need(backend == 'vm' and mode == 'test-b', 'VM_EXERCISE_MODE')
     need(pins is None, 'FIVE_HARNESS_OVERLAY_FORBIDDEN')
     import five_admission as admission
+    recovery_clock = {'recovery_started': time.monotonic()} if exercise == VM_FIVE_RECOVERY else {}
     try:
         opening = admission.read_main(commit, tree, backend, exercise)
         # _launch reopens the same MAIN file and checks the full committed
         # source roster and exact input pins before creating a one-shot claim.
-        return _launch(commit, tree, mode, backend, exercise=exercise, five=(admission, opening))
+        return _launch(commit, tree, mode, backend, exercise=exercise, five=(admission, opening), **recovery_clock)
     except admission.Refusal as exc:
         raise Hold(str(exc)) from exc
 
@@ -409,9 +418,12 @@ def _print_scope_hold(run, rc):
     print('HOLD:', load(detail)['error'] if detail.exists() else f'NATIVE_SCOPE_EXIT_{rc}', flush=True)
 
 
-def _launch(commit, tree, mode, backend, *, exercise, pins=None, five=None):
+def _launch(commit, tree, mode, backend, *, exercise, pins=None, five=None, recovery_started=None):
     need((five is not None) == (exercise in VM_FIVE_EXERCISES), 'FIVE_ADMISSION_REQUIRED')
     started = time.monotonic()
+    recovery = exercise == VM_FIVE_RECOVERY
+    if recovery and recovery_started is not None:
+        started = recovery_started
     accel = timing.host_accel() if backend == 'vm' else None
     factor = timing.host_factor(accel=accel) if accel is not None else 1
     need(five is None or (accel == 'kvm' and factor == 1), 'FIVE_KVM_REQUIRED')
@@ -434,6 +446,8 @@ def _launch(commit, tree, mode, backend, *, exercise, pins=None, five=None):
         kernel_guard(watch)
         room(SCRATCH)
         before = gateway()
+        if recovery:
+            need(vm_seconds(True, factor, recovery_scope_cap(started))[0] > 0, 'FIVE_RECOVERY_RUN_BUDGET')
         if five is not None:
             # No run directory, log, scope, or boot media before a durable use.
             pid = os.getpid()
@@ -465,13 +479,18 @@ def _launch(commit, tree, mode, backend, *, exercise, pins=None, five=None):
         for var in ('XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'):
             if var in os.environ:
                 env[var] = os.environ[var]
-        cap = timing.MAX_RUN_SECONDS - int(time.monotonic() - started + .999999)
-        argv = scope_command(run, name, mode, backend, exercise, factor=factor, cap=cap)
-        if backend == 'vm':
-            controller, watchdog, scope = vm_seconds(bool(exercise), factor, cap)
-            save(run/'timing.json', {'TCG_SLOWDOWN': factor, 'accel': accel, 'hostKvmPresent': timing.KVM.exists(),
-                                     'controllerSeconds': controller, 'watchdogSeconds': watchdog,
-                                     'scopeSeconds': scope, 'runCapSeconds': timing.MAX_RUN_SECONDS})
+        def prepare_scope_argv():
+            cap = recovery_scope_cap(started) if recovery else timing.MAX_RUN_SECONDS - int(time.monotonic()-started+.999999)
+            command = scope_command(run, name, mode, backend, exercise, factor=factor, cap=cap)
+            if backend == 'vm':
+                controller, watchdog, scope = vm_seconds(bool(exercise), factor, cap)
+                save(run/'timing.json', {'TCG_SLOWDOWN': factor, 'accel': accel, 'hostKvmPresent': timing.KVM.exists(),
+                                         'controllerSeconds': controller, 'watchdogSeconds': watchdog, 'scopeSeconds': scope,
+                                         'runCapSeconds': VM_RECOVERY_RUN_SECONDS if recovery else timing.MAX_RUN_SECONDS})
+            return command
+
+        if not recovery:
+            argv = prepare_scope_argv()
         interrupted = False
         def interrupt(*_):
             nonlocal interrupted
@@ -489,11 +508,17 @@ def _launch(commit, tree, mode, backend, *, exercise, pins=None, five=None):
                     verify(run/'candidate.tar', source['archiveSha256'])
                     creator = stack.enter_context(admission.CreatorHandoff(run, packet))
                 out = stack.enter_context((run/'native.log').open('xb'))
+                if recovery:
+                    # Charge staged archive and helper re-reads before
+                    # arming the finite scope, without renewing the clock.
+                    argv = prepare_scope_argv()
                 proc = sp.Popen(argv, env=env, cwd=run, stdin=sp.DEVNULL, stdout=out, stderr=sp.STDOUT)
                 while proc.poll() is None:
                     if stop is None:
                         try:
                             need(not interrupted, 'OPERATOR_STOP')
+                            need(not recovery or time.monotonic() < started+VM_RECOVERY_RUN_SECONDS,
+                                 'FIVE_RECOVERY_RUN_BUDGET')
                             kernel_guard(watch)
                             need(ident(os.fstat(fd)) == LOCK_ID == ident(LOCK.lstat()) and not LOCK.is_symlink(), 'SHARED_LOCK_CHANGED')
                             room(run)
@@ -513,7 +538,7 @@ def _launch(commit, tree, mode, backend, *, exercise, pins=None, five=None):
             for sig, handler in originals.items():
                 signal.signal(sig, handler)
         save(run/'creator-wait.json', {'code': rc})
-        if rc != 0 and exercise == VM_FIVE_INSERT:
+        if rc != 0 and exercise in (VM_FIVE_INSERT, VM_FIVE_RECOVERY):
             # Report the controller's refusal before outer validation can
             # separately refuse cleanup, gateway, or watch evidence.
             try:
@@ -556,6 +581,7 @@ def _launch(commit, tree, mode, backend, *, exercise, pins=None, five=None):
                     need(result['witnessSha256'] == digest(run/'vm'/'onboarding-wizard-witness.json') and
                          result['caseSha256'] == digest(run/'vm'/'onboarding-wizard-case.json') and
                          result['progressSha256'] == digest(run/'vm'/'activation-progress.jsonl'), 'VM_WIZARD_RECEIPTS')
+                need(not recovery or time.monotonic() < started+VM_RECOVERY_RUN_SECONDS, 'FIVE_RECOVERY_RUN_BUDGET')
                 save(run/'result.json', {**result, 'status': 'PASS', 'scope': closed})
                 print(f'PASS: joined five-VM {exercise} TEST B', flush=True)
             else:
@@ -563,7 +589,7 @@ def _launch(commit, tree, mode, backend, *, exercise, pins=None, five=None):
                 need(mode == 'bootstrap' and result['status'] == 'BOOTSTRAP_ONLY' and set(result['roles']) == set(ROLES) and
                      all(not os.path.lexists(run/r/'root') for r in ROLES), 'BOOTSTRAP_RECEIPTS')
                 print('BOOTSTRAP_ONLY: five private native systemd/Xray roles; not TEST B', flush=True)
-        elif exercise != VM_FIVE_INSERT:
+        elif exercise not in (VM_FIVE_INSERT, VM_FIVE_RECOVERY):
             _print_scope_hold(run, rc)
         return rc
     finally:

@@ -5,6 +5,7 @@ import base64
 import hashlib
 import importlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -36,11 +37,16 @@ WIZARD_SOURCE = 'exercise-vm_onboarding_wizard.py'
 MANAGED_SOURCE = 'exercise-vm_fork_managed.py'
 FIVE_SOURCES = frozenset(SOURCE_PREFIX + name for name in ('vm_five_client.py','vm_five_relay.py','acceptance_170.py'))
 INSERT_SOURCES = frozenset(SOURCE_PREFIX + name for name in ('vm_five_insert.py','topology_window.py'))
-# Unlike ordinary, insertion does not stage the launcher or fabric module.
-# Keep this exact guest roster tied to the host projection by SeedScope.
-INSERT_ROSTER = FIVE_SOURCES | INSERT_SOURCES | frozenset(SOURCE_PREFIX + name + '.py' for name in (
+# These P seeds do not stage the launcher or fabric module.
+FIVE_P_ROSTER = FIVE_SOURCES | frozenset(SOURCE_PREFIX + name + '.py' for name in (
     'vm_fork_entry simple_fork_baseline simple_fork_scenario subscriber_flow r1_ppp '
     'r1_ppp_runner r1_ppp_provision vm_fork_ppp vm_fork_traffic vm_fork_controller').split())
+INSERT_ROSTER = FIVE_P_ROSTER | INSERT_SOURCES
+RECOVERY_SOURCES = frozenset(SOURCE_PREFIX + name + '.py' for name in (
+    'vm_five_recovery vm_recovery_wire vm_recovery_panel').split())
+RECOVERY_ROSTER = FIVE_P_ROSTER | RECOVERY_SOURCES
+RECOVERY_KINDS = frozenset(('five-recovery-book', 'five-recovery-step'))
+RECOVERY_SCHEMA = 'c3-test-b-five-recovery/v1'
 MANAGED_R2_UNIT = 'managed_r2_unit'
 # The boot worker cannot import from the exercise directory before verifying it.
 MANAGED_SOURCES = {SOURCE_PREFIX + name + '.py' for name in (
@@ -180,7 +186,11 @@ def seed_destinations(role, files):
         need(role == 'R2' and set(files) == (targets.keys() - {'unit'}) | {MANAGED_R2_UNIT}, 'SEED_MANAGED_R2_ROSTER')
         targets[MANAGED_R2_UNIT] = targets.pop('unit')
     sources = sorted(name for name in files if name.startswith(SOURCE_PREFIX))
-    if MANAGED_SOURCE in files:
+    if RECOVERY_SOURCES.intersection(sources):
+        need(recovery_scope({'role': role, 'files': files}) and
+             {'panel_worker', 'panel_payload', 'lac_debs', *AGENT_KIT_FILES} <= files.keys() and
+             not ({SUBSCRIBER_XRAY, *RELEASE_MODES} & files.keys()), 'SEED_RECOVERY_ROSTER')
+    elif MANAGED_SOURCE in files:
         need(role == 'P' and set(sources) == MANAGED_SOURCES and
              {*RELEASE_MODES, *AGENT_KIT_FILES, SUBSCRIBER_XRAY, 'panel_worker', 'panel_payload', 'lac_debs'} <= set(files),
              'SEED_MANAGED_ROSTER')
@@ -214,6 +224,32 @@ def seed_destinations(role, files):
 
 def literal(pattern, value):
     return type(value) is str and re.fullmatch(pattern, value) is not None
+
+
+def recovery_scope(manifest):
+    return manifest['role'] == 'P' and RECOVERY_ROSTER == {
+        name for name in manifest['files'] if name.startswith(SOURCE_PREFIX)}
+
+
+def recovery_reason(value):
+    return literal(r'FIVE_RECOVERY_[A-Z0-9_]{1,66}', value)
+
+
+def recovery_object(raw):
+    def unique(pairs):
+        row = dict(pairs)
+        need(len(row) == len(pairs), 'FIVE_RECOVERY_EVIDENCE_JSON')
+        return row
+
+    def bad_constant(_):
+        raise RuntimeError('FIVE_RECOVERY_EVIDENCE_JSON')
+
+    def finite_float(text):
+        value = float(text)
+        need(math.isfinite(value), 'FIVE_RECOVERY_EVIDENCE_JSON')
+        return value
+
+    return json.loads(raw, object_pairs_hook=unique, parse_constant=bad_constant, parse_float=finite_float)
 
 
 def five_insert_reason(exc):
@@ -303,10 +339,15 @@ def valid_r1_preparation_sample(row):
             all(literal(SHA,row[k]) for k in ('mainSha256','generationSha256')))
 
 
-def check_evidence(pin, raw):
+def check_evidence(pin, raw, *, recovery=False):
     need(literal(SHA, pin) and type(raw) is bytes and 0 < len(raw) <= EVIDENCE_MAX and
          hashlib.sha256(raw).hexdigest() == pin, 'PANEL_ACTIVATION_EVIDENCE_PIN')
-    proof = json.loads(raw)
+    proof = recovery_object(raw) if recovery else json.loads(raw)
+    if type(proof) is dict and type(proof.get('kind')) is str and proof['kind'] in RECOVERY_KINDS:
+        need(recovery, 'FIVE_RECOVERY_EVIDENCE_SCOPE')
+        # The guest caller enables this only after verifying every staged pin.
+        need(importlib.import_module('vm_five_recovery').validate_proof(proof) is not False, 'FIVE_RECOVERY_EVIDENCE_SHAPE')
+        return proof['kind']
     need(type(proof) is dict and type(proof.get('kind')) is str and proof['kind'] in EVIDENCE_KEYS,
          'PANEL_ACTIVATION_EVIDENCE_SHAPE')
     kind = proof['kind']
@@ -733,10 +774,16 @@ def activation_args(line, manifest, ssh_challenge=None):
          required | {'panel_payload'} <= set(manifest['files']), 'ACTIVATION_COMMAND')
     data = json.loads(line[9:])
     continuation = type(data) is dict and 'l2tpInstallContinuation' in data
+    recovery = type(data) is dict and 'fiveRecovery' in data
+    if recovery or RECOVERY_SOURCES.intersection(manifest['files']):
+        data = recovery_object(line[9:])
+        need(recovery and data['fiveRecovery'] is True and not continuation and recovery_scope(manifest),
+             'FIVE_RECOVERY_SCOPE')
     fields = {'nonce', 'budget', 'roles', 'seeds', 'sshChallenge', 'relay', 'hostBoot'}
-    need(type(data) is dict and data.keys() == fields | ({'l2tpInstallContinuation'} if continuation else set()) and
+    need(type(data) is dict and data.keys() == fields | ({'l2tpInstallContinuation'} if continuation else set()) |
+         ({'fiveRecovery'} if recovery else set()) and
          (not continuation or (data['l2tpInstallContinuation'] is True and not identity and MANAGED_SOURCE not in manifest['files']
-                               and not (FIVE_SOURCES | INSERT_SOURCES).intersection(manifest['files']))) and
+                               and not (FIVE_SOURCES | INSERT_SOURCES | RECOVERY_SOURCES).intersection(manifest['files']))) and
          literal(NONCE, data['nonce']) and literal(NONCE, data['sshChallenge']) and data['nonce'] != data['sshChallenge'] and
          (ssh_challenge is None or data['sshChallenge'] == ssh_challenge) and
          literal(BOOT_ID, data['hostBoot']) and
@@ -892,10 +939,22 @@ class ActivationContext:
         self._evidence = {}
         self._peer_snapshots = set()
         self._insert_arm = self._insert_deleted = None
+        self._recovery_verified = False
         self.faults = self  # implements simple_fork_scenario.Faults, without creating a fabric
 
     def remaining(self):
         return self._session.check()
+
+    def recovery_remaining(self):
+        lease = getattr(self._session, '_recovery_remaining', None)
+        need(self._recovery_verified and callable(lease), 'FIVE_RECOVERY_LEASE')
+        return lease()
+
+    def bind_recovery_observer(self, factory, **scope):
+        self.recovery_remaining()
+        bind = getattr(self._session, '_recovery_bind_observer', None)
+        need(callable(bind) and callable(factory), 'FIVE_RECOVERY_OBSERVER')
+        return bind(factory, **scope)
 
     def _insert_scope(self):
         return (self._manifest.get('role') == 'P' and not self.l2tp_install_continuation and
@@ -921,7 +980,7 @@ class ActivationContext:
                 self._card_drift_count += 1
                 self._record_event(row,row)
             return
-        self.remaining()
+        self.recovery_remaining() if self._recovery_verified else self.remaining()
         cap = INSERT_REGULAR_EVENTS if self._insert_scope() else ACTIVATION_EVENT_LIMIT
         need(self._regular_count < cap, 'PANEL_ACTIVATION_EVENT_BOUND')
         insert_timing = kind in INSERT_TIMING_KINDS
@@ -972,8 +1031,9 @@ class ActivationContext:
             self._record_event(row,row)
 
     def retain(self, pin, raw):
-        self.remaining()
-        kind = check_evidence(pin, raw)
+        recovery = getattr(self, '_recovery_verified', False)
+        self.recovery_remaining() if recovery else self.remaining()
+        kind = check_evidence(pin, raw, recovery=True) if recovery else check_evidence(pin, raw)
         if kind in INSERT_EVIDENCE_KINDS:
             need(self._insert_scope(), 'PANEL_ACTIVATION_INSERT_SCOPE')
         if kind == 'five-insert-cut-arm':
@@ -989,6 +1049,13 @@ class ActivationContext:
             return
         need(pin not in self._evidence and len(self._evidence) < EVIDENCE_COUNT, 'PANEL_ACTIVATION_EVIDENCE_BOUND')
         self._evidence[pin] = kind
+        if kind in RECOVERY_KINDS:
+            count = (len(raw)+LOG_CHUNK-1)//LOG_CHUNK
+            for index in range(count):
+                chunk = raw[index*LOG_CHUNK:(index+1)*LOG_CHUNK]
+                self._emit(serial_frame('PANEL_EVIDENCE', {'nonce': self.nonce, 'seq': len(self._evidence), 'kind': kind,
+                    'sha256': pin, 'index': index, 'count': count, 'body': base64.b64encode(chunk).decode('ascii')}))
+            return
         self._emit(serial_frame('PANEL_EVIDENCE', {'nonce': self.nonce, 'seq': len(self._evidence), 'kind': kind,
             'sha256': pin, 'body': base64.b64encode(zlib.compress(raw, 1)).decode('ascii')}))
 
@@ -1159,13 +1226,42 @@ def insert_case(case, evidence):
     return case
 
 
+def recovery_case(case, evidence):
+    need(type(case) is dict and case.keys() == {'schema', 'bookSha256'} and
+         case['schema'] == RECOVERY_SCHEMA and literal(SHA, case['bookSha256']) and
+         [pin for pin, kind in evidence.items() if kind == 'five-recovery-book'] == [case['bookSha256']],
+         'FIVE_RECOVERY_CASE')
+    return case
+
+
+def expose_exercise_sources(panel, manifest):
+    for name in manifest['files']:
+        if name.startswith(SOURCE_PREFIX):
+            exercise_source(manifest, name.removeprefix(SOURCE_PREFIX))
+    sys.modules['vm_panel'] = panel
+    sys.modules['vm_guest'] = sys.modules[__name__]
+    if not sys.path or sys.path[0] != str(EXERCISE_ROOT):
+        sys.path.insert(0, str(EXERCISE_ROOT))
+
+
 def run_activation(panel, data, manifest, session, rpc, emit):
     context = ActivationContext(data, manifest, session, rpc, emit)
     files = manifest['files']
     insertion = bool(INSERT_SOURCES.intersection(files))
+    recovery = bool(RECOVERY_SOURCES.intersection(files))
+    if recovery or 'fiveRecovery' in data:
+        need(data.get('fiveRecovery') is True and recovery_scope(manifest) and not context.l2tp_install_continuation,
+             'FIVE_RECOVERY_SCOPE')
     if insertion:
         need(manifest['role'] == 'P' and INSERT_ROSTER == {name for name in files if name.startswith(SOURCE_PREFIX)} and
              not context.l2tp_install_continuation, 'PANEL_ACTIVATION_INSERT_SCOPE')
+    if recovery:
+        expose_exercise_sources(panel, manifest)
+        context._recovery_verified = True
+        case = recovery_case(importlib.import_module('vm_five_recovery').activate(session, context), context._evidence)
+        need(not context._spent, 'FIVE_RECOVERY_FABRIC')
+        emit(serial_frame('PANEL_CASE', {'nonce': data['nonce'], 'case': case}))
+        return
     for name in files:
         if name.startswith(SOURCE_PREFIX):
             context.source(name.removeprefix(SOURCE_PREFIX))
@@ -1210,6 +1306,7 @@ def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None,
     receipt = panel_identity(nonce, manifest)
     identity = SETUP_SOURCE in manifest['files']
     managed = SOURCE_PREFIX+'vm_fork_managed.py' in manifest['files']
+    recovery = bool(RECOVERY_SOURCES.intersection(manifest['files']))
     worker_sha = manifest['files']['panel_worker'][1]
     phase = 'NETWORK'
     result = None
@@ -1224,6 +1321,9 @@ def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None,
         report(label)
 
     try:
+        if recovery or (activation is not None and 'fiveRecovery' in activation):
+            need(activation is not None and activation.get('fiveRecovery') is True and recovery_scope(manifest) and
+                 not activation.get('l2tpInstallContinuation', False), 'FIVE_RECOVERY_SCOPE')
         need(not managed or (activation is not None and not identity), 'PANEL_ACTIVATION_MODE')
         if activation is not None:
             need(activation['roles']['P'] == observe(activation['roles']['P']['nonce']), 'PANEL_ACTIVATION_PORTAL')
@@ -1258,8 +1358,9 @@ def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None,
             try:
                 run_activation(panel, activation, manifest, session, rpc, emit)
             except Exception as exc:
-                code = five_insert_reason(exc) if INSERT_ROSTER == {
-                    name for name in manifest['files'] if name.startswith(SOURCE_PREFIX)} else None
+                code = str(exc) if recovery and recovery_reason(str(exc)) else None
+                if code is None and INSERT_ROSTER == {name for name in manifest['files'] if name.startswith(SOURCE_PREFIX)}:
+                    code = five_insert_reason(exc)
                 if code is None:
                     code = str(exc)
                     if not literal(r'(?:SIMPLE_FORK|PANEL_ACTIVATION|PANEL_EXERCISE|PPP|R1|SUBSCRIBER|FORK_PPP|FORK_TRAFFIC|SETUP_IDENTITY|WIZARD|FIVE_TOPOLOGY|FIVE_CLIENT)_[A-Z0-9_]{1,58}', code):
@@ -1293,7 +1394,13 @@ def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None,
                     options['setup_identity'] = True
                     options['onboarding_wizard'] = WIZARD_SOURCE in manifest['files']
                 else:
-                    panel.install_exercise_traces(Path('/app'))
+                    if recovery:
+                        # probe() imports the namespace/wait owner before
+                        # starting Node, not from its later exercise callback.
+                        expose_exercise_sources(panel, manifest)
+                        options['recovery'] = True
+                    else:
+                        panel.install_exercise_traces(Path('/app'))
                     options['exercise_environment'].update(C3_REBUILD_L2TP_INSTALL_ENABLED='true',
                         C3_REBUILD_SIMPLE_FORK_PROBES='{"default":{"host":"default.fixture.invalid"},"geo":{"host":"geo.fixture.invalid"}}')
             if managed:
@@ -1315,7 +1422,8 @@ def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None,
         network_ok('P', manifest['mac'], *net(), wizard_origin=WIZARD_SOURCE in manifest['files'])
         return {**result, **receipt}
     except Exception as exc:
-        code = (str(exc) if type(exc) is RuntimeError and re.fullmatch(r'PANEL_[A-Z0-9_]+', str(exc))
+        code = (str(exc) if ((recovery and recovery_reason(str(exc))) or
+                             (type(exc) is RuntimeError and re.fullmatch(r'PANEL_[A-Z0-9_]+', str(exc))))
                 else 'PANEL_'+phase+'_'+type(exc).__name__.upper())
         return {**receipt, 'status': 'HOLD', 'reason': code, 'waits': result['waits'] if result else {},
                 'disposed': result['disposed'] if result else False}
@@ -1359,6 +1467,8 @@ def panel_log_frames(nonce, name, contents, *, tag='PANEL_LOG'):
 def supervise_panel(wire, send, request, manifest, ssh_challenge=None):
     activation = request.startswith(b'ACTIVATE ')
     ops = ('setup-witness',) if SETUP_SOURCE in manifest['files'] else ('snapshot', 'cut', 'observe', 'restore')
+    if recovery_scope(manifest):
+        ops = ('snapshot',)
     if activation:
         data = activation_args(request, manifest, ssh_challenge)
         nonce, timeout = data['nonce'], data['budget']

@@ -359,6 +359,7 @@ def owned(proc, name):
     addresses = {'00000000', '0'*32} if name == 'panel' else {'0100007F'}
     need(len(rows) == 1 and rows[0][0] in addresses and f'socket:[{rows[0][1]}]' in sockets and
          proc.poll() is None, 'PANEL_LISTENER_'+name.upper())
+    return rows[0]
 
 
 def capture_http_error(method, path, headers, status, raw=b'', *, incomplete=False, fixed_code=None):
@@ -960,7 +961,7 @@ def health_ps(children):
 
 def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: None, cancelled=lambda: False,
           exercise=None, exercise_environment=None, report_log=None, report_http_error=None, setup_identity=False,
-          onboarding_wizard=False, release_environment=None):
+          onboarding_wizard=False, release_environment=None, recovery=False):
     """After exact opening checks, optionally run a trusted synchronous ``exercise(PanelSession)``.
 
     Only the fenced P worker (or the isolated offline TEST) may opt in. No
@@ -973,6 +974,8 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
     need(re.fullmatch(r'[0-9a-f]{32}', nonce) and 1 <= timeout <= limit, 'PANEL_CHALLENGE')
     need(exercise is None or callable(exercise), 'PANEL_EXERCISE_CALLBACK')
     need(not onboarding_wizard or setup_identity, 'PANEL_WIZARD_SCOPE')
+    need(type(recovery) is bool and (not recovery or (exercise is not None and not setup_identity and
+         release_environment is None and app == Path('/app') and os.geteuid() == 0)), 'FIVE_RECOVERY_SCOPE')
     agent_env = {'CC_AGENT_OFFLINE_KIT_DIR': '/var/lib/c3-testb-agent'}
     need((setup_identity and exercise is not None and exercise_environment == agent_env) or
          (not setup_identity and (exercise_environment is None or (exercise is not None and exercise_environment == {
@@ -1055,7 +1058,7 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
     def call(*args, **kwargs):
         return request(*args, timeout=budget(scaled(8)), **kwargs)
 
-    code, result = None, None
+    code, result, recovery_panel = None, None, None
     http_capture = HTTP_ERRORS.set((report_http_error, private) if report_http_error is not None else None)
     try:
         # The service account may traverse, but cannot replace runtime input or
@@ -1105,15 +1108,29 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
         enter('APP')
         serve = {'encryptionKey': secrets.token_hex(32), 'sessionSecret': secrets.token_hex(32)}
         private.extend(serve.values())
-        start('panel', 'bin/node', [runtime/'bootstrap.cjs', 'serve'],
-              {**env, 'NODE_ENV': 'production', 'PORT': str(PORTS['panel']), 'USE_CADDY': 'true',
+        panel_env = {**env, 'NODE_ENV': 'production', 'PORT': str(PORTS['panel']), 'USE_CADDY': 'true',
                'PANEL_DOMAIN': 'panel.testb.invalid', 'PANEL_IP': LO, 'ACME_EMAIL': 'testb@panel.testb.invalid',
                'SESSION_COOKIE_SECURE': 'false', 'C3_REBUILD_ENABLED': 'true', 'C3_REBUILD_L2TP_RELAYS_JSON': '[]',
                'MONGO_URI': uri, 'REDIS_URL': f"redis://{LO}:{PORTS['redis']}/0", 'LOG_LEVEL': 'info' if report_log is not None else 'warn',
                'AWS_EC2_METADATA_DISABLED': 'true',
                **({'C3_REBUILD_RELAY_RESERVE': '1'} if exercise is not None and not setup_identity else {}),
-               **(exercise_environment or {}), **release_env},
-              serve)
+               **(exercise_environment or {}), **release_env}
+        if recovery:
+            from vm_recovery_panel import NamespaceChild, RecoveryPanel, Volume, refresh_auth
+
+            volume = Volume(app/'data', run_uid)
+            def open_panel():
+                return NamespaceChild([runtime/'bin/node', runtime/'bootstrap.cjs', 'serve'], app, run_uid,
+                                      panel_env, json.dumps(serve).encode(), state/'panel.log', volume)
+            def peers():
+                for name in ('mongo', 'redis'):
+                    owned(children[name], name)
+            recovery_panel = RecoveryPanel(open_panel, volume, budget, lambda child: owned(child, 'panel'),
+                                           lambda: not listeners([PORTS['panel']])[PORTS['panel']], peers, cuts=2)
+            recovery_panel.start()
+            children['panel'] = recovery_panel
+        else:
+            start('panel', 'bin/node', [runtime/'bootstrap.cjs', 'serve'], panel_env, serve)
         enter('HEALTH')
         phase_end = health_deadline(time.monotonic(), end)
         def health():
@@ -1196,21 +1213,65 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
             session._observer = observer_options
             try:
                 session.check()
+                if recovery_panel is not None:
+                    def restart_health():
+                        nonlocal phase_end
+                        original = phase_end
+                        phase_end = min(original, time.monotonic()+scaled(HEALTH_SECONDS))
+                        listener = None
+                        def owned_health():
+                            nonlocal listener
+                            if not listeners([PORTS['panel']])[PORTS['panel']]:
+                                return False
+                            listener = owned(children['panel'], 'panel')
+                            return health() and owned(children['panel'], 'panel') == listener
+                        try:
+                            await_respond(owned_health)
+                            return listener
+                        except Exception:
+                            raise RuntimeError('FIVE_RECOVERY_NEW_HEALTH') from None
+                        finally:
+                            phase_end = original
+
+                    def current(path, cookie=None):
+                        headers = {'Connection':'close', 'Accept':'application/json'}
+                        if cookie is not None:
+                            headers['Cookie'] = cookie
+                        return _fixed_http_request('GET', path, budget(scaled(8)), headers, None,
+                                                   wizard=False, deadline=phase_end)
+
+                    recovery_panel.admit(restart_health, lambda: refresh_auth(session, current, MODE, private))
+                    session._recovery_panel = recovery_panel
+                    def recovery_lease():
+                        peers()
+                        return budget(float('inf'))
+                    def recovery_observer(factory, **scope):
+                        recovery_lease()
+                        return factory(runtime, app, env, run_uid, uri=uri, db=db, replica=replica,
+                                       verify=recovery_lease, **scope)
+                    session._recovery_remaining = recovery_lease
+                    session._recovery_bind_observer = recovery_observer
                 try:
                     exercise(session)
                 except _ExerciseRefusal:
                     raise
-                except Exception:
+                except Exception as exc:
+                    if recovery and isinstance(exc, RuntimeError) and re.fullmatch(r'FIVE_RECOVERY_[A-Z0-9_]{1,66}', str(exc)):
+                        raise RuntimeError(str(exc)) from None
                     raise _ExerciseRefusal('PANEL_EXERCISE_FAILED') from None
+                if recovery_panel is not None:
+                    recovery_panel.complete()
                 session.check()
-                exercise_need(not session._unknown, 'WRITE_UNKNOWN')
+                exercise_need(not session._unknown or recovery and recovery_panel is not None and
+                              getattr(session, '_recovery_settled', False) is True, 'WRITE_UNKNOWN')
             except _ExerciseRefusal as exc:
                 code = str(exc) if re.fullmatch(r'PANEL_EXERCISE_[A-Z_]+', str(exc)) else 'PANEL_EXERCISE_FAILED'
             finally:
                 session._close()
     except Exception as exc:
         # No arbitrary exception or process output in the terminal receipt.
-        code = (str(exc) if type(exc) is RuntimeError and re.fullmatch(r'PANEL_[A-Z0-9_]+', str(exc))
+        code = (str(exc) if type(exc) is RuntimeError and (re.fullmatch(r'PANEL_[A-Z0-9_]+', str(exc)) or
+                 recovery and re.fullmatch(r'FIVE_RECOVERY_[A-Z0-9_]{1,66}', str(exc)))
                 else f'PANEL_{stage}_{type(exc).__name__.upper()}')
     finally:
         HTTP_ERRORS.reset(http_capture)
@@ -1231,10 +1292,27 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
                 report_log('panel', log_tail(state/'panel.log', private, prefix=TRACE_MARKERS))
             except (OSError, RuntimeError, ValueError):
                 pass
-        progress('CLEANUP')
+        try:
+            progress('CLEANUP')
+        except Exception:
+            if not recovery:
+                raise
+            code = code or 'FIVE_RECOVERY_CLEANUP_REPORT'
+        panel_closed = True
+        if recovery_panel is not None:
+            try:
+                if code is None and recovery_panel.poll() is not None:
+                    code = 'FIVE_RECOVERY_PROCESS_GONE'
+                panel_wait = recovery_panel.close()
+                if panel_wait is not None:
+                    waits['panel'] = panel_wait
+            except Exception:
+                panel_closed = False
+                code = code or 'FIVE_RECOVERY_CLEANUP_UNKNOWN'
         # Stop the app before its stores, but give the stores one shared
         # grace rather than stacking identical waits against the serial cutoff.
-        for names in (('panel',), ('mongo', 'redis')):
+        batches = (('mongo', 'redis'),) if recovery_panel is not None else (('panel',), ('mongo', 'redis'))
+        for names in batches:
             batch = {name: children[name] for name in names if name in children}
             for name, child in batch.items():
                 if child.poll() is None:
@@ -1250,7 +1328,7 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
             cutoff = time.monotonic() + scaled(2)
             for name, child in batch.items():
                 waits[name] = child.wait(timeout=max(0, cutoff-time.monotonic()))
-        closed = not any(listeners(PORTS.values()).values())
+        closed = panel_closed and not any(listeners(PORTS.values()).values())
         for path in (*writable, state):
             try:
                 shutil.rmtree(path)

@@ -25,9 +25,10 @@ from vm_timing import KVM, environment as timing_env, kvm_rw, scaled
 from vm_fabric import (Fabric, INSERT_MIDDLE_CARRIER, INSERT_OLD_CARRIER, INSERT_POST_DELETE_CARRIERS,
                        MAX_CUT_SECONDS, TEST_TUNNEL_PORTS, mac)
 from vm_guest import (ACTIVATION_EVENT_LIMIT, EVIDENCE_COUNT, INSERT_CARD_EVENTS, INSERT_DELETE_CONFIRMED, INSERT_EVIDENCE_KINDS,
-                       INSERT_TIMING_KINDS, LOG_CHUNK,
+                       INSERT_TIMING_KINDS, LOG_CHUNK, EVIDENCE_MAX, RECOVERY_KINDS,
                        MAX_ACTIVATION_SECONDS, MAX_PANEL_SECONDS, SERIAL_LIMIT, SEED_SERVICE, check_evidence,
-                       check_insert_timing, evidence_bytes, five_case, r1_baseline_fields, serial_frame, timing_fields,
+                       check_insert_timing, evidence_bytes, five_case, r1_baseline_fields, recovery_case,
+                       recovery_object, recovery_reason, serial_frame, timing_fields,
                        valid_insert_card_event, valid_insert_delete)
 import vm_panel as panel_runtime
 import vm_panel_seed as panel_seed
@@ -518,6 +519,10 @@ def scope_run(work, owner, cg, source, five_pin):
                 if exercise == l.VM_FIVE_INSERT:
                     check_insert_case(joined['case'],ledger,output/'native-evidence',progress,runtime['ssh'],
                                       source['harness']['r1_ppp.py'])
+                elif exercise == l.VM_FIVE_RECOVERY:
+                    check_recovery_case(joined['case'], ledger, output/'native-evidence', joined['recoveryEvidence'],
+                                        boots=(opening['guests']['P']['boot'], opening['guests']['R1']['boot']),
+                                        ppp_source=source['harness']['r1_ppp.py'])
                 else:
                     check_five_case(joined['case'], ledger, output/'native-evidence', progress, runtime['ssh'])
                 case_path = output/f'{exercise}-case.json'
@@ -815,6 +820,35 @@ def receive_panel_log(first, nonce, next_line, *, http_seq=None):
     return name, bytes(raw)
 
 
+def receive_recovery_evidence(first, nonce, sequence, next_line):
+    tag = 'PANEL_EVIDENCE'
+    pin, kind, count = (first.get(k) for k in ('sha256', 'kind', 'count'))
+    l.need(type(pin) is str and re.fullmatch(r'[a-f0-9]{64}', pin) and
+           type(kind) is str and kind in RECOVERY_KINDS and type(count) is int and
+           1 <= count <= (EVIDENCE_MAX+LOG_CHUNK-1)//LOG_CHUNK, 'FIVE_RECOVERY_EVIDENCE_CHUNK')
+    raw = bytearray()
+    row = first
+    for index in range(count):
+        if index:
+            line = next_line()
+            l.need(line.startswith(tag+' '), 'FIVE_RECOVERY_EVIDENCE_CHUNK')
+            row = decode_frame(line, tag, unique_keys=True)
+        l.need(row.keys() == {'nonce','seq','kind','sha256','count','index','body'} and
+               (row['nonce'], row['seq'], row['kind'], row['sha256'], row['count'], row['index']) ==
+               (nonce, sequence, kind, pin, count, index) and
+               type(row['seq']) is type(row['count']) is type(row['index']) is int and type(row['body']) is str,
+               'FIVE_RECOVERY_EVIDENCE_CHUNK')
+        try:
+            part = base64.b64decode(row['body'], validate=True)
+        except (ValueError, binascii.Error):
+            raise l.Hold('FIVE_RECOVERY_EVIDENCE_CHUNK') from None
+        l.need(0 < len(part) <= LOG_CHUNK and (index == count-1 or len(part) == LOG_CHUNK),
+               'FIVE_RECOVERY_EVIDENCE_CHUNK')
+        raw.extend(part)
+    data = bytes(raw)
+    return data, check_evidence(pin, data, recovery=True)
+
+
 def panel_http_error(raw):
     try:
         row = json.loads(raw)
@@ -973,7 +1007,7 @@ class FaultBridge:
 
 def activation_fault_bridge(fabric, nonce, deadline, exercise, *, record):
     return FaultBridge(fabric, nonce, deadline, record=record,
-                       allow_cuts=exercise != l.VM_FIVE_ORDINARY, exercise=exercise)
+                       allow_cuts=exercise not in (l.VM_FIVE_ORDINARY, l.VM_FIVE_RECOVERY), exercise=exercise)
 
 
 def read_evidence(root, pin, kind):
@@ -983,6 +1017,48 @@ def read_evidence(root, pin, kind):
     row = l.load(path)
     l.need(type(row) is dict and row.get('kind') == kind, 'VM_NATIVE_EVIDENCE_KIND')
     return row
+
+
+def check_recovery_case(case, ledger, evidence_root, evidence, *, boots=None, ppp_source=None):
+    l.need(ledger['carriers'] == ledger['restores'] == [] and ledger['unwound'] is False, 'FIVE_RECOVERY_FABRIC')
+    l.need(type(evidence) is dict and 1 <= len(evidence) <= EVIDENCE_COUNT and all(
+        type(pin) is str and re.fullmatch(r'[a-f0-9]{64}', pin) and type(kind) is str and kind in RECOVERY_KINDS
+        for pin, kind in evidence.items()),
+        'FIVE_RECOVERY_EVIDENCE_ROSTER')
+    loaded = set()
+
+    def load(pin, kind=None):
+        l.need(type(pin) is str and pin in evidence and (kind is None or evidence[pin] == kind),
+               'FIVE_RECOVERY_EVIDENCE_REFERENCE')
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        path = evidence_root/(pin+'.json')
+        fd = os.open(path, flags)
+        with os.fdopen(fd, 'rb') as stream:
+            before = os.fstat(stream.fileno())
+            l.need(stat.S_ISREG(before.st_mode) and stat.S_IMODE(before.st_mode) == 0o600 and
+                   before.st_uid == os.getuid() and before.st_nlink == 1 and
+                   0 < before.st_size <= EVIDENCE_MAX, 'FIVE_RECOVERY_EVIDENCE_FILE')
+            raw = stream.read(EVIDENCE_MAX+1)
+            l.need(len(raw) == before.st_size and
+                   _five_stamp(os.fstat(stream.fileno())) == _five_stamp(before) == _five_stamp(path.lstat()),
+                   'FIVE_RECOVERY_EVIDENCE_FILE')
+        l.need(check_evidence(pin, raw, recovery=True) == evidence[pin], 'FIVE_RECOVERY_EVIDENCE_KIND')
+        loaded.add(pin)
+        return recovery_object(raw)
+
+    try:
+        from vm_five_recovery import validate_book
+
+        recovery_case(case, evidence)
+        book = load(case['bookSha256'], 'five-recovery-book')
+        if boots is not None or ppp_source is not None:
+            ppp = book['ppp']
+            l.need((ppp['pBoot'], ppp['r1Boot']) == boots and ppp['r1SourceSha256'] == ppp_source,
+                   'FIVE_RECOVERY_GUEST_GENERATION')
+        l.need(validate_book(case, load) is not False, 'FIVE_RECOVERY_CASE')
+        l.need(loaded == evidence.keys(), 'FIVE_RECOVERY_EVIDENCE_ROSTER')
+    except (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, ImportError) as exc:
+        raise l.Hold(str(exc) if recovery_reason(str(exc)) else 'FIVE_RECOVERY_EVIDENCE_READBACK') from None
 
 
 def check_insert_cut_evidence(root, carrier, inventory_pins):
@@ -1443,13 +1519,14 @@ def check_l2tp_install_progress(progress, mode):
            'VM_L2TP_INSTALL_PROGRESS')
 
 
-def activation_command(nonce, budget, rows, seeds, runtime, relay, host_boot, *, continuation=False):
+def activation_command(nonce, budget, rows, seeds, runtime, relay, host_boot, *, continuation=False, recovery=False):
     fields = ('role','nonce','boot','dmi','release','pid1','address','mac','slot','filesSha256')
     return serial_frame('ACTIVATE', {'nonce': nonce, 'budget': budget,
         'roles': {r: {k: row[k] for k in fields} for r,row in rows.items()}, 'seeds': seeds,
         'hostBoot': host_boot, 'sshChallenge': runtime['challenge'],
         'relay': None if relay is None else {k: relay[k] for k in ('role','archiveSha256')},
-        **({'l2tpInstallContinuation': True} if continuation else {})})
+        **({'l2tpInstallContinuation': True} if continuation else {}),
+        **({'fiveRecovery': True} if recovery else {})})
 
 
 class SetupIdentityBridge:
@@ -1501,6 +1578,8 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
     joined = {'nonce': nonce, 'case': None, 'reason': None}
     identity = isinstance(bridge, SetupIdentityBridge)
     insert = getattr(bridge, 'exercise', None) == l.VM_FIVE_INSERT
+    recovery = getattr(bridge, 'exercise', None) == l.VM_FIVE_RECOVERY
+    l.need(not recovery or (activation is not None and not (identity or managed or continuation)), 'FIVE_RECOVERY_SCOPE')
     l.need(not managed or (activation is not None and not identity), 'VM_MANAGED_MODE')
     l.need(not continuation or (activation is not None and not identity and not managed), 'VM_L2TP_INSTALL_PATH')
     if activation is not None:
@@ -1511,6 +1590,7 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
     phases = []
     events = 0
     proof_count = 0
+    recovery_evidence = {}
     http_seq = 0
     exported_logs = set()
     exercise_log = False
@@ -1527,6 +1607,7 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
         gate()
         portal['socket'].sendall(f'PANEL {nonce} {budget}\n'.encode() if activation is None else
                                  activation_command(nonce, budget, rows, *activation,
+                                                    **({'recovery': True} if recovery else {}),
                                                     **({'continuation': True} if continuation else {})))
         while not (line := serial_line(portal, deadline)).startswith('PANEL '):
             if line.startswith('PANEL_PHASE '):
@@ -1600,7 +1681,7 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
             tag = line.partition(' ')[0]
             l.need(not identity or tag in ('FABRIC_REQUEST', 'PANEL_CASE', 'PANEL_CASE_HOLD', 'PANEL_EVENT'),
                    'VM_SETUP_IDENTITY_FRAME')
-            row = decode_frame(line, tag, unique_keys=insert)
+            row = decode_frame(line, tag, unique_keys=insert or recovery)
             if tag == 'FABRIC_REQUEST':
                 assert bridge is not None
                 if insert:
@@ -1609,18 +1690,25 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
                     l.need(row.get('op')!='observe' or 'cut-during' in bridge.insert_points, 'VM_INSERT_CUT_PROOF')
                     reply = bridge.handle(row, evidence_root=evidence_root)
                 else:
-                    if not identity and row.get('op') == 'cut':
+                    if not (identity or recovery) and row.get('op') == 'cut':
                         check_listener_evidence(row.get('carrier'), evidence_root)
                     reply = bridge.handle(row)
                 portal['socket'].sendall(serial_frame('FABRIC_REPLY', reply))
             elif tag == 'PANEL_EVIDENCE':
                 proof_count += 1
-                l.need(row.keys() == {'nonce','seq','kind','sha256','body'} and row['nonce'] == nonce and
+                paged = recovery and type(row.get('kind')) is str and row['kind'] in RECOVERY_KINDS
+                l.need(row.keys() == {'nonce','seq','kind','sha256','body'} | ({'index','count'} if paged else set()) and
+                       row['nonce'] == nonce and
                        type(row['seq']) is int and row['seq'] == proof_count <= EVIDENCE_COUNT, 'VM_NATIVE_EVIDENCE_FRAME')
+                if paged:
+                    l.need('five-recovery-book' not in recovery_evidence.values(), 'FIVE_RECOVERY_EVIDENCE_ORDER')
                 try:
-                    raw, kind = evidence_bytes(row['sha256'], row['body'])
-                except Exception:
-                    raise l.Hold('VM_NATIVE_EVIDENCE_REFUSED') from None
+                    if paged:
+                        raw, kind = receive_recovery_evidence(row, nonce, proof_count, lambda: serial_line(portal, deadline))
+                    else:
+                        raw, kind = evidence_bytes(row['sha256'], row['body'])
+                except Exception as exc:
+                    raise l.Hold(str(exc) if recovery and recovery_reason(str(exc)) else 'VM_NATIVE_EVIDENCE_REFUSED') from None
                 l.need(kind == row['kind'] and kind != 'fork-ppp-lac-stop', 'VM_NATIVE_EVIDENCE_KIND')
                 if kind in INSERT_EVIDENCE_KINDS:
                     l.need(insert and not (identity or managed or continuation), 'VM_ACTIVATION_INSERT_SCOPE')
@@ -1632,6 +1720,8 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
                     os.fsync(out.fileno())
                 with l.directory_fd(target.parent) as fd:
                     os.fsync(fd)
+                if kind in RECOVERY_KINDS:
+                    recovery_evidence[row['sha256']] = kind
                 if kind == 'five-insert-inventory':
                     bridge.insert_inventory = (bridge.insert_inventory[1], row['sha256'])
                 if kind == 'five-insert-no-direct-b':
@@ -1710,18 +1800,31 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
                 if identity and bridge.exercise == l.VM_ONBOARDING:
                     from vm_onboarding_wizard import check_projection
                     check_projection(row['case'])
+                elif recovery:
+                    try:
+                        recovery_case(row['case'], recovery_evidence)
+                    except RuntimeError as exc:
+                        raise l.Hold('FIVE_RECOVERY_CASE') from exc
                 joined['case'] = row['case']
             else:
                 l.need(tag == 'PANEL_CASE_HOLD' and row.keys() == {'nonce','reason'} and row['nonce'] == nonce and
                        type(row['reason']) is str and re.fullmatch(r'[A-Z0-9_]{1,80}', row['reason']), 'VM_NATIVE_CASE_FRAME')
                 joined['reason'] = row['reason']
+                if recovery and recovery_reason(row['reason']):
+                    # Preserve the first functional refusal even if the panel
+                    # terminal is lost or a later owner/cleanup check fails.
+                    l.save(WORK/'recovery-hold.json', {'nonce': nonce, 'reason': row['reason'], 'atNs': time.monotonic_ns()})
     l.need(line.startswith('PANEL ') and progress['phase'] is not None, 'VM_PANEL_TERMINAL_FRAME')
     progress['pending'] = False
     reply = decode_panel(line)
     check_panel(reply, plan, rows['P']['boot'], nonce)
+    if recovery and reply['status'] == 'HOLD' and recovery_reason(reply['reason']) and not recovery_reason(joined['reason']):
+        l.save(WORK/'recovery-hold.json', {'nonce': nonce, 'reason': reply['reason'], 'atNs': time.monotonic_ns()})
     l.need(not exported_logs or exercise_log or reply['status'] == 'HOLD', 'VM_PANEL_LOG_WITH_READY')
     l.need(reply['status'] != panel_runtime.READY or tuple(phases) == catalogue, 'VM_PANEL_PHASE_ROSTER')
     if activation is not None:
+        if recovery:
+            joined['recoveryEvidence'] = recovery_evidence
         l.save(WORK/'activation-receipt.json', {**joined, 'atNs': time.monotonic_ns()})
     return {**reply, 'atNs': time.monotonic_ns()}
 
@@ -1920,8 +2023,9 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel, exer
     # The staged inner CLI cannot self-admit; the host controller issues this
     # once to its own bwrap child after verifying the durable MAIN claim.
     five = exercise in l.VM_FIVE_EXERCISES
-    if exercise == l.VM_FIVE_INSERT:
-        l.need(nonce is not None and accel == 'kvm', 'VM_ACTIVATION_INSERT_SCOPE')
+    if exercise in (l.VM_FIVE_INSERT, l.VM_FIVE_RECOVERY):
+        l.need(nonce is not None and accel == 'kvm',
+               'VM_ACTIVATION_INSERT_SCOPE' if exercise == l.VM_FIVE_INSERT else 'FIVE_RECOVERY_SCOPE')
         check_harness(harness,True,exercise)
     l.need(five == ('five_admission.py' in harness or 'vm_five_client.py' in harness), 'VM_FIVE_ROSTER')
     five_pin = join_five_cgroup() if five else None
@@ -1942,6 +2046,7 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel, exer
     seeded_mode = (l.VM_ONBOARDING if l.VM_WIZARD_MODULE in harness else
                    l.VM_SETUP_IDENTITY if identity else l.VM_MANAGED_FORK if managed else
                    l.VM_FIVE_INSERT if 'vm_five_insert.py' in harness else
+                   l.VM_FIVE_RECOVERY if 'vm_five_recovery.py' in harness else
                    l.VM_FIVE_ORDINARY if 'vm_five_client.py' in harness else l.VM_EXERCISE)
     l.need(exercise is None if not activation else (exercise == seeded_mode or
            (exercise == l.VM_FORK_CONTINUATION and seeded_mode == l.VM_EXERCISE)), 'VM_EXERCISE_MODE')
@@ -2056,9 +2161,20 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel, exer
     l.need(clean_disposal(receipt), 'VM_ORIGINAL_WAITS_NOT_CLEAN')
 
 
-def failure_receipt(work, code, frames):
+def failure_receipt(work, code, frames, *, recovery_nonce=None):
     outer = {'code':code,'frame':frames[-1] if frames else {'file':'vm.py','function':'controller','line':0},
              'unit':None,'state':None}
+    if recovery_nonce is not None:
+        try:
+            saved = l.load(work/'vm'/'recovery-hold.json')
+            l.need(saved.keys() == {'nonce', 'reason', 'atNs'} and saved['nonce'] == recovery_nonce and
+                   recovery_reason(saved['reason']) and type(saved['atNs']) is int and
+                   0 < saved['atNs'] <= time.monotonic_ns(), 'FIVE_RECOVERY_HOLD_RECEIPT')
+        except (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError):
+            return {'error':code,'frames':frames,'primary':outer,'cleanup':[]}
+        primary = {**outer, 'code':saved['reason'], 'frame':{'file':'vm.py','function':'qualify_panel','line':0}}
+        return {'error':primary['code'],'frames':[primary['frame']],'primary':primary,
+                'cleanup':[] if code == primary['code'] else [outer]}
     path = work/'vm'/'fork-ppp-failure.json'
     if not path.is_file():
         return {'error':code,'frames':frames,'primary':outer,'cleanup':[]}
@@ -2090,8 +2206,8 @@ def controller(work, mode, launch_exercise=None):
                                                     lambda pid: admission.receive_creator(work, pid))
         except admission.Refusal as exc:
             raise l.Hold(str(exc)) from exc
-        if owner['exercise'] == l.VM_FIVE_INSERT:
-            check_harness(source['harness'],True,l.VM_FIVE_INSERT)
+        if owner['exercise'] in (l.VM_FIVE_INSERT, l.VM_FIVE_RECOVERY):
+            check_harness(source['harness'], True, owner['exercise'])
     cg = fence(work, owner)
     l.save(work/'isolation.json', {'backend': 'vm', 'scope': str(cg), 'limits': l.VM_CAPS,
                                   'lock': l.LOCK_ID, 'lockOwnerPid': owner['pid'], 'hostNamespaces': owner['vmHostNamespaces'],
@@ -2101,7 +2217,8 @@ def controller(work, mode, launch_exercise=None):
     except Exception as exc:
         code = str(exc) if isinstance(exc, l.Hold) else f'{type(exc).__name__}:{getattr(exc, "errno", None)}'
         frames = [{'file': Path(f.filename).name, 'function': f.name, 'line': f.lineno} for f in traceback.extract_tb(exc.__traceback__)]
-        receipt = failure_receipt(work, code, frames)
+        receipt = failure_receipt(work, code, frames, **(
+            {'recovery_nonce': owner['nonce']} if launch_exercise == l.VM_FIVE_RECOVERY else {}))
         l.save(work/'failure.json', receipt)
         print('HOLD', receipt['error'], receipt['frames'], flush=True)
         return 78

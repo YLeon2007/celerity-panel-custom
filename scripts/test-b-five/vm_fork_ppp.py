@@ -1907,7 +1907,7 @@ class _InsertionWatch:
 
 @contextmanager
 def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_source_sha256, deadline, record, retain,
-           continuation=False, ordinary=False, insertion=False):
+           continuation=False, ordinary=False, insertion=False, recovery=None):
     """Use the same acknowledged baseline session; hold LAC across the caller's work.
 
     readback must be the independent majority_reader below (separate original
@@ -1920,6 +1920,14 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
     """
     from simple_fork_baseline import Baseline
     from vm_panel import PanelSession
+    recovering = recovery is not None
+    if recovering:
+        need(ordinary and not insertion and not continuation and isinstance(session, PanelSession) and
+             getattr(session, '_recovery_panel', None) is not None and type(recovery) is tuple and
+             callable(getattr(session, '_recovery_remaining', None)), 'RECOVERY_SCOPE')
+        from vm_five_recovery import PPP_LABELS
+        need(recovery == PPP_LABELS, 'RECOVERY_LABELS')
+    long_watch = insertion or recovering
     need(type(continuation) is bool and type(ordinary) is bool and type(insertion) is bool and
          (not insertion or ordinary) and isinstance(session, PanelSession) and
          (not ordinary or getattr(session,'_five_owner',None) is baseline and not continuation) and
@@ -1934,7 +1942,7 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
         # Keep local teardown separate from the owner's remaining panel budget.
         deadline = min(deadline, time.monotonic()+session.check()-scaled(12), time.monotonic()+scaled(900))
         def gate():
-            session.check()
+            (session._recovery_remaining if recovering else session.check)()
             _remaining(deadline, 1)
         need(_remaining(deadline, 75) >= scaled(75), 'OPERATOR_BUDGET')
         stock.guest_identity('P', prep.p_boot, prep.p_dmi)
@@ -1981,9 +1989,9 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
         with ExitStack() as cleanup:
             dial = cleanup.enter_context(_dial(prep, gate, deadline, password, psk, local, peer, record, retain,
                                                **({'insertion':True, 'insert_failure':lambda: caller_failure}
-                                                  if insertion else {})))
+                                                  if long_watch else {})))
             del psk
-            if insertion:
+            if long_watch:
                 check, epoch, hard_end = dial
                 watch_end = hard_end-scaled(INSERT_CLEANUP_SECONDS)
                 seconds = runner.bounded_window_seconds(hard_end-time.monotonic())
@@ -1995,7 +2003,8 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
                 cleanup.enter_context(session.five_insert_work(owner=baseline,deadline=watch_end))
                 lifecycle.deadline = min(lifecycle.deadline,watch_end)
                 with runner.window_from_substrate(gate, r1_source, r1_source_sha256, prep.runtime,
-                                                  labels=INSERT_PPP_LABELS, seconds=seconds, deadline=watch_end) as r1:
+                                                  labels=recovery if recovering else INSERT_PPP_LABELS,
+                                                  seconds=seconds, deadline=watch_end) as r1:
                     five.one(r1,lambda: check(watch_end))
                     five.require_clean()
                     need(five.active_verified, 'INSERT_CENSUS')
@@ -2023,7 +2032,10 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
                                           for row in checkpoints])
                 raw = json.dumps(proof,sort_keys=True,separators=(',', ':')).encode()
                 watch.identity_sha256 = stock.sha(raw)
-                retain(watch.identity_sha256,raw)
+                if recovering:
+                    watch.recovery_identity = {k:v for k,v in proof.items() if k != 'kind'}
+                else:
+                    retain(watch.identity_sha256,raw)
                 record({'kind':'fork-ppp-r1-opening-verified','nodeId':node,'observation':receipt})
                 return  # local LAC cleanup only; no five.finish()/Remove/re-dial
             check = dial
@@ -2060,6 +2072,8 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
             five.require_clean()
     except Exception as exc:
         session._unknown = True
+        if recovering and vm_guest.recovery_reason(str(caller_failure)):
+            raise caller_failure from None
         if insertion and vm_guest.five_insert_reason(caller_failure) is not None:
             if exc is caller_failure:
                 raise

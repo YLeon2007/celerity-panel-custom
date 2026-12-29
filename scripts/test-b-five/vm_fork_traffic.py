@@ -756,6 +756,11 @@ def insert_wires(wires):
     return valid_wires(wires) and all(INSERT_PORTS.get((a,b))==p for a,b,p,_ in wires)
 
 
+def recovery_wires(wires):
+    return insert_wires(wires) and {(a,b) for a,b,_,_ in wires} in (
+        {('P','R1'),('R1','B'),('R1','A')}, {('P','R1'),('R1','B')})
+
+
 def insert_refs(config, role, wires):
     permitted = {f'rebuild-rp-{kind}-{suffix}' for a,b,_,suffix in wires
                  for kind in (('conn','egress') if a==role else ('dial','ingress') if b==role else ())}
@@ -1081,12 +1086,18 @@ def _ppp_profile(config):
     return {'ingress':ppp,'handoff':port}
 
 
-def snapshot(role, end, offset=None, login=None, *, wires, phase=None, insert_ppp=False):
+def snapshot(role, end, offset=None, login=None, *, wires, phase=None, insert_ppp=False, recovery=False):
     expected = phase_pin(role,phase)
     is_exit = role in EXIT_ROLES
     unit = 'xray-bridge.service' if is_exit else 'xray.service'
     profile = str(RESERVE_MAIN) if role == 'R2' else '/usr/local/etc/'+unit.removesuffix('.service')+'/config.json'
     opening = service(unit,end)
+    if recovery and role=='A' and not any(x[:2]==['R1','A'] for x in wires) and opening['ActiveState']=='inactive':
+        need(opening['MainPID']=='0' and opening['SubState']=='dead' and service(unit,end)==opening and
+             offset in (None,0), 'RECOVERY_GEO_IDLE')
+        mark = {'epoch':[0,'0'],'invocation':opening['InvocationID'],'profile':None,'log':None,'offset':0,
+                'in':[],'out':[],'owners':{}}
+        return mark if offset is None else dict(mark,data='')
     if role == 'R2' and opening['ActiveState'] == 'inactive':
         need(phase is None or phase == 'after-remove', 'RESERVE_XRAY_PHASE')
         project_profile({'inbounds':[],'outbounds':[]},role,wires)
@@ -1343,9 +1354,9 @@ class Origins:
             # Each fixed target has its own worker; the grouped probes are independent.
             probe_response(conn,ctx,name,allowed)
 
-    def arm(self,lane,port,nonce,pid,end):
+    def arm(self,lane,port,nonce,pid,end,*,negative=False):
         need(self.armed is None and lane in LANES and matches(sf.NONCE,nonce) and
-             type(pid) is int and pid>1, 'ORIGIN_ARM')
+             type(pid) is int and (pid>1 or negative and pid==0 and self.role=='A'), 'ORIGIN_ARM')
         name,address = LANES[lane]; cert,key = self.files[lane]
         # The isolated exit doesn't import the panel's scenario runner.
         target = SimpleNamespace(host=name, tls_sha256=digest(ssl.PEM_cert_to_DER_cert(cert.read_text())))
@@ -1358,6 +1369,11 @@ class Origins:
                 while True:
                     closing = cancel.is_set()
                     if select.select([listener],[],[],0 if closing else min(.025,left(end)))[0]:
+                        if negative:
+                            connection,_ = listener.accept()
+                            connection.close()
+                            observed['accepted'] = True
+                            raise Refused('SIMPLE_FORK_TRAFFIC_RECOVERY_INACTIVE_ORIGIN')
                         return sf.receive(listener,dest,nonce,cert,key,{self.role:pid},end,observation=observed)
                     if closing:
                         break
@@ -1455,8 +1471,9 @@ def remote(frame):
     fields = {'boot','lease','nonce','materials'}
     managed = frame.get('managed_updates',False)
     insert = frame.get('exercise') == 'five-insert'
+    recovery = frame.get('exercise') == 'five-recovery'
     need(set(frame) in (fields, fields | {'managed_updates'}, fields | {'exercise'}) and
-         ('exercise' not in frame or insert) and type(managed) is bool and role in REMOTE and
+         ('exercise' not in frame or insert or recovery) and type(managed) is bool and role in REMOTE and
          type(lease) is int and 1<=lease<=scaled(800) and matches(sf.NONCE,nonce), 'REMOTE_FRAME')
     def stop(*_):
         raise Refused('SIMPLE_FORK_TRAFFIC_GUEST_LEASE')
@@ -1514,26 +1531,37 @@ def remote(frame):
                 elif op == 'mark' and request.keys()==({'op','ms','wires'} | ({'phase'} if managed else set()) |
                                                         ({'ppp'} if 'ppp' in request else set())):
                     if 'ppp' in request:
-                        need(insert and role=='R1' and tproxy is not None and request['ppp'] is True,'INSERT_PPP_SCOPE')
+                        need((insert or recovery) and role=='R1' and tproxy is not None and request['ppp'] is True,
+                             'INSERT_PPP_SCOPE')
                     phase = request.get('phase')
                     if managed:
                         need(type(phase) is str and (phase == opening_phase or phase in MANAGED_NEXT[opening_phase]),
                              'XRAY_PHASE')
                     opening_wires = request['wires']
+                    if recovery:
+                        need(recovery_wires(opening_wires), 'RECOVERY_WIRES')
                     opts = {'phase':phase} if managed else {}
+                    if recovery:
+                        opts['recovery'] = True
                     if 'ppp' in request:
                         opts['insert_ppp'] = True
                     opening = snapshot(role,end,wires=opening_wires,**opts); result = opening
                     opening_phase = phase
                 elif op == 'window' and request.keys()=={'op','ms'} and opening is not None:
                     opts = {'phase':opening_phase} if managed else {}
+                    if recovery:
+                        opts['recovery'] = True
                     if 'ppp' in opening:
                         opts['insert_ppp'] = True
                     result = snapshot(role,end,opening['offset'],wires=opening_wires,**opts)
                 elif op == 'arm' and origin is not None and request.keys()=={'op','ms','lane','port','nonce'}:
-                    if opening is None or proc_epoch(opening['epoch'][0])!=opening['epoch']:
+                    idle = recovery and role=='A' and opening is not None and opening['epoch']==[0,'0']
+                    if idle:
+                        need(snapshot(role,end,wires=opening_wires,recovery=True)==opening, 'RECOVERY_GEO_IDLE')
+                    elif opening is None or proc_epoch(opening['epoch'][0])!=opening['epoch']:
                         raise Refused('SIMPLE_FORK_TRAFFIC_ORIGIN_BRIDGE_EPOCH')
-                    result = origin.arm(request['lane'],request['port'],request['nonce'],opening['epoch'][0],end)
+                    args=(request['lane'],request['port'],request['nonce'],opening['epoch'][0],end)
+                    result = origin.arm(*args,negative=True) if idle else origin.arm(*args)
                 elif op == 'finish' and origin is not None and request.keys()=={'op','ms','nonce'}:
                     result = origin.finish(request['nonce'],end)
                 else:
@@ -2189,7 +2217,8 @@ class Witness:
                         raise hold('row-ambiguous',role=r,exc=exc) from None
                     raise
             try:
-                path=attributed(marks,evidence,accepted,exercise=getattr(self.f,'exercise',None))
+                mode = getattr(self.f,'exercise',None)
+                path=attributed(marks,evidence,accepted,exercise=None if mode=='five-recovery' else mode)
             except Refused as exc:
                 if probe_role:
                     raise hold('path-unproved',exc=exc) from None
@@ -2442,7 +2471,7 @@ def provision(boot_rows,*,gate,retain,controller_source,timeout=350,managed_upda
     from math import ceil
     need(type(boot_rows) is dict and set(boot_rows)==set(sf.ROLES) and callable(gate) and callable(retain) and
          type(timeout) in (int,float) and 1<=timeout<=scaled(790) and type(managed_updates) is bool and
-         exercise in (None,'five-insert') and not (managed_updates and exercise), 'PROVISION_INPUT')
+         exercise in (None,'five-insert','five-recovery') and not (managed_updates and exercise), 'PROVISION_INPUT')
     rows={}
     for role,row in boot_rows.items():
         mac='52:54:00:77:57:%02x'%int(ADDRESSES[role].split('.')[-1])

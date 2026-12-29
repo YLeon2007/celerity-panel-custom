@@ -1,4 +1,4 @@
-"""Host-side, fixed-path MAIN admission for the two stock five-VM exercises.
+"""Host-side, fixed-path MAIN admission for the stock five-VM exercises.
 
 MAIN is operator-owned; the launcher never publishes or updates it. The
 append-only spent directory must also be provisioned independently. A spent
@@ -20,7 +20,8 @@ import stat
 import struct
 
 
-EXERCISES = ('five-ordinary', 'five-insert')
+RECOVERY_SLOT = 'five-recovery'
+EXERCISES = ('five-ordinary', 'five-insert', RECOVERY_SLOT)
 MAIN_DIR = Path('/etc/celerity/test-b-five/MAIN')
 SPENT_DIR = Path('/var/lib/celerity-test-b-five/spent')
 ROOT_UID = 0
@@ -173,6 +174,8 @@ def _source(commit, tree, backend, exercise):
 
 def _slot(source):
     exercise = source['exercise']
+    if exercise == RECOVERY_SLOT:
+        return RECOVERY_SLOT
     if exercise == INSERT_SLOT:
         if source['commit'] == ORIGINAL_INSERT:
             _need(source['tree'] == ORIGINAL_INSERT_TREE, 'FIVE_SOURCE')
