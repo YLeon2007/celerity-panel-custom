@@ -1537,7 +1537,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
     async function prepareActivation(){
         networkProof=await relayNetwork('prepare');
     }
-    async function putPair(accountMap,onMainPublication){
+    async function putPair(accountMap,onMainPublication,operationId){
         if(staged.size!==2)throw fail('REBUILD_PAIR_NOT_STAGED');
         const side=staged.get('bridge');
         const account=accountMap!==undefined;
@@ -1548,7 +1548,8 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
             await relayNetwork('verify_before_restart',networkProof,{account});
             const published=await relayNetwork('publish',networkProof,{publication:{nodeId:String(node._id),stageId:token,
                 profiles:Object.fromEntries(['main','bridge'].map(key=>[key,staged.get(key).sha256])),
-                bridgeUnit:generateBridgeSystemdService(),bridgeActive:side.active,...(account&&{accountMap})},account});
+                bridgeUnit:generateBridgeSystemdService(),bridgeActive:side.active,
+                ...(operationId!==undefined&&{operationId}),...(account&&{accountMap})},account});
             networkProof=published.proof;
             bridgeUnchanged=published.bridgeUnchanged===true;
             completedDirect=undefined;
@@ -1639,6 +1640,11 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         // Synchronous phase notification, not an asynchronous authorization hook.
         return putPair(undefined,onMainPublication);
     },close,checkMainRoutingService,
+        ...(authority?.installation&&{putOrdinaryPair(_pair,operationId){
+            if(typeof operationId!=='string'||!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\s\S])/.test(operationId))
+                throw fail('REBUILD_L2TP_APPLY_NETWORK_REFUSED');
+            return putPair(undefined,undefined,operationId);
+        }}),
         ...(ordinaryPortal&&{stopMembershipAgent,putMembershipAgentConfig,startMembershipAgent,restoreMembershipAgent,
             bindMembershipWriterFence(fence,verify){
                 requireMembershipPhase('unused');

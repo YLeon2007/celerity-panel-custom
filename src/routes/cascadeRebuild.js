@@ -34,7 +34,7 @@ const snapshotMessages = Object.freeze({
 const {detectLanguage,t}=require('../middleware/i18n');
 const {sessionBinding,resolveSteps,unit}=require('../services/rebuildOperationProgress');
 const {createRebuildOperationStore}=require('../services/rebuildOperationStore');
-const {publishObservers}=require('../services/rebuildOrdinaryApplyObservation');
+const {publishObservers,applyOperationIds}=require('../services/rebuildOrdinaryApplyObservation');
 const {randomUUID}=require('node:crypto');
 const {listenerCollisionCode,listenerCollisionForError}=require('../modules/relay-l2tp/domain/rebuildListenerCollision');
 function formatListenerCollision(req,res,error){
@@ -579,6 +579,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         input.scopedOperationId=outcome.operationId;
     }
     if(outcome&&!preview&&!remove){
+        if(outcome.operationId)applyOperationIds.set(input,outcome.operationId);
         outcome.applyInput=input;
         outcome.flight?.selectLink(input.linkId);
         if(!consent&&!portalConsent&&outcome.applyRow)publishObservers.set(input,observation=>{outcome.applyRow.ordinaryObservation=observation;});

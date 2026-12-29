@@ -18,6 +18,7 @@ Fixture = runpy.run_path(str(Path(__file__).parents[1] / 'rebuildRelayDirectReat
 class Host(Fixture):
     def seed(self, info, main, bridge):
         self.setUp()
+        self.physical('/run').mkdir(exist_ok=True)
         h = self.h
         self.node, self.machine = info['node'], info['rebuildMachineId']
         self.manifest['machineId'] = self.machine

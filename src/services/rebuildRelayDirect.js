@@ -1194,6 +1194,7 @@ async function applyRelayNetwork(run, machineId, state, action, proof, merged = 
             const { command, stdin } = directRequest('-k 4s 125s', JSON.stringify({ action, machineId, backupId, network,
                 ...(accountLayout && { account: true }), ...(proof !== undefined && { proof }), ...(publishing && { nodeId: publication.nodeId,
                     stageId: publication.stageId, profiles: publication.profiles, bridgeUnit: publication.bridgeUnit,
+                    ...(publication.operationId !== undefined && { operationId: publication.operationId }),
                     ...(accountMap && { accountMap }) }) }), { mapApply: !!accountMap });
             result = await run(command, { timeout: TIMEOUT, stdin });
         } catch (error) { if (isIdentityChanged(error)) throw error; throw unknown(); }
@@ -1385,6 +1386,9 @@ const accountProfileReceivers = new Map([
     // Recheck the account guard at the first Apply journal publication.
     ['b7d5e8913aafaf2e09712763b100905bcd0cad451e7e0c0bba3411305c587884',
         '70662de0780cc93dee02f157ae575d41cda719b2f3fc415e46a7beb0ad0e314a'],
+    // Ordinary Apply recovery journal, compatible installed format.
+    ['086ded91a539400df160f7d1ecb182e500a425f75784437c035be53f8d5590a6',
+        '28de5ae216b8d8d50f5d18e168fd058094f2cc20f9c0084a975b2ae8cdafc354'],
 ]);
 function supportsAccountProfileApply() {
     try {

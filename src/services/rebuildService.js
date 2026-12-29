@@ -51,7 +51,8 @@ const {PIN_FIELD:extraRelayPinField,hasPossiblyAppliedRelayExitPins,matchesConfi
     planSharedRelayMembership}=require('./rebuildExtraInboundExitStore');
 const {isReverse,isKcp,kcpApplyFingerprint,unverified}=require('./rebuildReverseLinkHealth');
 const {transactOnce,AcknowledgedCommitCleanupError}=require('./rebuildRelayInstallTransaction');
-const {randomBytes,hkdfSync,createHash}=require('node:crypto');
+const {randomBytes,randomUUID,hkdfSync,createHash}=require('node:crypto');
+const {applyOperationIds}=require('./rebuildOrdinaryApplyObservation');
 const {publicFromPrivate}=require('./rebuildClientChanges');
 const {publicationField,appliedExtraRows,prepareExtraPublication,managedInboundSha256,extraEndpointForCard,
     extraNaming,describeExtraNaming,matchesExtraReceipt}=require('./rebuildExtraInboundPublication');
@@ -1052,6 +1053,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         const incidentPreview=req.incidentNodeId!==undefined;
         const advisoryLinkPreview=incidentPreview||req.ownLinkNodeId!==undefined;
         const exactRemoval=!retire&&exactRemovalRequest(req);
+        let applyOperationId=applyOperationIds.get(req);
         const publicationConfirmed=!retire&&!req.preview&&isCascadePublicationPreview(req);
         let cascadePlan, publicationEffects=false, publicationCommitted=false;
         if(exactRemoval&&(alreadyHeld!==undefined||settledRelay))throw fail('REBUILD_INVALID_REQUEST');
@@ -3103,7 +3105,10 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             putPair:(id,pair)=>{
                 if(exactRemoval)removalAttempted=true;
                 if(publicationConfirmed)publicationEffects=true;
-                return transports.get(id).putPair(pair);
+                const transport=transports.get(id);
+                if(!req.preview&&!req.remove&&!retire&&!exactRemoval&&transport.putOrdinaryPair)
+                    return transport.putOrdinaryPair(pair,applyOperationId??=randomUUID());
+                return transport.putPair(pair);
             },
             async inspectPairControllers(input){
                 return require('./rebuildPathCutover').preparePairControllers({...input,transports,

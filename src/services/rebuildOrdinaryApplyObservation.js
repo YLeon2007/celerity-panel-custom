@@ -4,6 +4,9 @@ const { createHash } = require('node:crypto');
 const { linkSnapshotBytes } = require('./rebuildLinkSnapshot');
 
 const publishObservers = new WeakMap();
+// Internal association; never widen Preview/Apply request shape or derive
+// the original identity from post-effect observations.
+const applyOperationIds = new WeakMap();
 const objectId = value => typeof value === 'string' && /^[a-f0-9]{24}(?![\s\S])/.test(value);
 
 function projectObservation(value) {
@@ -24,4 +27,4 @@ function targetDigest(links, candidates) {
     return createHash('sha256').update(linkSnapshotBytes({ links: links.map(link => String(link._id)).sort(), profiles })).digest('hex');
 }
 
-module.exports = { publishObservers, projectObservation, targetDigest };
+module.exports = { publishObservers, applyOperationIds, projectObservation, targetDigest };

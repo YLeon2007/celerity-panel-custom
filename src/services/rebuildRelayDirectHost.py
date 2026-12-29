@@ -4143,6 +4143,10 @@ APPLY_NETWORK_ACTIONS = ('check-apply-network', 'prepare-apply-network', 'verify
 ACCOUNT_LAYOUT_CHECKS = ('check-apply-network', 'prepare-apply-network')
 ACCOUNT_EXIT_LAYOUT_LEGACY = 'ACCOUNT_EXIT_LAYOUT_LEGACY'
 APPLY_PROFILES_PHASE = 'apply-profiles-pending'
+# The old receiver gates pending restart/finalize on this inner phase.
+ORDINARY_APPLY_PHASE = 'ordinary-apply-recovery-v1'
+ORDINARY_APPLY_OBSERVE = 'observe-apply-recovery'
+APPLY_UUID4 = r'[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}'
 # generateBridgeSystemdService at 5adbf1e5 (427 bytes): only this exact fragment may be created.
 APPLY_BRIDGE_UNIT_SHA = '8419e3b8dc8345ed8f7c1ce585a1e8bd6300134d040fef2de70535aee773696a'
 # generateBridgeSystemdService at 4615c511 (426 bytes): recognize existing units only.
@@ -6584,7 +6588,178 @@ def account_apply_owner(d, ports, excluded, invocation, main=None, *, wait=False
     return [invocation, pid, ticks]
 
 
-def publish_apply_profiles(request, path, manifest, backup, live):
+def ordinary_recovery_path():
+    # Same-boot generation evidence, not a writer fence. The old vault has a
+    # closed file inventory, so keep this outside it and off the boot path.
+    return '/run/celerity-rebuild-ordinary-apply.json'
+
+
+def ordinary_boot_receipt():
+    path = ordinary_recovery_path()
+    generation = remove_generation(path)
+    record = read(path, 4096)
+    need(remove_generation(path) == generation, 'ROLLBACK_DRIFT')
+    if record is None:
+        need(generation is None, 'ROLLBACK_DRIFT')
+        return None, None, {}
+    value = json.loads(raw(record))
+    need(type(value) is dict and record == entry(encode(value)) and generation is not None, 'ROLLBACK_DRIFT')
+    return record, generation, value
+
+
+def ordinary_receipt(backup, binding, manifest, generation, state):
+    return dict(backupId=backup['backupId'], operationId=binding['operationId'], stageId=binding['stageId'],
+                boot=binding['boot'], manifest=file_pin(manifest, generation), state=state)
+
+
+def record_ordinary_receipt(backup, binding, manifest, generation, state):
+    path = manifest_path(backup['backupId'])
+    need(remove_generation(path) == generation and read(path, 2 * MAX_FILE) == manifest and boot() == binding['boot'],
+         'ROLLBACK_DRIFT')
+    value = ordinary_receipt(backup, binding, manifest, generation, state)
+    old, old_gen, _ = ordinary_boot_receipt()
+    write(ordinary_recovery_path(), old, entry(encode(value)), generation=old_gen, witness=True)
+
+
+def ordinary_file_pin(path):
+    record, generation = apply_profile_read(path)
+    if record is None:
+        need(generation is None, 'ROLLBACK_DRIFT')
+        return None
+    return file_pin(record, generation)
+
+
+def ordinary_profile_pins():
+    return {key: ordinary_file_pin(path) for key, path in (('main', MAIN), ('bridge', BRIDGE))}
+
+
+def ordinary_unit_pin(name):
+    info = unit(name)
+    need(info['ActiveState'] == 'active' or rollback_quiescent(info), 'RUNTIME_UNPROVED')
+    ticks = None
+    if info['ActiveState'] == 'active':
+        need(re.fullmatch(r'[1-9][0-9]*', info['MainPID']) and re.fullmatch(r'[a-f0-9]{32}', info['InvocationID'])
+             and info['InvocationID'].strip('0'), 'RUNTIME_UNPROVED')
+        ticks = reattest_process(info['MainPID'], info)
+        need(ticks > 0, 'RUNTIME_UNPROVED')
+    return [digest(encode(info)), ticks]
+
+
+def ordinary_preimage(backup, pending, binding):
+    prior = {**backup, 'phase': binding['priorPhase']}
+    del prior['applyPending']
+    pin = binding['priorManifest']
+    need(installed_phase(prior['phase']) and pending['phase'] == ORDINARY_APPLY_PHASE
+         and encode(file_pin(entry(encode(prior)), pin[1])) == encode(pin), 'ROLLBACK_DRIFT')
+    return prior
+
+
+def ordinary_preimage_state(backup, binding):
+    if encode(ordinary_profile_pins()) != encode(binding['priorFiles']):
+        return 'PREIMAGE_CHANGED'
+    if encode(ordinary_file_pin(SYSTEM + '/' + B)) != encode(binding['priorBridgeUnit']):
+        return 'BRIDGE_UNIT_CHANGED'
+    if ordinary_unit_pin(B) != binding['priorBridge'] or ordinary_unit_pin(X) != binding['priorMain']:
+        return 'RUNTIME_CHANGED'
+    record, generation = apply_profile_read(NET)
+    need(after_match(record, backup['after']['net']) and generation == backup['runtime']['files']['net'], 'ROLLBACK_DRIFT')
+    networkd_protection_check(backup['backupId'])
+    legacy, stable, main, _ = apply_network_snapshot(backup['network'], backup['backupId'], backup, record, generation)
+    if legacy or stable != binding['vpn'] or main != binding['mainInvocation']:
+        return 'RUNTIME_CHANGED'
+    if (encode(ordinary_profile_pins()) != encode(binding['priorFiles'])
+            or encode(ordinary_file_pin(SYSTEM + '/' + B)) != encode(binding['priorBridgeUnit'])
+            or ordinary_unit_pin(B) != binding['priorBridge'] or ordinary_unit_pin(X) != binding['priorMain']):
+        return 'PREIMAGE_CHANGED'
+    return None
+
+
+def inspect_ordinary_recovery(request):
+    def result(reason, state='stop', context=None):
+        return {'state': state, 'reason': reason}, context
+
+    token = request['backupId']
+    path = manifest_path(token)
+    generation = remove_generation(path)
+    path, manifest, backup = read_manifest(token)
+    if backup['machineId'] != request['machineId'] or backup['backupId'] != token or encode(backup['network']) != encode(request['network']):
+        return result('INSTALLATION_MISMATCH')
+    if not removal_intent_matches(os.path.dirname(path) + '/remove-attempt.json', None):
+        return result('REMOVE_PENDING')
+    if 'accountMapPorts' in backup:
+        return result('OUT_OF_SCOPE')
+    if generation is None or remove_generation(path) != generation or manifest != entry(encode(backup)):
+        return result('JOURNAL_GENERATION')
+    pending = backup.get('applyPending')
+    if backup['phase'] == APPLY_PROFILES_PHASE:
+        if type(pending) is not dict or pending.get('phase') != ORDINARY_APPLY_PHASE or 'recovery' not in pending:
+            return result('LEGACY_PENDING')
+        if 'accountMap' in pending:
+            return result('OUT_OF_SCOPE')
+        binding = pending['recovery']
+        if any(request[k] != binding[k] for k in ('operationId', 'stageId')):
+            return result('OPERATION_MISMATCH')
+        if boot() != binding['boot'] or installed_boot(backup) != binding['boot']:
+            return result('BOOT_CHANGED')
+    elif installed_phase(backup['phase']) and pending is None:
+        binding = None
+    else:
+        return result('OUT_OF_SCOPE')
+    witness, witness_gen, value = ordinary_boot_receipt()
+    if binding is None:
+        if not value or value.get('backupId') != token:
+            return result('NO_BOUND_OUTCOME')
+        if any(request[k] != value.get(k) for k in ('operationId', 'stageId')):
+            return result('OPERATION_MISMATCH')
+        if boot() != value.get('boot') or installed_boot(backup) != value.get('boot'):
+            return result('BOOT_CHANGED')
+        if encode(value) != encode(ordinary_receipt(backup, value, manifest, generation, 'applied')):
+            return result('NO_BOUND_OUTCOME')
+        read_apply_profiles(backup['currentApply']['files'])
+        if remove_generation(path) != generation or ordinary_boot_receipt()[:2] != (witness, witness_gen):
+            return result('JOURNAL_GENERATION')
+        return result('APPLIED_LOCALLY', 'completed')
+    state = value.get('state')
+    if state not in ('intent', 'pair') or encode(value) != encode(ordinary_receipt(backup, binding, manifest, generation, state)):
+        return result('JOURNAL_GENERATION')
+    prior = ordinary_preimage(backup, pending, binding)
+    if state == 'pair':
+        if (encode(ordinary_profile_pins()) != encode(pending['files'])
+                or encode(ordinary_file_pin(SYSTEM + '/' + B)) != encode(pending['bridgeUnit'])):
+            return result('POSTIMAGE_CHANGED')
+        # A systemd automatic restart can also produce a new InvocationID,
+        # matching files and sockets. These do not identify the launcher.
+        return result('LAUNCH_UNPROVED')
+    reason = ordinary_preimage_state(prior, binding)
+    if reason:
+        return result(reason)
+    if (boot() != binding['boot'] or remove_generation(path) != generation
+            or read(path, 2 * MAX_FILE) != manifest or ordinary_boot_receipt()[:2] != (witness, witness_gen)):
+        return result('JOURNAL_GENERATION')
+    return result('EXACT_PREIMAGE', 'can-return', (path, manifest, generation, prior, binding, witness, witness_gen))
+
+
+def ordinary_recovery_wire(request):
+    need(set(request) == {'action', 'machineId', 'backupId', 'network', 'operationId', 'stageId'}
+         and all(type(request[k]) is str and re.fullmatch(pattern, request[k]) for k, pattern in
+                 (('machineId', r'[a-f0-9]{32}'), ('backupId', r'[a-f0-9]{32}'),
+                  ('operationId', APPLY_UUID4), ('stageId', APPLY_UUID4))), 'CANDIDATE_INVALID')
+    routing(request['network'])
+    try:
+        with directory(SYSTEM) as fd:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            require_machine(request['machineId'])
+            foreign_no_pending()
+            response, _ = inspect_ordinary_recovery(request)
+            need(time.monotonic() < DEADLINE, 'IN_FLIGHT')
+            return response
+    except BlockingIOError:
+        return {'state': 'stop', 'reason': 'WRITER_BUSY'}
+    except (Refusal, OSError, ValueError, TypeError, KeyError, IndexError, subprocess.TimeoutExpired):
+        return {'state': 'stop', 'reason': 'OBSERVATION_UNPROVED'}
+
+
+def publish_apply_profiles(request, path, manifest, backup, live, stable):
     global NETWORK_UPGRADE_ENTERED
     bad = 'ROLLBACK_DRIFT'
     after, runtime = backup['after'], backup['runtime']
@@ -6703,9 +6878,23 @@ def publish_apply_profiles(request, path, manifest, backup, live):
         pending['accountMap'] = account
     if new_unit is not None:
         pending['bridgeUnit'] = file_pin(new_unit, [10**20 - 1] * 3)
+    generation = remove_generation(path)
+    binding = None
+    if 'operationId' in request:
+        current_boot = boot()
+        _, _, previous = ordinary_boot_receipt()
+        need(current_boot == installed_boot(backup) and re.fullmatch(BOOT_ID_PATTERN, current_boot)
+             and entry(encode(backup)) == manifest and generation is not None, bad)
+        need(not (previous.get('backupId') == token and previous.get('operationId') == request['operationId']
+                  and previous.get('boot') == current_boot), bad)
+        binding = dict(operationId=request['operationId'], stageId=request['stageId'], boot=current_boot,
+                       priorPhase=backup['phase'], priorManifest=file_pin(manifest, generation),
+                       priorFiles={k: file_pin(*v) if v[0] is not None else None for k, v in before.items()},
+                       priorBridgeUnit=old_unit, priorBridge=ordinary_unit_pin(B), priorMain=ordinary_unit_pin(X),
+                       mainInvocation=live, vpn=stable)
+        pending.update(phase=ORDINARY_APPLY_PHASE, recovery=binding)
     journal = {**backup, 'phase': APPLY_PROFILES_PHASE, 'applyPending': pending}
     proof = entry(encode(journal))
-    generation = remove_generation(path)
     if placeholder:
         need(same_placeholder() and apply_profile_read(BRIDGE) == before['bridge'], BRIDGE_PLACEHOLDER_UNPROVED)
     need(generation is not None and len(raw(proof)) <= 2 * MAX_FILE and time.monotonic() < DEADLINE, bad)
@@ -6779,11 +6968,15 @@ def publish_apply_profiles(request, path, manifest, backup, live):
         check_journal_guard(y)
         need(y == x, 'RUNTIME_UNPROVED')
 
+    def check_ordinary(*_):
+        need(boot() == binding['boot'] and ordinary_preimage_state(backup, binding) is None, bad)
+
     already_entered = NETWORK_UPGRADE_ENTERED
     NETWORK_UPGRADE_ENTERED = True
     try:
         journal_generation = write(path, manifest, proof, generation=generation, witness=True,
-                                   staged_check=before_journal_publish if account is not None else None)
+                                   staged_check=before_journal_publish if account is not None else
+                                   check_ordinary if binding is not None else None)
     except ApplyJournalDrift:
         # This exception can only originate in the staged check, before the
         # rename. It escapes write() only if staged-file cleanup did not fail.
@@ -6792,6 +6985,8 @@ def publish_apply_profiles(request, path, manifest, backup, live):
                 and time.monotonic() < DEADLINE):
             NETWORK_UPGRADE_ENTERED = already_entered
         raise Refusal(bad) from None
+    if binding is not None:
+        record_ordinary_receipt(backup, binding, proof, journal_generation, 'intent')
     if account is not None:
         guard_path = account_guard_path()
         guard = account_guard_record(d, token)
@@ -6842,7 +7037,9 @@ def publish_apply_profiles(request, path, manifest, backup, live):
     final = entry(encode(journal))
     read_apply_profiles(pending['files'])
     need(time.monotonic() < DEADLINE, 'IN_FLIGHT')
-    write(path, proof, final, generation=journal_generation)
+    final_generation = write(path, proof, final, generation=journal_generation, witness=binding is not None)
+    if binding is not None:
+        record_ordinary_receipt(backup, binding, final, final_generation, 'pair')
     return final, bridge_unchanged
 
 
@@ -6853,9 +7050,21 @@ def apply_network(request, action):
     path, manifest, backup, _ = owned_installation(request, pending_apply=finalizing or action == 'restart-apply-network')
     networkd_protection_check(token)
     pending = backup.get('applyPending')
-
+    binding = None
+    pending_phase = None
+    bound_generation = None
     if pending is not None:
-        need(backup['phase'] == APPLY_PROFILES_PHASE and installed_phase(pending['phase']), 'ROLLBACK_DRIFT')
+        pending_phase = pending['phase']
+        if pending_phase == ORDINARY_APPLY_PHASE:
+            need('accountMap' not in pending and 'accountMapPorts' not in backup, 'ROLLBACK_DRIFT')
+            binding = pending['recovery']
+            pending_phase = ordinary_preimage(backup, pending, binding)['phase']
+            bound_generation = remove_generation(path)
+            _, _, witness = ordinary_boot_receipt()
+            need(bound_generation is not None and binding['boot'] == boot() and
+                 encode(witness) == encode(ordinary_receipt(backup, binding, manifest, bound_generation, 'pair')),
+                 'ROLLBACK_DRIFT')
+        need(backup['phase'] == APPLY_PROFILES_PHASE and installed_phase(pending_phase), 'ROLLBACK_DRIFT')
         read_apply_profiles(pending['files'])
     record, generation = read(NET, 65536), remove_generation(NET)
     need(after_match(record, backup['after']['net']) and generation == backup['runtime']['files']['net'], 'ROLLBACK_DRIFT')
@@ -6943,7 +7152,7 @@ def apply_network(request, action):
         need(not legacy and proof == request['proof'], 'RUNTIME_UNPROVED')
     bridge_unchanged = False
     if action == 'publish-apply-profiles':
-        manifest, bridge_unchanged = publish_apply_profiles(request, path, manifest, backup, main_invocation)
+        manifest, bridge_unchanged = publish_apply_profiles(request, path, manifest, backup, main_invocation, stable)
         if 'accountMap' in request:
             nft = apply_profile_read(NFT_FILE)
         proof = apply_proof(manifest)
@@ -7013,7 +7222,7 @@ def apply_network(request, action):
              and unit(X) == x and unit(B) == b and manifest_generation is not None
              and time.monotonic() < DEADLINE, 'RUNTIME_UNPROVED')
         read_apply_profiles(pending['files'])
-        finished = {**backup, 'phase': pending['phase'], 'currentApply': {
+        finished = {**backup, 'phase': pending_phase, 'currentApply': {
             'nodeId': pending['nodeId'], 'files': pending['files'], 'bridgeActive': pending['bridgeActive'],
             'bridgeUnit': b_state, 'tcp': tcp}}
         del finished['applyPending']
@@ -7030,7 +7239,11 @@ def apply_network(request, action):
             read_apply_profiles(pending['files'])
         replacement = entry(encode(finished))
         need(len(raw(replacement)) <= 2 * MAX_FILE, 'ROLLBACK_DRIFT')
-        if account is None:
+        if binding is not None:
+            need(bound_generation == manifest_generation, 'ROLLBACK_DRIFT')
+            generation = write(path, manifest, replacement, generation=bound_generation, witness=True)
+            record_ordinary_receipt(backup, binding, replacement, generation, 'applied')
+        elif account is None:
             write(path, manifest, replacement, generation=manifest_generation)
         else:
             write(path, manifest, replacement, generation=manifest_generation, witness=True,
@@ -10061,6 +10274,8 @@ def dispatch(request: dict[str, Any]):
         return reattest_main(request)
     if action == RULE_REPAIR:
         return repair_missing_rule(request)
+    if action == ORDINARY_APPLY_OBSERVE:
+        return ordinary_recovery_wire(request)
     if action == SCOPED_AUTHORITY_READ:
         return observe_ordinary_scoped_authority(request)
     if action == SCOPED_RUNTIME_COMPLETE:
@@ -10163,6 +10378,10 @@ def dispatch(request: dict[str, Any]):
                 need(re.fullmatch(r'[a-f0-9]{64}', request['proof']), 'CANDIDATE_INVALID')
             if action == 'publish-apply-profiles':
                 keys |= {'nodeId', 'stageId', 'profiles', 'bridgeUnit'}
+                if 'operationId' in request:
+                    keys.add('operationId')
+                    need('accountMap' not in request and type(request['operationId']) is str
+                         and re.fullmatch(APPLY_UUID4, request['operationId']), 'CANDIDATE_INVALID')
                 if 'accountMap' in request:
                     keys.add('accountMap')
                     need(type(request['accountMap']) is dict and set(request['accountMap']) == {'before', 'after'}, 'CANDIDATE_INVALID')
@@ -10312,8 +10531,9 @@ def main():
         account_publication = action == 'publish-apply-profiles' and 'accountMap' in request
         account_layout = action in ACCOUNT_LAYOUT_CHECKS and 'account' in request
         if action in ('preflight', 'prove-applied-main', 'prepare-packages', 'reconcile-install', 'reattest-runtime', 'reattest-main',
-                      SCOPED_AUTHORITY_READ, SCOPED_RUNTIME_COMPLETE, RULE_REPAIR) + ACCOUNT_MAP_ACTIONS \
-                or account_publication or account_layout or type(request) is dict and 'foreignCleanup' in request:
+                      SCOPED_AUTHORITY_READ, SCOPED_RUNTIME_COMPLETE, RULE_REPAIR, ORDINARY_APPLY_OBSERVE) + ACCOUNT_MAP_ACTIONS \
+                or account_publication or account_layout or type(request) is dict and 'foreignCleanup' in request \
+                or action == 'publish-apply-profiles' and 'operationId' in request:
             def exact(condition):
                 if not condition and action == 'reattest-main':
                     raise MainReattestRefusal()
@@ -10321,6 +10541,8 @@ def main():
 
             if action in ACCOUNT_MAP_ACTIONS or account_publication:
                 exact(len(wire) <= 256 * 1024)
+            elif action == 'publish-apply-profiles':
+                exact(len(wire) <= 8192)
             elif action not in ('prepare', 'check', 'install'):
                 exact(len(wire) <= 1024)
 
