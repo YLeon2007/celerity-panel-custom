@@ -34,6 +34,7 @@ function persistence(monotonicNow) {
             if (op === '$exists') return Object.hasOwn(row, key) === operand;
             if (op === '$type' && operand === 'date') return value instanceof Date;
             if (op === '$lt') return value < operand;
+            if (op === '$gt') return value > operand;
             if (op === '$lte') return value <= operand;
             assert.fail('unexpected journal filter operator');
         });
@@ -53,10 +54,10 @@ function persistence(monotonicNow) {
             writes.push(structuredClone($set));
             await faults.beforeUpdate?.($set);
             const row = rows.get(match._id);
-            if (row?.binding === match.binding && row.status === match.status && row.revision < match.revision.$lt) {
+            if (row && matches(row, match)) {
                 Object.assign(row, structuredClone($set));
                 await faults.afterUpdate?.($set);
-                return { acknowledged: true, matchedCount: 1 };
+                return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
             }
             return { acknowledged: true, matchedCount: 0 };
         },
@@ -64,7 +65,7 @@ function persistence(monotonicNow) {
             assert.equal(options.readConcern.level, 'majority');
             assert.equal(options.readPreference, 'primary');
             const row = rows.get(match._id);
-            return row?.binding === match.binding
+            return row && matches(row,match)
                 ? structuredClone(Object.fromEntries(Object.entries(row).filter(([field]) => options.projection[field] === 1))) : null;
         },
         find(match) {

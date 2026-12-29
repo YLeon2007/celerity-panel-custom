@@ -1229,6 +1229,10 @@ async function runGraph(d, req, retire = false) {
                 ...(writeKeys?['keys']:[]),...Array(pairs.size).fill('publish'),...Array(pairs.size).fill('verify'),
                 ...(pairControllers?['controller','wait-paths']:[]),'settle','finish']);
             await checkSnapshot();
+            if(!idleRelayProof&&!retire&&!req.remove&&!accepts&&!scoped&&!accountScope&&!removed.length&&!publicationChanged&&!pairControllers){
+                await verify();
+                await d.bindOrdinaryRecoveryStages?.(pairs);
+            }
             await d.checkActivation?.(nodes,retirement,clientAccepted?{clientAccepted:true}:undefined);
             const checkConfirmedPreimages=async()=>{
                 if(!clientAccepted&&!nodeRoutingOnly)return;

@@ -7,6 +7,8 @@ const { projectObservation } = require('./rebuildOrdinaryApplyObservation');
 const { projectTiming } = require('./rebuildOperationTiming');
 const { projectSetupLog } = require('./setupOperationLog');
 const { markJournal } = require('./rebuildInFlight');
+const {uuid,projectStages}=require('./rebuildOrdinaryRecovery');
+const {isDeepStrictEqual}=require('node:util');
 
 const history = 50;
 const ttlMs = 30 * 24 * 60 * 60 * 1000;
@@ -75,13 +77,37 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
                 }
             }, now, { timed: kind === 'apply' || kind === 'preview', monotonicNow, firstStep, setup: !!setupTarget.nodeId });
             const { heartbeat: _heartbeat, finish, ...observer } = progress;
-            const observerHandle = { ...observer, finish(disposition, transitRefusal, observation) {
+            const observerHandle = { ...observer, async saveOrdinaryStages(rows) {
+                const nodes=projectStages(rows);
+                if(kind!=='apply'||finished||!uuid(id)||!nodes)return false;
+                const collection=await opened;
+                if(!collection||finished)return false;
+                const filter={_id:id,binding,kind:'apply',status:'running',expiresAt:{$gt:now()}};
+                const ack=await collection.updateMany({...filter,ordinaryRecoveryStages:{$exists:false}},
+                    {$set:{ordinaryRecoveryStages:nodes}},write);
+                if(ack?.acknowledged!==true||ack.matchedCount!==1||ack.modifiedCount!==1)return false;
+                const saved=await collection.findOne(filter,{...read,projection:{_id:0,ordinaryRecoveryStages:1}});
+                return !finished&&isDeepStrictEqual(projectStages(saved?.ordinaryRecoveryStages),nodes);
+            }, finish(disposition, transitRefusal, observation) {
                 if (!finished && kind === 'apply' && disposition === 'unknown') ordinaryObservation = projectObservation(observation);
                 finished = true;
                 clearInterval(heartbeat);
                 return finish(disposition, transitRefusal);
             } };
             return observerHandle;
+        },
+        // Private selector, never included in the regular journal projection.
+        async getOrdinaryRecoveryStages(id,binding) {
+            if(!uuid(id)||typeof binding!=='string'||!binding)return null;
+            const {collection}=connect();
+            const row=await collection.findOne({_id:id,binding,kind:'apply'}, {...read,projection:{_id:0,
+                status:1,updatedAt:1,finishedAt:1,expiresAt:1,ordinaryRecoveryStages:1}});
+            const at=+now();
+            if(!date(row?.expiresAt)||+row.expiresAt<=at)return null;
+            if(!(row.status==='unknown'&&date(row.finishedAt)||row.status==='running'&&date(row.updatedAt)&&
+                +row.updatedAt+staleMs<=at))return null;
+            const nodes=projectStages(row.ordinaryRecoveryStages);
+            return nodes?{nodes,expiresAt:+row.expiresAt}:null;
         },
         // Private provenance for a read-only observation. Never project it in the public journal.
         async getOrdinaryObservation(id, binding) {

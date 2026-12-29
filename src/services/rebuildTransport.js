@@ -1442,6 +1442,8 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         return {version,buildDigest:createHash('sha256').update(output).digest('hex')};
     }
     async function requireSupportedCore(){return (await requireSupportedCoreIdentity()).version;}
+    const activeProfile=(profile,config)=>profile==='main'||config.inbounds.length>0||
+        config.outbounds.some(o=>o.protocol==='vless'&&o.settings?.reverse?.tag);
     async function stagePair(pair,account=false){
         for(const {profile,config} of pair){
             const path=paths[profile],file=temp(profile),dir=path.slice(0,path.lastIndexOf('/')),unit=services[profile];
@@ -1452,7 +1454,7 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
                 const start=await check(`systemctl show -p ExecStart --value ${unit}.service`,undefined,false,account);
                 if(!start.includes('path=/usr/local/bin/xray ;') || !start.includes(` -config ${path} ;`))throw fail('REBUILD_SERVICE_LAYOUT');
             }
-            const active=profile==='main'||config.inbounds.length>0||config.outbounds.some(o=>o.protocol==='vless' && o.settings?.reverse?.tag);
+            const active=activeProfile(profile,config);
             attemptedStage=true;
             const bytes=profileBytes(config);
             // A loaded DIRECT profile has an installed preimage. Don't let
@@ -1651,7 +1653,28 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         // Synchronous phase notification, not an asynchronous authorization hook.
         return putPair(undefined,onMainPublication);
     },close,checkMainRoutingService,
-        ...(authority?.installation&&{putOrdinaryPair(_pair,operationId){
+        ...(authority?.installation&&{
+            ordinaryRecoveryStage(pair){
+                const bridge=pair.find(profile=>profile.profile==='bridge');
+                if(!closed&&!attemptedStage&&bridge&&!activeProfile('bridge',bridge.config))return token;
+            },
+            async ordinaryRecovery(action,operationId,stageId,onSend){
+                const verify=async()=>{
+                    if(closed||!attested||runtimeUnsafe||attemptedStage||typeof execPinned?.verifyConnection!=='function'||
+                        execPinned.verifyConnection()!==true)throw fail('REBUILD_L2TP_TRANSPORT_NOT_ATTESTED');
+                    if(await authority.verify()===false||execPinned.verifyConnection()!==true||closed)
+                        throw fail('REBUILD_LOCK_LOST');
+                };
+                return require('./rebuildRelayDirect').ordinaryApplyRecovery(async(command,options)=>{
+                    await verify();
+                    const reply=await execPinned(command,{...options,onPinnedStdin:onSend},async()=>{
+                        await verify(); return true;
+                    });
+                    await verify();
+                    return reply;
+                },authority.machineId,authority.installation,action,operationId,stageId);
+            },
+            putOrdinaryPair(_pair,operationId){
             if(typeof operationId!=='string'||!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\s\S])/.test(operationId))
                 throw fail('REBUILD_L2TP_APPLY_NETWORK_REFUSED');
             return putPair(undefined,undefined,operationId);

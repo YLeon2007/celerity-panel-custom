@@ -27,6 +27,7 @@
     const nextGeneration = () => {
         stopSetupStream?.();
         stopSetupStream = undefined;
+        clearOrdinaryApplyRecovery();
         return ++generation;
     };
     const setupLog = root.querySelector('[data-setup-live-log]');
@@ -126,7 +127,169 @@
         } catch { return null; }
     };
     const headers = id => uuid(id) ? { 'X-Rebuild-Operation-Id': id, 'X-Rebuild-Operation-Journal': '1' } : {};
-    root.querySelector('button').addEventListener('click', () => journal.showModal());
+    let journalOpening = 0;
+    function openJournal() {
+        if (journal.open) return;
+        journalOpening++;
+        journal.showModal();
+    }
+    root.querySelector('button').addEventListener('click', openJournal);
+
+    const localCopy = words.ordinaryRecovery;
+    const recoveryPanel = root.dataset.ordinaryApplyJournal === '1' && journal.querySelector('[data-ordinary-recovery]');
+    const recoveryRead = recoveryPanel?.querySelector?.('[data-recovery-read]');
+    const recoveryNodes = recoveryPanel?.querySelector?.('[data-recovery-nodes]');
+    const recoveryStatus = recoveryPanel?.querySelector?.('[data-recovery-status]');
+    const recoveryOperation = recoveryPanel?.querySelector?.('[data-recovery-operation]');
+    const recoveryActions = { 'can-return': 'return', 'can-complete': 'complete', 'can-restart': 'restart' };
+    const recoveryProofs = { 'can-return': 'EXACT_PREIMAGE', 'can-complete': 'LAUNCH_PROVED', 'can-restart': 'MAIN_PREDECESSOR' };
+    const recoveryResults = { complete: 'APPLIED_LOCALLY', return: 'RETURNED_LOCALLY', restart: 'RESTART_DISPATCHED' };
+    // Only these fixed public codes may appear as diagnostics. Never render arbitrary reason text.
+    const recoveryStops = new Set(['EXACT_PREIMAGE', 'LAUNCH_PROVED', 'MAIN_PREDECESSOR',
+        'INSTALLATION_MISMATCH', 'REMOVE_PENDING', 'OUT_OF_SCOPE', 'JOURNAL_GENERATION', 'LEGACY_PENDING',
+        'OPERATION_MISMATCH', 'BOOT_CHANGED', 'JOURNAL_RESIDUE', 'NO_BOUND_OUTCOME', 'BRIDGE_TRANSITION_UNFENCED',
+        'POSTIMAGE_CHANGED', 'ACTIVE_BRIDGE_OUT_OF_SCOPE', 'ORDINARY_TAIL_UNFENCED', 'PUBLICATION_BOUNDARY_UNPROVED',
+        'RESTART_OUTCOME_UNKNOWN', 'WRITER_BUSY', 'ALREADY_APPLIED', 'ALREADY_RETURNED', 'PAIR_ALREADY_PUBLISHED',
+        'RETURN_NOT_REQUESTED', 'OBSERVATION_UNPROVED', 'PREIMAGE_CHANGED', 'BRIDGE_UNIT_CHANGED', 'RUNTIME_CHANGED',
+        'START_NOT_AFTER_PUBLICATION', 'CONFIRMATION_STALE', 'APPLIED_LOCALLY', 'RETURNED_LOCALLY']);
+    const recoveryNodeId = id => typeof id === 'string' && /^[a-f0-9]{24}(?![\s\S])/.test(id);
+    const recoveryPath = id => `/rebuild/operations/${id}/ordinary-recovery`;
+    const activeRecovery = view => recoveryView === view && view.isCurrent();
+    const canUseRecovery = view => activeRecovery(view) && journal.open && !view.busy;
+    const actionKey = (nodeId, action) => `${nodeId}/${action}`;
+    const withoutOffers = nodes => nodes.map(row => row.action ? { nodeId: row.nodeId, state: 'unknown' } : row);
+    let recoveryView;
+
+    function clearOrdinaryApplyRecovery(id) {
+        if (!recoveryView || id && id !== recoveryView.id) return;
+        recoveryView = undefined;
+        recoveryPanel.hidden = true;
+        recoveryNodes.replaceChildren();
+        recoveryStatus.textContent = recoveryOperation.textContent = '';
+    }
+
+    function ordinaryRecoveryRows(data, view) {
+        if (data?.operationId !== view.id || data.status !== 'unknown' || !Array.isArray(data.nodes) || data.nodes.length > 512) return;
+        const nodes = [], seen = new Set();
+        for (const row of data.nodes) {
+            if (!recoveryNodeId(row?.nodeId)) continue;
+            const { nodeId, state, reason, action, confirmation } = row;
+            if (seen.has(nodeId)) return; // A conflicting row must not grant authority.
+            seen.add(nodeId);
+            const safe = { nodeId, state: state === 'stop' || label(recoveryActions, state) ? 'stop' : 'unknown', reason: recoveryStops.has(reason) ? reason : undefined };
+            if (state === 'completed' && [recoveryResults.complete, recoveryResults.return].includes(reason)) Object.assign(safe, { state, reason });
+            const offered = label(recoveryActions, state);
+            if (offered && action === offered && reason === recoveryProofs[state] && uuid(confirmation)) {
+                if (!view.suppressed.has(actionKey(nodeId, action))) Object.assign(safe, { state, action, confirmation });
+                else safe.reason = undefined;
+            }
+            nodes.push(safe);
+        }
+        return nodes;
+    }
+
+    function renderOrdinaryRecovery(view) {
+        recoveryRead.disabled = view.busy;
+        recoveryStatus.textContent = view.message;
+        recoveryNodes.replaceChildren(...view.nodes.map(row => {
+            const item = document.createElement('li');
+            const result = document.createElement('div');
+            const outcome = ['completed', 'dispatched'].includes(row.state) ? label(localCopy.result, row.reason) : '';
+            result.textContent = `${format(localCopy.node, { id: row.nodeId })} · ${outcome || label(localCopy.state, row.state, localCopy.state.unknown)}`;
+            item.append(result);
+            if (row.reason) {
+                const reason = document.createElement('small');
+                reason.textContent = format(localCopy.reason, { code: row.reason });
+                item.append(reason);
+            }
+            if (!view.busy && row.action) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'btn btn-sm btn-outline';
+                button.textContent = localCopy.action[row.action];
+                button.setAttribute('aria-label', `${button.textContent} · ${format(localCopy.node, { id: row.nodeId })}`);
+                button.onclick = event => {
+                    if (event.detail > 1 || !canUseRecovery(view) || !view.nodes.includes(row)) return;
+                    return submitOrdinaryRecovery(view, row);
+                };
+                const actions = document.createElement('div');
+                actions.append(button);
+                item.append(actions);
+            }
+            return item;
+        }));
+    }
+
+    async function refreshOrdinaryRecovery() {
+        const view = recoveryView;
+        if (!view || !canUseRecovery(view)) return;
+        Object.assign(view, { busy: true, message: localCopy.reading, nodes: withoutOffers(view.nodes) });
+        renderOrdinaryRecovery(view);
+        const session = window._networkCsrfToken;
+        let reply;
+        try { reply = await view.request(recoveryPath(view.id), { timeout: 60000, allowNotFound: true }); } catch (_) { /* Read only. */ }
+        if (!activeRecovery(view)) return;
+        const nodes = session === window._networkCsrfToken && reply?.status === 200 && ordinaryRecoveryRows(reply.data, view);
+        if (nodes) view.nodes = nodes;
+        Object.assign(view, { busy: false, message: nodes ? (nodes.length ? '' : localCopy.empty)
+            : reply?.status === 404 ? localCopy.unavailable : localCopy.readFailed });
+        renderOrdinaryRecovery(view);
+    }
+
+    async function submitOrdinaryRecovery(view, { nodeId, action, confirmation }) {
+        const opening = journalOpening;
+        if (!window.confirm(format(localCopy.confirm[action], { id: nodeId })) || !canUseRecovery(view)) return;
+        Object.assign(view, { busy: true, message: localCopy.sending, nodes: withoutOffers(view.nodes) });
+        renderOrdinaryRecovery(view);
+        const key = actionKey(nodeId, action);
+        let result = { nodeId, state: 'stop' }, message = localCopy.refused;
+        try {
+            const session = window._networkCsrfToken;
+            const csrf = await view.getCsrf();
+            if (csrf && session === window._networkCsrfToken && activeRecovery(view) && journal.open && journalOpening === opening) {
+                // Retain the node/action fence even if another operation takes over while this reply is pending.
+                view.suppressed.add(key);
+                result = { nodeId, state: 'unknown' };
+                message = '';
+                const { status, data } = await view.request(`${recoveryPath(view.id)}/${nodeId}/${action}`, {
+                    method: 'POST', csrf, body: { confirmed: true, confirmation }, timeout: 120000,
+                });
+                if (session === window._networkCsrfToken) {
+                    // An intermediary's status (including a 4xx timeout) is not a node outcome.
+                    if (status === 200 && data?.operationId === view.id && data.nodeId === nodeId &&
+                        Object.keys(data).length === 4 && ['operationId', 'nodeId', 'state', 'reason'].every(key => Object.hasOwn(data, key))) {
+                        const { state, reason } = data;
+                        const success = state === (action === 'restart' ? 'dispatched' : 'completed') && reason === recoveryResults[action];
+                        if (success || state === 'stop' && recoveryStops.has(reason) || state === 'unknown' && reason === 'ACTION_OUTCOME_UNKNOWN') {
+                            result = { nodeId, state, reason };
+                        }
+                    }
+                }
+            }
+        } catch (_) { /* Without an exact reply, a dispatched request remains unknown. */ }
+        if (!activeRecovery(view)) return;
+        if (result.state !== 'unknown') view.suppressed.delete(key);
+        Object.assign(view, { busy: false, message, nodes: view.nodes.map(row => row.nodeId === nodeId ? result : row) });
+        renderOrdinaryRecovery(view);
+    }
+
+    recoveryRead?.addEventListener('click', refreshOrdinaryRecovery);
+    function bindOrdinaryApplyRecovery(id, isCurrent, request, getCsrf, suppressed) {
+        if (!recoveryRead || !localCopy || !uuid(id) || !isCurrent()) return;
+        if (recoveryView?.id !== id) {
+            if (lastDetail?.kind !== 'apply' || lastDetail.operationId !== id) render('unknown');
+            recoveryView = { id, isCurrent, request, getCsrf, suppressed, nodes: [], message: '', busy: false };
+            recoveryPanel.hidden = false;
+            recoveryOperation.textContent = format(localCopy.operation, { id });
+            renderOrdinaryRecovery(recoveryView);
+        }
+        const view = recoveryView;
+        return () => {
+            if (!activeRecovery(view)) return false;
+            openJournal();
+            return true;
+        };
+    }
 
     function render(status, detail, setupScope = detail?.kind === 'onboarding-wizard' ? detail.operationId : undefined) {
         root.hidden = false;
@@ -507,5 +670,6 @@
         nextGeneration();
         render(status, detail);
     }
-    window.C3RebuildProgress = Object.freeze({ track, restore, resolvedApplyStatus, resolutionStatus, watchResolution, newId, headers, observe, resume, watchSetup, setupEvents, setupLogLabel, waiting, paintMaintenance });
+    window.C3RebuildProgress = Object.freeze({ track, restore, resolvedApplyStatus, resolutionStatus, watchResolution, newId, headers, observe, resume, watchSetup, setupEvents, setupLogLabel, waiting, paintMaintenance,
+        bindOrdinaryApplyRecovery, clearOrdinaryApplyRecovery });
 })();

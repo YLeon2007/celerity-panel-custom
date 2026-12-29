@@ -1,6 +1,8 @@
 <%
 const l = key => t('network.rebuildProgress.' + key);
 const maintenanceMode = typeof maintenance !== 'undefined' && maintenance === true;
+const showOrdinaryApplyRecovery = !maintenanceMode && typeof ordinaryApplyJournal !== 'undefined' && ordinaryApplyJournal === true;
+const r = key => t('network.ordinaryApplyRecovery.' + key);
 const progressWords = { unknownStage: l('unknownStage'), position: l('position'), ordinal: l('ordinal'), wait: l('wait') };
 for (const key of ['observationInterrupted', 'observationLast', 'observationNotSeen']) progressWords[key] = l(key);
 for (const [group, keys] of Object.entries({
@@ -20,6 +22,16 @@ const setupLogCodes = [
 ];
 progressWords.setupLog = Object.fromEntries(setupLogCodes.map(code => [code, t('nodes.setupLiveLog.' + code)]));
 progressWords.setupFileSize = t('nodes.setupFileSize');
+if (showOrdinaryApplyRecovery) {
+    const words = progressWords.ordinaryRecovery = Object.fromEntries([
+        'operation', 'node', 'reason', 'reading', 'sending', 'empty', 'unavailable', 'readFailed', 'refused',
+    ].map(key => [key, r(key)]));
+    for (const [group, keys] of Object.entries({
+        action: ['return', 'complete', 'restart'], confirm: ['return', 'complete', 'restart'],
+        state: ['can-return', 'can-complete', 'can-restart', 'stop', 'unknown'],
+        result: ['APPLIED_LOCALLY', 'RETURNED_LOCALLY', 'RESTART_DISPATCHED'],
+    })) words[group] = Object.fromEntries(keys.map(key => [key, r(group + '.' + key)]));
+}
 if (maintenanceMode) {
     const steps = ['backup', 'trigger', 'write-tag', 'pull', 'fetch', 'checkout', 'build', 'rollback-checkout', 'recreate', 'verify-version',
         'fetch-releases', 'read-updater-status', 'dump', 'archive', 's3', 's3-rotation', 'rotation', 'upload', 'extract-validate', 'restore', 'cleanup',
@@ -32,7 +44,7 @@ if (maintenanceMode) {
 %>
 <link rel="stylesheet" href="/css/rebuild-progress.css?v=9e735847cee481fd">
 <aside id="rebuildOperationProgress" lang="<%= typeof lang === 'string' ? lang : 'en' %>" aria-label="<%= l('title') %>"
-    data-words="<%= JSON.stringify(progressWords) %>"<% if (maintenanceMode) { %> data-maintenance="1"<% } %> hidden>
+    data-words="<%= JSON.stringify(progressWords) %>"<% if (maintenanceMode) { %> data-maintenance="1"<% } %><% if (showOrdinaryApplyRecovery) { %> data-ordinary-apply-journal="1"<% } %> hidden>
     <div class="rebuild-progress-heading">
         <strong data-operation-status role="status"></strong>
         <button class="btn btn-sm btn-outline" type="button" aria-haspopup="dialog"><%= l('journal') %></button>
@@ -54,6 +66,16 @@ if (maintenanceMode) {
             <tbody></tbody>
         </table>
     </div>
+    <% if (showOrdinaryApplyRecovery) { %>
+    <section data-ordinary-recovery hidden aria-labelledby="rebuildOrdinaryRecoveryTitle">
+        <h3 id="rebuildOrdinaryRecoveryTitle"><%= r('title') %></h3>
+        <p data-recovery-operation></p>
+        <p><%= r('notice') %></p>
+        <button type="button" class="btn btn-sm btn-outline" data-recovery-read><%= r('read') %></button>
+        <p data-recovery-status role="status"></p>
+        <ul data-recovery-nodes aria-live="polite" style="max-height:min(14rem, 32vh);overflow:auto;margin:0"></ul>
+    </section>
+    <% } %>
     <form method="dialog"><button class="btn btn-outline" type="submit"><%= t('common.close') %></button></form>
 </dialog>
-<script src="/js/rebuild-operation-progress.js?v=d9942dbaa30a6edf"></script>
+<script src="/js/rebuild-operation-progress.js?v=cd8067f191b77863"></script>

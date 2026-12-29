@@ -278,6 +278,9 @@ if (locals.canEditRelayReserve) {
         <button type="button" class="btn btn-outline" id="rebuildPreviewCancel" autofocus></button>
         <button type="button" class="btn btn-primary" id="rebuildPreviewApply" hidden></button>
         <button type="button" class="btn btn-outline" id="rebuildPreviewLookup" hidden></button>
+        <% if (!observationOnly) { %>
+        <button type="button" class="btn btn-outline" id="rebuildPreviewJournal" aria-haspopup="dialog" hidden><%= t('network.ordinaryApplyRecovery.openJournal') %></button>
+        <% } %>
         <button type="button" class="btn btn-primary" id="rebuildPreviewResolve" hidden></button>
         <button type="button" class="btn btn-outline" id="rebuildPreviewManual" hidden></button>
         <button type="button" class="btn btn-primary" id="rebuildPreviewFollowup" hidden></button>
@@ -341,8 +344,8 @@ if (locals.canEditRelayReserve) {
 <script>
 window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/</g, '\\u003c') %>;
 </script>
-<%- include('rebuild-operation-progress') %>
+<%- include('rebuild-operation-progress', { ordinaryApplyJournal: !observationOnly }) %>
 <% if (locals.modernMap !== true) { %>
 <template id="rebuildPreviewGraphStyles"><link rel="stylesheet" href="/css/network-map.css?v=ea2d673928648a78"></template>
 <% } %>
-<script src="/js/rebuild-preview.js?v=756062a42453a904"></script>
+<script src="/js/rebuild-preview.js?v=3a29ced89915de71"></script>

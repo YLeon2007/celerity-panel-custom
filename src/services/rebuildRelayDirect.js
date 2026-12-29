@@ -1249,6 +1249,26 @@ async function applyRelayNetwork(run, machineId, state, action, proof, merged = 
     return publishing ? reply : reply.proof;
 }
 
+async function ordinaryApplyRecovery(run, machineId, state, action, operationId, stageId) {
+    const {actions,uuid,hostResult}=require('./rebuildOrdinaryRecovery');
+    const invalid='REBUILD_ORDINARY_RECOVERY_UNPROVED';
+    requireThat(Object.hasOwn(actions,action)&&uuid(operationId)&&uuid(stageId)&&
+        /^[a-f0-9]{32}(?![\s\S])/.test(machineId)&&state?.rebuildMachineId===machineId&&
+        /^[a-f0-9]{32}(?![\s\S])/.test(state?.backupId)&&uuid(state?.rebuildInstallToken),invalid);
+    const {backupId,clientCidr,tproxyPort,fwmark,routeTable}=state;
+    const network=removeNetwork({clientCidr,tproxyPort,fwmark,routeTable},invalid);
+    const reading=action==='observe';
+    const {command,stdin}=directRequest(reading?'-k 1s 22s':'-k 4s 125s',JSON.stringify({
+        action:actions[action],machineId,backupId,network,operationId,stageId,
+    }),{mapApply:true});
+    const reply=await run(command,{stdin,timeout:reading?26000:TIMEOUT,maxOutputBytes:256});
+    requireThat(reply?.code===0&&reply.stderr===''&&typeof reply.stdout==='string'&&reply.stdout.length<=256,invalid);
+    let projected;
+    try{projected=hostResult(action,JSON.parse(reply.stdout));}catch{}
+    requireThat(projected&&reply.stdout===JSON.stringify(projected)+'\n',invalid);
+    return projected;
+}
+
 async function scopedAuthorityRequest(run, machineId, nodeId, state, preimage, opening, observation) {
     const invalid = 'ORDINARY_SCOPED_AUTHORITY_UNPROVED';
     const { backupId, rebuildMachineId, rebuildInstallToken, clientCidr, tproxyPort, fwmark, routeTable } = state;
@@ -1412,7 +1432,7 @@ function supportsAccountProfileApply() {
 const observeApplyAccountMap = (run, machineId, state, input) => accountMapRequest(run, machineId, state, input, false);
 const applyAccountMap = (run, machineId, state, input) => accountMapRequest(run, machineId, state, input, true);
 
-module.exports = { createRelayDirect, applyRelayNetwork, installRecoveryWasNotSent, directMainMarkWasNotSent, bundledMainFingerprintCommand,
+module.exports = { createRelayDirect, applyRelayNetwork, ordinaryApplyRecovery, installRecoveryWasNotSent, directMainMarkWasNotSent, bundledMainFingerprintCommand,
     bundledMembershipReceiverCommand,
     observeApplyAccountMap, applyAccountMap, supportsAccountProfileApply, observeOrdinaryScopedAuthority, completeOrdinaryScopedRuntime,
     bundledMainReceiverCommand, directRequest, directBundleSizes, ACCOUNT_EXIT_LAYOUT_LEGACY, projectSimpleForkDirectPair };

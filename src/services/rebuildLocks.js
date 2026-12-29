@@ -922,6 +922,10 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         } catch { throw blocked(); }
     }
     return {run:(fn,options)=>afterPathReaders(()=>run(fn,options)),runLinkHealth:fn=>run(fn,undefined,healthPublication),
+        async ordinaryRecoveryIdle(nodeId){
+            const idle=()=>writerAdmissions===0&&(nodeId===undefined||!queues.has(nodeKey(nodeId)));
+            return idle()&&await store.findOne({_id:rowId},{...lockRead,projection:{_id:1}})===null&&idle();
+        },
         runRestore:fn=>afterPathReaders(()=>runRestore(fn)),withIdlePathSource,status,unlock,releaseCutover,readInstallRecovery,assertAgentWriterAllowed,
         withMainCutoverRecovery,withMembershipRecovery,membershipActive:id=>activeMembership.has(id), resolveMongoOnly:mongoOnlyLocks.resolve};
 }

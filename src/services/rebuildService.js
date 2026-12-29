@@ -11,7 +11,7 @@ const {nativeDetailForError,projectNativeDetail}=require('./rebuildOrdinaryScope
 const {createOrdinaryScopedReadBatch}=require('./rebuildOrdinaryScopedReadBatch');
 const {checkNeighborRefusal,componentPreviewSshRefusal}=require('./rebuildNeighborRefusal');
 const {operationSshFailureForError,markIncidentLink}=require('./rebuildOperationErrors');
-const {withNodes,makeLocks,cutoverOwner,membershipOwner,nodeLockVerifier,persistUnreachableIntent,applyWriterVerifier}=require('./rebuildLocks');
+const {withNodes,withIdleNodes,makeLocks,cutoverOwner,membershipOwner,nodeLockVerifier,persistUnreachableIntent,applyWriterVerifier}=require('./rebuildLocks');
 const {composeRebuildProfiles,composeRebuildProfilesWithAccountExits,EXTRA_INBOUND_RULE_PREFIX,REBUILD_POLICY_RULE_PREFIX,
     egressTag,emptyRebuildBridgeProfile}=require('../modules/relay-l2tp/services/rebuildTopologyComposer');
 const {resolveAccountExit}=require('../modules/relay-l2tp/domain/rebuildAccountExit');
@@ -53,6 +53,7 @@ const {isReverse,isKcp,kcpApplyFingerprint,unverified}=require('./rebuildReverse
 const {transactOnce,AcknowledgedCommitCleanupError}=require('./rebuildRelayInstallTransaction');
 const {randomBytes,randomUUID,hkdfSync,createHash}=require('node:crypto');
 const {applyOperationIds}=require('./rebuildOrdinaryApplyObservation');
+const {uuid,stageWriters,digestBinding,stateFor,createOrdinaryRecoveryPanel}=require('./rebuildOrdinaryRecovery');
 const {publicFromPrivate}=require('./rebuildClientChanges');
 const {publicationField,appliedExtraRows,prepareExtraPublication,managedInboundSha256,extraEndpointForCard,
     extraNaming,describeExtraNaming,matchesExtraReceipt}=require('./rebuildExtraInboundPublication');
@@ -270,6 +271,51 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         return states;
     }
     const relayBindingIdentity = grant => [grant.binding, grant.listMode, grant.source ?? null, grant.generation ?? null];
+    const recoveryState=(id,state,binding)=>state&&binding?.binding.nodeId===id&&String(state.node)===id&&
+        state.routingMode==='follow-relay'&&state.routingVersion===1&&state.routeGroup==null&&
+        !Object.hasOwn(state,accountMapField)&&state.rebuildMachineId===binding.binding.machineId&&
+        /^[a-f0-9]{32}(?![\s\S])/.test(state.backupId)&&uuid(state.rebuildInstallToken);
+    function ordinaryRecoveryPanel(readStages){
+        const unlocked=async nodeId=>{
+            gate();
+            if(nodeId!==undefined)await assertNoRelayAccountIntent();
+            return await locks.ordinaryRecoveryIdle?.(nodeId)===true;
+        };
+        const roundTrip=async(operationId,row,action,verifyStage,onSend)=>{
+            gate();
+            const id=row.nodeId, owns=nodeLockVerifier(id), mutating=action!=='observe';
+            const readAuthority=async()=>{
+                if(mutating){
+                    if(!owns()||!await unlocked())throw fail('REBUILD_BUSY');
+                    await verifyStage();
+                    await assertNoRelayAccountIntent();
+                }
+                const node=await Node.findOne({_id:id,active:true,type:'xray'}).select('ip ssh useCustomConfig cascadeRole')
+                    .read('primary').readConcern('majority').maxTimeMS(5000).lean();
+                if(String(node?._id)!==id||node.useCustomConfig||node.cascadeRole!=='relay')throw fail('REBUILD_ORDINARY_RECOVERY_UNPROVED');
+                const state=(await installedStates([id],{})).get(id);
+                const snapshot=await readRelayAuthority(env,relayGrantStore);
+                const binding=captureRelayEffect(env,relayGrantStore,snapshot,id,node);
+                if(!recoveryState(id,state,binding)||digestBinding(binding,state)!==row.authority)
+                    throw fail('REBUILD_ORDINARY_RECOVERY_UNPROVED');
+                if(mutating&&(!owns()||!await unlocked()))throw fail('REBUILD_BUSY');
+                return {node,state,binding};
+            };
+            const {node,state,binding}=await readAuthority();
+            const verify=async()=>{await readAuthority();return true;};
+            const transport=connectBoundRelay(node,binding,verify,state,()=>true);
+            return usingTransports(new Map([[id,transport]]),async()=>{
+                await transport.attest();
+                if(mutating){
+                    const seen=await transport.ordinaryRecovery('observe',operationId,row.stageId);
+                    if(`${seen.state}:${seen.reason}`!==stateFor(action))return seen;
+                }
+                return transport.ordinaryRecovery(action,operationId,row.stageId,onSend);
+            });
+        };
+        return createOrdinaryRecoveryPanel({readStages,unlocked,idle:withIdleNodes,
+            probe:(operationId,row)=>roundTrip(operationId,row,'observe'),run:roundTrip});
+    }
     const ordinaryRelayPeers = (id, states, bindings, roles) => !states.has(id) && !bindings.has(id) &&
         states.size === bindings.size && [...states].every(([peer, state]) => roles.get(peer) === 'relay' &&
             hasDirectLifecycle(state) && state.routeGroup == null && state.routingMode === 'follow-relay' &&
@@ -3057,6 +3103,20 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 },{writeConcern:{w:'majority'}});
                 await invalidateExtraPublication();
             },
+            // Full Sync selects its component under the same already-held Apply lock.
+            ...(!settledRelay&&stageWriters.has(req)&&{async bindOrdinaryRecoveryStages(pairs){
+                const nodes=[];
+                for(const [nodeId,pair] of pairs){
+                    const state=states.get(nodeId), binding=bindings.get(nodeId);
+                    if(!recoveryState(nodeId,state,binding)||roles.get(nodeId)!=='relay')continue;
+                    const stageId=transports.get(nodeId).ordinaryRecoveryStage?.(pair);
+                    if(stageId!==undefined)nodes.push({nodeId,stageId,authority:digestBinding(binding,state)});
+                }
+                if(!nodes.length)return;
+                let saved=false;
+                try{saved=await stageWriters.get(req)(nodes)===true;}catch{}
+                if(!saved)throw fail('REBUILD_ORDINARY_RECOVERY_BINDING_UNSAVED');
+            }}),
             async checkActivation(ids,retirement,{transitBlocked=false,accountExitPreviewOnly=false,clientConsentPreview=false,clientAccepted=false}={}){
                 if(exactRemoval&&!req.preview&&(!Link.db||Link.db!==Node.db||states.size&&Link.db!==State.db||
                     typeof Link.db.startSession!=='function'))throw fail('REBUILD_DELETE_SETTLEMENT_UNAVAILABLE');
@@ -3357,7 +3417,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         }
         return unreachable;
     };
-    return {execute,prepareAppliedProfileSnapshot,captureMissingReserveStock,recomposeLegacy,retireGraph,verifyDraftKcp,verifyDraftTls,verifyDraftRealityFingerprint,locks:guardedLocks,installRelay,recoverRelayInstall,reattestRelayMain,...relayRemoval,...relayRetire,
+    return {execute,ordinaryRecoveryPanel,prepareAppliedProfileSnapshot,captureMissingReserveStock,recomposeLegacy,retireGraph,verifyDraftKcp,verifyDraftTls,verifyDraftRealityFingerprint,locks:guardedLocks,installRelay,recoverRelayInstall,reattestRelayMain,...relayRemoval,...relayRetire,
         observeOrdinaryApply:observation=>runGraph({...observation.selector,preview:true,ordinaryObservation:observation}),
         resolveMainCutover:(id,report)=>mainRecovery(id,false,report),getMainCutover:id=>mainRecovery(id,true),
         resolveMembershipOperation:(id,binding)=>{gate();return membershipRecovery.resolve(id,binding);},

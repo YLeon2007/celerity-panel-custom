@@ -3,6 +3,7 @@ const express=require('express');
 const {requireScope}=require('../middleware/auth');
 const {issuePanelCsrfToken, originMatchesHost, requirePanelCsrf}=require('./panel/csrf');
 const {createRebuildService,mainMarkRefusalAfterHandback,mainMarkRefusedBeforeDispatch}=require('../services/rebuildService');
+const {stageWriters,nodeId:recoveryNodeId}=require('../services/rebuildOrdinaryRecovery');
 const {removalRefusalForError}=require('../services/rebuildRemovalPlan');
 const {deletionApplied}=require('../services/rebuildDeletionReceipt');
 const {noDispatchHandedBack}=require('../services/rebuildLocks');
@@ -448,6 +449,8 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
                 .replace('{nodes}',()=>prerequisite.names.join(lang==='zh-CN'?'、':', '))
             :t('network.relayReserve.identityRequired',lang)}:undefined)
             ??(restartRefusal?{code,outcome:'not-dispatched',message:operationErrorMessage(code,lang)}:undefined)
+            ??(kind==='apply'&&code==='REBUILD_ORDINARY_RECOVERY_BINDING_UNSAVED'?
+                {code,outcome:'not-dispatched',message:t('network.ordinaryApplyRecovery.bindingUnsaved',lang)}:undefined)
             ??(code===portalCoreUnsupported&&outcome.preview&&!outcome.removal&&req.path==='/rebuild/preview'
                 ?formatPortalCoreRefusal(e,lang):undefined)
             ??(code===ACCOUNT_EXIT_LAYOUT_LEGACY?{code,retryAllowed:false,
@@ -580,6 +583,8 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     }
     if(outcome&&!preview&&!remove){
         if(outcome.operationId)applyOperationIds.set(input,outcome.operationId);
+        if(applyId(outcome.operationId)&&req.get('X-Rebuild-Operation-Journal')==='1'&&!consent&&!portalConsent)
+            stageWriters.set(input,rows=>outcome.progress?.saveOrdinaryStages?.(rows));
         outcome.applyInput=input;
         outcome.flight?.selectLink(input.linkId);
         if(!consent&&!portalConsent&&outcome.applyRow)publishObservers.set(input,observation=>{outcome.applyRow.ordinaryObservation=observation;});
@@ -855,6 +860,32 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         }
         return [journal,durable,main].some(read=>read.status==='rejected')?res.sendStatus(503):res.sendStatus(404);
     }catch{return res.sendStatus(503);}
+ });
+ const ordinaryPath='/rebuild/operations/:id/ordinary-recovery';
+ const localRecovery=service.ordinaryRecoveryPanel?.((id,binding)=>operations.getOrdinaryRecoveryStages?.(id,binding));
+ const recoverySession=(req,res,next)=>journalBinding(req)?next():res.sendStatus(403);
+ // No status/settlement or unlock route is involved in the local operation.
+ router.get(ordinaryPath,lockNoStore,read,recoverySession,draftOrigin,async(req,res)=>{
+    if(!applyId(req.params.id))return res.sendStatus(404);
+    try{
+        const result=await localRecovery?.inspect(req.params.id,journalBinding(req));
+        return result?res.json(result):res.sendStatus(404);
+    }catch{return res.sendStatus(503);}
+ });
+ for(const action of ['complete','restart','return'])router.post(`${ordinaryPath}/:nodeId/${action}`,lockNoStore,
+    requireScope('nodes:write'),recoverySession,draftOrigin,requirePanelCsrf,async(req,res)=>{
+    const {id,nodeId}=req.params, body=req.body;
+    if(!applyId(id)||!recoveryNodeId(nodeId)||!req.is('application/json')||!body||
+        Object.getPrototypeOf(body)!==Object.prototype||Reflect.ownKeys(body).length!==2||
+        !Object.hasOwn(body,'confirmed')||!Object.hasOwn(body,'confirmation')||body.confirmed!==true||!applyId(body.confirmation))
+        return res.sendStatus(400);
+    let admission;
+    try{
+        admission=await admitPanel(req,'rebuild-ordinary-recovery',{nodeId});
+        const result=await localRecovery?.act(id,journalBinding(req),nodeId,action,body.confirmation);
+        return result?res.json(result):res.sendStatus(404);
+    }catch(error){return res.sendStatus(adminAdmissionStatus(error)??503);}
+    finally{admission?.finish();}
  });
  router.post('/rebuild/operations/:id/resolve',lockNoStore,requireScope('nodes:write'),(req,res,next)=>{
     if(!applySession(req))return res.sendStatus(403);

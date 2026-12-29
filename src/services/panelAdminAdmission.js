@@ -15,7 +15,7 @@ const digestSyntax = /^[a-f0-9]{64}(?![\s\S])/;
 const valid = (pattern, value) => typeof value === 'string' && pattern.test(value);
 const relayHref = id => valid(nodeIdSyntax, id) ? `${l2tp}#relay-${id}` : l2tp;
 const operations = new Map(Object.entries({
-    'rebuild-apply': network, 'rebuild-delete': network, 'rebuild-resolve': network,
+    'rebuild-apply': network, 'rebuild-delete': network, 'rebuild-resolve': network, 'rebuild-ordinary-recovery': network,
     'rebuild-unreachable-confirm': network, 'rebuild-cutover-release': network, 'rebuild-snapshot': network,
     'rebuild-reserve-draft': network, 'rebuild-chain-draft': network, 'rebuild-portal-publication': network, 'rebuild-link-draft': network,
     'l2tp-admission': relayHref, 'l2tp-install': relayHref, 'l2tp-remove': relayHref, 'l2tp-retire': relayHref,

@@ -2129,6 +2129,44 @@
       "verify-access": "Verify starter access",
       "complete-onboarding": "Finish onboarding"
     },
+    "ordinaryApplyRecovery": {
+      "openJournal": "Open Apply journal",
+      "title": "Local node recovery",
+      "operation": "Original Apply: {id}",
+      "notice": "These results are local to each node. They do not confirm the original Apply. Once no node is pending and no lock remains, run a fresh Preview before confirming a new Apply. If this tab still blocks Apply, use the existing controls in the dialog to check the original operation.",
+      "bindingUnsaved": "Apply was not sent: the recovery record could not be saved.",
+      "read": "Read or refresh node status",
+      "node": "Node {id}",
+      "reason": "Reason code: {code}",
+      "reading": "Reading node status…",
+      "sending": "Waiting for the local action result…",
+      "empty": "No nodes with local recovery records were found for this Apply.",
+      "unavailable": "Local recovery is unavailable for this Apply.",
+      "readFailed": "Could not read local recovery status. No actions are available from this read.",
+      "refused": "The local recovery request was refused.",
+      "action": {
+        "return": "Return to previous state locally",
+        "complete": "Complete locally",
+        "restart": "Restart Xray on this node"
+      },
+      "confirm": {
+        "return": "Return node {id} to its previous state locally? This does not resolve the original Apply.",
+        "complete": "Complete recovery locally on node {id}? This does not confirm the original Apply.",
+        "restart": "Restart Xray on node {id}? This may briefly disrupt traffic. Restarting does not complete local recovery or confirm the original Apply."
+      },
+      "state": {
+        "can-return": "Previous state verified; local return is available.",
+        "can-complete": "Running configuration verified; local completion is available.",
+        "can-restart": "Local restart is available.",
+        "stop": "No local recovery action is available.",
+        "unknown": "Local result unknown. Read node status before taking any further action."
+      },
+      "result": {
+        "APPLIED_LOCALLY": "Applied locally on this node.",
+        "RETURNED_LOCALLY": "Returned to the previous state locally on this node.",
+        "RESTART_DISPATCHED": "Restart dispatched on this node. Local recovery is not complete. Read node status before taking any further action."
+      }
+    },
     "rebuildProgress": {
       "observationInterrupted": "Observation interrupted",
       "observationLast": "Last confirmed at {time}",

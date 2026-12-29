@@ -416,7 +416,7 @@
     }
 
     async function showRebuildPreview({ title, warning, details, allowed, applyLabel = '', followupLabel,
-        explicit, lookup, resolution, onCancel, progressWaiting, previewGraph, success = false, stepCurrent }, labels) {
+        explicit, lookup, resolution, ordinaryRecovery, onCancel, progressWaiting, previewGraph, success = false, stepCurrent }, labels) {
         const dialog = document.getElementById('rebuildPreview');
         // Never replace a pending question with a different Preview.
         if (previewDialogPending || dialog?.open) return false;
@@ -432,6 +432,14 @@
         const warningElement = get('Warning'), apply = get('Apply'), cancel = get('Cancel'), followup = get('Followup');
         const lookupButton = get('Lookup'), resolveButton = get('Resolve'), resolutionStatus = get('Resolution');
         const manualButton = get('Manual');
+        const journalButton = get('Journal');
+        const attachJournal = () => {
+            if (!journalButton) return;
+            const openJournal = ordinaryRecovery?.();
+            journalButton.hidden = !openJournal;
+            journalButton.onclick = openJournal ? () => { if (dialog.open && !openJournal()) journalButton.hidden = true; } : null;
+        };
+        attachJournal();
         if (lookupButton) {
             lookupButton.textContent = labels.lookupOperation;
             lookupButton.hidden = !lookup;
@@ -455,12 +463,14 @@
             warningElement.hidden = true;
             if (lookupButton) lookupButton.hidden = true;
             if (resolveButton) resolveButton.hidden = true;
+            if (journalButton) journalButton.hidden = true;
             renderResolution();
         };
         const disableChecks = disabled => {
             if (lookupButton) lookupButton.disabled = disabled;
             if (resolveButton) resolveButton.disabled = disabled;
             if (manualButton) manualButton.disabled = disabled;
+            if (journalButton) journalButton.disabled = disabled;
         };
         if (manualButton) {
             manualButton.disabled = false;
@@ -531,7 +541,10 @@
                             const result = await pending;
                             if (!dialog.open || resolveButton.onclick !== check) return;
                             if (result?.title) renderReceipt(result.title);
-                            else renderResolution(result?.message, result?.manual);
+                            else {
+                                renderResolution(result?.message, result?.manual);
+                                attachJournal();
+                            }
                         } finally {
                             if (resolveButton.onclick === check) disableChecks(false);
                         }
@@ -572,6 +585,7 @@
             dialog.onclose = apply.onclick = cancel.onclick = null;
             if (lookupButton) lookupButton.onclick = null;
             if (resolveButton) resolveButton.onclick = null;
+            if (journalButton) journalButton.onclick = null;
             if (followup) {
                 followup.onclick = null;
                 followup.hidden = true;
@@ -1290,7 +1304,7 @@
         }
     }
 
-    async function panelJson(path, { method = 'GET', csrf, body, timeout = 30000, signal, operationId, progressHeaders, allowNoContent } = {}) {
+    async function panelJson(path, { method = 'GET', csrf, body, timeout = 30000, signal, operationId, progressHeaders, allowNoContent, allowNotFound } = {}) {
         const url = new URL(path, window.location.origin).href;
         const response = await fetch(url, {
             method, mode: 'same-origin', credentials: 'same-origin', redirect: 'error', cache: 'no-store',
@@ -1302,6 +1316,7 @@
                 : signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
         });
         if (!response.redirected && response.url === url && allowNoContent && response.status === 204) return { status: 204 };
+        if (!response.redirected && response.url === url && allowNotFound && method === 'GET' && response.status === 404) return { status: 404 };
         if (response.redirected || response.url !== url || !/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') || '')) {
             throw new Error('Unexpected cascade response');
         }
@@ -1358,6 +1373,7 @@
         if (!applyAttempt || applyAttempt.id !== id) return;
         const { kind } = applyAttempt;
         applyAttempt = undefined;
+        if (kind === 'apply') window.C3RebuildProgress?.clearOrdinaryApplyRecovery?.(id);
         try { if (storedApplyId(kind) === id) window.sessionStorage.removeItem(storageKey(kind)); }
         catch (_) { /* A stale stored ID cannot authorize any write. */ }
     }
@@ -1489,6 +1505,17 @@
         if (!attempt?.unknown || !labels) return;
         const removing = attempt.kind === 'delete';
         const preparingReserve = attempt.kind === 'reserve-preparation';
+        const ordinaryRecovery = attempt.kind === 'apply' && !observationOnly ? () =>
+            window.C3RebuildProgress?.bindOrdinaryApplyRecovery?.(attempt.id, () => applyAttempt === attempt && attempt.unknown,
+                cascadeJson, async () => {
+                    const current = window._networkCsrfToken;
+                    if (attempt.csrf && attempt.csrf !== current) return;
+                    if (panelToken(current)) return current;
+                    const { status, data } = await cascadeJson('/rebuild/csrf-token', { timeout: 5000 });
+                    if (window._networkCsrfToken === current && status === 200 && data?.csrfRequired === true && panelToken(data.csrfToken)) {
+                        return data.csrfToken;
+                    }
+                }, attempt.suppressedRecoveryActions ??= new Set()) : undefined;
         const safety = preparingReserve ? labels.relayReserve.prepareUnconfirmed : removing ? labels.deleteUnknownWarning : labels.applyUnknownWarning;
         const resolution = !removing && !preparingReserve && window.C3RebuildProgress && isOperationId(attempt.id) && labels.resolveApply ? {
             message: attempt.resolutionMessage,
@@ -1526,7 +1553,7 @@
         };
         await showRebuildPreview({ title: labels.applyUnknownTitle,
             warning: unknownWarning(),
-            details: `${labels.operationId}: ${attempt.id}`, allowed: false, resolution, lookup: async current => {
+            details: `${labels.operationId}: ${attempt.id}`, allowed: false, resolution, ordinaryRecovery, lookup: async current => {
                 const csrf = window._networkCsrfToken;
                 const stillCurrent = () => current() && applyAttempt === attempt && window._networkCsrfToken === csrf;
                 if (!stillCurrent() || !panelToken(csrf) || attempt.csrf && attempt.csrf !== csrf)

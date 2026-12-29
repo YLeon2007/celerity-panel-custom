@@ -713,6 +713,7 @@ class NodeSSH {
         const recovering = recoveryClient !== undefined;
         const guarded = !recovering && !this.usePool && verifyBeforeStdin !== undefined;
         const watched = guarded || assertConnection;
+        const onPinnedStdin = options.onPinnedStdin;
         let stdinAttempted = false;
         const asFailure = error => {
             // This certifies no payload was submitted, not that the exec
@@ -725,6 +726,9 @@ class NodeSSH {
             }
             return error;
         };
+        if (onPinnedStdin !== undefined && (!guarded || !assertConnection || typeof onPinnedStdin !== 'function')) {
+            throw asFailure(createExecStdinError());
+        }
         try { if (assertConnection) assertConnection(); else this.#assertPinnedEndpoint(); }
         catch (error) { throw asFailure(guarded ? createExecStdinError() : error); }
         if (this.usePool && !recovering) {
@@ -888,6 +892,7 @@ class NodeSSH {
                                     stopWatchingHandoff();
                                     pendingStream = undefined;
                                 }
+                                onPinnedStdin?.();
                                 startStdin();
                             } catch (error) { failHandoff(error); }
                         };
