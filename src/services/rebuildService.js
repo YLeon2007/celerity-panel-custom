@@ -11,7 +11,7 @@ const {nativeDetailForError,projectNativeDetail}=require('./rebuildOrdinaryScope
 const {createOrdinaryScopedReadBatch}=require('./rebuildOrdinaryScopedReadBatch');
 const {checkNeighborRefusal,componentPreviewSshRefusal}=require('./rebuildNeighborRefusal');
 const {operationSshFailureForError,markIncidentLink}=require('./rebuildOperationErrors');
-const {withNodes,withIdleNodes,makeLocks,cutoverOwner,membershipOwner,nodeLockVerifier,persistUnreachableIntent,applyWriterVerifier}=require('./rebuildLocks');
+const {withNodes,makeLocks,cutoverOwner,membershipOwner,nodeLockVerifier,persistUnreachableIntent,applyWriterVerifier}=require('./rebuildLocks');
 const {composeRebuildProfiles,composeRebuildProfilesWithAccountExits,EXTRA_INBOUND_RULE_PREFIX,REBUILD_POLICY_RULE_PREFIX,
     egressTag,emptyRebuildBridgeProfile}=require('../modules/relay-l2tp/services/rebuildTopologyComposer');
 const {resolveAccountExit}=require('../modules/relay-l2tp/domain/rebuildAccountExit');
@@ -275,18 +275,18 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         state.routingMode==='follow-relay'&&state.routingVersion===1&&state.routeGroup==null&&
         !Object.hasOwn(state,accountMapField)&&state.rebuildMachineId===binding.binding.machineId&&
         /^[a-f0-9]{32}(?![\s\S])/.test(state.backupId)&&uuid(state.rebuildInstallToken);
-    function ordinaryRecoveryPanel(readStages){
+    function ordinaryRecoveryPanel(readStages,claimDispatch){
         const unlocked=async nodeId=>{
             gate();
             if(nodeId!==undefined)await assertNoRelayAccountIntent();
             return await locks.ordinaryRecoveryIdle?.(nodeId)===true;
         };
-        const roundTrip=async(operationId,row,action,verifyStage,onSend)=>{
+        const roundTrip=async(operationId,row,action,verifyStage,onSend,reserve,allowedNow)=>{
             gate();
             const id=row.nodeId, owns=nodeLockVerifier(id), mutating=action!=='observe';
             const readAuthority=async()=>{
                 if(mutating){
-                    if(!owns()||!await unlocked())throw fail('REBUILD_BUSY');
+                    if(!owns()||allowedNow?.()!==true||!await unlocked())throw fail('REBUILD_BUSY');
                     await verifyStage();
                     await assertNoRelayAccountIntent();
                 }
@@ -298,7 +298,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 const binding=captureRelayEffect(env,relayGrantStore,snapshot,id,node);
                 if(!recoveryState(id,state,binding)||digestBinding(binding,state)!==row.authority)
                     throw fail('REBUILD_ORDINARY_RECOVERY_UNPROVED');
-                if(mutating&&(!owns()||!await unlocked()))throw fail('REBUILD_BUSY');
+                if(mutating&&(!owns()||!await unlocked()||allowedNow?.()!==true))throw fail('REBUILD_BUSY');
                 return {node,state,binding};
             };
             const {node,state,binding}=await readAuthority();
@@ -309,11 +309,17 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 if(mutating){
                     const seen=await transport.ordinaryRecovery('observe',operationId,row.stageId);
                     if(`${seen.state}:${seen.reason}`!==stateFor(action))return seen;
+                    await verifyStage();
+                    if(!await reserve())return {state:'stop',reason:'ACTION_ALREADY_CLAIMED'};
                 }
-                return transport.ordinaryRecovery(action,operationId,row.stageId,onSend);
+                return transport.ordinaryRecovery(action,operationId,row.stageId,mutating?()=>{
+                    if(!owns()||allowedNow?.()!==true)throw fail('REBUILD_BUSY');
+                    onSend();
+                }:undefined);
             });
         };
-        return createOrdinaryRecoveryPanel({readStages,unlocked,idle:withIdleNodes,
+        return createOrdinaryRecoveryPanel({readStages,claimDispatch,unlocked,idle:(ids,work)=>locks.withOrdinaryRecoveryNode(ids,work),
+            block:()=>{gate();return locks.ordinaryRecoveryBlock();},
             probe:(operationId,row)=>roundTrip(operationId,row,'observe'),run:roundTrip});
     }
     const ordinaryRelayPeers = (id, states, bindings, roles) => !states.has(id) && !bindings.has(id) &&

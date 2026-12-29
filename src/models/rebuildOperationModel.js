@@ -26,7 +26,9 @@ const schema = new Schema({ _id: String, binding: String, kind: { type: String, 
     error: { type: String, enum: errors }, events: { type: [event], default: undefined },
     nodeId: { type: String, match: /^[a-f0-9]{24}(?![\s\S])/ },
     ordinaryRecoveryStages: { type: [new Schema({ nodeId:String, stageId:String, authority:String },
-        { _id:false, strict:'throw' })], default:undefined },
+        { _id:false, strict:'throw' })], default:undefined, select:false },
+    ordinaryRecoverySlot: { type:Number, min:0, max:255, select:false },
+    ordinaryRecoveryDispatch: { type: Schema.Types.Mixed, select: false },
     setupLog: { type: [setupEvent], default: undefined, validate: rows => rows.length <= maxSetupLog },
     reserveActivationFailure: new Schema({ stage: String, code: String, role: String, profile: String, detail: String,
         controllerDiff: { type: [String], default: undefined } }, { _id: false, strict: 'throw' }),
@@ -40,5 +42,7 @@ const schema = new Schema({ _id: String, binding: String, kind: { type: String, 
     revision: Number, updatedAt: Date, finishedAt: Date, expiresAt: Date,
 }, { strict: 'throw', versionKey: false, collection: 'rebuild_operations' });
 schema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+schema.index({ ordinaryRecoverySlot: 1 }, { name:'ordinary_recovery_slot_unique', unique:true,
+    partialFilterExpression:{ordinaryRecoverySlot:{$exists:true}} });
 schema.index({ binding: 1, finishedAt: -1, _id: -1 }, { partialFilterExpression: { finishedAt: { $exists: true } } });
 module.exports = model('RebuildOperation', schema);

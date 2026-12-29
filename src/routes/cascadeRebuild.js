@@ -384,7 +384,8 @@ function formatOperationRefusal(req,res,error){
 // scope checked; session writes also need the panel's actual CSRF token.
 function routerForRebuild({env=process.env,service=createRebuildService({env}),Link=require('../models/cascadeLinkModel'),Node=require('../models/hyNodeModel'),
     State=require('../modules/relay-l2tp/models/relayL2tpStateModel'),
-    operations=createRebuildOperationStore(),operationSessionSecret,admitPanel=startPanelOperation}={}){
+    operations=createRebuildOperationStore(),operationSessionSecret,admitPanel=startPanelOperation,
+    recoveryAdmin}={}){
  const router=express.Router(), write=[requireScope('nodes:write'),(req,res,next)=>req.apiKey?next():requirePanelCsrf(req,res,next)], read=requireScope('nodes:read');
  // Process-local, session-bound observations. Active IDs remain until work
  // returns. Durable recovery receipts live with the retained writer protocol.
@@ -862,30 +863,75 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     }catch{return res.sendStatus(503);}
  });
  const ordinaryPath='/rebuild/operations/:id/ordinary-recovery';
- const localRecovery=service.ordinaryRecoveryPanel?.((id,binding)=>operations.getOrdinaryRecoveryStages?.(id,binding));
- const recoverySession=(req,res,next)=>journalBinding(req)?next():res.sendStatus(403);
+ const localRecovery=service.ordinaryRecoveryPanel?.(id=>operations.readOrdinaryRecovery(id),
+    (id,row,action)=>operations.claimOrdinaryRecovery(id,row,action));
+ const recoverySession=(req,res,next)=>applySession(req)?next():res.sendStatus(403);
+ const recoveryOrigin=(req,res,next)=>{
+    const origin=req.get('Origin');
+    try { if(!origin||new URL(origin).origin!==origin)return res.sendStatus(403); }
+    catch { return res.sendStatus(403); }
+    return draftOrigin(req,res,next);
+ };
+ const recoveryAuthority=req=>require('../services/panelAdminSessions').openPanelRecoverySession(req,recoveryAdmin);
+ // A password change can retain the SID. The old journal binding stays
+ // unchanged; only a confirmation issued under this credential epoch may act.
+ const recoveryBinding=req=>sessionBinding(req.sessionID,[req.session.adminId,req.session.adminUsername,req.session.authVersion],
+    operationSessionSecret??env.SESSION_SECRET??require('../../config').SESSION_SECRET,'ordinary-apply-recovery-v1');
+ async function recoveryNames(rows){
+    const ids=[...new Set(rows.map(({nodeId})=>nodeId))];
+    if(!ids.length)return new Map();
+    const found=await Node.find({_id:{$in:ids}}).select('_id name').read('primary').readConcern('majority').maxTimeMS(3500).lean();
+    const {inventoryLabel}=require('../services/rebuildOperationProgress');
+    return new Map(found.filter(row=>ids.includes(String(row._id))).map(row=>[String(row._id),inventoryLabel(row.name)]));
+ }
+ const withName=(node,names)=>({...node,nodeName:names.get(node.nodeId)??null});
+ router.get('/rebuild/ordinary-recovery',lockNoStore,read,recoverySession,draftOrigin,async(req,res)=>{
+    const {after}=req.query;
+    if(Object.keys(req.query).some(key=>key!=='after')||after!==undefined&&!applyId(after))return res.sendStatus(400);
+    const access=recoveryAuthority(req);
+    try {
+        if(!await access?.verify()||!access.current())return res.sendStatus(403);
+        const page=await operations.listOrdinaryRecovery(after);
+        const names=await recoveryNames(page.operations.flatMap(x=>x.nodes));
+        if(!await access.verify()||!access.current())return res.sendStatus(403);
+        return res.json({next:page.next,operations:page.operations.map(x=>({...x,nodes:x.nodes.map(node=>withName(node,names))}))});
+    } catch { return res.sendStatus(503); }
+    finally {access?.close();}
+ });
  // No status/settlement or unlock route is involved in the local operation.
  router.get(ordinaryPath,lockNoStore,read,recoverySession,draftOrigin,async(req,res)=>{
     if(!applyId(req.params.id))return res.sendStatus(404);
+    const access=recoveryAuthority(req);
     try{
-        const result=await localRecovery?.inspect(req.params.id,journalBinding(req));
-        return result?res.json(result):res.sendStatus(404);
+        if(!await access?.verify()||!access.current())return res.sendStatus(403);
+        const result=await localRecovery?.inspect(req.params.id,recoveryBinding(req));
+        if(!result)return res.sendStatus(404);
+        const names=await recoveryNames(result.nodes);
+        if(!await access.verify()||!access.current())return res.sendStatus(403);
+        return res.json({...result,nodes:result.nodes.map(node=>withName(node,names))});
     }catch{return res.sendStatus(503);}
+    finally {access?.close();}
  });
  for(const action of ['complete','restart','return'])router.post(`${ordinaryPath}/:nodeId/${action}`,lockNoStore,
-    requireScope('nodes:write'),recoverySession,draftOrigin,requirePanelCsrf,async(req,res)=>{
+    requireScope('nodes:write'),recoverySession,recoveryOrigin,requirePanelCsrf,async(req,res)=>{
     const {id,nodeId}=req.params, body=req.body;
     if(!applyId(id)||!recoveryNodeId(nodeId)||!req.is('application/json')||!body||
         Object.getPrototypeOf(body)!==Object.prototype||Reflect.ownKeys(body).length!==2||
         !Object.hasOwn(body,'confirmed')||!Object.hasOwn(body,'confirmation')||body.confirmed!==true||!applyId(body.confirmation))
         return res.sendStatus(400);
+    const access=recoveryAuthority(req);
     let admission;
     try{
+        const current=async()=>await access?.verify()===true&&access.current();
+        if(!await current())return res.sendStatus(403);
+        const binding=recoveryBinding(req);
         admission=await admitPanel(req,'rebuild-ordinary-recovery',{nodeId});
-        const result=await localRecovery?.act(id,journalBinding(req),nodeId,action,body.confirmation);
+        if(!await current())return res.sendStatus(403);
+        const result=await localRecovery?.act(id,binding,nodeId,action,body.confirmation,current,access.current);
+        if(!access.current())return res.sendStatus(403);
         return result?res.json(result):res.sendStatus(404);
     }catch(error){return res.sendStatus(adminAdmissionStatus(error)??503);}
-    finally{admission?.finish();}
+    finally{access?.close();admission?.finish();}
  });
  router.post('/rebuild/operations/:id/resolve',lockNoStore,requireScope('nodes:write'),(req,res,next)=>{
     if(!applySession(req))return res.sendStatus(403);

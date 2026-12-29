@@ -50,29 +50,35 @@ function hostResult(action, value) {
         ? allowed.has(key) || state === 'completed' && !!ack : ack === action && !!ack)) return {state,reason};
 }
 
-// Confirm the last read in this panel process. Both tabs share the same ticket;
-// nothing passed by the browser can supply a stage or an installation identity.
+// Confirm the last read in the requesting session, with a shared per-stage
+// reservation. The browser cannot supply a stage or an installation identity.
 // The host's own exact-selector lock and receipts still fence the remote effect.
-function createOrdinaryRecoveryPanel({readStages, probe, run, idle, unlocked, now=Date.now}) {
+function createOrdinaryRecoveryPanel({readStages, claimDispatch, probe, run, idle, unlocked, block=async()=>null, now=Date.now}) {
     const tickets=new Map(), life=120000, limit=2048;
     const sweep = at => {
         for(const [key, entry] of tickets) if(!entry.running && entry.until<=at) tickets.delete(key);
     };
-    const ticketKey=(operationId,binding,node)=>JSON.stringify([operationId,binding,node.nodeId,node.stageId,node.authority]);
+    const ticketKey=(operationId,node)=>JSON.stringify([operationId,node.nodeId,node.stageId,node.authority]);
     const stop=reason=>({state:'stop',reason});
     const unknown=()=>({state:'unknown',reason:'ACTION_OUTCOME_UNKNOWN'});
     const answer=(operationId,id,result)=>({operationId,nodeId:id,...result});
     async function selected(id,binding) {
         const record=await readStages(id,binding);
         const nodes=projectStages(record?.nodes);
-        return nodes&&Number.isSafeInteger(record.expiresAt)&&record.expiresAt>now()?{nodes,expiresAt:record.expiresAt}:null;
+        return nodes&&Number.isSafeInteger(record.expiresAt)&&record.expiresAt>now()?{...record,nodes}:null;
     }
     return {
         async inspect(operationId,binding) {
             const record=await selected(operationId,binding);
             if(!record)return null;
+            const waiting=record.status==='running'&&record.waitUntil>now();
+            const head={operationId,status:record.status??'unknown',...(Number.isSafeInteger(record.updatedAt)&&{updatedAt:record.updatedAt})};
+            const obstruction=await block().catch(()=>({reason:'OBSERVATION_UNPROVED'}));
+            if(obstruction)return {...head,...(waiting&&{waitUntil:record.waitUntil}),
+                ...(Number.isSafeInteger(obstruction.unlockAt)&&{unlockAt:obstruction.unlockAt}),
+                nodes:record.nodes.map(({nodeId})=>({nodeId,...stop(obstruction.reason)}))};
             const nodes=await Promise.all(record.nodes.map(async row=>{
-                const key=ticketKey(operationId,binding,row), before=tickets.get(key);
+                const key=ticketKey(operationId,row), before=tickets.get(key);
                 const observedBeforeSend=before?.revision;
                 let proof;
                 try { proof=await probe(operationId,row); }
@@ -80,61 +86,81 @@ function createOrdinaryRecoveryPanel({readStages, probe, run, idle, unlocked, no
                 const result=hostResult('observe',proof)||stop('OBSERVATION_UNPROVED');
                 const node={nodeId:row.nodeId,...result};
                 const action=allowed.get(pair(result));
+                if(waiting&&result.reason==='OBSERVATION_UNPROVED')return {nodeId:row.nodeId,...stop('RUNNING_UNPROVED')};
                 if(action&&await unlocked(row.nodeId).catch(()=>false)!==true)
                     return {nodeId:row.nodeId,...stop('WRITER_BUSY')};
+                if(action&&record.claimed?.(row.nodeId,action))return {nodeId:row.nodeId,state:'unknown',reason:'ACTION_ALREADY_CLAIMED'};
                 const at=now(); sweep(at);
                 const entry=tickets.get(key);
                 // An older slow GET cannot mint a confirmation across a POST.
                 const interveningPost=before?before!==entry||observedBeforeSend!==entry.revision:!!entry?.revision;
                 if(!action||at>=record.expiresAt||entry?.running||interveningPost||
                     entry?.spent.has(action))return node;
-                if(entry?.action===action&&entry.confirmation&&entry.confirmUntil>at)return {...node,action,confirmation:entry.confirmation};
                 if(!entry && tickets.size>=limit)return node;
+                const current=entry??{sessions:new Map(),spent:new Set(),revision:0,until:at};
+                for(const [session,ticket] of current.sessions)if(ticket.until<=at)current.sessions.delete(session);
+                const ticket=current.sessions.get(binding);
+                if(ticket?.action===action)return {...node,action,confirmation:ticket.confirmation};
+                if(!ticket&&current.sessions.size>=16)return node;
                 const confirmation=randomUUID();
-                tickets.set(key,{action,confirmation,spent:entry?.spent??new Set(),revision:entry?.revision??0,
-                    until:entry?.spent.size?record.expiresAt:Math.min(at+life,record.expiresAt),
-                    confirmUntil:Math.min(at+life,record.expiresAt)});
+                const until=Math.min(at+life,record.expiresAt);
+                current.sessions.set(binding,{action,confirmation,until});
+                current.until=Math.max(current.until,until);
+                tickets.set(key,current);
                 return {...node,action,confirmation};
             }));
-            return {operationId,status:'unknown',nodes};
+            return {...head,...(waiting&&nodes.some(node=>['RUNNING_UNPROVED','WRITER_BUSY'].includes(node.reason))&&
+                {waitUntil:record.waitUntil}),nodes};
         },
-        async act(operationId,binding,id,action,confirmation) {
+        async act(operationId,binding,id,action,confirmation,verifyAdmin=async()=>true,sessionCurrent=()=>true) {
             const record=await selected(operationId,binding);
             const row=record?.nodes.find(node=>node.nodeId===id);
             if(!row)return null;
-            const key=ticketKey(operationId,binding,row), at=now();
+            if(record.claimed?.(id,action))return answer(operationId,id,stop('ACTION_ALREADY_CLAIMED'));
+            const key=ticketKey(operationId,row), at=now();
             sweep(at);
             const entry=tickets.get(key);
-            if(!entry||entry.running||entry.spent.has(action)||entry.action!==action||entry.confirmation!==confirmation||
-                entry.confirmUntil<=at) return answer(operationId,id,stop('CONFIRMATION_STALE'));
-            entry.confirmation=undefined;
+            const ticket=entry?.sessions.get(binding);
+            if(!entry||entry.running||entry.spent.has(action)||ticket?.action!==action||ticket.confirmation!==confirmation||
+                ticket.until<=at) return answer(operationId,id,stop('CONFIRMATION_STALE'));
+            entry.sessions.clear();
             entry.running=true;
             ++entry.revision;
             let sent=false, expired=false, result;
             const verify=async()=>{
                 const fresh=await selected(operationId,binding);
-                if(!fresh?.nodes.some(next=>ticketKey(operationId,binding,next)===key))
+                if(!fresh?.nodes.some(next=>ticketKey(operationId,next)===key))
                     throw Object.assign(new Error('OPERATION_MISMATCH'),{code:'OPERATION_MISMATCH'});
+                if(await verifyAdmin()!==true)throw new Error('PANEL_SESSION_REQUIRED');
+            };
+            let reserved=false;
+            const reserve=async()=>{
+                if(ticket.until<=now())throw Object.assign(new Error('CONFIRMATION_STALE'),{code:'CONFIRMATION_STALE'});
+                if(claimDispatch&&await claimDispatch(operationId,row,action)!==true)return false;
+                reserved=true;
+                return true;
             };
             try {
-                result=await idle([id],()=>run(operationId,row,action,verify,()=>{
+                result=await idle([id],allowedNow=>run(operationId,row,action,verify,()=>{
                     // SSH opens and reattests before this synchronous stdin gate.
                     // Do not authorize a late write using an expired confirmation.
-                    if(entry.confirmUntil<=now()){
+                    if(ticket.until<=now()){
                         expired=true;
                         throw new Error('CONFIRMATION_STALE');
                     }
+                    if(claimDispatch&&!reserved)throw new Error('Unconfirmed dispatch claim');
+                    if(sessionCurrent()!==true)throw new Error('PANEL_SESSION_REQUIRED');
                     sent=true;
-                }));
-                result=hostResult(action,result);
+                },reserve,allowedNow));
+                result=result?.state==='stop'&&result.reason==='ACTION_ALREADY_CLAIMED' ? stop(result.reason) : hostResult(action,result);
                 if(!result||!sent&&result.state!=='stop')result=sent?unknown():stop('OBSERVATION_UNPROVED');
             } catch(error) {
-                result=sent?unknown():stop(expired?'CONFIRMATION_STALE':error?.code==='REBUILD_BUSY'?'WRITER_BUSY':
+                result=sent?unknown():stop(expired||error?.code==='CONFIRMATION_STALE'?'CONFIRMATION_STALE':error?.code==='REBUILD_BUSY'?'WRITER_BUSY':
                     error?.code==='OPERATION_MISMATCH'?'OPERATION_MISMATCH':'OBSERVATION_UNPROVED');
             } finally {
                 // A lost action response never re-enables its ticket. Known host
                 // refusals allow a new read; other fresh phases can be offered.
-                if(sent && result?.state!=='stop') entry.spent.add(action);
+                if(claimDispatch&&reserved||sent&&result?.state!=='stop') entry.spent.add(action);
                 entry.running=false;
                 entry.until=entry.spent.size?record.expiresAt:Math.min(now()+life,record.expiresAt);
             }

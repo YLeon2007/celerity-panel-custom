@@ -151,13 +151,18 @@
         'POSTIMAGE_CHANGED', 'ACTIVE_BRIDGE_OUT_OF_SCOPE', 'ORDINARY_TAIL_UNFENCED', 'PUBLICATION_BOUNDARY_UNPROVED',
         'RESTART_OUTCOME_UNKNOWN', 'WRITER_BUSY', 'ALREADY_APPLIED', 'ALREADY_RETURNED', 'PAIR_ALREADY_PUBLISHED',
         'RETURN_NOT_REQUESTED', 'OBSERVATION_UNPROVED', 'PREIMAGE_CHANGED', 'BRIDGE_UNIT_CHANGED', 'RUNTIME_CHANGED',
-        'START_NOT_AFTER_PUBLICATION', 'CONFIRMATION_STALE', 'APPLIED_LOCALLY', 'RETURNED_LOCALLY']);
+        'START_NOT_AFTER_PUBLICATION', 'CONFIRMATION_STALE', 'APPLIED_LOCALLY', 'RETURNED_LOCALLY',
+        'ACTION_ALREADY_CLAIMED', 'RUNNING_UNPROVED', 'STALE_UNLOCK_REQUIRED', 'RETAINED_LOCK']);
     const recoveryNodeId = id => typeof id === 'string' && /^[a-f0-9]{24}(?![\s\S])/.test(id);
     const recoveryPath = id => `/rebuild/operations/${id}/ordinary-recovery`;
     const activeRecovery = view => recoveryView === view && view.isCurrent();
     const canUseRecovery = view => activeRecovery(view) && journal.open && !view.busy;
     const actionKey = (nodeId, action) => `${nodeId}/${action}`;
-    const withoutOffers = nodes => nodes.map(row => row.action ? { nodeId: row.nodeId, state: 'unknown' } : row);
+    const withoutOffers = nodes => nodes.map(row => row.action ? { nodeId: row.nodeId, nodeName: row.nodeName, state: 'unknown' } : row);
+    const recoveryNodeLabel = row => [node(row,false),format(localCopy.node,{id:row.nodeId})].filter(Boolean).join(' · ');
+    const recoveryTime = value => Number.isSafeInteger(value)&&Math.abs(value)<=8640000000000000 ? dateFormat.format(new Date(value)) : '';
+    const recoveryDateText = (key,value) => recoveryTime(value) ? format(localCopy[key],{time:recoveryTime(value)}) : '';
+    const recoveryRecordLabel = status => localCopy[status==='running'?'recordRunning':'recordUnknown'];
     let recoveryView;
 
     function clearOrdinaryApplyRecovery(id) {
@@ -169,14 +174,14 @@
     }
 
     function ordinaryRecoveryRows(data, view) {
-        if (data?.operationId !== view.id || data.status !== 'unknown' || !Array.isArray(data.nodes) || data.nodes.length > 512) return;
+        if (data?.operationId !== view.id || !['running','unknown'].includes(data.status) || !Array.isArray(data.nodes) || data.nodes.length > 16) return;
         const nodes = [], seen = new Set();
         for (const row of data.nodes) {
             if (!recoveryNodeId(row?.nodeId)) continue;
             const { nodeId, state, reason, action, confirmation } = row;
             if (seen.has(nodeId)) return; // A conflicting row must not grant authority.
             seen.add(nodeId);
-            const safe = { nodeId, state: state === 'stop' || label(recoveryActions, state) ? 'stop' : 'unknown', reason: recoveryStops.has(reason) ? reason : undefined };
+            const safe = { nodeId, nodeName:node({nodeName:row.nodeName},false), state: state === 'stop' || label(recoveryActions, state) ? 'stop' : 'unknown', reason: recoveryStops.has(reason) ? reason : undefined };
             if (state === 'completed' && [recoveryResults.complete, recoveryResults.return].includes(reason)) Object.assign(safe, { state, reason });
             const offered = label(recoveryActions, state);
             if (offered && action === offered && reason === recoveryProofs[state] && uuid(confirmation)) {
@@ -195,11 +200,13 @@
             const item = document.createElement('li');
             const result = document.createElement('div');
             const outcome = ['completed', 'dispatched'].includes(row.state) ? label(localCopy.result, row.reason) : '';
-            result.textContent = `${format(localCopy.node, { id: row.nodeId })} · ${outcome || label(localCopy.state, row.state, localCopy.state.unknown)}`;
+            const blocked = label({RETAINED_LOCK:localCopy.retainedLock,WRITER_BUSY:localCopy.writerBusy,
+                ACTION_ALREADY_CLAIMED:localCopy.claimed},row.reason);
+            result.textContent = `${recoveryNodeLabel(row)} · ${outcome || label(localCopy.state, row.state, localCopy.state.unknown)}`;
             item.append(result);
             if (row.reason) {
                 const reason = document.createElement('small');
-                reason.textContent = format(localCopy.reason, { code: row.reason });
+                reason.textContent = blocked || format(localCopy.reason, { code: row.reason });
                 item.append(reason);
             }
             if (!view.busy && row.action) {
@@ -207,7 +214,7 @@
                 button.type = 'button';
                 button.className = 'btn btn-sm btn-outline';
                 button.textContent = localCopy.action[row.action];
-                button.setAttribute('aria-label', `${button.textContent} · ${format(localCopy.node, { id: row.nodeId })}`);
+                button.setAttribute('aria-label', `${button.textContent} · ${recoveryNodeLabel(row)}`);
                 button.onclick = event => {
                     if (event.detail > 1 || !canUseRecovery(view) || !view.nodes.includes(row)) return;
                     return submitOrdinaryRecovery(view, row);
@@ -230,15 +237,20 @@
         try { reply = await view.request(recoveryPath(view.id), { timeout: 60000, allowNotFound: true }); } catch (_) { /* Read only. */ }
         if (!activeRecovery(view)) return;
         const nodes = session === window._networkCsrfToken && reply?.status === 200 && ordinaryRecoveryRows(reply.data, view);
-        if (nodes) view.nodes = nodes;
-        Object.assign(view, { busy: false, message: nodes ? (nodes.length ? '' : localCopy.empty)
+        if (nodes) {
+            view.nodes = nodes;
+            recoveryOperation.textContent = [format(localCopy.operation,{id:view.id}),recoveryRecordLabel(reply.data.status),
+                recoveryDateText('lastUpdate',reply.data.updatedAt)].filter(Boolean).join(' · ');
+        }
+        Object.assign(view, { busy: false, message: nodes ? (nodes.length ? [recoveryDateText('unlockAt',reply.data.unlockAt),
+            recoveryDateText('waitUntil',reply.data.waitUntil)].filter(Boolean).join(' ') : localCopy.empty)
             : reply?.status === 404 ? localCopy.unavailable : localCopy.readFailed });
         renderOrdinaryRecovery(view);
     }
 
-    async function submitOrdinaryRecovery(view, { nodeId, action, confirmation }) {
+    async function submitOrdinaryRecovery(view, { nodeId, nodeName, action, confirmation }) {
         const opening = journalOpening;
-        if (!window.confirm(format(localCopy.confirm[action], { id: nodeId })) || !canUseRecovery(view)) return;
+        if (!window.confirm(format(localCopy.confirm[action], { id: nodeName ? `${nodeName} (${nodeId})` : nodeId })) || !canUseRecovery(view)) return;
         Object.assign(view, { busy: true, message: localCopy.sending, nodes: withoutOffers(view.nodes) });
         renderOrdinaryRecovery(view);
         const key = actionKey(nodeId, action);
@@ -269,15 +281,15 @@
         } catch (_) { /* Without an exact reply, a dispatched request remains unknown. */ }
         if (!activeRecovery(view)) return;
         if (result.state !== 'unknown') view.suppressed.delete(key);
-        Object.assign(view, { busy: false, message, nodes: view.nodes.map(row => row.nodeId === nodeId ? result : row) });
+        Object.assign(view, { busy: false, message, nodes: view.nodes.map(row => row.nodeId === nodeId ? {...result,nodeName:row.nodeName} : row) });
         renderOrdinaryRecovery(view);
     }
 
     recoveryRead?.addEventListener('click', refreshOrdinaryRecovery);
-    function bindOrdinaryApplyRecovery(id, isCurrent, request, getCsrf, suppressed) {
+    function bindOrdinaryApplyRecovery(id, isCurrent, request, getCsrf, suppressed, directory = false) {
         if (!recoveryRead || !localCopy || !uuid(id) || !isCurrent()) return;
         if (recoveryView?.id !== id) {
-            if (lastDetail?.kind !== 'apply' || lastDetail.operationId !== id) render('unknown');
+            if (!directory && (lastDetail?.kind !== 'apply' || lastDetail.operationId !== id)) render('unknown');
             recoveryView = { id, isCurrent, request, getCsrf, suppressed, nodes: [], message: '', busy: false };
             recoveryPanel.hidden = false;
             recoveryOperation.textContent = format(localCopy.operation, { id });
@@ -289,6 +301,75 @@
             openJournal();
             return true;
         };
+    }
+
+    // No sessionStorage ID or generic journal is needed for discovery.
+    function bindOrdinaryRecoveryDirectory(request,getCsrf) {
+        const directory=document.getElementById('rebuildRecoveryDirectory');
+        if(!localCopy||!directory)return;
+        const rows=document.getElementById('rebuildRecoveryDirectoryRows'), status=document.getElementById('rebuildRecoveryDirectoryStatus');
+        const more=document.getElementById('rebuildRecoveryDirectoryMore'), refresh=document.getElementById('rebuildRecoveryDirectoryRead');
+        const original=journal.querySelector('[data-original-journal]');
+        let next, generation=0;
+        const suppressed=new Map();
+        async function page(after) {
+            const turn=++generation, session=window._networkCsrfToken;
+            status.textContent=localCopy.reading;
+            rows.replaceChildren();
+            more.hidden=true;
+            refresh.disabled=true;
+            try {
+                const reply=await request('/rebuild/ordinary-recovery'+(after?`?after=${after}`:''),{timeout:15000});
+                if(turn!==generation||session!==window._networkCsrfToken)return;
+                const {operations,next:cursor}=reply?.data??{};
+                if(reply.status!==200||!Array.isArray(operations)||operations.length>24||cursor!==null&&!uuid(cursor))throw new Error();
+                const items=[];
+                for(const op of operations){
+                    if(!uuid(op?.operationId)||!['running','unknown'].includes(op.status)||!recoveryTime(op.updatedAt)||
+                        !Array.isArray(op.nodes)||!op.nodes.length||op.nodes.length>16||!op.nodes.every(row=>recoveryNodeId(row?.nodeId)))throw new Error();
+                    const item=document.createElement('li'), button=document.createElement('button'), heading=document.createElement('div');
+                    heading.textContent=[format(localCopy.operation,{id:op.operationId}),recoveryRecordLabel(op.status),
+                        recoveryDateText('lastUpdate',op.updatedAt)].join(' · ');
+                    const roster=document.createElement('p');
+                    roster.textContent=op.nodes.map(recoveryNodeLabel).join('; ');
+                    button.type='button'; button.className='btn btn-sm btn-outline'; button.textContent=localCopy.inspect;
+                    button.onclick=()=>{
+                        if(turn!==generation||session!==window._networkCsrfToken||journal.open||recoveryView?.busy)return;
+                        if(!suppressed.has(op.operationId))suppressed.set(op.operationId,new Set());
+                        const previous=recoveryView;
+                        const fence=previous?.id===op.operationId?previous.suppressed:suppressed.get(op.operationId);
+                        suppressed.set(op.operationId,fence);
+                        clearOrdinaryApplyRecovery();
+                        const open=bindOrdinaryApplyRecovery(op.operationId,()=>session===window._networkCsrfToken,request,getCsrf,
+                            fence,true);
+                        const shown=recoveryView;
+                        if(!open?.())return;
+                        if(original)original.hidden=true;
+                        journal.addEventListener('close',()=>{
+                            if(original)original.hidden=false;
+                            if(recoveryView!==shown)return;
+                            clearOrdinaryApplyRecovery();
+                            if(previous?.isCurrent()){
+                                recoveryView=previous;
+                                recoveryPanel.hidden=false;
+                                recoveryOperation.textContent=format(localCopy.operation,{id:previous.id});
+                                renderOrdinaryRecovery(previous);
+                            }
+                        },{once:true});
+                        void refreshOrdinaryRecovery();
+                    };
+                    item.append(heading,roster,button);items.push(item);
+                }
+                rows.replaceChildren(...items);
+                status.textContent=items.length?'':localCopy.directoryEmpty;
+                next=cursor; more.hidden=!next;
+            } catch (_) {
+                if(turn===generation)status.textContent=localCopy.readFailed;
+            } finally { if(turn===generation)refresh.disabled=false; }
+        }
+        refresh.addEventListener('click',()=>{void page();});
+        more.addEventListener('click',()=>{if(next)void page(next);});
+        directory.addEventListener('toggle',()=>{if(directory.open&&!generation)void page();});
     }
 
     function render(status, detail, setupScope = detail?.kind === 'onboarding-wizard' ? detail.operationId : undefined) {
@@ -671,5 +752,5 @@
         render(status, detail);
     }
     window.C3RebuildProgress = Object.freeze({ track, restore, resolvedApplyStatus, resolutionStatus, watchResolution, newId, headers, observe, resume, watchSetup, setupEvents, setupLogLabel, waiting, paintMaintenance,
-        bindOrdinaryApplyRecovery, clearOrdinaryApplyRecovery });
+        bindOrdinaryApplyRecovery, bindOrdinaryRecoveryDirectory, clearOrdinaryApplyRecovery });
 })();

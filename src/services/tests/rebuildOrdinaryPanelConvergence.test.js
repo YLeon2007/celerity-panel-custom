@@ -205,6 +205,7 @@ async function fixture(t) {
         },
         async deleteMany({ _id, token }) {
             const match = held?._id === _id && held.token === token;
+            if(match&&orphanWriter){orphanWriter=false;throw new Error('fixture: panel died before lock handback');}
             if (match) held = undefined;
             return { acknowledged: true, deletedCount: Number(match) };
         },
@@ -217,7 +218,7 @@ async function fixture(t) {
     }, () => clock);
     const trace = [], publications = new Map();
     const savedStages=new Map();
-    let saveAllowed=true, accountIntent=false, dropAction;
+    let saveAllowed=true, accountIntent=false, dropAction, beforeGate, cutBeforePublish=false, orphanWriter=false;
     let transactions = 0;
     const effects = { stage: 0, put: 0, invalidate: 0 };
     const snapshot = node => host(node, 'snapshot');
@@ -257,6 +258,11 @@ async function fixture(t) {
                 assert.equal(nodeLockVerifier(node)(),true);
             }else if(request.action!=='observe-apply-recovery')assert.ok(held);
             await beforeStdin?.();
+            if(request.action==='publish-apply-profiles'&&cutBeforePublish){
+                cutBeforePublish=false;
+                throw new Error('fixture: original panel disappeared before publication');
+            }
+            if(request.action.endsWith('-apply-recovery')&&request.action!=='observe-apply-recovery')await beforeGate?.();
             opts.onPinnedStdin?.();
             return invoke(node,wire);
         }
@@ -347,16 +353,30 @@ async function fixture(t) {
                 return true;
             });
         }
-        return fullSync?service.locks.run(verify=>service.execute(input,verify)):service.execute(input);
+        return fullSync?service.locks.run(verify=>service.execute(input,verify),fullSync==='retained'?{allowStaleUnlock:false}:undefined):service.execute(input);
     };
     const panel=service.ordinaryRecoveryPanel(async(operationId,binding)=>binding==='owner'&&savedStages.get(operationId));
+    const claims=new Set();
+    const claimKey=(id,node,action)=>`${id}/${node}/${action}`;
+    const reopen=()=>service.ordinaryRecoveryPanel(async id=>{
+        const record=savedStages.get(id);
+        const updatedAt=record&&record.expiresAt-300000-(clock-1000000);
+        return record&&{...record,updatedAt,status:'running',waitUntil:updatedAt+3600000,
+            claimed:(node,action)=>claims.has(claimKey(id,node,action))};
+    },async(id,row,action)=>{
+        const key=claimKey(id,row.nodeId,action);
+        if(claims.has(key))return false;
+        claims.add(key);return true;
+    });
     const recover = (node, action, selector = publications.get(node)) => {
         const { backupId, rebuildMachineId: machineId, clientCidr, tproxyPort, fwmark, routeTable } = states.find(s => s.node === node);
         assert.ok(selector);
         return invoke(node, JSON.stringify({ action, backupId, machineId, network: { clientCidr, tproxyPort, fwmark, routeTable },
             ...selector }));
     };
-    return { first, second, exit, links, states, preview, apply, recover, host, snapshot, trace, effects, locks,panel,savedStages,
+    return { first, second, exit, links, states, preview, apply, recover, host, snapshot, trace, effects, locks,panel,savedStages,reopen,
+        interruptBeforePublish:()=>{cutBeforePublish=true;}, orphanWriter:()=>{orphanWriter=true;},
+        storedLock:()=>structuredClone(held), beforeGate:fn=>{beforeGate=fn;},
         refuseSave:()=>{saveAllowed=false;}, setAccountIntent:value=>{accountIntent=value;}, dropReply:action=>{dropAction=action;},
         get transactions() { return transactions; }, age: ms => { clock += ms; }, publications, compose, from, exitFiles };
 }
@@ -575,4 +595,87 @@ for(const action of ['complete','return','restart'])test(`lost ${action} respons
     assert.equal(count(),before+1);
     assert.deepEqual(f.links,originalRows);
     assert.equal(f.transactions,0);
+});
+
+for(const cut of ['before','intent','published'])test(`cold panel, ${cut}: exact DIRECT read after stock lock handling`,{timeout:30000},async t=>{
+    const f=await fixture(t), id=randomUUID(), opening=await f.preview();
+    if(cut==='before')f.interruptBeforePublish();
+    else await f.host(f.first,'cut',cut==='intent'?'return':'complete');
+    f.orphanWriter();
+    await assert.rejects(f.apply(opening.previewId,id),{code:'REBUILD_L2TP_APPLY_NETWORK_OUTCOME_UNKNOWN'});
+    const original=structuredClone(f.links), prior=await f.snapshot(f.first);
+    const replacement=f.reopen(), liveLock=await f.locks.status();
+    const calls=()=>f.trace.filter(x=>x.action.endsWith('-apply-recovery')&&x.action!=='observe-apply-recovery').length;
+    assert.equal(liveLock.stale,false);
+    const blocked=await replacement.inspect(id,'second-admin');
+    assert.equal(blocked.status,'running');
+    assert.equal(blocked.unlockAt,1120000);
+    assert.ok(blocked.waitUntil>blocked.updatedAt);
+    assert.equal(blocked.nodes[0].reason,'STALE_UNLOCK_REQUIRED');
+    assert.equal(blocked.nodes[0].confirmation,undefined);
+    assert.equal((await replacement.act(id,'second-admin',f.first,'complete',randomUUID())).reason,'CONFIRMATION_STALE');
+    assert.deepEqual(await f.locks.status(),liveLock);
+    assert.equal(calls(),0);
+    f.age(120000);
+    assert.equal((await f.locks.status()).stale,true);
+    assert.deepEqual(await f.locks.unlock(liveLock.token),{locked:false}); // separate, stock operator action
+    const fresh=await replacement.inspect(id,'second-admin');
+    const offer=fresh.nodes.find(x=>x.nodeId===f.first);
+    if(cut==='before'){
+        assert.equal(offer.action,undefined);
+        assert.equal(offer.reason,'NO_BOUND_OUTCOME');
+        assert.equal(calls(),0);
+        assert.deepEqual(await f.snapshot(f.first),prior);
+    }else{
+        const verb=cut==='intent'?'return':'complete';
+        assert.equal(offer.action,verb); // before the hour when exact state is proved
+        assert.equal((await replacement.act(id,'new-session',f.first,verb,offer.confirmation)).reason,'CONFIRMATION_STALE');
+        f.dropReply(`${verb}-apply-recovery`);
+        assert.equal((await replacement.act(id,'second-admin',f.first,verb,offer.confirmation)).reason,'ACTION_OUTCOME_UNKNOWN');
+        const coldAgain=f.reopen(), after=(await coldAgain.inspect(id,'another-admin')).nodes.find(x=>x.nodeId===f.first);
+        assert.equal(after.reason,verb==='return'?'RETURNED_LOCALLY':'APPLIED_LOCALLY');
+        assert.equal(after.action,undefined);
+        assert.equal((await coldAgain.act(id,'another-admin',f.first,verb,offer.confirmation)).reason,'ACTION_ALREADY_CLAIMED');
+        assert.equal(calls(),1);
+    }
+    assert.deepEqual(f.links,original);
+    assert.equal(f.transactions,0);
+});
+
+test('retained non-stale singleton never opens ordinary recovery even after one hour', {timeout:30000}, async t=>{
+    const f=await fixture(t), id=randomUUID(), opening=await f.preview();
+    await f.host(f.first,'cut','complete');
+    f.orphanWriter();
+    await assert.rejects(f.apply(opening.previewId,id,'retained'),{code:'REBUILD_L2TP_APPLY_NETWORK_OUTCOME_UNKNOWN'});
+    const retained=f.storedLock();
+    assert.equal(retained.allowStaleUnlock,false);
+    f.age(3600000);
+    const panel=f.reopen();
+    const view=await panel.inspect(id,'second');
+    assert.equal(view.unlockAt,undefined);
+    assert.equal(view.waitUntil,undefined);
+    assert.ok(view.nodes.every(row=>row.reason==='RETAINED_LOCK'&&!row.action));
+    await assert.rejects(f.locks.unlock(retained.token),{code:'REBUILD_LOCK_NOT_STALE'});
+    assert.deepEqual(f.storedLock(),retained);
+    assert.deepEqual(await f.locks.status(),{locked:true,stale:false});
+    assert.equal(f.trace.some(row=>row.action.endsWith('-apply-recovery')),false);
+});
+
+for(const method of ['run','runLinkHealth'])test(`${method} announcing after the final async read cannot overlap recovery stdin`, {timeout:30000}, async t=>{
+    const f=await fixture(t), id=randomUUID(), opening=await f.preview();
+    await f.host(f.first,'cut','complete');
+    await assert.rejects(f.apply(opening.previewId,id),{code:'REBUILD_L2TP_APPLY_NETWORK_OUTCOME_UNKNOWN'});
+    const panel=f.reopen(), offer=(await panel.inspect(id,'owner')).nodes.find(x=>x.nodeId===f.first);
+    let entered=false, writer;
+    f.beforeGate(()=>{
+        writer=f.locks[method](async()=>{entered=true;});
+        assert.equal(entered,false);
+    });
+    const result=await panel.act(id,'owner',f.first,'complete',offer.confirmation);
+    assert.equal(result.reason,'WRITER_BUSY');
+    await writer;
+    assert.equal(entered,true);
+    assert.equal(f.trace.some(x=>x.action==='complete-apply-recovery'),false);
+    const cold=f.reopen();
+    assert.equal((await cold.inspect(id,'second')).nodes.find(x=>x.nodeId===f.first).reason,'ACTION_ALREADY_CLAIMED');
 });

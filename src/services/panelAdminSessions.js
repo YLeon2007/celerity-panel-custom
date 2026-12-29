@@ -33,6 +33,26 @@ async function readAdmin(session) {
     return matchesAdmin(pin, admin) ? admin : null;
 }
 
+// The recovery directory crosses session boundaries. Recheck the live SID
+// and administrator without adopting, extending or saving the snapshot.
+function openPanelRecoverySession(req, checkAdmin=async()=>!!await readAdmin(req.session)) {
+    const {session,sessionID:sid,sessionStore:store}=req;
+    const pin=binding(session);
+    const sameSession=()=>!!pin&&!!store&&!req.apiKey&&typeof sid==='string'&&!!sid&&!closedSids.has(sid)&&
+        req.session===session&&req.sessionID===sid&&!sessionExpired(session)&&isDeepStrictEqual(binding(session),pin);
+    if(!sameSession())return null;
+    // Register before the first read, and do not let a version update of a
+    // retained SID authorize the old request at the synchronous stdin edge.
+    const lease=openLease({...pin},sid);
+    if(!lease)return null;
+    const current=()=>!lease.signal.aborted&&lease.pin.version===pin.version&&sameSession();
+    const live=stored=>current()&&isDeepStrictEqual(binding(stored),pin)&&!sessionExpired(stored);
+    return {current,close:()=>lease.close(),async verify(){
+        if(!current()||!live(await getStoredSession(store,sid))||await checkAdmin(req)!==true)return false;
+        return live(await getStoredSession(store,sid));
+    }};
+}
+
 function legacyUsername(session) {
     return session?.authenticated === true && typeof session.adminUsername === 'string' && session.adminUsername
         && !Object.hasOwn(session, 'adminId') && !hasVersion(session) ? session.adminUsername : null;
@@ -606,7 +626,7 @@ async function acquireResponseLease(req, res) {
     } finally { res.off('close', closed); }
 }
 
-module.exports = { binding, readAdmin, readCompatibleAdmin, assertPanelAdminAuthorityAvailable,
+module.exports = { binding, readAdmin, openPanelRecoverySession, readCompatibleAdmin, assertPanelAdminAuthorityAvailable,
     validatePanelSession, isUpdateSessionProbe, createUpdateSessionProbe,
     guardPanelSessionWrites, destroyPanelSession, revokeAdmin, revokeSid, acquireRequestLease, acquireResponseLease, closeWithLease,
     proofFor, proofBinding, ownProofMatches, readOwnProof, completeLogin, beginTotpLogin, getLoginChallenge, clearLoginChallenge, bootstrap,

@@ -26,11 +26,57 @@ async function seed(store,nodes,kind='apply') {
     await progress.finish('unknown');
     return id;
 }
+test('another administrator can discover an interrupted ordinary Apply without the old tab',async t=>{
+    const data=persistence(), a=row(1), id=await seed(data,[a]);
+    const app=await mount(t,{ordinaryRecoveryPanel:get=>fake(get)},data.newStore(),{},{},undefined,{realRecoveryAuth:true});
+    const listing=`${base}/rebuild/ordinary-recovery`;
+    const reply=await app.send(listing,{session:'second'}).result;
+    assert.equal(reply.status,200);
+    assert.deepEqual(reply.body.operations.map(item=>item.operationId),[id]);
+    assert.deepEqual(reply.body.operations[0].nodes,[{nodeId:a.nodeId,nodeName:'Relay 1'}]);
+    assert.deepEqual(Object.keys(reply.body.operations[0]).sort(),['nodes','operationId','status','updatedAt']);
+    assert.equal((await read(app,id,{session:'other'})).status,200); // new login, same admin
+    assert.equal((await read(app,id,{session:'second'})).status,200); // second admin
+    assert.equal((await app.poll(id,'second')).status,404);
+    assert.equal((await app.poll(id,'actor')).status,404);
+    for(const session of ['revoked','loggedout','api','api-read','mixed','anonymous']){
+        assert.ok([401,403].includes((await app.send(listing,{session}).result).status));
+        assert.ok([401,403].includes((await read(app,id,{session})).status));
+        assert.ok([401,403].includes((await act(app,id,a.nodeId,'complete',randomUUID(),{session})).status));
+    }
+    for(const value of [owner,a.stageId,a.authority,'fixture-private-actor','events'])assert.ok(!JSON.stringify(reply.body).includes(value));
+});
+
+test('bound unknown Apply survives 60 terminal operations in the same history',async()=>{
+    const data=persistence(), id=await seed(data,[row(1)]);
+    for(let i=0;i<60;i++){data.advance(1);await seed(data);}
+    assert.ok(data.rows.has(id));
+    assert.equal(data.rows.size,51);
+});
+
+test('credential rotation retaining the SID invalidates an earlier recovery confirmation',async t=>{
+    const data=persistence(), a=row(1), id=await seed(data,[a]);
+    const app=await mount(t,{ordinaryRecoveryPanel:(get,claimDispatch)=>fake(get,{claimDispatch})},
+        data.newStore(),{},{},undefined,{realRecoveryAuth:true});
+    const first=(await read(app,id)).body.nodes[0];
+    assert.ok(first.confirmation);
+    app.rotateOwnerVersion();
+    const stale=await act(app,id,a.nodeId,'complete',first.confirmation);
+    assert.equal(stale.status,200);
+    assert.equal(stale.body.reason,'CONFIRMATION_STALE');
+    assert.equal(data.rows.get(id).ordinaryRecoveryDispatch,undefined);
+    const fresh=(await read(app,id)).body.nodes[0];
+    assert.ok(fresh.confirmation);
+    assert.notEqual(fresh.confirmation,first.confirmation);
+    assert.equal((await act(app,id,a.nodeId,'complete',fresh.confirmation)).body.reason,'APPLIED_LOCALLY');
+});
+
 function fake(get,options={}) {
     return createOrdinaryRecoveryPanel({readStages:get,unlocked:async()=>true,idle:withIdleNodes,
-        probe:async()=>canComplete,run:async(_id,r,_action,verify,send)=>{
+        probe:async()=>canComplete,run:async(_id,r,_action,verify,send,reserve)=>{
             assert.equal(nodeLockVerifier(r.nodeId)(),true);
-            await verify();send();return localComplete;
+            await verify();if(!await reserve())return {state:'stop',reason:'ACTION_ALREADY_CLAIMED'};
+            send();return localComplete;
         },...options});
 }
 
@@ -82,13 +128,74 @@ test('native replica set persists and reads the exact private stage before publi
     const persisted=await mongo.connection.db.collection(model.collection.name).findOne({_id:id},{readConcern:{level:'majority'}});
     assert.equal(model.hydrate(persisted).validateSync(),undefined);
     assert.deepEqual(persisted.ordinaryRecoveryStages,nodes);
-    const app=await mount(t,{ordinaryRecoveryPanel:get=>fake(get)},reader);
+    const app=await mount(t,{ordinaryRecoveryPanel:(get,claimDispatch)=>fake(get,{claimDispatch})},reader);
     const observed=await read(app,id);
     assert.equal(observed.status,200);
     assert.deepEqual(observed.body.nodes.map(row=>row.nodeId),nodes.map(row=>row.nodeId));
     assert.ok(!JSON.stringify(observed.body).includes(nodes[0].stageId));
     assert.equal(Object.hasOwn(await reader.get(id,owner),'ordinaryRecoveryStages'),false);
     assert.equal(await reader.getOrdinaryRecoveryStages(id,'fixture-foreign'),null);
+    const result=await act(app,id,nodes[0].nodeId,'complete',observed.body.nodes[0].confirmation);
+    assert.equal(result.body.reason,'APPLIED_LOCALLY');
+    const claims=await Promise.all([reader.claimOrdinaryRecovery(id,nodes[1],'return'),
+        createRebuildOperationStore().claimOrdinaryRecovery(id,nodes[1],'return')]);
+    assert.deepEqual(claims.sort(),[false,true]);
+    assert.equal(await reader.claimOrdinaryRecovery(id,nodes[1],'complete'),false);
+    const raw=await mongo.connection.db.collection(model.collection.name).findOne({_id:id},{readConcern:{level:'majority'}});
+    assert.equal(raw.status,'unknown');
+    assert.deepEqual(raw.ordinaryRecoveryDispatch,{[nodes[0].nodeId]:{complete:true},[nodes[1].nodeId]:{return:true}});
+    assert.equal(Object.hasOwn(await reader.get(id,owner),'ordinaryRecoveryDispatch'),false);
+    const rows=mongo.connection.db.collection(model.collection.name), write={writeConcern:{w:'majority',j:true}};
+    const legacy=randomUUID();
+    await rows.insertMany([{...persisted,_id:legacy,ordinaryRecoveryStages:[row(3)]},
+        ...Array.from({length:254},(_,i)=>({...persisted,_id:randomUUID(),ordinaryRecoverySlot:i+1}))]
+        .map(({ordinaryRecoverySlot,...document})=>document._id===legacy?document:{...document,ordinaryRecoverySlot}),write);
+    const limited=createRebuildOperationStore().track(randomUUID(),owner,'apply');
+    assert.equal(await limited.saveOrdinaryStages([row(4)]),false);
+    await limited.finish('failed');
+    const before=await rows.countDocuments({ordinaryRecoveryStages:{$exists:true}},{readConcern:{level:'majority'}});
+    assert.equal(before,256);
+    const expires=persisted.expiresAt;
+    const reopened=createRebuildOperationStore({now:()=>new Date(+expires)});
+    assert.equal(await reopened.readOrdinaryRecovery(id),null);
+    assert.equal(await reopened.readOrdinaryRecovery(legacy),null);
+    assert.equal(+await rows.findOne({_id:legacy}).then(row=>row.expiresAt)-+persisted.updatedAt,30*24*60*60*1000);
+    await rows.updateMany({_id:{$nin:[id,legacy]}},{$unset:{ordinaryRecoverySlot:''},$set:{status:'succeeded'}},write);
+    const extra=createRebuildOperationStore().track(randomUUID(),owner,'apply');
+    assert.equal(await extra.saveOrdinaryStages([row(4)]),true);
+    await extra.finish('succeeded');
+    assert.equal(await rows.countDocuments({ordinaryRecoverySlot:{$exists:true}}),1);
+    await rows.dropIndex('ordinary_recovery_slot_unique');
+    const withoutIndex=createRebuildOperationStore().track(randomUUID(),owner,'apply');
+    assert.equal(await withoutIndex.saveOrdinaryStages([row(4)]),false);
+    await withoutIndex.finish('failed');
+});
+
+test('two administrators race once; revocation at the last stdin gate closes a live authorization',async t=>{
+    const data=persistence(), a=row(1), id=await seed(data,[a]), id2=await seed(data,[a]);
+    const entered=deferred(), release=deferred();
+    let calls=0;
+    const app=await mount(t,{ordinaryRecoveryPanel:(get,claimDispatch)=>fake(get,{claimDispatch,
+        async run(operation,_row,_action,verify,send,reserve){
+            await verify();assert.equal(await reserve(),true);
+            if(operation===id){entered.resolve();await release.promise;}
+            else require('../../services/panelAdminSessions').revokeAdmin('a00000000000000000000002');
+            send();calls++;return localComplete;
+        }})},data.newStore(),{},{},undefined,{realRecoveryAuth:true});
+    const first=(await read(app,id)).body.nodes[0], second=(await read(app,id,{session:'second'})).body.nodes[0];
+    assert.notEqual(first.confirmation,second.confirmation);
+    assert.equal((await act(app,id,a.nodeId,'complete',first.confirmation,{session:'second'})).body.reason,'CONFIRMATION_STALE');
+    const initial=act(app,id,a.nodeId,'complete',first.confirmation);
+    try{
+        await entered.promise;
+        assert.equal((await act(app,id,a.nodeId,'complete',second.confirmation,{session:'second'})).body.reason,'ACTION_ALREADY_CLAIMED');
+    }finally{release.resolve();}
+    assert.equal((await initial).body.reason,'APPLIED_LOCALLY');
+    const late=(await read(app,id2,{session:'second'})).body.nodes[0];
+    assert.equal((await act(app,id2,a.nodeId,'complete',late.confirmation,{session:'second'})).status,403);
+    assert.equal((await read(app,id2)).body.nodes[0].reason,'ACTION_ALREADY_CLAIMED');
+    assert.equal(calls,1);
+    assert.equal(data.rows.get(id2).status,'unknown');
 });
 
 test('Apply route attaches the same ID and refuses a durable stage write with lost acknowledgement',async t=>{
@@ -121,7 +228,7 @@ test('mounted read and POST enforce permissions, CSRF, exact session, operation,
             await verify(); send();return localComplete;
         }})};
     const app=await mount(t,service,data.newStore()), original=structuredClone(data.rows.get(id));
-    for(const opts of [{session:'other'},{session:'actor'},{session:'api'},{session:'api-read'},{session:'anonymous'},{origin:'http://alien.invalid'}])
+    for(const opts of [{session:'api'},{session:'api-read'},{session:'anonymous'},{origin:'http://alien.invalid'}])
         assert.notEqual((await read(app,id,opts)).status,200);
     const opened=await read(app,id);
     assert.equal(opened.status,200);
@@ -129,11 +236,11 @@ test('mounted read and POST enforce permissions, CSRF, exact session, operation,
     assert.equal(opened.headers['access-control-allow-origin'],undefined);
     const [first,second]=opened.body.nodes;
     assert.equal(first.action,'complete');
-    assert.deepEqual(second,{nodeId:b.nodeId,state:'stop',reason:'NO_BOUND_OUTCOME'});
+    assert.deepEqual(second,{nodeId:b.nodeId,nodeName:'Relay 2',state:'stop',reason:'NO_BOUND_OUTCOME'});
     assert.ok(!JSON.stringify(opened.body).includes(a.stageId)&&!JSON.stringify(opened.body).includes(a.authority));
     assert.equal((await read(app,older)).status,404);
     assert.equal((await act(app,older,a.nodeId,'complete',first.confirmation)).status,404);
-    for(const opts of [{csrf:''},{csrf:'wrong'},{session:'api-read'},{session:'api'},{session:'anonymous'},{origin:'http://alien.invalid'}]){
+    for(const opts of [{csrf:''},{csrf:'wrong'},{session:'api-read'},{session:'api'},{session:'anonymous'},{origin:'http://alien.invalid'},{origin:null},{origin:'null'}]){
         const denied=await act(app,id,a.nodeId,'complete',first.confirmation,opts);
         assert.ok([401,403].includes(denied.status),JSON.stringify(denied.body));
     }
@@ -145,7 +252,11 @@ test('mounted read and POST enforce permissions, CSRF, exact session, operation,
     assert.equal(calls,0);
     const [pageOne,pageTwo]=await Promise.all([read(app,id),read(app,id)]);
     assert.equal(pageOne.body.nodes[0].confirmation,pageTwo.body.nodes[0].confirmation);
-    const results=await Promise.all([act(app,id,a.nodeId,'complete',first.confirmation),act(app,id,a.nodeId,'complete',first.confirmation)]);
+    const another=(await read(app,id,{session:'second'})).body.nodes[0];
+    assert.notEqual(another.confirmation,first.confirmation);
+    assert.equal((await act(app,id,a.nodeId,'complete',first.confirmation,{session:'second'})).body.reason,'CONFIRMATION_STALE');
+    const results=await Promise.all([act(app,id,a.nodeId,'complete',first.confirmation),
+        act(app,id,a.nodeId,'complete',another.confirmation,{session:'second'})]);
     assert.deepEqual(results.map(reply=>reply.body.reason).sort(),['APPLIED_LOCALLY','CONFIRMATION_STALE']);
     assert.equal(calls,1);
     assert.deepEqual(data.rows.get(id),original);

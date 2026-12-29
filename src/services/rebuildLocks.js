@@ -189,6 +189,8 @@ const releasingHealth=new Set(), healthPublication=Symbol('link-health publicati
 // so an already-open status session can close before any writer is dispatched.
 const pathReaders = new Set();
 let writerAdmissions = 0;
+const ordinaryRecoveryReaders = new Set();
+let healthAdmissions = 0;
 async function afterPathReaders(fn) {
     const flight = inFlight.begin('singleton-writer');
     writerAdmissions++;
@@ -921,10 +923,44 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
             if (!ownsNode() || (row !== null && (!Array.isArray(nodes) || writerRoster(nodes).includes(nodeKey(nodeId))))) throw blocked();
         } catch { throw blocked(); }
     }
-    return {run:(fn,options)=>afterPathReaders(()=>run(fn,options)),runLinkHealth:fn=>run(fn,undefined,healthPublication),
+    const recoveryLocallyIdle=nodeId=>writerAdmissions===0&&healthAdmissions===0&&(nodeId===undefined||!queues.has(nodeKey(nodeId)));
+    // Keep stock writer admission behind this node's entire recovery call.
+    // No singleton write: the path-reader gate and node queue are process-local,
+    // and DIRECT rechecks the same stage under its exclusive host flock.
+    async function withOrdinaryRecoveryNode(ids, work){
+        const [id]=writerRoster(ids);
+        if(ids.length!==1||healthAdmissions)throw error('REBUILD_BUSY');
+        const reader=withIdlePathSource(id,allowed=>work(()=>healthAdmissions===0&&allowed()));
+        ordinaryRecoveryReaders.add(reader);
+        try {
+            const result=await reader;
+            if(result===undefined)throw error('REBUILD_BUSY');
+            return result;
+        } finally { ordinaryRecoveryReaders.delete(reader); }
+    }
+    return {run:(fn,options)=>afterPathReaders(()=>run(fn,options)),async runLinkHealth(fn){
+        // Unlike topology writers, health can overlap other path readers.
+        // Drain only ordinary recovery before publishing a health sample.
+        healthAdmissions++;
+        try {
+            if(ordinaryRecoveryReaders.size)await Promise.allSettled(ordinaryRecoveryReaders);
+            return await run(fn,undefined,healthPublication);
+        } finally { healthAdmissions--; }
+    },
         async ordinaryRecoveryIdle(nodeId){
-            const idle=()=>writerAdmissions===0&&(nodeId===undefined||!queues.has(nodeKey(nodeId)));
-            return idle()&&await store.findOne({_id:rowId},{...lockRead,projection:{_id:1}})===null&&idle();
+            return recoveryLocallyIdle(nodeId)&&await store.findOne({_id:rowId},{...lockRead,projection:{_id:1}})===null&&recoveryLocallyIdle(nodeId);
+        },
+        withOrdinaryRecoveryNode,
+        async ordinaryRecoveryBlock(){
+            if(!recoveryLocallyIdle())return {reason:'WRITER_BUSY'};
+            const row=await store.findOne({_id:rowId},lockRead);
+            if(!recoveryLocallyIdle())return {reason:'WRITER_BUSY'};
+            if(row===null)return null;
+            if(row?._id===rowId&&active.has(row.token))return {reason:'WRITER_BUSY'};
+            if(row?._id===rowId&&row.allowStaleUnlock===true&&validGeneration(row.token)&&
+                row.heartbeat instanceof Date&&Number.isFinite(+row.heartbeat)&&Reflect.ownKeys(row).length===4)
+                return {reason:'STALE_UNLOCK_REQUIRED',unlockAt:+row.heartbeat+staleMs};
+            return {reason:'RETAINED_LOCK'};
         },
         runRestore:fn=>afterPathReaders(()=>runRestore(fn)),withIdlePathSource,status,unlock,releaseCutover,readInstallRecovery,assertAgentWriterAllowed,
         withMainCutoverRecovery,withMembershipRecovery,membershipActive:id=>activeMembership.has(id), resolveMongoOnly:mongoOnlyLocks.resolve};

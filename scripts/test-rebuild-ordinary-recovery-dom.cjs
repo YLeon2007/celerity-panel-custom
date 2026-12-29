@@ -76,7 +76,9 @@ async function fixture({ lang = 'en', storage = new Map(), token = csrf, mainten
             '[data-recovery-nodes]': nodes, '[data-recovery-read]': read })[selector];
         pane.append(operation, notice, nodes, read);
     }
-    journal.querySelector = selector => ({ tbody: body, '[data-operation-empty]': new Element('p'), '[data-ordinary-recovery]': pane })[selector];
+    const originalJournal = html.includes('data-original-journal') ? new Element('div') : null;
+    journal.querySelector = selector => ({ tbody: body, '[data-operation-empty]': new Element('p'), '[data-ordinary-recovery]': pane,
+        '[data-original-journal]': originalJournal })[selector];
     const calls = [], prompts = [];
     let recoveryGet, recoveryPost, consent = true, now = 0;
     const window = {
@@ -95,7 +97,8 @@ async function fixture({ lang = 'en', storage = new Map(), token = csrf, mainten
             assert.equal(mode, 'same-origin'); assert.equal(credentials, 'same-origin'); assert.equal(redirect, 'error');
             calls.push({ method, path, body: body && JSON.parse(body), csrf: headers['x-csrf-token'] });
             let reply;
-            if (path === '/api/cascade/rebuild/csrf-token' && method === 'GET') reply = response({ csrfRequired: true, csrfToken: csrf });
+            if (path === '/api/cascade/rebuild/ordinary-recovery' && method === 'GET') reply = await recoveryGet?.(path + parsed.search);
+            else if (path === '/api/cascade/rebuild/csrf-token' && method === 'GET') reply = response({ csrfRequired: true, csrfToken: csrf });
             else if (path === '/api/cascade/topology/deploy' && method === 'POST') {
                 assert.equal(headers['X-Rebuild-Operation-Id'], storage.get(key));
                 assert.equal(headers['X-Rebuild-Operation-Journal'], '1');
@@ -119,7 +122,7 @@ async function fixture({ lang = 'en', storage = new Map(), token = csrf, mainten
         headers: window.C3RebuildProgress.headers(id),
     });
     const open = () => { const button = get('rebuildPreviewJournal'); assert.ok(button && !button.hidden); button.click(); assert.ok(journal.open); };
-    return { window, storage, get, meter, meterButton, journal, pane, operation, read, nodes, notice, calls, prompts, open, recover, originalApply,
+    return { window, storage, get, meter, meterButton, journal, originalJournal, pane, operation, read, nodes, notice, calls, prompts, open, recover, originalApply,
         consent: value => { consent = value; }, posts: () => calls.filter(call => call.method === 'POST') };
 }
 
@@ -283,5 +286,51 @@ test('late observation and action replies do not cross journals; 404 and shared 
         if (another.pane) assert.equal(another.pane.hidden, true);
         assert.ok(!another.get('rebuildPreviewJournal') || another.get('rebuildPreviewJournal').hidden);
         assert.deepEqual(another.calls, []);
+    }
+});
+
+test('a new tab discovers operations without its old journal; names, statuses and read-only result survive a lost reply', async () => {
+    for (const lang of ['ru','en']) {
+        const ui=await fixture({lang}), id=randomUUID(), cursor=randomUUID(), directory='/api/cascade/rebuild/ordinary-recovery';
+        const row={nodeId:one,nodeName:'Relay One'}, at=Date.now(), confirmation=offer(one,'complete','LAUNCH_PROVED');
+        assert.equal(ui.storage.size,0);
+        assert.equal(ui.window.C3RebuildPreview.applyPending(),false);
+        const rows=ui.get('rebuildRecoveryDirectoryRows'), more=ui.get('rebuildRecoveryDirectoryMore');
+        let observed=0;
+        ui.recover(url=>{
+            if(url===directory)return response({operations:[{operationId:id,status:'running',updatedAt:at,nodes:[row]}],next:cursor});
+            if(url===`${directory}?after=${cursor}`)return response({operations:[],next:null});
+            assert.equal(url,target(id));
+            return response({operationId:id,status:'running',updatedAt:at,...(!observed&&{unlockAt:at+120000,waitUntil:at+3600000}),nodes:[
+                observed++?{...row,...confirmation}:{...row,state:'stop',reason:'STALE_UNLOCK_REQUIRED'},
+            ]});
+        },()=>{throw Error('fixture: response lost');});
+        const disclosure=ui.get('rebuildRecoveryDirectory');
+        assert.ok(disclosure);
+        disclosure.open=true;disclosure.dispatchEvent(new Event('toggle'));await tick();
+        assert.ok(rows.textContent.includes(`${row.nodeName} · ${copy(lang,'node').replace('{id}',one)}`));
+        assert.equal(rows.buttons[0].textContent,copy(lang,'inspect'));
+        assert.equal(more.hidden,false);
+        more.click();await tick();
+        assert.equal(ui.get('rebuildRecoveryDirectoryStatus').textContent,copy(lang,'directoryEmpty'));
+        ui.get('rebuildRecoveryDirectoryRead').click();await tick();
+        rows.buttons[0].click();await tick();
+        assert.equal(ui.journal.open,true);
+        assert.equal(ui.originalJournal.hidden,true);
+        assert.ok(ui.operation.textContent.includes(copy(lang,'recordRunning')));
+        assert.ok(ui.notice.textContent.includes(copy(lang,'unlockAt').split('{time}')[0]));
+        assert.equal(ui.nodes.buttons.length,0);
+        ui.read.click();await tick();
+        assert.equal(ui.nodes.buttons[0].textContent,copy(lang,'action.complete'));
+        await ui.nodes.buttons[0].click();await tick();
+        assert.ok(ui.prompts[0].includes(`${row.nodeName} (${one})`));
+        assert.ok(ui.nodes.textContent.includes(copy(lang,'state.unknown')));
+        ui.journal.close();await tick();
+        assert.equal(ui.originalJournal.hidden,false);
+        assert.equal(ui.pane.hidden,true);
+        rows.buttons[0].click();await tick();
+        assert.equal(ui.nodes.buttons.length,0);
+        assert.deepEqual(ui.posts().map(x=>x.path),[`${target(id)}/${one}/complete`]);
+        assert.equal(ui.storage.size,0);
     }
 });

@@ -1346,6 +1346,12 @@
     }
     const restoredKind = ['reserve-preparation', 'apply', 'delete'].find(kind => storedApplyId(kind));
     const observationOnly = document.getElementById?.('rebuildPreview')?.hasAttribute?.('data-observation-only');
+    if (!observationOnly) window.C3RebuildProgress?.bindOrdinaryRecoveryDirectory?.(cascadeJson, async () => {
+        const current = window._networkCsrfToken;
+        if (panelToken(current)) return current;
+        const {status,data} = await cascadeJson('/rebuild/csrf-token',{timeout:5000});
+        if (current === window._networkCsrfToken && status === 200 && data?.csrfRequired === true && panelToken(data.csrfToken)) return data.csrfToken;
+    });
     const restoredId = observationOnly ? null : storedApplyId(restoredKind);
     let applyAttempt = restoredId ? { id: restoredId, kind: restoredKind, unknown: true } : undefined;
     const applyPending = currentId => !!applyAttempt && (applyAttempt.unknown === true || currentId !== applyAttempt.id);

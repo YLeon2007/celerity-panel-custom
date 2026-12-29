@@ -180,4 +180,4 @@ function createProgress(save, now, { timed = false, monotonicNow, firstStep, set
 }
 
 module.exports = { mainSteps, resolveSteps, steps, kinds, statuses, results, errors, maxEvents, unit, initial,
-    projectStage, projectWork, sessionBinding, isSetupNodeId, createProgress };
+    projectStage, projectWork, sessionBinding, isSetupNodeId, createProgress, inventoryLabel:label };

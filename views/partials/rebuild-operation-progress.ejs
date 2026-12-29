@@ -25,6 +25,8 @@ progressWords.setupFileSize = t('nodes.setupFileSize');
 if (showOrdinaryApplyRecovery) {
     const words = progressWords.ordinaryRecovery = Object.fromEntries([
         'operation', 'node', 'reason', 'reading', 'sending', 'empty', 'unavailable', 'readFailed', 'refused',
+        'directory', 'directoryEmpty', 'inspect', 'more', 'lastUpdate', 'recordRunning', 'recordUnknown',
+        'waitUntil', 'unlockAt', 'retainedLock', 'writerBusy', 'claimed', 'pendingNote',
     ].map(key => [key, r(key)]));
     for (const [group, keys] of Object.entries({
         action: ['return', 'complete', 'restart'], confirm: ['return', 'complete', 'restart'],
@@ -43,6 +45,16 @@ if (maintenanceMode) {
 }
 %>
 <link rel="stylesheet" href="/css/rebuild-progress.css?v=9e735847cee481fd">
+<% if (showOrdinaryApplyRecovery) { %>
+<details id="rebuildRecoveryDirectory">
+    <summary><%= r('directory') %></summary>
+    <p><%= r('pendingNote') %></p>
+    <button type="button" class="btn btn-sm btn-outline" id="rebuildRecoveryDirectoryRead"><%= t('network.refresh') %></button>
+    <p id="rebuildRecoveryDirectoryStatus" role="status"></p>
+    <ul id="rebuildRecoveryDirectoryRows"></ul>
+    <button type="button" class="btn btn-sm btn-outline" id="rebuildRecoveryDirectoryMore" hidden><%= r('more') %></button>
+</details>
+<% } %>
 <aside id="rebuildOperationProgress" lang="<%= typeof lang === 'string' ? lang : 'en' %>" aria-label="<%= l('title') %>"
     data-words="<%= JSON.stringify(progressWords) %>"<% if (maintenanceMode) { %> data-maintenance="1"<% } %><% if (showOrdinaryApplyRecovery) { %> data-ordinary-apply-journal="1"<% } %> hidden>
     <div class="rebuild-progress-heading">
@@ -59,12 +71,14 @@ if (maintenanceMode) {
 </aside>
 <dialog id="rebuildOperationJournal" aria-labelledby="rebuildOperationJournalTitle">
     <h2 id="rebuildOperationJournalTitle"><%= l('journal') %></h2>
+    <div data-original-journal>
     <p data-operation-empty><%= l('empty') %></p>
     <div class="rebuild-progress-events" tabindex="0">
         <table hidden>
             <thead><tr><% for (const key of ['time', 'phase', 'node', 'outcome', 'errorColumn']) { %><th scope="col"><%= l(key) %></th><% } %></tr></thead>
             <tbody></tbody>
         </table>
+    </div>
     </div>
     <% if (showOrdinaryApplyRecovery) { %>
     <section data-ordinary-recovery hidden aria-labelledby="rebuildOrdinaryRecoveryTitle">
@@ -78,4 +92,4 @@ if (maintenanceMode) {
     <% } %>
     <form method="dialog"><button class="btn btn-outline" type="submit"><%= t('common.close') %></button></form>
 </dialog>
-<script src="/js/rebuild-operation-progress.js?v=cd8067f191b77863"></script>
+<script src="/js/rebuild-operation-progress.js?v=4e4a03788c33d73e"></script>
