@@ -16,6 +16,8 @@ from unittest.mock import patch
 import launcher as l
 import vm
 import vm_five_insert as insert
+import insert_history_model as history
+from insert_history_model import ProbeWindow, Sample
 import vm_guest as guest
 import vm_insert_timing as replay_timing
 
@@ -115,7 +117,7 @@ class InsertSerial(unittest.TestCase):
                 evidence = hashlib.sha256(f'synthetic-sample:{at}'.encode()).hexdigest()
                 known_flows.append(dict(kind='insert-flow', phase='apply-middle', lane=lane,
                                    status=status, path=list(path), evidenceSha256=evidence, observedNs=stamps[at]))
-                queue.put((lane, stamps[at]/1_000_000_000, insert.Sample(f'{at:032x}', path, status, evidence)))
+                queue.put((lane, stamps[at]/1_000_000_000, Sample(f'{at:032x}', path, status, evidence)))
 
         @contextmanager
         def open_samples(phase, deadline):
@@ -135,8 +137,8 @@ class InsertSerial(unittest.TestCase):
             return original_get(*args, **kwargs)
 
         def produce(ctx, _emit):
-            with patch.object(insert, 'time', SimpleNamespace(monotonic=lambda: clock[0])), patch.object(queue, 'get', get):
-                insert.ProbeWindow(open_samples, ctx.record)('apply-middle', old, new, write, 1001.0)
+            with patch.object(history, 'time', SimpleNamespace(monotonic=lambda: clock[0])), patch.object(queue, 'get', get):
+                ProbeWindow(open_samples, ctx.record)('apply-middle', old, new, write, 1001.0)
 
         journal = self.replay(produce)
         rows = [json.loads(line) for line in journal.splitlines()]

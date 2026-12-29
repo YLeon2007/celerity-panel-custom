@@ -8,6 +8,8 @@ import unittest
 from unittest.mock import patch
 
 import vm_five_insert as insert
+import insert_history_model as history
+from insert_history_model import ProbeWindow, Sample
 
 
 PHASE = 'apply-middle'
@@ -89,7 +91,7 @@ class RetainedMath(unittest.TestCase):
         def add(lane, at, path):
             nonlocal seq
             seq += 1
-            pending.append((lane, at, insert.Sample(f'{seq:032x}', path, 'ok' if path else 'miss', f'{seq:064x}')))
+            pending.append((lane, at, Sample(f'{seq:032x}', path, 'ok' if path else 'miss', f'{seq:064x}')))
 
         def get(*, timeout):
             nonlocal now
@@ -114,8 +116,8 @@ class RetainedMath(unittest.TestCase):
             for at, (lane, path) in enumerate(after.items(), 20):
                 add(lane, at, path)
 
-        with patch.object(insert, 'time', SimpleNamespace(monotonic=lambda: now)):
-            insert.ProbeWindow(source, events.append)(PHASE, LANES, after, write, 30)
+        with patch.object(history, 'time', SimpleNamespace(monotonic=lambda: now)):
+            ProbeWindow(source, events.append)(PHASE, LANES, after, write, 30)
         self.assertEqual(writes, [4])
         self.assertEqual(self.recompute(json.loads(json.dumps(events)), PHASE), {
             'default': [dict(boundsNs=[n*NS for n in (2,5,19,20)], missSampleSpanNs=14*NS,

@@ -55,12 +55,13 @@ class _StockWire:
     The base PanelSession lacks precheck and strict framing for ordinary links.
     Borrow its lease, CSRF/session binding and write fence, not its transport.
     """
-    def __init__(self, session, *, fixed_precheck=False):
+    def __init__(self, session, *, fixed_precheck=False, absolute_budget=False):
         self.session = session
         self.operations = set()
         self.wrote = False
         self.check = session.check
         self.fixed_precheck = fixed_precheck
+        self.absolute_budget = absolute_budget
 
     def fence(self):
         self.session._unknown |= self.wrote
@@ -116,6 +117,21 @@ class _StockWire:
             s._operations.add(op)
             self.operations.add(op)
             self.wrote = True
+        if self.absolute_budget:
+            # Native insertion keeps length-only JSON for links and journals;
+            # reuse the fixed reader so each socket operation uses time left.
+            try:
+                status, _, raw = panel_wire._fixed_http_request(method,path,timeout,headers,data,wizard=False,
+                    identity_json=True,length_only=True,deadline=deadline,
+                    on_dispatch=None if after_send is None else lambda:_run_hook(after_send),
+                    on_reply=None if after_reply is None else lambda start:_run_hook(after_reply,start))
+            except panel_wire._FixedHTTPRefusal as exc:
+                code = str(exc).removeprefix('PANEL_')
+                raise Hold('HTTP_CONTENT_TYPE' if code=='HTTP_JSON' else code) from None
+            need(status==200,'HTTP_STATUS_'+str(status))
+            reply = json.loads(raw,object_pairs_hook=self.unique,parse_constant=self.bad_constant)
+            need(time.monotonic()<deadline,'HTTP_DEADLINE')
+            return reply
         conn = http.client.HTTPConnection(panel_wire.LO, panel_wire.PORTS['panel'], timeout=timeout)
         try:
             conn.request(method, path, data, headers)

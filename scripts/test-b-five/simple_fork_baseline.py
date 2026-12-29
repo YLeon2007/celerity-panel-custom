@@ -157,7 +157,8 @@ class _Book:
     def note(self, phase, **public):
         self.record({'phase': phase, **public})
 
-    def _wire(self, phase, method, path, *, expect=200, body=None, operation=None, tag=None, cap=10):
+    def _wire(self, phase, method, path, *, expect=200, body=None, operation=None, tag=None, cap=10,
+              before_dispatch=None):
         """Reuse the original P connector/owner/ledger without widening PanelSession.
 
         Header extension is only If-Match on a previously enrolled card's first
@@ -206,6 +207,10 @@ class _Book:
                 need(not session._unknown, 'WIRE_UNKNOWN')
                 sent = method, path, hashlib.sha256(raw or b'').digest()
                 need(sent not in session._spent and operation not in session._operations, 'WIRE_REPLAY')
+                if before_dispatch is not None:
+                    need(phase == 'profile-snapshot' and path == SNAPSHOT, 'WIRE_SCOPE')
+                    before_dispatch()
+                    budget = self.left(scaled(cap))
                 session._spent.add(sent)
                 if operation is not None:
                     session._operations.add(operation)
@@ -655,8 +660,8 @@ def prepare(session, identify, private_key, readback, *, geo_target, default_tar
         raise Hold('SIMPLE_FORK_BASELINE_LOCAL') from None
 
 
-def capture_snapshot(session, baseline, readback, *, timeout=100, record=lambda _: None):
-    """Stock applied-profile capture after any R1 setup, before the active PPP window.
+def capture_snapshot(session, baseline, readback, *, timeout=100, record=lambda _: None, before_dispatch=None):
+    """Stock applied-profile capture after R1 setup; insertion may fence the send.
 
     The returned Baseline may issue Enrollment. Only the same acknowledged
     session and exact anchor may submit the capture; no repair or retry.
@@ -669,7 +674,8 @@ def capture_snapshot(session, baseline, readback, *, timeout=100, record=lambda 
     book.committed_anchor = p.anchor
     session._simple_fork_profile_capture_spent = True
     try:
-        ack = book._wire('profile-snapshot', 'POST', SNAPSHOT, body={'linkId': p.anchor}, cap=90)
+        hooks = {} if before_dispatch is None else {'before_dispatch':before_dispatch}
+        ack = book._wire('profile-snapshot', 'POST', SNAPSHOT, body={'linkId': p.anchor}, cap=90, **hooks)
         need(ack == {'status': 'prepared'}, 'SNAPSHOT_ACK')
         read = book.snapshot()
         by_id = {r.get('id'): r for r in read['links'] if type(r) is dict}

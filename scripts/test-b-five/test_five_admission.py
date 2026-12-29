@@ -94,12 +94,13 @@ class AdmissionTests(unittest.TestCase):
                     l.launch(COMMIT, TREE, 'test-b', 'vm', exercise=exercise)
         self.assertEqual(list(self.spent.iterdir()), [])
 
-    def test_insert_with_matching_fixture_main_still_does_not_reach_spend_or_runtime(self):
-        self.publish(l.VM_FIVE_INSERT)
-        with patch.object(l, '_launch', side_effect=AssertionError('entered runtime or spend')):
-            with self.assertRaisesRegex(l.Hold, '^FIVE_INSERT_NATIVE_SAMPLER_NOT_QUALIFIED$'):
-                l.launch(COMMIT, TREE, 'test-b', 'vm', exercise=l.VM_FIVE_INSERT)
-        self.assertEqual(list(self.spent.iterdir()), [])
+    def test_insert_checks_committed_roster_before_claim_even_with_a_matching_main(self):
+        with patch.object(a,'read_main',return_value=object()), patch.object(a,'ensure_unspent'), \
+                patch.object(l,'_five_source_blobs',side_effect=l.Hold('VM_FIVE_ROSTER')), \
+                patch.object(a,'claim',side_effect=AssertionError('entered spend')):
+            with self.assertRaisesRegex(l.Hold, '^VM_FIVE_ROSTER$'):
+                l._five_preflight(COMMIT,TREE,l.VM_FIVE_INSERT,1,a,a.read_main())
+        self.assertEqual(list(self.spent.iterdir()),[])
 
     def test_cli_rejects_overlays_before_reading_caller_paths(self):
         for exercise in a.EXERCISES:

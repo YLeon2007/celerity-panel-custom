@@ -1099,6 +1099,9 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None,
             _wait(link_end, gate, fifo, bool)
             need(_ipsec_ready(link_end), 'IPSEC_NOT_READY')
             record({'kind':'fork-ppp-lac-connect-intent'})
+            if insertion:
+                dial_started = time.monotonic()
+                hard_end = _insertion_ppp_end(dial_started,deadline)
             try:
                 _native(link_end, 4, '/usr/sbin/xl2tpd-control', '-c', str(WORK/'control'), 'connect-lac', LOGIN)
             except Hold as fault:
@@ -1119,7 +1122,7 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None,
 
             def check(end=deadline):
                 gate()
-                end = min(end, deadline)
+                end = min(end,hard_end if insertion else deadline)
                 if insertion:
                     observer.drain(events, link[0], 'ppp0')
                     observer.process_live(pidfd)
@@ -1144,7 +1147,7 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None,
                     observer.process_live(pidfd)
                     _remaining(end, 1)
             check()
-            yield (check,epoch) if insertion else check
+            yield (check,epoch,hard_end) if insertion else check
             check()
     # Known local teardown only. Any missing start ACK or lost ownership is a
     # HOLD and leaves the original VM owner responsible for disposal.
@@ -1849,16 +1852,34 @@ class _FiveOrdinary:
             wire.record({'kind':'five-chap-complete','nodeId':wire.node,**proof})
 
 
+INSERT_PPP_PHASES = (('save-priority','apply-priority'),('save-tail','apply-tail'),
+                     ('save-middle','apply-middle'),(None,'delete-old'))
+INSERT_CHECKPOINT_SECONDS = 8
+INSERT_CLEANUP_SECONDS = 15
+INSERT_PPP_LABELS = ('census-before','census-after','before-capture','after-capture',
+                     *(label for save,phase in INSERT_PPP_PHASES for label in
+                       (('dispatch-'+save,) if save else ()) +
+                       ('dispatch-preview-'+phase,'before-'+phase,'dispatch-'+phase,'after-'+phase)),
+                     'cut-during','cut-restored','verified')
+
+
+def _insertion_ppp_end(dial_started,deadline):
+    # Observer lifetime, not the preparation/installer timeout. Capture once
+    # at the original dial; starting SSH cannot renew PPP's local deadline.
+    return min(deadline,dial_started+scaled(observer.MAX_SECONDS))
+
+
 class _InsertionWatch:
     """Owner-thread fences only. Neither the panel nor the R1 pipe is lent to a sampler."""
     def __init__(self, check, epoch, r1, wire, end, accounts):
         self.check, self.epoch, self.r1, self.wire = check, epoch, r1, wire
         self.end, self.accounts = end, accounts
+        self.identity_sha256 = None
 
     def checkpoint(self, label, deadline):
-        end = min(deadline, self.end)
+        end = min(deadline, self.end, time.monotonic()+scaled(INSERT_CHECKPOINT_SECONDS))
         self.check(end)
-        ids = self.r1.checkpoint(label)['identity']['l2tp']['ids']
+        ids = self.r1.checkpoint(label,deadline=end)['identity']['l2tp']['ids']
         need(tuple(ids) == self.epoch.ids[2:] + self.epoch.ids[:2], 'INSERT_RECIPROCAL_L2TP')
         self.check(end)
 
@@ -1880,7 +1901,7 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
     readback must be the independent majority_reader below (separate original
     mongod owner gate). Yield the LAC checker and the frozen R1 install policy.
     Insertion instead yields the original two-ended watch through Capture and
-    the insert windows, then holds before any unqualified teardown writes.
+    insertion, cut and restoration; no product teardown writes follow.
     Caller's reaction to failure is HOLD + guest disposal.
     Secrets stay in local process memory, stock HTTPS/HTTP loopback request or
     guest-only IPC; the R1 installer has its own stock credential store.
@@ -1950,17 +1971,18 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
                                                **({'insertion':True} if insertion else {})))
             del psk
             if insertion:
-                check, epoch = dial
-                phases = (('save-priority','apply-priority'),('save-tail','apply-tail'),
-                          ('save-middle','apply-middle'),(None,'delete-old'))
-                labels = ('census-before','census-after','before-capture','after-capture',
-                          *(label for save,phase in phases for label in
-                            (('before-'+save,) if save else ()) +
-                            ('before-preview-'+phase,'before-'+phase,'after-'+phase)), 'verified')
-                seconds = runner.bounded_window_seconds(deadline-time.monotonic())
-                watch_end = time.monotonic()+seconds
+                check, epoch, hard_end = dial
+                watch_end = hard_end-scaled(INSERT_CLEANUP_SECONDS)
+                seconds = runner.bounded_window_seconds(hard_end-time.monotonic())
+                need(seconds > scaled(INSERT_CLEANUP_SECONDS), 'INSERT_WINDOW_BUDGET')
+                # Bind before the active census, including its HTTP POST and
+                # the two stock R1 target reads, not only before Window.run.
+                # Enter after the dial so this cap unwinds before local LAC
+                # cleanup needs the original owner gate to retain its receipt.
+                cleanup.enter_context(session.five_insert_work(owner=baseline,deadline=watch_end))
+                lifecycle.deadline = min(lifecycle.deadline,watch_end)
                 with runner.window_from_substrate(gate, r1_source, r1_source_sha256, prep.runtime,
-                                                  labels=labels, seconds=seconds) as r1:
+                                                  labels=INSERT_PPP_LABELS, seconds=seconds, deadline=watch_end) as r1:
                     five.one(r1,lambda: check(watch_end))
                     five.require_clean()
                     need(five.active_verified, 'INSERT_CENSUS')
@@ -1975,10 +1997,22 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
                         caller_failure = exc
                         raise
                     watch.checkpoint('verified', watch_end)
-                record({'kind':'fork-ppp-r1-opening-verified','nodeId':node,'observation':r1.receipt()})
-                # This source slice ends after the insertion's old-link DELETE.
-                # No native positive block proof for the remaining chain teardown.
-                raise Hold('FORK_PPP_INSERT_TEARDOWN_NOT_QUALIFIED')
+                check(watch_end)
+                receipt = r1.receipt()
+                checkpoints = receipt['checkpoints']
+                from dataclasses import asdict
+                r1_epoch = checkpoints[0]['identity']
+                proof = dict(kind='five-insert-ppp-identity', pBoot=prep.p_boot, r1Boot=checkpoints[0]['boot'],
+                             p=asdict(epoch), r1=r1_epoch, r1SourceSha256=receipt['sourceSha256'],
+                             sshExit=receipt['sshExit'], callerIntentNs=receipt['callerIntentNs'],
+                             callerJoinedNs=receipt['callerJoinedNs'],
+                             checkpoints=[{k:row[k] for k in ('label','guestNs','callerBeforeNs','callerAfterNs')}
+                                          for row in checkpoints])
+                raw = json.dumps(proof,sort_keys=True,separators=(',', ':')).encode()
+                watch.identity_sha256 = stock.sha(raw)
+                retain(watch.identity_sha256,raw)
+                record({'kind':'fork-ppp-r1-opening-verified','nodeId':node,'observation':receipt})
+                return  # local LAC cleanup only; no five.finish()/Remove/re-dial
             check = dial
             # Separate R1 read-only process: validate stock xl2tpd/pppd and the
             # kernel socket+interface+IPV4 PASS link. Never infer it from P.

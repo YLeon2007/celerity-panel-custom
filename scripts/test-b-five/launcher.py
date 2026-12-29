@@ -397,8 +397,8 @@ def launch(commit, tree, mode, backend='oci', *, exercise=None, pins=None):
     import five_admission as admission
     try:
         opening = admission.read_main(commit, tree, backend, exercise)
-        # Do not burn a MAIN slot on an exercise lacking native lane evidence.
-        need(exercise != VM_FIVE_INSERT, 'FIVE_INSERT_NATIVE_SAMPLER_NOT_QUALIFIED')
+        # _launch reopens the same MAIN file and checks the full committed
+        # source roster and exact input pins before creating a one-shot claim.
         return _launch(commit, tree, mode, backend, exercise=exercise, five=(admission, opening))
     except admission.Refusal as exc:
         raise Hold(str(exc)) from exc

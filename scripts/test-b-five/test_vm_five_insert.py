@@ -19,6 +19,7 @@ import launcher
 import topology_window as stock
 import vm_fabric as fabric
 import vm_five_insert as insert
+from insert_history_model import ProbeWindow, Sample
 import vm_fork_traffic as traffic
 import vm_guest as guest
 import vm_prepare as prep
@@ -108,7 +109,7 @@ class SeedScope(unittest.TestCase):
             with self.subTest(members=len(row)), self.assertRaisesRegex(RuntimeError, '^SEED_FIVE_ROSTER$'):
                 guest.seed_destinations('P', row)
 
-    def test_insert_guest_dispatch_reaches_existing_hold_before_any_panel_action(self):
+    def test_insert_guest_dispatch_checks_full_sources_before_panel_action(self):
         # Only bootstrap modules and the staged P sources are importable.
         # Use the real source reader/dispatcher; model only seed-file owner UID.
         code = '''
@@ -145,7 +146,7 @@ assert not {'launcher', 'vm_fabric'}.intersection(sys.modules)
                 target = stage/name.removeprefix('exercise-')
                 target.write_bytes(data)
                 target.chmod(0o400)
-            for expected in ('FIVE_INSERT_NATIVE_SAMPLER_NOT_QUALIFIED', 'PANEL_ACTIVATION_INSERT_SCOPE'):
+            for expected in ('FIVE_INSERT_ACTIVATION_SCOPE', 'PANEL_ACTIVATION_INSERT_SCOPE'):
                 with self.subTest(expected=expected):
                     proc = subprocess.run(['/usr/bin/python3','-IB','-c', code, str(self.root), temp, expected],
                                           env={'PATH':'/usr/bin:/bin','LC_ALL':'C.UTF-8'}, capture_output=True, timeout=4)
@@ -316,7 +317,7 @@ class WindowTest(unittest.TestCase):
                     if ppp_fault=='direct' and path==('R1','R2','B'):
                         path = ('R1',)
                 status = 'miss' if miss else 'ok'
-                stream.put((lane,time.monotonic(),insert.Sample(uuid4().hex,() if miss else path,status,'2'*64)))
+                stream.put((lane,time.monotonic(),Sample(uuid4().hex,() if miss else path,status,'2'*64)))
 
         def sample(phase,before,after,write,deadline):
             @contextmanager
@@ -326,7 +327,7 @@ class WindowTest(unittest.TestCase):
 
             # The queued offline observations model one transient miss per lane.
             # Supply settled samples no earlier than the writer's final clock read.
-            joined = insert.ProbeWindow(open_samples,events.append)
+            joined = ProbeWindow(open_samples,events.append)
             original_get = stream.get
             post = False
 
@@ -435,6 +436,6 @@ class WindowTest(unittest.TestCase):
         self.assertEqual(len([r for r in m.calls if r[0]=='DELETE']),2)
         self.assertTrue(m.calls[-1][1].startswith(stock.PRECHECK))
 
-    def test_no_native_sampler_means_no_activation(self):
-        with self.assertRaisesRegex(insert.Hold,'NATIVE_SAMPLER_NOT_QUALIFIED'):
+    def test_missing_native_context_means_no_activation(self):
+        with self.assertRaisesRegex(insert.Hold,'ACTIVATION_SCOPE'):
             insert.activate(None,None)

@@ -66,8 +66,10 @@ class Checkpoints:
         ppp.need(remaining > 0, 'PPP_CALLER_TIMEOUT')
         return remaining
 
-    def _line(self):
+    def _line(self, deadline=None):
         end = min(self._deadline, time.monotonic()+scaled(35))
+        if deadline is not None:
+            end = min(end, deadline)
         while b'\n' not in self._buf:
             self._gate()
             remaining = end-time.monotonic()
@@ -78,17 +80,25 @@ class Checkpoints:
             ppp.need(chunk, 'PPP_SSH_EOF')
             self._buf.extend(chunk)
             ppp.need(len(self._buf) <= ppp.MAX_FRAME, 'PPP_SSH_FRAME_LIMIT')
+        if deadline is not None:
+            ppp.need(time.monotonic() < end, 'PPP_CALLER_TIMEOUT')
         line, rest = self._buf.split(b'\n', 1)
         self._buf = rest
         return line
 
-    def _checkpoint(self, label, action=None):
+    def _checkpoint(self, label, action=None, deadline=None):
         self._gate()
         before = time.monotonic_ns()
         if action is not None:
-            self._proc.stdin.write(action)
+            if deadline is not None:
+                left = min(deadline,self._deadline)-time.monotonic()
+                ppp.need(left > 0 and select.select([], [self._proc.stdin], [], left)[1], 'PPP_CALLER_TIMEOUT')
+                ppp.need(time.monotonic() < min(deadline,self._deadline), 'PPP_CALLER_TIMEOUT')
+            written = self._proc.stdin.write(action)
+            if deadline is not None:
+                ppp.need(written == len(action), 'PPP_SSH_FRAME')
         try:
-            row = json.loads(self._line())
+            row = json.loads(self._line() if deadline is None else self._line(deadline))
         except (ValueError, UnicodeError):
             raise ppp.Hold('PPP_SSH_FRAME') from None
         now = time.monotonic_ns()
@@ -110,16 +120,19 @@ class Checkpoints:
         if self._rows:
             ppp.assert_same(self._rows[0]['identity'], row['identity'])
         self._gate()
+        if deadline is not None:
+            ppp.need(time.monotonic() < min(deadline,self._deadline), 'PPP_CALLER_TIMEOUT')
         row = {**row, 'callerBeforeNs': before, 'callerAfterNs': now}
         self._rows.append(row)
         return deepcopy(row)
 
-    def checkpoint(self, label):
+    def checkpoint(self, label, *, deadline=None):
         i = len(self._rows)-1
         ppp.need(self._exit is None and not self._failed and 0 <= i < len(self._labels) and self._labels[i] == label,
                  'PPP_CALLER_LABEL')
         self._failed = True  # Poison the window on a lost or refused ACK, even if the caller catches it.
-        row = self._checkpoint(label, b'MARK '+label.encode()+b'\n')
+        row = self._checkpoint(label, b'MARK '+label.encode()+b'\n', **(
+            {'deadline':deadline} if deadline is not None else {}))
         self._failed = False
         return row
 
@@ -164,7 +177,7 @@ def validate_identity(row, iface):
 
 
 @contextmanager
-def window(gate, source, pin, *, boot, dmi, labels, iface='ppp0', seconds=180):
+def window(gate, source, pin, *, boot, dmi, labels, iface='ppp0', seconds=180, deadline=None):
     """On P, use the existing pinned SSH route. Call checkpoint around each
     already-authorized operation; publish receipt only after clean context exit.
     Callers are responsible for the expected label/operation roster and traffic.
@@ -175,7 +188,9 @@ def window(gate, source, pin, *, boot, dmi, labels, iface='ppp0', seconds=180):
     nonce = uuid4().hex
     argv = ssh_command(source, pin, nonce, boot, dmi, iface, seconds)
     gate()
-    deadline = time.monotonic() + seconds
+    opened = time.monotonic()
+    deadline = opened+seconds if deadline is None else min(deadline,opened+seconds)
+    ppp.need(deadline > opened, 'PPP_CALLER_TIMEOUT')
     with sp.Popen(argv, env=ENV, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.DEVNULL, bufsize=0) as proc:
         session = Checkpoints(proc, gate, nonce, boot, dmi, iface, deadline, labels, pin)
         try:

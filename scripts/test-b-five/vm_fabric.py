@@ -11,8 +11,12 @@ from vm_timing import TEST_TUNNEL_PORTS, max_cut_seconds
 
 PRIMARY_PAIRS = {frozenset(('R1', other)) for other in ('P', 'A', 'B')}
 INSERT_TAIL_PORT, INSERT_MIDDLE_PORT = 25104, 25105
-INSERT_CARRIERS = {INSERT_TAIL_PORT: ('B', 'R2'), INSERT_MIDDLE_PORT: ('R2', 'R1')}
-_INSERT_WIRES = {25101: ('R1','P'), 25102: ('B','R1'), 25103: ('A','R1'), **INSERT_CARRIERS}
+INSERT_MIDDLE_CARRIER = ('R2', 'R1', INSERT_MIDDLE_PORT)
+INSERT_OLD_CARRIER = ('B', 'R1', 25102)
+INSERT_CARRIERS = {INSERT_TAIL_PORT: ('B', 'R2'), INSERT_MIDDLE_PORT: INSERT_MIDDLE_CARRIER[:2]}
+_INSERT_WIRES = {25101: ('R1','P'), INSERT_OLD_CARRIER[2]: INSERT_OLD_CARRIER[:2],
+                 25103: ('A','R1'), **INSERT_CARRIERS}
+INSERT_POST_DELETE_CARRIERS = tuple((*pair, port) for port,pair in _INSERT_WIRES.items() if port != INSERT_OLD_CARRIER[2])
 MAX_CUT_SECONDS = max_cut_seconds()
 
 
@@ -35,7 +39,8 @@ def mac(role):
 
 class Fabric:
     def __init__(self, *, exercise=None):
-        self._insert = exercise == 'five-insert'
+        self._insert = exercise == l.VM_FIVE_INSERT
+        self._ordinary = exercise == l.VM_FIVE_ORDINARY
         self._ports, self._guest = {}, {}
         self._mac = {r: bytes.fromhex(mac(r).replace(':', '')) for r in l.ROLES}
         self._by_mac = {m: r for r, m in self._mac.items()}
@@ -94,8 +99,9 @@ class Fabric:
         not Xray failover, TCP payload, PPP, or production state.
         """
         pair = frozenset((dialer, listener))
-        # Insertion is an ordinary Apply/DELETE exercise, never a fault lane.
-        l.need(not self._insert and pair in PRIMARY_PAIRS and type(port) is int and port in TEST_TUNNEL_PORTS and
+        scope = ((dialer, listener, port) == INSERT_MIDDLE_CARRIER if self._insert else
+                 not self._ordinary and pair in PRIMARY_PAIRS)
+        l.need(scope and type(port) is int and port in TEST_TUNNEL_PORTS and
                type(seconds) in (int, float) and 0.01 <= seconds <= MAX_CUT_SECONDS, 'FABRIC_CUT_SCOPE')
         with self._lock:
             self._check_switch()

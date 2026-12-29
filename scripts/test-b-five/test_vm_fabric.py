@@ -9,7 +9,7 @@ import unittest
 
 import launcher as l
 import vm
-from vm_fabric import Fabric, mac
+from vm_fabric import Fabric, MAX_CUT_SECONDS, mac
 
 
 def frame(source, target, protocol=b'\x08\x00'):
@@ -25,6 +25,45 @@ def ipv4(source, target, sport, dport, proto=6, fragment=0, source_ip=None):
 
 
 class FabricTests(unittest.TestCase):
+    def test_insert_watchdog_expires_with_scope_still_open_and_counts_ambiguous_tcp(self):
+        with (Fabric(exercise=l.VM_FIVE_INSERT) as fabric, fabric.take('R2') as r2,
+              fabric.take('R1') as r1):
+            r1.settimeout(.5)
+            target = ipv4('R2','R1',43105,25105)
+            for dialer,listener,port,seconds in (('R1','R2',25105,1), ('B','R2',25104,1),
+                                                   ('R2','R1',25105,MAX_CUT_SECONDS+.01)):
+                with self.assertRaisesRegex(l.Hold,'^FABRIC_CUT_SCOPE$'):
+                    with fabric.cut_carrier(dialer,listener,port,seconds=seconds):
+                        self.fail('wrong insertion cut')
+            with self.assertRaisesRegex(RuntimeError,'^caller abort$'):
+                with fabric.cut_carrier('R2','R1',25105,seconds=.25) as observe:
+                    start = observe()
+                    self.assertTrue(start['active'])
+                    # Invalid TCP header size, but valid enough for the ordinary
+                    # insert allowlist; pass it and mark the cut count ambiguous.
+                    invalid = target[:46] + b'\x40' + target[47:]
+                    r2.send(target)
+                    r2.send(invalid)
+                    self.assertEqual(r1.recv(2048),invalid)
+                    self.assertEqual(observe()['ambiguousTCP'],1)
+                    self.assertEqual(observe()['drops']['dialerToListener'],1)
+                    time.sleep(max(0,(start['expiresNs']-time.monotonic_ns())/1e9))
+                    self.assertFalse(observe()['active'])
+                    self.assertIsNone(observe()['releaseRequestedNs'])
+                    r2.send(target)
+                    self.assertEqual(r1.recv(2048),target)
+                    raise RuntimeError('caller abort')
+            self.assertGreaterEqual(observe()['releaseRequestedNs'],start['expiresNs'])
+            with self.assertRaisesRegex(l.Hold,'^FABRIC_CUT_SPENT$'):
+                with fabric.cut_carrier('R2','R1',25105,seconds=.25):
+                    self.fail('watchdog expiry reopened authority')
+
+    def test_ordinary_fabric_does_not_admit_cuts(self):
+        with Fabric(exercise=l.VM_FIVE_ORDINARY) as fabric:
+            with self.assertRaisesRegex(l.Hold,'^FABRIC_CUT_SCOPE$'):
+                with fabric.cut_carrier('R1','P',25101,seconds=1):
+                    self.fail('ordinary must not admit a physical cut')
+
     def test_insert_forwards_only_stock_p_r1_ike_tuples(self):
         with Fabric(exercise=l.VM_FIVE_INSERT) as fabric, fabric.take('P') as p, fabric.take('R1') as r, fabric.take('A') as a:
             for endpoint in (p, r, a):

@@ -68,6 +68,9 @@ LOG_CHUNK = 2048
 RPC_WAIT_SECONDS = 5
 EVIDENCE_MAX = 32*1024
 EVIDENCE_COUNT = 1024
+INSERT_SAMPLE_FIELDS = {'kind','lane','nonce','path','epoch'}
+INSERT_ORIGIN_FIELDS = {'origin','tlsSha256','access','rawWindowSha256'}
+INSERT_ATTEMPT_FIELDS = {'host','target','arm','finish','attempt'}
 EVIDENCE_KEYS = {
     'listener': {'kind','challenge','linkId','leg','listener','dialer'},
     'enrollment': {'kind','challenge','roles','marks','nativeApiSha256','noBalancerReply','controllerPin','controllerProbe','originReadiness'},
@@ -85,8 +88,23 @@ EVIDENCE_KEYS = {
                           'requestedUs','sigtermUs','stoppedUs','observedUs','failure','snapshots'},
     'r2-card-preparation': {'kind','nodeId','anchorLinkId','baselineOperationId','observationOperationId',
                             'previewOperationId','operationId','before','after','r1'},
+    'five-insert-inventory': {'kind','cards','native','links','pppIdentity'},
+    'five-insert-cut-arm': {'kind','operationId','deletedLinkId','middleLinkId','inventorySha256'},
+    'five-insert-subscriber': INSERT_SAMPLE_FIELDS | INSERT_ORIGIN_FIELDS,
+    'five-insert-ppp': INSERT_SAMPLE_FIELDS | INSERT_ORIGIN_FIELDS | INSERT_ATTEMPT_FIELDS | {'rpFilter'},
+    'five-insert-blocked': INSERT_SAMPLE_FIELDS | INSERT_ATTEMPT_FIELDS,
+    'five-insert-no-direct-b': {'kind','boot','wires','r1Main'},
+    'five-insert-point': {'kind','label','samples'},
+    'five-insert-write': {'kind','phase','operationId','linkId','beforeSha256','afterSha256',
+                          'dispatchNs','sentNs','replyReadNs','settledNs','upperBoundNs'},
+    'five-insert-ppp-identity': {'kind','pBoot','r1Boot','p','r1','r1SourceSha256','sshExit',
+                                 'callerIntentNs','callerJoinedNs','checkpoints'},
 }
+INSERT_EVIDENCE_KINDS = frozenset(k for k in EVIDENCE_KEYS if k.startswith('five-insert-'))
+INSERT_DELETE_CONFIRMED = 'insert-delete-confirmed'
+INSERT_MIDDLE_CARRIER = ('R2','R1',25105)  # the insert P seed does not carry vm_fabric.py
 BOOT_ID = r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}'
+INSERT_DELETE_OPERATION = r'[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}'
 NONCE = r'[a-f0-9]{32}'
 SHA = r'[a-f0-9]{64}'
 R1_SNAPSHOT_UNITS = ('xl2tpd.service', 'strongswan-starter.service')
@@ -264,8 +282,38 @@ def check_evidence(pin, raw):
     need(literal(SHA, pin) and type(raw) is bytes and 0 < len(raw) <= EVIDENCE_MAX and
          hashlib.sha256(raw).hexdigest() == pin, 'PANEL_ACTIVATION_EVIDENCE_PIN')
     proof = json.loads(raw)
-    need(type(proof) is dict and type(proof.get('kind')) is str and proof.get('kind') in EVIDENCE_KEYS and
-         proof.keys() == EVIDENCE_KEYS[proof['kind']], 'PANEL_ACTIVATION_EVIDENCE_SHAPE')
+    need(type(proof) is dict and type(proof.get('kind')) is str and proof['kind'] in EVIDENCE_KEYS,
+         'PANEL_ACTIVATION_EVIDENCE_SHAPE')
+    kind = proof['kind']
+    insert_evidence = kind in INSERT_EVIDENCE_KINDS
+    extra = {'rpFilter'} if kind == 'five-insert-blocked' and proof.get('lane') == 'ppp' else set()
+    need(proof.keys() == EVIDENCE_KEYS[kind] | extra, 'PANEL_ACTIVATION_EVIDENCE_SHAPE')
+    if insert_evidence:
+        def unique(pairs):
+            row = dict(pairs)
+            need(len(row) == len(pairs), 'PANEL_ACTIVATION_EVIDENCE_SHAPE')
+            return row
+        proof = json.loads(raw, object_pairs_hook=unique)
+    if kind == 'five-insert-cut-arm':
+        need(literal(INSERT_DELETE_OPERATION, proof['operationId']) and
+             all(literal(r'[a-f0-9]{24}', proof[k]) for k in ('deletedLinkId','middleLinkId')) and
+             proof['deletedLinkId'] != proof['middleLinkId'] and literal(SHA, proof['inventorySha256']),
+             'PANEL_ACTIVATION_INSERT_ARM')
+        return kind
+    attempt = None
+    if kind in ('five-insert-subscriber','five-insert-ppp','five-insert-blocked'):
+        lanes = {'five-insert-subscriber':('default','geo'), 'five-insert-ppp':('ppp',),
+                 'five-insert-blocked':('default','ppp')}
+        need(proof['lane'] in lanes[kind] and literal(NONCE,proof['nonce']) and
+             (proof['path'] == [] if kind == 'five-insert-blocked' else literal(SHA, proof['tlsSha256'])),
+             'PANEL_ACTIVATION_EVIDENCE_SHAPE')
+        if 'attempt' in proof:
+            attempt = proof['attempt']
+            need(type(attempt) is dict and
+                 attempt.keys() == {'transport','source','stage','tcp','error','tlsPayloadSent','refusal'} and
+                 attempt['transport'] == ('tcp-ppp0' if proof['lane']=='ppp' else 'stock-vless-socks') and
+                 (attempt['tlsPayloadSent'] is None or type(attempt['tlsPayloadSent']) is int and
+                  0 <= attempt['tlsPayloadSent'] < 2**64), 'PANEL_ACTIVATION_EVIDENCE_SHAPE')
     if proof['kind'] == 'r2-card-preparation':
         before, after = proof['before'], proof['after']
         ops = [proof[k] for k in ('baselineOperationId','observationOperationId','previewOperationId','operationId')]
@@ -388,7 +436,11 @@ def check_evidence(pin, raw):
     while fields:
         value = fields.pop()
         if type(value) is dict:
-            need(all(not re.search(r'pass(word)?|private|secret|cookie|csrf|authorization|credential|payload|^data$', k, re.I)
+            pattern = r'pass(word)?|private|secret|cookie|csrf|authorization|credential|payload|^data$'
+            if insert_evidence:
+                pattern += r'|token|uuid|^uri$|^key$|^raw$'
+            # Exactly this producer's bounded byte count, never TLS bytes.
+            need(all((value is attempt and k == 'tlsPayloadSent') or not re.search(pattern, k, re.I)
                      for k in value), 'PANEL_ACTIVATION_EVIDENCE_PRIVATE')
             fields.extend(value.values())
         elif type(value) is list:
@@ -700,6 +752,11 @@ INSERT_TIMING_PATHS = {'default': (('P','R1','B'), ('P','R1','R2','B')),
 INSERT_EPISODE_LIMIT = 44
 
 
+def valid_insert_delete(row):
+    return (row.keys() == {'kind','phase','operationId'} and row['kind'] == INSERT_DELETE_CONFIRMED and
+            row['phase'] == 'delete-old' and literal(INSERT_DELETE_OPERATION, row['operationId']))
+
+
 def check_insert_timing(row, *, path_type):
     """Closed ProbeWindow timing row. Its sample pin does not admit an evidence body."""
     code = 'PANEL_ACTIVATION_INSERT_TIMING'
@@ -797,16 +854,26 @@ class ActivationContext:
         self._record_count = 0
         self._evidence = {}
         self._peer_snapshots = set()
+        self._insert_arm = self._insert_deleted = None
         self.faults = self  # implements simple_fork_scenario.Faults, without creating a fabric
 
     def remaining(self):
         return self._session.check()
+
+    def _insert_scope(self):
+        return (self._manifest['role'] == 'P' and not self.l2tp_install_continuation and
+                INSERT_ROSTER == {name for name in self._manifest['files'] if name.startswith(SOURCE_PREFIX)})
 
     def record(self, row):
         # Export only a digest, closed labels and typed proof fields.
         self.remaining()
         need(type(row) is dict and self._record_count < ACTIVATION_EVENT_LIMIT, 'PANEL_ACTIVATION_EVENT_BOUND')
         insert_timing = row.get('kind') in INSERT_TIMING_KINDS
+        insert_delete = row.get('kind') == INSERT_DELETE_CONFIRMED
+        if insert_delete:
+            need(self._insert_scope() and self._insert_deleted is None and valid_insert_delete(row),
+                 'PANEL_ACTIVATION_INSERT_DELETE')
+            self._insert_deleted = row['operationId']
         if insert_timing:
             files = self._manifest['files']
             need(self._manifest['role'] == 'P' and (FIVE_SOURCES | INSERT_SOURCES).issubset(files) and
@@ -817,7 +884,7 @@ class ActivationContext:
         raw = json.dumps(row, sort_keys=True, separators=(',', ':')).encode()
         need(len(raw) <= 65536, 'PANEL_ACTIVATION_EVENT_BOUND')
         self._record_count += 1
-        if insert_timing:
+        if insert_timing or insert_delete:
             public = row  # The exact checked projection is the original row.
         else:
             public = {k: row[k] for k in ('kind', 'phase') if literal(r'[a-z][a-z0-9-]{0,62}', row.get(k))}
@@ -839,6 +906,13 @@ class ActivationContext:
     def retain(self, pin, raw):
         self.remaining()
         kind = check_evidence(pin, raw)
+        if kind in INSERT_EVIDENCE_KINDS:
+            need(self._insert_scope(), 'PANEL_ACTIVATION_INSERT_SCOPE')
+        if kind == 'five-insert-cut-arm':
+            proof = json.loads(raw)
+            need(self._insert_arm is None and self._evidence.get(proof['inventorySha256']) == 'five-insert-inventory',
+                 'PANEL_ACTIVATION_INSERT_ARM')
+            self._insert_arm = (proof['operationId'], proof['deletedLinkId'], proof['middleLinkId'], pin)
         if kind in ('fork-ppp-ike','fork-ppp-ppp','fork-ppp-fabric','fork-ppp-lac-stop'):
             need(kind not in self._peer_snapshots, 'PANEL_IKE_SNAPSHOT_REPLAY')
             self._peer_snapshots.add(kind)
@@ -871,6 +945,16 @@ class ActivationContext:
                      linkId=row.link_id, listenerProofSha256=row.listener_proof_sha256)
         need(len({row['linkId'] for row in carriers.values()}) == 3, 'PANEL_ACTIVATION_CARRIER')
         self._carriers = carriers
+
+    def arm_insert(self, operation_id, deleted_link_id, middle_link_id, evidence_sha256):
+        """Arm just the middle carrier after the confirmed DELETE event and typed evidence."""
+        self.remaining()
+        need(self._insert_scope() and self._carriers is None and self._insert_deleted == operation_id and
+             self._insert_arm == (operation_id, deleted_link_id, middle_link_id, evidence_sha256),
+             'PANEL_ACTIVATION_INSERT_ARM')
+        dialer, listener, port = INSERT_MIDDLE_CARRIER
+        self._carriers = {INSERT_MIDDLE_CARRIER: dict(dialer=dialer, listener=listener, port=port,
+            linkId=middle_link_id, operationId=operation_id, armEvidenceSha256=evidence_sha256)}
 
     def request(self, op, carrier, *, seconds=None):
         need(op in ('cut', 'restore') and self._carriers is not None and
@@ -991,6 +1075,22 @@ def five_case(case):
     return case
 
 
+def insert_case(case, evidence):
+    """Closed terminal projection; all pins refer to frames already retained."""
+    pins = {'armSha256':'five-insert-cut-arm','noDirectBSha256':'five-insert-no-direct-b',
+            'blockedSha256':'five-insert-point','recoveredSha256':'five-insert-point',
+            'pppIdentitySha256':'five-insert-ppp-identity'}
+    need(type(case) is dict and case.keys() == set(pins) | {'schema','scope','teardownVerified','writes','cutReceiptSha256'} and
+         case['schema']=='c3-test-b-five-insert/v1' and case['scope']==['insert','delete-old','cut','restore'] and
+         case['teardownVerified'] is False and literal(SHA,case['cutReceiptSha256']) and
+         type(case['writes']) is dict and set(case['writes'])==set(INSERT_TIMING_PHASES), 'PANEL_ACTIVATION_INSERT_CASE')
+    expected = [(case[field],kind) for field,kind in pins.items()]
+    expected.extend((pin,'five-insert-write') for pin in case['writes'].values())
+    need(all(literal(SHA,pin) and evidence.get(pin)==kind for pin,kind in expected) and
+         len({pin for pin,_ in expected})==len(expected), 'PANEL_ACTIVATION_INSERT_CASE')
+    return case
+
+
 def run_activation(panel, data, manifest, session, rpc, emit):
     context = ActivationContext(data, manifest, session, rpc, emit)
     files = manifest['files']
@@ -1005,10 +1105,11 @@ def run_activation(panel, data, manifest, session, rpc, emit):
     sys.modules['vm_guest'] = sys.modules[__name__]
     sys.path.insert(0, str(EXERCISE_ROOT))
     if insertion:
-        # Route to the real entry, which still refuses absent native evidence.
-        # No ordinary fallback or success frame is allowed for this exercise.
-        importlib.import_module('vm_five_insert').activate(session, context)
-        raise RuntimeError('PANEL_ACTIVATION_INSERT_TERMINAL_UNQUALIFIED')
+        case = insert_case(importlib.import_module('vm_five_insert').activate(session, context),context._evidence)
+        need(context._spent == {INSERT_MIDDLE_CARRIER} and context._insert_deleted is not None,
+             'PANEL_ACTIVATION_INSERT_CASE')
+        emit(serial_frame('PANEL_CASE', {'nonce': data['nonce'], 'case': case}))
+        return
     if SETUP_SOURCE in manifest['files']:
         entry = importlib.import_module('vm_setup_identity')
         emit(serial_frame('PANEL_CASE', {'nonce': data['nonce'], 'case': entry.activate(session, context, manifest)}))
@@ -1081,7 +1182,7 @@ def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None,
                 run_activation(panel, activation, manifest, session, rpc, emit)
             except Exception as exc:
                 code = str(exc)
-                if not literal(r'(?:SIMPLE_FORK|PANEL_ACTIVATION|PANEL_EXERCISE|PPP|R1|SUBSCRIBER|FORK_PPP|FORK_TRAFFIC|SETUP_IDENTITY|WIZARD)_[A-Z0-9_]{1,58}', code):
+                if not literal(r'(?:SIMPLE_FORK|PANEL_ACTIVATION|PANEL_EXERCISE|PPP|R1|SUBSCRIBER|FORK_PPP|FORK_TRAFFIC|SETUP_IDENTITY|WIZARD|FIVE_INSERT|FIVE_TOPOLOGY|FIVE_CLIENT)_[A-Z0-9_]{1,58}', code):
                     code = 'PANEL_ACTIVATION_FAILED'
                 emit(serial_frame('PANEL_CASE_HOLD', {'nonce': nonce, 'reason': code}))
                 raise

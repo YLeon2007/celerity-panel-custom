@@ -1,5 +1,6 @@
 """P-only seed reader, stock panel probe and in-worker TEST B session."""
 from collections.abc import Callable
+from contextlib import contextmanager
 from contextvars import ContextVar
 import hashlib
 import http.client
@@ -547,7 +548,7 @@ class _FixedResponse:
             _fixed_need(self.read(2) == b'\r\n', 'FRAMING')
             overhead += 2
 
-    def response(self, sock, *, wizard, identity_json=False):
+    def response(self, sock, *, wizard, identity_json=False, length_only=False):
         self.sock = sock
         status = _FIXED_STATUS.fullmatch(self.line())
         _fixed_need(status, 'STATUS')
@@ -559,6 +560,9 @@ class _FixedResponse:
             mime, = fields.get(b'content-type', [b''])
             _fixed_need(mime.partition(b';')[0].strip().lower() == b'application/json', 'JSON')
         lengths, encodings = fields.get(b'content-length', []), fields.get(b'transfer-encoding', [])
+        if length_only:
+            _fixed_need(not encodings and len(lengths)==1 and re.fullmatch(rb'[1-9][0-9]{0,6}',lengths[0]), 'FRAMING')
+            self.body_read_start = time.monotonic()
         if encodings:
             _fixed_need(not lengths and len(encodings) == 1 and encodings[0].lower() == b'chunked' and
                         status[1] == b'1.1' and self.status not in (204, 304), 'FRAMING')
@@ -587,16 +591,32 @@ class _FixedResponse:
         return self.status, meta, body
 
 
-def _fixed_http_request(method, path, timeout, headers, body, *, wizard, identity_json=False):
+def _fixed_http_request(method, path, timeout, headers, body, *, wizard, identity_json=False,
+                        deadline=None, length_only=False, on_dispatch=None, on_reply=None):
     _fixed_need(type(timeout) in (int, float) and 0 < timeout <= scaled(180), 'TIMEOUT')
-    reader = _FixedResponse(time.monotonic() + timeout)
+    end = time.monotonic() + timeout
+    reader = _FixedResponse(end if deadline is None else min(end,deadline))
     conn = http.client.HTTPConnection(LO, PORTS['panel'], timeout=timeout)
     try:
+        if deadline is not None:
+            conn.timeout = reader.remaining()
+            send = conn.send
+            def bounded_send(data):
+                conn.sock.settimeout(reader.remaining())
+                send(data)
+                reader.remaining()
+            conn.send = bounded_send
         if conn.sock is None:
             conn.connect()
         conn.sock.settimeout(reader.remaining())
         conn.request(method, path, body, headers)
-        return reader.response(conn.sock, wizard=wizard, **({'identity_json': True} if identity_json else {}))
+        if on_dispatch is not None:
+            on_dispatch()
+        reply = reader.response(conn.sock, wizard=wizard, **({'identity_json': True} if identity_json else {}),
+                                **({'length_only':True} if length_only else {}))
+        if on_reply is not None:
+            on_reply(reader.body_read_start)
+        return reply
     except (_FixedHTTPRefusal, OSError, http.client.HTTPException) as exc:
         code = (str(exc) if isinstance(exc, _FixedHTTPRefusal) else
                 'PANEL_HTTP_TIMEOUT' if isinstance(exc, TimeoutError) else 'PANEL_HTTP_IO')
@@ -677,6 +697,8 @@ class PanelSession:
         self._broadcast_owner = self._broadcast_wire = None
         self._five_owner = None
         self._five_fixed = False
+        self._five_insert_end = None
+        self._five_insert_work_spent = False
 
     def _close(self):
         self._verify = self._cookie = self._csrf = self._observer = None
@@ -695,7 +717,11 @@ class PanelSession:
         verify = self._verify
         if verify is None or self._thread != get_ident():
             raise _ExerciseRefusal('PANEL_EXERCISE_CLOSED')
-        return verify()
+        remaining = verify()
+        if self._five_insert_end is not None:
+            remaining = min(remaining,self._five_insert_end-time.monotonic())
+            exercise_need(remaining>0,'FIVE_BUDGET')
+        return remaining
 
     def start_five(self):
         self.check()
@@ -713,6 +739,22 @@ class PanelSession:
                       all(type(s) is str and re.fullmatch(OPERATION_ID,s) for s in
                           (owner.batch_id,owner.apply_operation_id)), 'FIVE_OWNER')
         self._five_owner = owner
+
+    @contextmanager
+    def five_insert_work(self, owner, deadline):
+        self.check()
+        exercise_need(owner is not None and owner is self._five_owner and self._five_fixed and
+                      not self._unknown and not self._five_insert_work_spent and
+                      type(deadline) in (int,float) and math.isfinite(deadline) and
+                      time.monotonic()<deadline, 'FIVE_BUDGET')
+        self._five_insert_work_spent = True
+        self._five_insert_end = deadline
+        try:
+            yield
+        finally:
+            # Leave the original owner gate available to record LAC cleanup.
+            # The work scope cannot be renewed or entered a second time.
+            self._five_insert_end = None
 
     def five_read(self, owner, kind, *, token=None, timeout=None):
         """Two private GETs and stock read-only census POST; never enter the write ledger."""
@@ -743,7 +785,12 @@ class PanelSession:
         timeout = cap if timeout is None else timeout
         exercise_need(type(timeout) in (int,float) and 0<timeout<=cap, 'FIVE_BUDGET')
         try:
-            status, meta, raw = _http_request(method,path,min(timeout,budget),headers,body,wizard=True,complete=True,fixed=True)
+            if self._five_insert_end is None:
+                status, meta, raw = _http_request(method,path,min(timeout,budget),headers,body,
+                                                  wizard=True,complete=True,fixed=True)
+            else:
+                status, meta, raw = _fixed_http_request(method,path,min(timeout,budget),headers,body,
+                                                        wizard=True,deadline=self._five_insert_end)
             self.check()
             actual=(meta.get('content-type') or '').partition(';')[0].strip().lower()
             directives=(meta.get('cache-control') or '').lower().split(',')
