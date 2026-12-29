@@ -1376,6 +1376,9 @@ const accountProfileReceivers = new Map([
     // DIRECT with the Install-receipt-bound CHAP layout.
     ['40133e47a1771c3f048abd9b641a6c3ac60514647814197683b876b15017fd22',
         'b266a68cfb98f6ee69cf2f6f624265fd7ab88cd89cd270bc5bc663d4b28c9b5e'],
+    // DIRECT counting PPP sessions by the address assigned after CHAP.
+    ['a256fe666cc70dbcb6a6b137c650f3e34523558c85e2137c14e5a0cd0bb2b634',
+        'd522ce7dd4484b354f4888a72d1e123a551d7a23cd4f3d4e8955ceef1049a7e4'],
 ]);
 function supportsAccountProfileApply() {
     try {
