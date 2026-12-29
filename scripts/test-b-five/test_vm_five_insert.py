@@ -2,8 +2,12 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import json
+import os
+from pathlib import Path
 from queue import Queue
 import socket
+import subprocess
+import tempfile
 import threading
 import time
 from types import SimpleNamespace
@@ -11,10 +15,14 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+import launcher
 import topology_window as stock
 import vm_fabric as fabric
 import vm_five_insert as insert
+from insert_history_model import ProbeWindow, Sample
 import vm_fork_traffic as traffic
+import vm_guest as guest
+import vm_prepare as prep
 
 
 class InsertPath(unittest.TestCase):
@@ -70,6 +78,81 @@ class FabricScope(unittest.TestCase):
         self.assertFalse(traffic.insert_wires([['R1','R2',25104,'1'*8]]))
 
 
+class SeedScope(unittest.TestCase):
+    root = Path(__file__).resolve().parent
+    controller = root.parents[1]/'src/services/rebuildPathControllerRuntime.py'
+
+    def sources(self):
+        exercise = launcher.VM_FIVE_INSERT
+        names = (*launcher.harness_modules(exercise), *launcher.exercise_modules({}, exercise))
+        pins = {name: launcher.digest(self.root/name) for name in names}
+        return {**prep.exercise_sources(pins, self.root, exercise),
+                'exercise-vm_fork_controller.py': self.controller.read_bytes()}
+
+    def test_insert_seed_packs_the_relay_dependencies_within_stock_member_cap(self):
+        sources = self.sources()
+        self.assertTrue({'exercise-vm_five_relay.py', 'exercise-acceptance_170.py',
+                         'exercise-topology_window.py', 'exercise-vm_five_insert.py'} <= sources.keys())
+        self.assertFalse({'exercise-vm_fabric.py','exercise-launcher.py'}.intersection(sources))
+        files = {**sources, 'panel_worker': 1, 'panel_payload': 1}
+        self.assertEqual(len([name for name in guest.seed_destinations('P', files) if name.startswith('exercise-')]), 15)
+        with self.assertRaisesRegex(RuntimeError, '^SEED_EXERCISE_ROSTER$'):
+            guest.seed_destinations('P', {**files, 'exercise-unexpected.py': b'extra'})
+        for missing in ('exercise-vm_five_relay.py', 'exercise-acceptance_170.py', 'exercise-topology_window.py'):
+            with self.subTest(missing=missing), self.assertRaisesRegex(RuntimeError, '^SEED_FIVE_ROSTER$'):
+                guest.seed_destinations('P', {name: value for name, value in files.items() if name != missing})
+
+    def test_insert_seed_rejects_missing_controller_and_same_count_foreign_replacement(self):
+        files = {**self.sources(), 'panel_worker': 1, 'panel_payload': 1}
+        missing = {name: value for name, value in files.items() if name != 'exercise-vm_fork_controller.py'}
+        for row in (missing, {**missing, 'exercise-foreign.py': b'pass'}):
+            with self.subTest(members=len(row)), self.assertRaisesRegex(RuntimeError, '^SEED_FIVE_ROSTER$'):
+                guest.seed_destinations('P', row)
+
+    def test_insert_guest_dispatch_checks_full_sources_before_panel_action(self):
+        # Only bootstrap modules and the staged P sources are importable.
+        # Use the real source reader/dispatcher; model only seed-file owner UID.
+        code = '''
+import hashlib, os, sys, types
+from pathlib import Path
+root, stage = map(Path, sys.argv[1:3])
+for name in ('vm_timing', 'vm_guest', 'vm_panel'):
+    module = sys.modules[name] = types.ModuleType(name)
+    path = root/(name+'.py')
+    module.__file__ = str(path)
+    exec(compile(path.read_bytes(), str(path), 'exec'), module.__dict__)
+guest, panel = sys.modules['vm_guest'], sys.modules['vm_panel']
+guest.EXERCISE_ROOT, guest.EXERCISE_SOURCE_UID = stage, os.getuid()
+files = {'exercise-'+p.name: [len(raw),hashlib.sha256(raw).hexdigest()]
+         for p in stage.iterdir() for raw in (p.read_bytes(),)}
+expected = sys.argv[3]
+if expected == 'PANEL_ACTIVATION_INSERT_SCOPE':
+    del files['exercise-vm_fork_controller.py']
+data = dict(nonce='a'*32, roles={}, seeds={}, relay={}, hostBoot='b'*32, sshChallenge='c'*32)
+def unexpected(_):
+    raise AssertionError('terminal frame from an unqualified insert')
+try:
+    guest.run_activation(panel, data, {'role':'P', 'files':files}, None, None, unexpected)
+except RuntimeError as exc:
+    assert str(exc) == expected, str(exc)
+    assert ('vm_five_insert' in sys.modules) == (expected.startswith('FIVE_INSERT_'))
+else:
+    raise AssertionError('missing native gate')
+assert not {'launcher', 'vm_fabric'}.intersection(sys.modules)
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            stage = Path(temp)
+            for name, data in self.sources().items():
+                target = stage/name.removeprefix('exercise-')
+                target.write_bytes(data)
+                target.chmod(0o400)
+            for expected in ('FIVE_INSERT_ACTIVATION_SCOPE', 'PANEL_ACTIVATION_INSERT_SCOPE'):
+                with self.subTest(expected=expected):
+                    proc = subprocess.run(['/usr/bin/python3','-IB','-c', code, str(self.root), temp, expected],
+                                          env={'PATH':'/usr/bin:/bin','LC_ALL':'C.UTF-8'}, capture_output=True, timeout=4)
+                    self.assertEqual(proc.returncode, 0, proc.stderr.decode())
+
+
 class InventoryScope(unittest.TestCase):
     def test_deleted_reference_and_surviving_listener_are_both_refused(self):
         wire = ['R1','R2',25105,'1'*8]
@@ -105,7 +188,11 @@ class PanelModel:
 
     def observe(self, _expected, _deadline):
         rows = {lid:(e,epoch,hashlib.sha256(repr((e,epoch)).encode()).hexdigest()) for lid,(e,epoch) in self.edges.items()}
-        return insert.State(tuple(self.cards.values()),rows,{r:r for r in self.cards},'a'*64)
+        def pin(node):
+            settings = {'_id': node.rjust(43,'0')}
+            hashed = lambda value: traffic.digest(traffic.encode(value)[:-1])
+            return dict(settings=settings,telemetry={},settingsSha256=hashed(settings),telemetrySha256=hashed({}))
+        return insert.State(tuple(pin(self.cards[r]) for r in traffic.sf.ROLES),rows,{r:r for r in self.cards},'a'*64)
 
     def component(self,lid):
         edge,_ = self.edges[lid]
@@ -234,7 +321,7 @@ class WindowTest(unittest.TestCase):
                     if ppp_fault=='direct' and path==('R1','R2','B'):
                         path = ('R1',)
                 status = 'miss' if miss else 'ok'
-                stream.put((lane,time.monotonic(),insert.Sample(uuid4().hex,() if miss else path,status,'2'*64)))
+                stream.put((lane,time.monotonic(),Sample(uuid4().hex,() if miss else path,status,'2'*64)))
 
         def sample(phase,before,after,write,deadline):
             @contextmanager
@@ -244,7 +331,7 @@ class WindowTest(unittest.TestCase):
 
             # The queued offline observations model one transient miss per lane.
             # Supply settled samples no earlier than the writer's final clock read.
-            joined = insert.ProbeWindow(open_samples,events.append)
+            joined = ProbeWindow(open_samples,events.append)
             original_get = stream.get
             post = False
 
@@ -285,6 +372,32 @@ class WindowTest(unittest.TestCase):
         self.assertEqual([e['phase'] for e in events if e['kind']=='insert-interruption'],
                          [phase for phase in ('apply-priority','apply-tail','apply-middle','delete-old') for _ in range(3)])
         self.assertFalse(w.session._unknown)
+
+    def test_settings_drift_after_first_apply_fences_next_save_and_reentry(self):
+        class Drift(PanelModel):
+            def observe(self, expected, deadline):
+                state = super().observe(expected,deadline)
+                if 'apply' not in self.journal.values():
+                    return state
+                cards = list(state.cards)
+                settings = {**cards[1]['settings'],'xray.accessLogs.enabled':'b'*43}
+                cards[1] = {**cards[1],'settings':settings,
+                            'settingsSha256':traffic.digest(traffic.encode(settings)[:-1])}
+                return insert.replace(state,cards=tuple(cards))
+
+        with (model := Drift()).serve():
+            window, events = self.exercise(model)
+            with self.assertRaisesRegex(insert.CardDrift,'^FIVE_INSERT_CARD_DRIFT$'):
+                window.run(model.cards,model.opening)
+            self.assertTrue(window.session._unknown)
+            self.assertEqual(len(model.edges),3)
+            self.assertEqual(window.operations,[])
+            self.assertEqual([kind for kind in model.journal.values()],['link-draft','preview','apply'])
+            self.assertEqual(events[-1],dict(kind='insert-card-drift',phase='state',role='R1',fields=['xray.accessLogs.enabled']))
+            count = len(model.calls)
+            with self.assertRaisesRegex(insert.Hold,'^FIVE_INSERT_PANEL_SESSION$'):
+                window.run(model.cards,model.opening)
+            self.assertEqual(len(model.calls),count)
 
     def test_server_commits_delete_but_ack_is_truncated(self):
         with (m := PanelModel(lost=True)).serve():
@@ -353,6 +466,6 @@ class WindowTest(unittest.TestCase):
         self.assertEqual(len([r for r in m.calls if r[0]=='DELETE']),2)
         self.assertTrue(m.calls[-1][1].startswith(stock.PRECHECK))
 
-    def test_no_native_sampler_means_no_activation(self):
-        with self.assertRaisesRegex(insert.Hold,'NATIVE_SAMPLER_NOT_QUALIFIED'):
+    def test_missing_native_context_means_no_activation(self):
+        with self.assertRaisesRegex(insert.Hold,'ACTIVATION_SCOPE'):
             insert.activate(None,None)

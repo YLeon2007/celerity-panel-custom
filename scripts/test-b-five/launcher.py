@@ -70,7 +70,7 @@ VM_EXERCISE_MODULES = ('vm_fork_entry.py', 'simple_fork_baseline.py', 'simple_fo
                        'subscriber_flow.py', 'r1_ppp.py', 'r1_ppp_runner.py', 'r1_ppp_provision.py',
                        'vm_fork_ppp.py', 'vm_fork_traffic.py')
 VM_FIVE_MODULES = (*VM_EXERCISE_MODULES, 'vm_five_client.py', 'vm_five_relay.py', 'acceptance_170.py')
-VM_INSERT_MODULES = (*VM_EXERCISE_MODULES, 'vm_five_client.py', 'topology_window.py', 'vm_five_insert.py')
+VM_INSERT_MODULES = (*VM_FIVE_MODULES, 'topology_window.py', 'vm_five_insert.py')
 VM_MANAGED_MODULE = 'vm_fork_managed.py'
 VM_MANAGED_MODULES = (*VM_EXERCISE_MODULES, VM_MANAGED_MODULE, 'vm_fork_snapshot.py',
                       'vm_fork_broadcast.py', 'vm_fork_release.py')
@@ -397,11 +397,16 @@ def launch(commit, tree, mode, backend='oci', *, exercise=None, pins=None):
     import five_admission as admission
     try:
         opening = admission.read_main(commit, tree, backend, exercise)
-        # Do not burn a MAIN slot on an exercise lacking native lane evidence.
-        need(exercise != VM_FIVE_INSERT, 'FIVE_INSERT_NATIVE_SAMPLER_NOT_QUALIFIED')
+        # _launch reopens the same MAIN file and checks the full committed
+        # source roster and exact input pins before creating a one-shot claim.
         return _launch(commit, tree, mode, backend, exercise=exercise, five=(admission, opening))
     except admission.Refusal as exc:
         raise Hold(str(exc)) from exc
+
+
+def _print_scope_hold(run, rc):
+    detail = run/'failure.json'
+    print('HOLD:', load(detail)['error'] if detail.exists() else f'NATIVE_SCOPE_EXIT_{rc}', flush=True)
 
 
 def _launch(commit, tree, mode, backend, *, exercise, pins=None, five=None):
@@ -508,6 +513,13 @@ def _launch(commit, tree, mode, backend, *, exercise, pins=None, five=None):
             for sig, handler in originals.items():
                 signal.signal(sig, handler)
         save(run/'creator-wait.json', {'code': rc})
+        if rc != 0 and exercise == VM_FIVE_INSERT:
+            # Report the controller's refusal before outer validation can
+            # separately refuse cleanup, gateway, or watch evidence.
+            try:
+                _print_scope_hold(run, rc)
+            except (OSError, ValueError, KeyError, TypeError):
+                print(f'HOLD: NATIVE_SCOPE_EXIT_{rc}', flush=True)
         closed = scope_state(name)
         after = gateway()
         try:
@@ -551,9 +563,8 @@ def _launch(commit, tree, mode, backend, *, exercise, pins=None, five=None):
                 need(mode == 'bootstrap' and result['status'] == 'BOOTSTRAP_ONLY' and set(result['roles']) == set(ROLES) and
                      all(not os.path.lexists(run/r/'root') for r in ROLES), 'BOOTSTRAP_RECEIPTS')
                 print('BOOTSTRAP_ONLY: five private native systemd/Xray roles; not TEST B', flush=True)
-        else:
-            detail = (run/'failure.json')
-            print('HOLD:', load(detail)['error'] if detail.exists() else f'NATIVE_SCOPE_EXIT_{rc}', flush=True)
+        elif exercise != VM_FIVE_INSERT:
+            _print_scope_hold(run, rc)
         return rc
     finally:
         os.close(fd)

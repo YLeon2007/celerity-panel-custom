@@ -37,22 +37,36 @@ def hexstr(s, n):
     return type(s) is str and re.fullmatch(f'[a-f0-9]{{{n}}}', s) is not None
 
 
+class _WireHookError(Exception):
+    def __init__(self, error):
+        self.error = error
+
+
+def _run_hook(hook, *args):
+    try:
+        hook(*args)
+    except Exception as exc:
+        raise _WireHookError(exc) from None
+
+
 class _StockWire:
     """Same scoped operator as PanelSession; no generic route/host override.
 
     The base PanelSession lacks precheck and strict framing for ordinary links.
     Borrow its lease, CSRF/session binding and write fence, not its transport.
     """
-    def __init__(self, session):
+    def __init__(self, session, *, fixed_precheck=False, absolute_budget=False):
         self.session = session
         self.operations = set()
         self.wrote = False
         self.check = session.check
+        self.fixed_precheck = fixed_precheck
+        self.absolute_budget = absolute_budget
 
     def fence(self):
         self.session._unknown |= self.wrote
 
-    def request(self, method, path, *, body, op, timeout):
+    def request(self, method, path, *, body, op, timeout, wire_hooks=None):
         s = self.session
         allowed = {'POST': (LINKS, PREVIEW, LINKS + '/[a-f0-9]{24}/deploy'),
                    'PUT': (LINKS + '/[a-f0-9]{24}',), 'DELETE': (LINKS + '/[a-f0-9]{24}',),
@@ -75,15 +89,54 @@ class _StockWire:
         timeout = min(timeout, self.check())
         need(timeout > 0, 'DEADLINE')
         deadline = time.monotonic() + timeout
+        if self.fixed_precheck and method == 'GET' and path.startswith(PRECHECK):
+            # The actual mounted report streams chunked identity JSON. Reuse
+            # the closed reader (limits, terminal chunk, trailers and EOF).
+            # Do not change the write or operation-journal wire contract.
+            try:
+                status, _, raw = panel_wire._fixed_http_request(
+                    method, path, timeout, headers, None, wizard=False, identity_json=True)
+            except panel_wire._FixedHTTPRefusal as exc:
+                code = str(exc).removeprefix('PANEL_')
+                raise Hold('HTTP_CONTENT_TYPE' if code == 'HTTP_JSON' else code) from None
+            need(bool(raw), 'HTTP_FRAMING')
+            need(time.monotonic() < deadline, 'HTTP_DEADLINE')
+            need(status == 200, 'HTTP_STATUS_' + str(status))
+            return json.loads(raw, object_pairs_hook=self.unique, parse_constant=self.bad_constant)
+        after_send = after_reply = None
+        if wire_hooks is not None:
+            before_send, after_send, after_reply = wire_hooks
+            need(self.fixed_precheck and write and callable(before_send) and
+                 ((after_send is after_reply is None) or callable(after_send) and callable(after_reply)), 'WIRE_HOOK_SCOPE')
+            _run_hook(before_send)
+            timeout = deadline - time.monotonic()
+            need(timeout > 0, 'DEADLINE')
         if write:
             # Spend the exact original request before connect. No generic recovery.
             s._spent.add(intent)
             s._operations.add(op)
             self.operations.add(op)
             self.wrote = True
+        if self.absolute_budget:
+            # Native insertion keeps length-only JSON for links and journals;
+            # reuse the fixed reader so each socket operation uses time left.
+            try:
+                status, _, raw = panel_wire._fixed_http_request(method,path,timeout,headers,data,wizard=False,
+                    identity_json=True,length_only=True,deadline=deadline,
+                    on_dispatch=None if after_send is None else lambda:_run_hook(after_send),
+                    on_reply=None if after_reply is None else lambda start:_run_hook(after_reply,start))
+            except panel_wire._FixedHTTPRefusal as exc:
+                code = str(exc).removeprefix('PANEL_')
+                raise Hold('HTTP_CONTENT_TYPE' if code=='HTTP_JSON' else code) from None
+            need(status==200,'HTTP_STATUS_'+str(status))
+            reply = json.loads(raw,object_pairs_hook=self.unique,parse_constant=self.bad_constant)
+            need(time.monotonic()<deadline,'HTTP_DEADLINE')
+            return reply
         conn = http.client.HTTPConnection(panel_wire.LO, panel_wire.PORTS['panel'], timeout=timeout)
         try:
             conn.request(method, path, data, headers)
+            if after_send is not None:
+                _run_hook(after_send)
             with conn.getresponse() as response:
                 lengths = response.headers.get_all('Content-Length', [])
                 need(len(lengths) == 1 and re.fullmatch(r'[1-9][0-9]{0,6}', lengths[0])
@@ -91,10 +144,15 @@ class _StockWire:
                      and 'Transfer-Encoding' not in response.headers and 'Content-Encoding' not in response.headers,
                      'HTTP_FRAMING')
                 try:
+                    # read() can finish the body before it returns to us. Use
+                    # its entry for in-flight credit and its return for recovery.
+                    body_read_start = time.monotonic() if after_reply is not None else None
                     raw = response.read()  # no size argument: premature EOF raises IncompleteRead
                 except http.client.IncompleteRead:
                     raise Hold('HTTP_FRAMING') from None
                 need(len(raw) == int(lengths[0]), 'HTTP_FRAMING')
+                if after_reply is not None:
+                    _run_hook(after_reply, body_read_start)
                 need(time.monotonic() < deadline, 'HTTP_DEADLINE')
                 need(response.status == 200, 'HTTP_STATUS_' + str(response.status))
                 need(len(response.headers.get_all('Content-Type', [])) == 1
@@ -385,10 +443,13 @@ class TopologyWindow:
         need(left > 0, 'DEADLINE')
         return left
 
-    def request(self, method, path, *, body=None, op=None, cap=None):
+    def request(self, method, path, *, body=None, op=None, cap=None, wire_hooks=None):
         try:
             reply = self.panel.request(method, path, body=body, op=op,
-                                       timeout=self.left(cap or self.read_cap))
+                                       timeout=self.left(cap or self.read_cap),
+                                       **({'wire_hooks':wire_hooks} if wire_hooks is not None else {}))
+        except _WireHookError as exc:
+            raise exc.error from None
         except Hold:
             raise
         except Exception:

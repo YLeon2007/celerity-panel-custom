@@ -7,16 +7,18 @@ import threading
 import time
 
 import launcher as l
-from vm_timing import scaled
+from vm_timing import TEST_TUNNEL_PORTS, max_cut_seconds
 
 PRIMARY_PAIRS = {frozenset(('R1', other)) for other in ('P', 'A', 'B')}
-# Dedicated test tunnel range; stock management/store/HTTPS control listeners
-# must be kept out of it by the enrolling runner.
-TEST_TUNNEL_PORTS = range(25000, 25200)
 INSERT_TAIL_PORT, INSERT_MIDDLE_PORT = 25104, 25105
-INSERT_CARRIERS = {INSERT_TAIL_PORT: ('B', 'R2'), INSERT_MIDDLE_PORT: ('R2', 'R1')}
-_INSERT_WIRES = {25101: ('R1','P'), 25102: ('B','R1'), 25103: ('A','R1'), **INSERT_CARRIERS}
-MAX_CUT_SECONDS = scaled(90)
+INSERT_MIDDLE_CARRIER = ('R2', 'R1', INSERT_MIDDLE_PORT)
+INSERT_OLD_CARRIER = ('B', 'R1', 25102)
+INSERT_CARRIERS = {INSERT_TAIL_PORT: ('B', 'R2'), INSERT_MIDDLE_PORT: INSERT_MIDDLE_CARRIER[:2]}
+_INSERT_WIRES = {25101: ('R1','P'), INSERT_OLD_CARRIER[2]: INSERT_OLD_CARRIER[:2],
+                 25103: ('A','R1'), **INSERT_CARRIERS}
+INSERT_POST_DELETE_CARRIERS = tuple((*pair, port) for port,pair in _INSERT_WIRES.items() if port != INSERT_OLD_CARRIER[2])
+MAX_CUT_SECONDS = max_cut_seconds()
+_IPSEC_PAIR = (('P','R1'),('R1','P'))
 
 
 @dataclass(slots=True)
@@ -38,14 +40,16 @@ def mac(role):
 
 class Fabric:
     def __init__(self, *, exercise=None):
-        self._insert = exercise == 'five-insert'
+        self._insert = exercise == l.VM_FIVE_INSERT
+        self._ordinary = exercise == l.VM_FIVE_ORDINARY
         self._ports, self._guest = {}, {}
         self._mac = {r: bytes.fromhex(mac(r).replace(':', '')) for r in l.ROLES}
         self._by_mac = {m: r for r, m in self._mac.items()}
         self._ip = {r: socket.inet_aton(ip) for r, ip in l.ROLES.items()}
         self._counts = {r: dict(rx=0, tx=0, rejected=0, undelivered=0) for r in l.ROLES}
         self._ike = {f'{a}>{b}': {str(p): {'forwarded':0, 'undelivered':0} for p in (500,4500)}
-                     for a,b in (('P','R1'),('R1','P'))}
+                     for a,b in _IPSEC_PAIR}
+        self._esp = {f'{a}>{b}': {'forwarded':0, 'undelivered':0} for a,b in _IPSEC_PAIR}
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._error = None
@@ -97,8 +101,9 @@ class Fabric:
         not Xray failover, TCP payload, PPP, or production state.
         """
         pair = frozenset((dialer, listener))
-        # Insertion is an ordinary Apply/DELETE exercise, never a fault lane.
-        l.need(not self._insert and pair in PRIMARY_PAIRS and type(port) is int and port in TEST_TUNNEL_PORTS and
+        scope = ((dialer, listener, port) == INSERT_MIDDLE_CARRIER if self._insert else
+                 not self._ordinary and pair in PRIMARY_PAIRS)
+        l.need(scope and type(port) is int and port in TEST_TUNNEL_PORTS and
                type(seconds) in (int, float) and 0.01 <= seconds <= MAX_CUT_SECONDS, 'FABRIC_CUT_SCOPE')
         with self._lock:
             self._check_switch()
@@ -163,17 +168,20 @@ class Fabric:
                     continue
                 if dst != b'\xff'*6 and self._cut_packet(src, role, packet):
                     continue
-                ike = self._ike_counter(src, role, packet) if dst != b'\xff'*6 else None
+                counter = None
+                if dst != b'\xff'*6:
+                    counter = (self._esp[f'{src}>{role}'] if self._insert and packet[12:14]==b'\x08\x00'
+                               and packet[23]==50 else self._ike_counter(src, role, packet))
                 try:
                     self._ports[role].send(packet)
                 except (BlockingIOError, ConnectionRefusedError):
                     self._counts[role]['undelivered'] += 1
-                    if ike is not None:
-                        ike['undelivered'] += 1
+                    if counter is not None:
+                        counter['undelivered'] += 1
                 else:
                     self._counts[role]['tx'] += 1
-                    if ike is not None:
-                        ike['forwarded'] += 1
+                    if counter is not None:
+                        counter['forwarded'] += 1
 
     def _insert_packet(self, src, dst, packet):
         if packet[12:14] != b'\x08\x00':
@@ -182,10 +190,25 @@ class Fabric:
         if (len(ip) < 20 or ip[0] >> 4 != 4 or ip[12:20] != self._ip[src]+self._ip[dst]
                 or int.from_bytes(ip[6:8], 'big') & 0x3fff):
             return False  # no off-fabric IPv4 or unclassifiable fragments
-        if ip[9] != 6:
-            return ip[9] == 1  # no UDP (including IKE) on the insertion fabric
+        if ip[9] == 17:
+            # Reuse the stock P/R1 IKE counter's pair, fragment and port
+            # checks. No NAT here: both UDP ports must be the same stock port.
+            if packet[:6] != self._mac[dst] or self._ike_counter(src, dst, packet) is None:
+                return False
+            start, total = (ip[0] & 15)*4, int.from_bytes(ip[2:4], 'big')
+            return (ip[start:start+2] == ip[start+2:start+4] and
+                    int.from_bytes(ip[start+4:start+6], 'big') == total-start)
         start = (ip[0] & 15)*4
-        if not 20 <= start <= int.from_bytes(ip[2:4], 'big')-20 <= len(ip)-20:
+        total = int.from_bytes(ip[2:4], 'big')
+        if ip[9] == 50:
+            # XFRM transport-mode ESP carries L2TP/UDP here without NAT-T.
+            # The guest kernels authenticate ESP; the switch only gates its
+            # pinned Ethernet/IPv4 tuple, length and absence of fragments.
+            return ((src,dst) in _IPSEC_PAIR and packet[:6] == self._mac[dst]
+                    and 20 <= start <= total-8 and total <= len(ip))
+        if ip[9] != 6:
+            return ip[9] == 1
+        if not 20 <= start <= total-20 <= len(ip)-20:
             return False
         sport = int.from_bytes(ip[start:start+2], 'big')
         dport = int.from_bytes(ip[start+2:start+4], 'big')
@@ -212,6 +235,12 @@ class Fabric:
         with self._lock:
             self._check_switch()
             return {way:{port:dict(row) for port,row in ports.items()} for way,ports in self._ike.items()}
+
+    def ipsec_snapshot(self):
+        with self._lock:
+            self._check_switch()
+            return {'udp':{way:{port:dict(row) for port,row in ports.items()} for way,ports in self._ike.items()},
+                    'esp':{way:dict(row) for way,row in self._esp.items()}}
 
     def _check_switch(self):
         l.need(self._error is None and self._thread.is_alive() and not self._stop.is_set(), 'FABRIC_SWITCH_STOPPED')

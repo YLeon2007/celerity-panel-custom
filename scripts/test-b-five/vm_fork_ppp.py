@@ -16,6 +16,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 import base64
+import ctypes
 import errno
 import fcntl
 import hashlib
@@ -27,6 +28,7 @@ import re
 import secrets
 import shlex
 import stat
+import struct
 import subprocess as sp
 import time
 import traceback
@@ -35,7 +37,7 @@ from uuid import uuid4
 import r1_ppp as observer
 import r1_ppp_provision as stock
 import r1_ppp_runner as runner
-from vm_fork_traffic import LogProbeHold, PrivateRouteHold, Refused as TrafficRefused, ReverseInboundHold, TproxyPolicy
+from vm_fork_traffic import LogProbeHold, NoDirectConfigHold, PrivateRouteHold, Refused as TrafficRefused, ReverseInboundHold, TproxyPolicy
 import vm_guest
 from vm_timing import embed, environment as timing_env, scaled
 
@@ -626,11 +628,13 @@ def _read_p_link():
 
 
 def _lac_failure_item(exc, unit=None, state=None):
-    code = str(exc)
-    if re.fullmatch(r'PPP_[A-Z0-9_]{1,70}',code):
-        code = 'FORK_'+code
-    if not re.fullmatch(r'(?:FORK_PPP|SIMPLE_FORK|SUBSCRIBER|FORK_TRAFFIC|PANEL_ACTIVATION|R1)_[A-Z0-9_]+',code) or len(code)>80:
-        code = 'FORK_PPP_LOCAL_OR_OBSERVATION'
+    code = vm_guest.five_insert_reason(exc)
+    if code is None:
+        code = str(exc)
+        if re.fullmatch(r'PPP_[A-Z0-9_]{1,70}',code):
+            code = 'FORK_'+code
+        if not re.fullmatch(r'(?:FORK_PPP|SIMPLE_FORK|SUBSCRIBER|FORK_TRAFFIC|PANEL_ACTIVATION|R1)_[A-Z0-9_]+',code) or len(code)>80:
+            code = 'FORK_PPP_LOCAL_OR_OBSERVATION'
     frames = traceback.extract_tb(exc.__traceback__)
     f = next((f for f in reversed(frames) if f.name != 'need'), None)
     frame = {'file':Path(f.filename).name,'function':f.name,'line':f.lineno} if f else {
@@ -644,13 +648,15 @@ def _lac_failure_item(exc, unit=None, state=None):
         item['logProbe'] = exc.detail
     if isinstance(exc, ReverseInboundHold):
         item['reverseInbound'] = exc.detail
+    if isinstance(exc, NoDirectConfigHold):
+        item['noDirectConfig'] = exc.detail
     if unit is not None and isinstance(exc, Hold) and exc.stop_trace is not None:
         item['stop'] = exc.stop_trace
     return item
 
 
 @contextmanager
-def _lac_unwind(stop, snapshot, stop_state, retain):
+def _lac_unwind(stop, snapshot, stop_state, retain, *, insert_failure=None):
     """Snapshot the primary fault before stopping any of the owned units."""
     owned, cleanup = [], []
     cause = None
@@ -659,7 +665,14 @@ def _lac_unwind(stop, snapshot, stop_state, retain):
         yield lambda unit,identity: owned.append((unit,identity))
     except BaseException as fault:
         cause = fault
-        primary = _lac_failure_item(fault)
+        # A nested R1/descriptor close may have replaced the caller's already
+        # latched insertion refusal by the time the LAC sees the exception.
+        if insert_failure is not None and isinstance(fault, Exception):
+            refused = insert_failure()
+            if refused is not fault and vm_guest.five_insert_reason(refused) is not None:
+                cause = refused
+                cleanup.append(_lac_failure_item(fault))
+        primary = _lac_failure_item(cause)
         try:
             snapshot(primary)
         except Exception as diagnostic:
@@ -980,8 +993,49 @@ def _stop_lac_unit_impl(unit, identity, retain, private, pool):
         publish(None,after_stop,sigterm=sigterm,stopped=stopped,observed=observed)
 
 
+@dataclass(frozen=True, slots=True)
+class LacEpoch:
+    pid: int
+    start_ticks: int
+    ifindex: int
+    socket_inode: int
+    ids: tuple[int, int, int, int]  # local tunnel/session, peer tunnel/session
+
+
+def _lac_epoch(xl, pp, pidfd, process, index):
+    """P-side complement to the stock R1 LNS reader, using the owned pppd FD."""
+    p = observer.PROC/str(pp)
+    with (p/'cmdline').open('rb') as f:
+        args = f.read(4097)
+    match = re.match(rb'/usr/sbin/pppd\0plugin\0pppol2tp\.so\0pppol2tp\0([1-9][0-9]{0,8})\0', args)
+    need(len(args) <= 4096 and match is not None, 'P_KERNEL_LAC_REQUIRED')
+    libc = ctypes.CDLL(None, use_errno=True)
+    number = int(match[1])
+    abi = '=HIii16sHHHH'  # the same packed Linux L2TPv2 IPv4 ABI as R1
+    with observer.borrowed_fd(libc, pidfd, number) as fd:
+        st = os.fstat(fd)
+        addr = ctypes.create_string_buffer(128)
+        length = ctypes.c_uint(len(addr))
+        need(stat.S_ISSOCK(st.st_mode) and os.readlink(p/'fd'/str(number)) == f'socket:[{st.st_ino}]' and
+             libc.getsockname(fd, ctypes.byref(addr), ctypes.byref(length)) == 0 and
+             length.value == struct.calcsize(abi), 'P_L2TP_SOCKET')
+        family, proto, owner, udp, address, *ids = struct.unpack_from(abi, addr)
+        need((family, proto, owner) == (24, 1, xl) and udp >= 0 and
+             address[:2] == b'\x02\x00' and all(ids), 'P_L2TP_SOCKET_OWNER')
+    with (observer.PROC/'self/net/pppol2tp').open('rb') as f:
+        raw = f.read(65537)
+    rows = re.findall(rb"(?m)^  SESSION '[^'\n]*' [0-9A-F]{8}/[0-9]+ "
+                      rb'([0-9A-F]{4})/([0-9A-F]{4}) -> ([0-9A-F]{4})/([0-9A-F]{4}) 3 Y\n'
+                      rb'   [^\n]*\n   [^\n]*\n   interface ([^\n]+)\n', raw)
+    need(len(raw) <= 65536 and raw.startswith(b'PPPoL2TP driver info, V2.0\n') and
+         [iface for *fields,iface in rows if [int(k,16) for k in fields] == ids] == [b'ppp0'],
+         'P_L2TP_INTERFACE_OWNER')
+    observer.check_ipv4_mode(libc, p, pidfd)
+    return LacEpoch(pp, process['startTicks'], index, st.st_ino, tuple(ids))
+
+
 @contextmanager
-def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None):
+def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None, *, insertion=False, insert_failure=None):
     gate()
     stock.guest_identity('P', prep.p_boot, prep.p_dmi)
     _p_device(deadline)
@@ -1008,7 +1062,8 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None)
 
     with _memconfigs(password, psk, stage=lambda cfg: ipsec_files.update(_stage_lac_ipsec(cfg))) as paths:
         del password, psk
-        with _lac_unwind(stop, primary_snapshot, _lac_stop_state, retain) as own:
+        with (_lac_unwind(stop, primary_snapshot, _lac_stop_state, retain, insert_failure=insert_failure) as own,
+              ExitStack() as pins):
             def diagnose(unit, fault):
                 if retain is not None:
                     try:
@@ -1056,6 +1111,9 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None)
             _wait(link_end, gate, fifo, bool)
             need(_ipsec_ready(link_end), 'IPSEC_NOT_READY')
             record({'kind':'fork-ppp-lac-connect-intent'})
+            if insertion:
+                dial_started = time.monotonic()
+                hard_end = _insertion_ppp_end(dial_started,deadline)
             try:
                 _native(link_end, 4, '/usr/sbin/xl2tpd-control', '-c', str(WORK/'control'), 'connect-lac', LOGIN)
             except Hold as fault:
@@ -1069,14 +1127,23 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None)
             pp = observer.ppp_pid('ppp0')
             netns = os.stat('/proc/self/ns/net').st_ino
             ppp_proc = observer.process(pp, observer.PPP, xp[2], netns, parent=xp[1])
-            def check():
+            if insertion:
+                events = pins.enter_context(observer.link_monitor())
+                pidfd = pins.enter_context(observer.pin_process(pp))
+                epoch = _lac_epoch(xp[1],pp,pidfd,ppp_proc,link[0])
+
+            def check(end=deadline):
                 gate()
+                end = min(end,hard_end if insertion else deadline)
+                if insertion:
+                    observer.drain(events, link[0], 'ppp0')
+                    observer.process_live(pidfd)
                 need(observer.link('ppp0') == link and observer.ppp_pid('ppp0') == pp and
                      observer.process(pp, observer.PPP, xp[2], netns, parent=xp[1]) == ppp_proc and
-                     all(_invocation(_service(deadline, name), name) == owner for name,owner in owned.items()) and
-                     _ipsec_ready(deadline), 'P_SESSION_CHANGED')
+                     all(_invocation(_service(end, name), name) == owner for name,owner in owned.items()) and
+                     _ipsec_ready(end), 'P_SESSION_CHANGED')
                 try:
-                    _p_active_routes(before, _p_routes(deadline), local, peer)
+                    _p_active_routes(before, _p_routes(end), local, peer)
                 except FabricChanged as fault:
                     if retain is not None:
                         try:
@@ -1086,8 +1153,13 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None)
                         except (RuntimeError,OSError,ValueError):
                             record({'kind':'fork-ppp-fabric-diagnostic-unavailable'})
                     raise
+                if insertion:
+                    need(_lac_epoch(xp[1],pp,pidfd,ppp_proc,link[0]) == epoch, 'P_SESSION_CHANGED')
+                    observer.drain(events, link[0], 'ppp0')
+                    observer.process_live(pidfd)
+                    _remaining(end, 1)
             check()
-            yield check
+            yield (check,epoch,hard_end) if insertion else check
             check()
     # Known local teardown only. Any missing start ACK or lost ownership is a
     # HOLD and leaves the original VM owner responsible for disposal.
@@ -1792,20 +1864,64 @@ class _FiveOrdinary:
             wire.record({'kind':'five-chap-complete','nodeId':wire.node,**proof})
 
 
+INSERT_PPP_PHASES = (('save-priority','apply-priority'),('save-tail','apply-tail'),
+                     ('save-middle','apply-middle'),(None,'delete-old'))
+INSERT_CHECKPOINT_SECONDS = 8
+INSERT_CLEANUP_SECONDS = 15
+INSERT_PPP_LABELS = ('census-before','census-after','before-capture','after-capture',
+                     *(label for save,phase in INSERT_PPP_PHASES for label in
+                       (('dispatch-'+save,) if save else ()) +
+                       ('dispatch-preview-'+phase,'before-'+phase,'dispatch-'+phase,'after-'+phase)),
+                     'cut-during','cut-restored','verified')
+
+
+def _insertion_ppp_end(dial_started,deadline):
+    # Observer lifetime, not the preparation/installer timeout. Capture once
+    # at the original dial; starting SSH cannot renew PPP's local deadline.
+    return min(deadline,dial_started+scaled(observer.MAX_SECONDS))
+
+
+class _InsertionWatch:
+    """Owner-thread fences only. Neither the panel nor the R1 pipe is lent to a sampler."""
+    def __init__(self, check, epoch, r1, wire, end, accounts):
+        self.check, self.epoch, self.r1, self.wire = check, epoch, r1, wire
+        self.end, self.accounts = end, accounts
+        self.identity_sha256 = None
+
+    def checkpoint(self, label, deadline):
+        end = min(deadline, self.end, time.monotonic()+scaled(INSERT_CHECKPOINT_SECONDS))
+        self.check(end)
+        ids = self.r1.checkpoint(label,deadline=end)['identity']['l2tp']['ids']
+        need(tuple(ids) == self.epoch.ids[2:] + self.epoch.ids[:2], 'INSERT_RECIPROCAL_L2TP')
+        self.check(end)
+
+    def inventory(self, deadline):
+        end = min(deadline,self.end)
+        data = self.wire.read(_remaining(end,8))
+        need(data['grants'] == [self.wire.binding] and data['states'] == [self.wire.state] and
+             data['installPin'] == self.wire.pin and data['retired'] is False and
+             {r['login']:r for r in data['accounts']} == self.accounts and len(data['accounts']) == 2,
+             'INSERT_RELAY_DRIFT')
+        _remaining(end,1)
+
+
 @contextmanager
 def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_source_sha256, deadline, record, retain,
-           continuation=False, ordinary=False):
+           continuation=False, ordinary=False, insertion=False):
     """Use the same acknowledged baseline session; hold LAC across the caller's work.
 
     readback must be the independent majority_reader below (separate original
     mongod owner gate). Yield the LAC checker and the frozen R1 install policy.
+    Insertion instead yields the original two-ended watch through Capture and
+    insertion, cut and restoration; no product teardown writes follow.
     Caller's reaction to failure is HOLD + guest disposal.
     Secrets stay in local process memory, stock HTTPS/HTTP loopback request or
     guest-only IPC; the R1 installer has its own stock credential store.
     """
     from simple_fork_baseline import Baseline
     from vm_panel import PanelSession
-    need(type(continuation) is bool and type(ordinary) is bool and isinstance(session, PanelSession) and
+    need(type(continuation) is bool and type(ordinary) is bool and type(insertion) is bool and
+         (not insertion or ordinary) and isinstance(session, PanelSession) and
          (not ordinary or getattr(session,'_five_owner',None) is baseline and not continuation) and
          type(baseline) is Baseline and type(prep) is PreparedLac and
          getattr(session, '_simple_fork_baseline_ack', None) is baseline and not baseline.snapshot_verified and
@@ -1863,8 +1979,54 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
         if five is not None:
             five.before_dial(password,local)
         with ExitStack() as cleanup:
-            check = cleanup.enter_context(_dial(prep, gate, deadline, password, psk, local, peer, record, retain))
+            dial = cleanup.enter_context(_dial(prep, gate, deadline, password, psk, local, peer, record, retain,
+                                               **({'insertion':True, 'insert_failure':lambda: caller_failure}
+                                                  if insertion else {})))
             del psk
+            if insertion:
+                check, epoch, hard_end = dial
+                watch_end = hard_end-scaled(INSERT_CLEANUP_SECONDS)
+                seconds = runner.bounded_window_seconds(hard_end-time.monotonic())
+                need(seconds > scaled(INSERT_CLEANUP_SECONDS), 'INSERT_WINDOW_BUDGET')
+                # Bind before the active census, including its HTTP POST and
+                # the two stock R1 target reads, not only before Window.run.
+                # Enter after the dial so this cap unwinds before local LAC
+                # cleanup needs the original owner gate to retain its receipt.
+                cleanup.enter_context(session.five_insert_work(owner=baseline,deadline=watch_end))
+                lifecycle.deadline = min(lifecycle.deadline,watch_end)
+                with runner.window_from_substrate(gate, r1_source, r1_source_sha256, prep.runtime,
+                                                  labels=INSERT_PPP_LABELS, seconds=seconds, deadline=watch_end) as r1:
+                    five.one(r1,lambda: check(watch_end))
+                    five.require_clean()
+                    need(five.active_verified, 'INSERT_CENSUS')
+                    accounts = {login:{'node':node,'login':login,'ip':ip,'enabled':True,'synced':True}
+                                for login,ip in (('relay-bootstrap',lifecycle.default),(LOGIN,local))}
+                    watch = _InsertionWatch(check,epoch,r1,lifecycle,watch_end,accounts)
+                    watch.inventory(watch_end)
+                    try:
+                        yield watch, tproxy
+                    except BaseException as exc:
+                        session._unknown = True
+                        caller_failure = exc
+                        raise
+                    watch.checkpoint('verified', watch_end)
+                check(watch_end)
+                receipt = r1.receipt()
+                checkpoints = receipt['checkpoints']
+                from dataclasses import asdict
+                r1_epoch = checkpoints[0]['identity']
+                proof = dict(kind='five-insert-ppp-identity', pBoot=prep.p_boot, r1Boot=checkpoints[0]['boot'],
+                             p=asdict(epoch), r1=r1_epoch, r1SourceSha256=receipt['sourceSha256'],
+                             sshExit=receipt['sshExit'], callerIntentNs=receipt['callerIntentNs'],
+                             callerJoinedNs=receipt['callerJoinedNs'],
+                             checkpoints=[{k:row[k] for k in ('label','guestNs','callerBeforeNs','callerAfterNs')}
+                                          for row in checkpoints])
+                raw = json.dumps(proof,sort_keys=True,separators=(',', ':')).encode()
+                watch.identity_sha256 = stock.sha(raw)
+                retain(watch.identity_sha256,raw)
+                record({'kind':'fork-ppp-r1-opening-verified','nodeId':node,'observation':receipt})
+                return  # local LAC cleanup only; no five.finish()/Remove/re-dial
+            check = dial
             # Separate R1 read-only process: validate stock xl2tpd/pppd and the
             # kernel socket+interface+IPV4 PASS link. Never infer it from P.
             def opening_receipt():
@@ -1896,16 +2058,18 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
         if five is not None:
             five.finish(password,local)
             five.require_clean()
-    except Hold:
+    except Exception as exc:
         session._unknown = True
-        raise
-    except observer.Hold as exc:
-        session._unknown = True
-        code = str(exc)
-        need(stock.literal(r'PPP_[A-Z0-9_]{1,70}', code), 'OBSERVATION')
-        raise Hold('FORK_'+code) from None
-    except Exception:
-        session._unknown = True
+        if insertion and vm_guest.five_insert_reason(caller_failure) is not None:
+            if exc is caller_failure:
+                raise
+            raise caller_failure
+        if isinstance(exc, Hold) or (insertion and vm_guest.five_insert_reason(exc) is not None):
+            raise
+        if isinstance(exc, observer.Hold):
+            code = str(exc)
+            need(stock.literal(r'PPP_[A-Z0-9_]{1,70}', code), 'OBSERVATION')
+            raise Hold('FORK_'+code) from None
         if caller_failure is not None:
             raise caller_failure from None
         raise Hold('FORK_PPP_LOCAL_OR_OBSERVATION') from None

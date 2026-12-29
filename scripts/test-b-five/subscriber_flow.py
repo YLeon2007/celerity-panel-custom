@@ -19,6 +19,7 @@ can instead use a separately qualified stock VLESS client of the runner.
 from vm_timing import scaled
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
+import errno
 import fcntl
 import hashlib
 import ipaddress
@@ -112,6 +113,18 @@ class ClientTrace:
         self.stage = 'socks-connect'
         self.tcp = {'sent':0,'received':0}
         self.error = None
+        self.source = self._tls_baseline = self._tls_failure = None
+
+    @property
+    def tls_sent(self):
+        sent = self.tcp['sent']
+        if sent is not None and self._tls_baseline is not None and sent >= self._tls_baseline:
+            return sent - self._tls_baseline
+        return None
+
+    @property
+    def refusal(self):
+        return self._tls_failure if self.stage == 'tls' and self.tls_sent else None
 
     def failed(self,exc, *, refusal=Refused, code=None):
         if self.error is None:
@@ -134,13 +147,17 @@ class ClientTrace:
                 yield
             finally:
                 try:
-                    info = meter.getsockopt(socket.IPPROTO_TCP,socket.TCP_INFO,208)
-                    if len(info) == 208:
-                        # Linux UAPI struct tcp_info: bytes_sent, bytes_received.
-                        self.tcp = {'sent':struct.unpack_from('=Q',info,200)[0],
-                                    'received':struct.unpack_from('=Q',info,128)[0]}
+                    self.tcp = _tcp_payload(meter)
                 except OSError:
                     pass  # unavailable is null, not zero; never replace the probe failure
+
+
+def _tcp_payload(conn):
+    info = conn.getsockopt(socket.IPPROTO_TCP,socket.TCP_INFO,208)
+    if len(info) == 208:
+        # Linux UAPI struct tcp_info: bytes_sent, bytes_received.
+        return {'sent':struct.unpack_from('=Q',info,200)[0], 'received':struct.unpack_from('=Q',info,128)[0]}
+    return {'sent':None,'received':None}
 
 
 def require(check, code):
@@ -323,7 +340,62 @@ def _head(nonce):
             'Connection: close\r\n\r\n').encode('ascii')
 
 
-def https(socks_port, dest, nonce, trust_pem, deadline, *, trace=None):
+def _client_input(nonce, trust_pem):
+    return matches(NONCE, nonce) and type(trust_pem) is str and 0 < len(trust_pem) <= 32768
+
+
+def _client_tls(trust_pem):
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    tls.load_verify_locations(cadata=trust_pem)
+    return tls
+
+
+def _https_on(conn, tls, dest, nonce, deadline, trace, *, measure):
+    trace.stage = 'tls'
+    if measure:
+        trace.source = conn.getsockname()
+        try:
+            trace._tls_baseline = _tcp_payload(conn)['sent']
+        except OSError:
+            pass  # no baseline cannot qualify a refusal
+    conn.settimeout(sec_left(deadline))
+    try:
+        secure = tls.wrap_socket(conn, server_hostname=dest.target.host)
+    except OSError as exc:
+        if measure:
+            # Only an on-wire TLS handshake failure qualifies. Never count a
+            # SOCKS reply, SYN, local setup failure, cert error or HTTP abort.
+            if isinstance(exc,TimeoutError) and exc.errno in (None,errno.ETIMEDOUT):
+                trace._tls_failure = 'timeout'
+            elif isinstance(exc,ssl.SSLEOFError):
+                trace._tls_failure = 'eof'
+            elif isinstance(exc,ConnectionResetError) and exc.errno == errno.ECONNRESET:
+                trace._tls_failure = 'reset'
+        raise
+    with secure as secure:
+        der = secure.getpeercert(binary_form=True)
+        if not der:
+            raise Refused('TEST_SUBSCRIBER_LEAF_MISSING')
+        leaf = hashlib.sha256(der).hexdigest()
+        require(leaf == dest.target.tls_sha256, 'LEAF_PIN')  # before any HTTP write
+        trace.stage = 'http'
+        _send(secure, _request(dest.target.host, nonce), deadline)
+        head = _head(nonce)
+        require(_read(secure, len(head), deadline) == head and
+                _read(secure, len(nonce), deadline) == nonce.encode('ascii'), 'HTTPS_RESPONSE')
+        return leaf
+
+
+def _https_error(exc, trace):
+    if isinstance(exc,OSError):
+        wrapped = Refused('TEST_SUBSCRIBER_TLS_VERIFY' if isinstance(exc,ssl.SSLCertVerificationError)
+                          else 'TEST_SUBSCRIBER_HTTPS_IO')
+        trace.failed(exc,code=str(wrapped))
+        raise wrapped from None
+    trace.failed(exc)
+
+
+def https(socks_port, dest, nonce, trust_pem, deadline, *, trace=None, measure=False):
     """Exactly one fresh numeric SOCKS CONNECT, TLS verification, then one GET.
 
     The SOCKS listener is the caller's pinned stock subscriber dialer, not a
@@ -331,11 +403,9 @@ def https(socks_port, dest, nonce, trust_pem, deadline, *, trace=None):
     """
     trace = ClientTrace() if trace is None else trace
     try:
-        require(type(socks_port) is int and 1024 <= socks_port <= 65535 and matches(NONCE, nonce) and
-                type(trust_pem) is str and 0 < len(trust_pem) <= 32768, 'CLIENT_INPUT')
+        require(type(socks_port) is int and 1024 <= socks_port <= 65535 and _client_input(nonce,trust_pem), 'CLIENT_INPUT')
         trace.stage = 'tls'
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        tls.load_verify_locations(cadata=trust_pem)
+        tls = _client_tls(trust_pem)
         trace.stage = 'socks-connect'
         with socket.create_connection(('127.0.0.1', socks_port), timeout=sec_left(deadline)) as conn, trace.connected(conn):
             _send(conn, b'\x05\x01\x00', deadline)
@@ -350,27 +420,30 @@ def https(socks_port, dest, nonce, trust_pem, deadline, *, trace=None):
             if address_bytes is None:
                 address_bytes = _read(conn, 1, deadline)[0]
             _read(conn, address_bytes + 2, deadline)
-            trace.stage = 'tls'
-            conn.settimeout(sec_left(deadline))
-            with tls.wrap_socket(conn, server_hostname=dest.target.host) as secure:
-                der = secure.getpeercert(binary_form=True)
-                if not der:
-                    raise Refused('TEST_SUBSCRIBER_LEAF_MISSING')
-                leaf = hashlib.sha256(der).hexdigest()
-                require(leaf == dest.target.tls_sha256, 'LEAF_PIN')  # before any HTTP write
-                trace.stage = 'http'
-                _send(secure, _request(dest.target.host, nonce), deadline)
-                head = _head(nonce)
-                require(_read(secure, len(head), deadline) == head and
-                        _read(secure, len(nonce), deadline) == nonce.encode('ascii'), 'HTTPS_RESPONSE')
-                return leaf
+            return _https_on(conn,tls,dest,nonce,deadline,trace,measure=measure)
     except DIAGNOSTIC_ERRORS as exc:
-        if isinstance(exc,OSError):
-            wrapped = Refused('TEST_SUBSCRIBER_TLS_VERIFY' if isinstance(exc,ssl.SSLCertVerificationError)
-                              else 'TEST_SUBSCRIBER_HTTPS_IO')
-            trace.failed(exc,code=str(wrapped))
-            raise wrapped from None
-        trace.failed(exc)
+        _https_error(exc,trace)
+        raise
+
+
+def ppp_https(dest, nonce, trust_pem, deadline, *, trace):
+    """One bound ordinary TCP connection; the caller must qualify TEST P."""
+    require((dest.target.host,dest.address)==('default.fixture.invalid','192.0.0.53') and
+            type(dest.port) is int and dest.port in ORIGIN_PORTS, 'PPP_DESTINATION')
+    try:
+        require(_client_input(nonce,trust_pem), 'CLIENT_INPUT')
+        trace.stage = 'tls'
+        tls = _client_tls(trust_pem)
+        trace.stage = 'ppp-setup'
+        with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as conn:
+            conn.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,b'ppp0\0')
+            trace.stage = 'ppp-connect'
+            conn.settimeout(sec_left(deadline))
+            conn.connect(dest.endpoint)
+            with trace.connected(conn):
+                return _https_on(conn,tls,dest,nonce,deadline,trace,measure=True)
+    except DIAGNOSTIC_ERRORS as exc:
+        _https_error(exc,trace)
         raise
 
 
@@ -459,9 +532,9 @@ class Subscriber:
 
 
 @contextmanager
-def subscriber(xray, settings, deadline, *, ss='/usr/bin/ss', trace=None):
+def subscriber(xray, settings, deadline, *, ss='/usr/bin/ss', trace=None, check_alive=False):
     try:
-        with _subscriber_process(xray,settings,deadline,ss) as port:
+        with _subscriber_process(xray,settings,deadline,ss,check_alive=check_alive) as port:
             try:
                 yield port
             except DIAGNOSTIC_ERRORS as exc:
@@ -484,7 +557,7 @@ def pinned_binary(xray):
 
 
 @contextmanager
-def _subscriber_process(xray,settings,deadline,ss):
+def _subscriber_process(xray,settings,deadline,ss,*,check_alive=False):
     """Run and reap a pinned stock VLESS/TCP+TLS client; config stays in memfd."""
     with pinned_binary(xray) as binary:
         spent = set()
@@ -513,6 +586,8 @@ def _subscriber_process(xray,settings,deadline,ss):
                     last = exc
                     continue  # exact child is reaped by attempt_scope before the next bind
                 yield port  # never retry once the caller can send traffic
+                if check_alive:
+                    require(child.poll() is None,'XRAY_EXIT')
                 return
 
 

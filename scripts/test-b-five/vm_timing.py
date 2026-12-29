@@ -40,6 +40,15 @@ def scaled(seconds):
     return seconds * factor()
 
 
+# Shared limits for the host switch and its already pinned guest caller.
+# No guest needs the switch implementation just to check carrier bounds.
+TEST_TUNNEL_PORTS = range(25000, 25200)
+
+
+def max_cut_seconds():
+    return scaled(90)
+
+
 def environment():
     return {KEY: str(factor())}
 

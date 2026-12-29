@@ -35,6 +35,12 @@ SETUP_SOURCE = 'exercise-vm_setup_identity.py'
 WIZARD_SOURCE = 'exercise-vm_onboarding_wizard.py'
 MANAGED_SOURCE = 'exercise-vm_fork_managed.py'
 FIVE_SOURCES = frozenset(SOURCE_PREFIX + name for name in ('vm_five_client.py','vm_five_relay.py','acceptance_170.py'))
+INSERT_SOURCES = frozenset(SOURCE_PREFIX + name for name in ('vm_five_insert.py','topology_window.py'))
+# Unlike ordinary, insertion does not stage the launcher or fabric module.
+# Keep this exact guest roster tied to the host projection by SeedScope.
+INSERT_ROSTER = FIVE_SOURCES | INSERT_SOURCES | frozenset(SOURCE_PREFIX + name + '.py' for name in (
+    'vm_fork_entry simple_fork_baseline simple_fork_scenario subscriber_flow r1_ppp '
+    'r1_ppp_runner r1_ppp_provision vm_fork_ppp vm_fork_traffic vm_fork_controller').split())
 MANAGED_R2_UNIT = 'managed_r2_unit'
 # The boot worker cannot import from the exercise directory before verifying it.
 MANAGED_SOURCES = {SOURCE_PREFIX + name + '.py' for name in (
@@ -55,10 +61,15 @@ MAX_ACTIVATION_SECONDS = 1610
 AGENT_KIT_ROOT = Path('/var/lib/c3-testb-agent')
 AGENT_KIT_FILES = {'agent_manifest': 'SHA256SUMS', 'agent_amd64': 'cc-agent-linux-amd64', 'agent_arm64': 'cc-agent-linux-arm64'}
 SERIAL_LIMIT = 3899
+# One serial sequence shared by all activation events, including insertion.
+ACTIVATION_EVENT_LIMIT = 384
 LOG_CHUNK = 2048
 RPC_WAIT_SECONDS = 5
 EVIDENCE_MAX = 32*1024
 EVIDENCE_COUNT = 1024
+INSERT_SAMPLE_FIELDS = {'kind','lane','nonce','path','epoch'}
+INSERT_ORIGIN_FIELDS = {'origin','tlsSha256','access','rawWindowSha256'}
+INSERT_ATTEMPT_FIELDS = {'host','target','arm','finish','attempt'}
 EVIDENCE_KEYS = {
     'listener': {'kind','challenge','linkId','leg','listener','dialer'},
     'enrollment': {'kind','challenge','roles','marks','nativeApiSha256','noBalancerReply','controllerPin','controllerProbe','originReadiness'},
@@ -76,8 +87,33 @@ EVIDENCE_KEYS = {
                           'requestedUs','sigtermUs','stoppedUs','observedUs','failure','snapshots'},
     'r2-card-preparation': {'kind','nodeId','anchorLinkId','baselineOperationId','observationOperationId',
                             'previewOperationId','operationId','before','after','r1'},
+    'five-insert-inventory': {'kind','cardSettings','native','links','pppIdentity'},
+    'five-insert-cut-arm': {'kind','operationId','deletedLinkId','middleLinkId','inventorySha256'},
+    'five-insert-subscriber': INSERT_SAMPLE_FIELDS | INSERT_ORIGIN_FIELDS,
+    'five-insert-ppp': INSERT_SAMPLE_FIELDS | INSERT_ORIGIN_FIELDS | INSERT_ATTEMPT_FIELDS | {'rpFilter'},
+    'five-insert-blocked': INSERT_SAMPLE_FIELDS | INSERT_ATTEMPT_FIELDS,
+    'five-insert-no-direct-b': {'kind','boot','wires','r1Main'},
+    'five-insert-point': {'kind','label','samples'},
+    'five-insert-write': {'kind','phase','operationId','linkId','beforeSha256','afterSha256',
+                          'dispatchNs','sentNs','replyReadNs','settledNs','upperBoundNs'},
+    'five-insert-ppp-identity': {'kind','pBoot','r1Boot','p','r1','r1SourceSha256','sshExit',
+                                 'callerIntentNs','callerJoinedNs','checkpoints'},
 }
+INSERT_EVIDENCE_KINDS = frozenset(k for k in EVIDENCE_KEYS if k.startswith('five-insert-'))
+INSERT_DELETE_CONFIRMED = 'insert-delete-confirmed'
+INSERT_CARD_EVENTS = frozenset(('insert-card-drift','insert-card-telemetry'))
+INSERT_CARD_PHASES = ('bookend','state')
+INSERT_CARD_SETTING_FIELDS = 160
+INSERT_CARD_EVENT_FIELDS = 24
+INSERT_CARD_TELEMETRY_EVENTS = len(ROLES)*len(INSERT_CARD_PHASES)
+# A refusal can replace every setting name on every card. Keep the slots
+# for that single terminal comparison even if all other allowances are used.
+INSERT_CARD_DRIFT_EVENTS = len(ROLES)*((2*INSERT_CARD_SETTING_FIELDS+INSERT_CARD_EVENT_FIELDS-1)//INSERT_CARD_EVENT_FIELDS)
+INSERT_REGULAR_EVENTS = ACTIVATION_EVENT_LIMIT-INSERT_CARD_TELEMETRY_EVENTS-INSERT_CARD_DRIFT_EVENTS
+CARD_FIELD = re.compile(r'(?:[A-Za-z_][A-Za-z0-9_-]{0,47}\.){0,2}(?:[A-Za-z_][A-Za-z0-9_-]{0,47}|\$other)')
+INSERT_MIDDLE_CARRIER = ('R2','R1',25105)  # the insert P seed does not carry vm_fabric.py
 BOOT_ID = r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}'
+INSERT_DELETE_OPERATION = r'[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}'
 NONCE = r'[a-f0-9]{32}'
 SHA = r'[a-f0-9]{64}'
 R1_SNAPSHOT_UNITS = ('xl2tpd.service', 'strongswan-starter.service')
@@ -162,7 +198,10 @@ def seed_destinations(role, files):
         need(role == 'P' and 'panel_worker' in files and WIZARD_SOURCE not in sources and SOURCE_PREFIX+'vm_fork_entry.py' in sources and
              len(sources) <= 15 and all(re.fullmatch(r'exercise-[a-z0-9_]{1,48}\.py', k) for k in sources),
              'SEED_EXERCISE_ROSTER')
-        need(not FIVE_SOURCES.intersection(sources) or FIVE_SOURCES.issubset(sources), 'SEED_FIVE_ROSTER')
+        if INSERT_SOURCES.intersection(sources):
+            need(INSERT_ROSTER == set(sources), 'SEED_FIVE_ROSTER')
+        else:
+            need(not FIVE_SOURCES.intersection(sources) or FIVE_SOURCES.issubset(sources), 'SEED_FIVE_ROSTER')
     targets.update({k: (str(EXERCISE_ROOT/k.removeprefix(SOURCE_PREFIX)), 0o400) for k in sources})
     if 'lac_debs' in files:
         need(role == 'P' and sources, 'SEED_LAC_ROLE')
@@ -175,6 +214,19 @@ def seed_destinations(role, files):
 
 def literal(pattern, value):
     return type(value) is str and re.fullmatch(pattern, value) is not None
+
+
+def five_insert_reason(exc):
+    # Insertion is an optional, pinned exercise. Inspect only the class already
+    # loaded by its dispatcher; diagnostics must not load it in other lanes.
+    hold = getattr(sys.modules.get('vm_five_insert'), 'Hold', None)
+    if (hold is not None and isinstance(exc, hold) and len(exc.args) == 1 and
+            literal(r'FIVE_INSERT_[A-Z0-9_]{1,58}', exc.args[0])):
+        return exc.args[0]
+    diagnostic = getattr(sys.modules.get('vm_fork_traffic'), 'NoDirectConfigHold', None)
+    if hold is not None and diagnostic is not None and isinstance(exc, diagnostic):
+        return 'SIMPLE_FORK_TRAFFIC_INSERT_NO_DIRECT_B_CONFIG'
+    return None
 
 
 def lac_xl_stopped(state, invocation):
@@ -197,7 +249,7 @@ def check_lac_failure(proof):
                 all(literal(r'[A-Za-z0-9_.,/@: -]{0,170}',v) for v in state.values()))
     for item in [proof['primary'], *cleanup]:
         need(type(item) is dict and {'code','frame','unit','state'} <= item.keys() <=
-             {'code','frame','unit','state','observer','stop','privateRoute','logProbe','reverseInbound'} and
+             {'code','frame','unit','state','observer','stop','privateRoute','logProbe','reverseInbound','noDirectConfig'} and
              literal(r'[A-Z0-9_]{1,80}',item['code']) and item['unit'] in (None,*LAC_DIAG_UNITS), 'PANEL_LAC_FAILURE')
         frame, state = item['frame'], item['state']
         need(type(frame) is dict and frame.keys() == {'file','function','line'} and
@@ -229,6 +281,9 @@ def check_lac_failure(proof):
         if 'reverseInbound' in item:
             from vm_fork_traffic import REVERSE_INBOUND, valid_reverse_inbound
             need(item['code'] == REVERSE_INBOUND and valid_reverse_inbound(item['reverseInbound']), 'PANEL_REVERSE_INBOUND_TRACE')
+        if 'noDirectConfig' in item:
+            from vm_fork_traffic import NO_DIRECT_CONFIG, valid_no_direct_config
+            need(item['code']==NO_DIRECT_CONFIG and valid_no_direct_config(item['noDirectConfig']), 'PANEL_NO_DIRECT_TRACE')
 
 
 EMPTY_BRIDGE_SHA256 = '3f76dce9030ac8ad74b85986721910a1b95f11e499f7694c7dc22c3d499d5d8c'
@@ -252,8 +307,38 @@ def check_evidence(pin, raw):
     need(literal(SHA, pin) and type(raw) is bytes and 0 < len(raw) <= EVIDENCE_MAX and
          hashlib.sha256(raw).hexdigest() == pin, 'PANEL_ACTIVATION_EVIDENCE_PIN')
     proof = json.loads(raw)
-    need(type(proof) is dict and type(proof.get('kind')) is str and proof.get('kind') in EVIDENCE_KEYS and
-         proof.keys() == EVIDENCE_KEYS[proof['kind']], 'PANEL_ACTIVATION_EVIDENCE_SHAPE')
+    need(type(proof) is dict and type(proof.get('kind')) is str and proof['kind'] in EVIDENCE_KEYS,
+         'PANEL_ACTIVATION_EVIDENCE_SHAPE')
+    kind = proof['kind']
+    insert_evidence = kind in INSERT_EVIDENCE_KINDS
+    extra = {'rpFilter'} if kind == 'five-insert-blocked' and proof.get('lane') == 'ppp' else set()
+    need(proof.keys() == EVIDENCE_KEYS[kind] | extra, 'PANEL_ACTIVATION_EVIDENCE_SHAPE')
+    if insert_evidence:
+        def unique(pairs):
+            row = dict(pairs)
+            need(len(row) == len(pairs), 'PANEL_ACTIVATION_EVIDENCE_SHAPE')
+            return row
+        proof = json.loads(raw, object_pairs_hook=unique)
+    if kind == 'five-insert-cut-arm':
+        need(literal(INSERT_DELETE_OPERATION, proof['operationId']) and
+             all(literal(r'[a-f0-9]{24}', proof[k]) for k in ('deletedLinkId','middleLinkId')) and
+             proof['deletedLinkId'] != proof['middleLinkId'] and literal(SHA, proof['inventorySha256']),
+             'PANEL_ACTIVATION_INSERT_ARM')
+        return kind
+    attempt = None
+    if kind in ('five-insert-subscriber','five-insert-ppp','five-insert-blocked'):
+        lanes = {'five-insert-subscriber':('default','geo'), 'five-insert-ppp':('ppp',),
+                 'five-insert-blocked':('default','ppp')}
+        need(proof['lane'] in lanes[kind] and literal(NONCE,proof['nonce']) and
+             (proof['path'] == [] if kind == 'five-insert-blocked' else literal(SHA, proof['tlsSha256'])),
+             'PANEL_ACTIVATION_EVIDENCE_SHAPE')
+        if 'attempt' in proof:
+            attempt = proof['attempt']
+            need(type(attempt) is dict and
+                 attempt.keys() == {'transport','source','stage','tcp','error','tlsPayloadSent','refusal'} and
+                 attempt['transport'] == ('tcp-ppp0' if proof['lane']=='ppp' else 'stock-vless-socks') and
+                 (attempt['tlsPayloadSent'] is None or type(attempt['tlsPayloadSent']) is int and
+                  0 <= attempt['tlsPayloadSent'] < 2**64), 'PANEL_ACTIVATION_EVIDENCE_SHAPE')
     if proof['kind'] == 'r2-card-preparation':
         before, after = proof['before'], proof['after']
         ops = [proof[k] for k in ('baselineOperationId','observationOperationId','previewOperationId','operationId')]
@@ -376,7 +461,11 @@ def check_evidence(pin, raw):
     while fields:
         value = fields.pop()
         if type(value) is dict:
-            need(all(not re.search(r'pass(word)?|private|secret|cookie|csrf|authorization|credential|payload|^data$', k, re.I)
+            pattern = r'pass(word)?|private|secret|cookie|csrf|authorization|credential|payload|^data$'
+            if insert_evidence:
+                pattern += r'|token|uuid|^uri$|^key$|^raw$'
+            # Exactly this producer's bounded byte count, never TLS bytes.
+            need(all((value is attempt and k == 'tlsPayloadSent') or not re.search(pattern, k, re.I)
                      for k in value), 'PANEL_ACTIVATION_EVIDENCE_PRIVATE')
             fields.extend(value.values())
         elif type(value) is list:
@@ -647,7 +736,7 @@ def activation_args(line, manifest, ssh_challenge=None):
     fields = {'nonce', 'budget', 'roles', 'seeds', 'sshChallenge', 'relay', 'hostBoot'}
     need(type(data) is dict and data.keys() == fields | ({'l2tpInstallContinuation'} if continuation else set()) and
          (not continuation or (data['l2tpInstallContinuation'] is True and not identity and MANAGED_SOURCE not in manifest['files']
-                               and not FIVE_SOURCES.intersection(manifest['files']))) and
+                               and not (FIVE_SOURCES | INSERT_SOURCES).intersection(manifest['files']))) and
          literal(NONCE, data['nonce']) and literal(NONCE, data['sshChallenge']) and data['nonce'] != data['sshChallenge'] and
          (ssh_challenge is None or data['sshChallenge'] == ssh_challenge) and
          literal(BOOT_ID, data['hostBoot']) and
@@ -676,6 +765,67 @@ def activation_args(line, manifest, ssh_challenge=None):
 TIMING_LIMITS = {'elapsedMs', 'sampleGapMs', 'budgetMs', 'dwellMs', 'switchAfterHealthyMs',
                  'failures', 'periodMs', 'apiTimeoutMs', 'primaryOK', 'reserveOK', 'activePath',
                  'timeoutMs', 'guestMs', 'timedOut', 'exit'}
+
+
+INSERT_TIMING_KINDS = ('insert-flow', 'insert-interruption')
+INSERT_TIMING_PHASES = ('apply-priority', 'apply-tail', 'apply-middle', 'delete-old')
+INSERT_TIMING_PATHS = {'default': (('P','R1','B'), ('P','R1','R2','B')),
+                       'geo': (('P','R1','A'), ('P','R1','A')),
+                       'ppp': (('R1','B'), ('R1','R2','B'))}
+# One summary per lane per window, never paged or truncated. At 19 digits
+# per stamp the largest frame is 3835 bytes at 44 episodes; 45 can exceed 3899.
+INSERT_EPISODE_LIMIT = 44
+
+
+def valid_insert_delete(row):
+    return (row.keys() == {'kind','phase','operationId'} and row['kind'] == INSERT_DELETE_CONFIRMED and
+            row['phase'] == 'delete-old' and literal(INSERT_DELETE_OPERATION, row['operationId']))
+
+
+def valid_insert_card_event(row):
+    if type(row) is not dict or row.keys() != {'kind','phase','role','fields'} or (
+            any(type(row[k]) is not str for k in ('kind','phase','role')) or
+            row['kind'] not in INSERT_CARD_EVENTS or row['phase'] not in INSERT_CARD_PHASES or row['role'] not in ROLES):
+        return False
+    fields = row['fields']
+    return (type(fields) is list and 1 <= len(fields) <= INSERT_CARD_EVENT_FIELDS and
+            all(type(k) is str and CARD_FIELD.fullmatch(k) for k in fields) and fields == sorted(set(fields)))
+
+
+def check_insert_timing(row, *, path_type):
+    """Closed ProbeWindow timing row. Its sample pin does not admit an evidence body."""
+    code = 'PANEL_ACTIVATION_INSERT_TIMING'
+    kind, phase, lane = (row.get(k) for k in ('kind','phase','lane'))
+    need(type(kind) is str and kind in INSERT_TIMING_KINDS and
+         type(phase) is str and phase in INSERT_TIMING_PHASES and
+         type(lane) is str and lane in INSERT_TIMING_PATHS, code)
+    keys = {'kind','phase','lane'}
+
+    def ns(value):
+        return type(value) is int and 0 < value < 2**63
+
+    if kind == 'insert-flow':
+        need(row.keys() == keys | {'status','path','evidenceSha256','observedNs'}, code)
+        status, path = row['status'], row['path']
+        need(type(status) is str and type(path) is path_type and len(path) <= 4 and
+             all(type(role) is str for role in path) and
+             literal(SHA, row['evidenceSha256']) and ns(row['observedNs']), code)
+        old, new = INSERT_TIMING_PATHS[lane]
+        paths = (old, new) if phase == 'apply-middle' else (new,) if phase == 'delete-old' else (old,)
+        need((status == 'ok' and tuple(path) in paths) or (status == 'miss' and not path), code)
+        return
+
+    need(row.keys() == keys | {'boundsNs'}, code)
+    bounds = row['boundsNs']
+    need(type(bounds) is list and len(bounds) <= INSERT_EPISODE_LIMIT, code)
+    previous = 0
+    for episode in bounds:
+        # Opening/settled success on every lane means neither endpoint can be
+        # null at emission. Rounded stamps may coincide; do not invent a gap.
+        need(type(episode) is list and len(episode) == 4 and all(ns(t) for t in episode), code)
+        before, first, last, after = episode
+        need(previous <= before <= first <= last <= after, code)
+        previous = after
 
 
 def timing_fields(row):
@@ -737,39 +887,100 @@ class ActivationContext:
         self._carriers = None
         self._spent = set()
         self._record_count = 0
+        self._regular_count = self._card_drift_count = 0
+        self._card_telemetry = {}
         self._evidence = {}
         self._peer_snapshots = set()
+        self._insert_arm = self._insert_deleted = None
         self.faults = self  # implements simple_fork_scenario.Faults, without creating a fabric
 
     def remaining(self):
         return self._session.check()
 
+    def _insert_scope(self):
+        return (self._manifest.get('role') == 'P' and not self.l2tp_install_continuation and
+                INSERT_ROSTER == {name for name in self._manifest.get('files', ()) if name.startswith(SOURCE_PREFIX)})
+
     def record(self, row):
         # Export only a digest, closed labels and typed proof fields.
+        need(type(row) is dict, 'PANEL_ACTIVATION_EVENT_BOUND')
+        kind = row.get('kind')
+        if kind in INSERT_CARD_EVENTS:
+            need(self._insert_scope() and valid_insert_card_event(row), 'PANEL_ACTIVATION_INSERT_CARD_EVENT')
+            if kind == 'insert-card-telemetry':
+                buckets = self._card_telemetry
+                need(buckets is not None, 'PANEL_ACTIVATION_INSERT_CARD_EVENT')
+                key = row['phase'],row['role']
+                fields = buckets.get(key,set()).union(row['fields'])
+                need(len(fields) <= INSERT_CARD_EVENT_FIELDS, 'PANEL_ACTIVATION_INSERT_CARD_EVENT')
+                buckets[key] = fields
+            else:
+                # Report observed drift before a cleanup guard can replace it.
+                # This is a bounded event on the existing channel, not wire I/O.
+                need(self._card_drift_count < INSERT_CARD_DRIFT_EVENTS, 'PANEL_ACTIVATION_EVENT_BOUND')
+                self._card_drift_count += 1
+                self._record_event(row,row)
+            return
         self.remaining()
-        need(type(row) is dict and self._record_count < 384, 'PANEL_ACTIVATION_EVENT_BOUND')
+        cap = INSERT_REGULAR_EVENTS if self._insert_scope() else ACTIVATION_EVENT_LIMIT
+        need(self._regular_count < cap, 'PANEL_ACTIVATION_EVENT_BOUND')
+        insert_timing = kind in INSERT_TIMING_KINDS
+        insert_delete = kind == INSERT_DELETE_CONFIRMED
+        if insert_delete:
+            need(self._insert_scope() and self._insert_deleted is None and valid_insert_delete(row),
+                 'PANEL_ACTIVATION_INSERT_DELETE')
+            self._insert_deleted = row['operationId']
+        if insert_timing:
+            files = self._manifest['files']
+            need(self._manifest['role'] == 'P' and (FIVE_SOURCES | INSERT_SOURCES).issubset(files) and
+                 SETUP_SOURCE not in files and MANAGED_SOURCE not in files and
+                 not self.l2tp_install_continuation, 'PANEL_ACTIVATION_INSERT_SCOPE')
+            # Check before encoding (including very large integers and nested values).
+            check_insert_timing(row, path_type=tuple)
+        if insert_timing or insert_delete:
+            public = row  # The exact checked projection is the original row.
+        else:
+            public = {k: row[k] for k in ('kind', 'phase') if literal(r'[a-z][a-z0-9-]{0,62}', row.get(k))}
+            public.update(timing_fields(row))
+            public.update(r1_baseline_fields(row))
+            if row.get('kind') == 'managed-terminal':
+                need(MANAGED_SOURCE in self._manifest['files'], 'PANEL_ACTIVATION_MANAGED_EVENT')
+                from vm_fork_broadcast import terminal_fields
+                public.update(terminal_fields(row))
+            if row.get('kind') == 'managed-progress' or 'r2Runtime' in row:
+                need(MANAGED_SOURCE in self._manifest['files'], 'PANEL_ACTIVATION_MANAGED_EVENT')
+                from vm_fork_managed import r2_runtime_fields
+                public.update(r2_runtime_fields(row))
+            if literal(BOOT_ID, row.get('operationId')):
+                public['operationId'] = row['operationId']
+        self._record_event(row,public)
+        self._regular_count += 1
+
+    def _record_event(self, row, public):
         raw = json.dumps(row, sort_keys=True, separators=(',', ':')).encode()
-        need(len(raw) <= 65536, 'PANEL_ACTIVATION_EVENT_BOUND')
+        need(self._record_count < ACTIVATION_EVENT_LIMIT and len(raw) <= 65536, 'PANEL_ACTIVATION_EVENT_BOUND')
         self._record_count += 1
-        public = {k: row[k] for k in ('kind', 'phase') if literal(r'[a-z][a-z0-9-]{0,62}', row.get(k))}
-        public.update(timing_fields(row))
-        public.update(r1_baseline_fields(row))
-        if row.get('kind') == 'managed-terminal':
-            need(MANAGED_SOURCE in self._manifest['files'], 'PANEL_ACTIVATION_MANAGED_EVENT')
-            from vm_fork_broadcast import terminal_fields
-            public.update(terminal_fields(row))
-        if row.get('kind') == 'managed-progress' or 'r2Runtime' in row:
-            need(MANAGED_SOURCE in self._manifest['files'], 'PANEL_ACTIVATION_MANAGED_EVENT')
-            from vm_fork_managed import r2_runtime_fields
-            public.update(r2_runtime_fields(row))
-        if literal(BOOT_ID, row.get('operationId')):
-            public['operationId'] = row['operationId']
         self._emit(serial_frame('PANEL_EVENT', {'nonce': self.nonce, 'seq': self._record_count, **public,
                                                 'sha256': hashlib.sha256(raw).hexdigest()}))
+
+    def flush_insert_card_telemetry(self):
+        buckets = self._card_telemetry
+        need(self._insert_scope() and buckets is not None, 'PANEL_ACTIVATION_INSERT_CARD_EVENT')
+        self._card_telemetry = None
+        for (phase,role), fields in sorted(buckets.items()):
+            row = dict(kind='insert-card-telemetry',phase=phase,role=role,fields=sorted(fields))
+            self._record_event(row,row)
 
     def retain(self, pin, raw):
         self.remaining()
         kind = check_evidence(pin, raw)
+        if kind in INSERT_EVIDENCE_KINDS:
+            need(self._insert_scope(), 'PANEL_ACTIVATION_INSERT_SCOPE')
+        if kind == 'five-insert-cut-arm':
+            proof = json.loads(raw)
+            need(self._insert_arm is None and self._evidence.get(proof['inventorySha256']) == 'five-insert-inventory',
+                 'PANEL_ACTIVATION_INSERT_ARM')
+            self._insert_arm = (proof['operationId'], proof['deletedLinkId'], proof['middleLinkId'], pin)
         if kind in ('fork-ppp-ike','fork-ppp-ppp','fork-ppp-fabric','fork-ppp-lac-stop'):
             need(kind not in self._peer_snapshots, 'PANEL_IKE_SNAPSHOT_REPLAY')
             self._peer_snapshots.add(kind)
@@ -802,6 +1013,16 @@ class ActivationContext:
                      linkId=row.link_id, listenerProofSha256=row.listener_proof_sha256)
         need(len({row['linkId'] for row in carriers.values()}) == 3, 'PANEL_ACTIVATION_CARRIER')
         self._carriers = carriers
+
+    def arm_insert(self, operation_id, deleted_link_id, middle_link_id, evidence_sha256):
+        """Arm just the middle carrier after the confirmed DELETE event and typed evidence."""
+        self.remaining()
+        need(self._insert_scope() and self._carriers is None and self._insert_deleted == operation_id and
+             self._insert_arm == (operation_id, deleted_link_id, middle_link_id, evidence_sha256),
+             'PANEL_ACTIVATION_INSERT_ARM')
+        dialer, listener, port = INSERT_MIDDLE_CARRIER
+        self._carriers = {INSERT_MIDDLE_CARRIER: dict(dialer=dialer, listener=listener, port=port,
+            linkId=middle_link_id, operationId=operation_id, armEvidenceSha256=evidence_sha256)}
 
     def request(self, op, carrier, *, seconds=None):
         need(op in ('cut', 'restore') and self._carriers is not None and
@@ -922,14 +1143,50 @@ def five_case(case):
     return case
 
 
+def insert_case(case, evidence):
+    """Closed terminal projection; all pins refer to frames already retained."""
+    pins = {'armSha256':'five-insert-cut-arm','noDirectBSha256':'five-insert-no-direct-b',
+            'blockedSha256':'five-insert-point','recoveredSha256':'five-insert-point',
+            'pppIdentitySha256':'five-insert-ppp-identity'}
+    need(type(case) is dict and case.keys() == set(pins) | {'schema','scope','teardownVerified','writes','cutReceiptSha256'} and
+         case['schema']=='c3-test-b-five-insert/v1' and case['scope']==['insert','delete-old','cut','restore'] and
+         case['teardownVerified'] is False and literal(SHA,case['cutReceiptSha256']) and
+         type(case['writes']) is dict and set(case['writes'])==set(INSERT_TIMING_PHASES), 'PANEL_ACTIVATION_INSERT_CASE')
+    expected = [(case[field],kind) for field,kind in pins.items()]
+    expected.extend((pin,'five-insert-write') for pin in case['writes'].values())
+    need(all(literal(SHA,pin) and evidence.get(pin)==kind for pin,kind in expected) and
+         len({pin for pin,_ in expected})==len(expected), 'PANEL_ACTIVATION_INSERT_CASE')
+    return case
+
+
 def run_activation(panel, data, manifest, session, rpc, emit):
     context = ActivationContext(data, manifest, session, rpc, emit)
-    for name in manifest['files']:
+    files = manifest['files']
+    insertion = bool(INSERT_SOURCES.intersection(files))
+    if insertion:
+        need(manifest['role'] == 'P' and INSERT_ROSTER == {name for name in files if name.startswith(SOURCE_PREFIX)} and
+             not context.l2tp_install_continuation, 'PANEL_ACTIVATION_INSERT_SCOPE')
+    for name in files:
         if name.startswith(SOURCE_PREFIX):
             context.source(name.removeprefix(SOURCE_PREFIX))
     sys.modules['vm_panel'] = panel
     sys.modules['vm_guest'] = sys.modules[__name__]
     sys.path.insert(0, str(EXERCISE_ROOT))
+    if insertion:
+        try:
+            raw_case = importlib.import_module('vm_five_insert').activate(session, context)
+        except Exception:
+            try:
+                context.flush_insert_card_telemetry()
+            except (OSError, RuntimeError):
+                pass  # A failed diagnostic write must not replace the original STOP.
+            raise
+        context.flush_insert_card_telemetry()
+        case = insert_case(raw_case,context._evidence)
+        need(context._spent == {INSERT_MIDDLE_CARRIER} and context._insert_deleted is not None,
+             'PANEL_ACTIVATION_INSERT_CASE')
+        emit(serial_frame('PANEL_CASE', {'nonce': data['nonce'], 'case': case}))
+        return
     if SETUP_SOURCE in manifest['files']:
         entry = importlib.import_module('vm_setup_identity')
         emit(serial_frame('PANEL_CASE', {'nonce': data['nonce'], 'case': entry.activate(session, context, manifest)}))
@@ -1001,9 +1258,12 @@ def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None,
             try:
                 run_activation(panel, activation, manifest, session, rpc, emit)
             except Exception as exc:
-                code = str(exc)
-                if not literal(r'(?:SIMPLE_FORK|PANEL_ACTIVATION|PANEL_EXERCISE|PPP|R1|SUBSCRIBER|FORK_PPP|FORK_TRAFFIC|SETUP_IDENTITY|WIZARD)_[A-Z0-9_]{1,58}', code):
-                    code = 'PANEL_ACTIVATION_FAILED'
+                code = five_insert_reason(exc) if INSERT_ROSTER == {
+                    name for name in manifest['files'] if name.startswith(SOURCE_PREFIX)} else None
+                if code is None:
+                    code = str(exc)
+                    if not literal(r'(?:SIMPLE_FORK|PANEL_ACTIVATION|PANEL_EXERCISE|PPP|R1|SUBSCRIBER|FORK_PPP|FORK_TRAFFIC|SETUP_IDENTITY|WIZARD|FIVE_TOPOLOGY|FIVE_CLIENT)_[A-Z0-9_]{1,58}', code):
+                        code = 'PANEL_ACTIVATION_FAILED'
                 emit(serial_frame('PANEL_CASE_HOLD', {'nonce': nonce, 'reason': code}))
                 raise
         try:
