@@ -10,6 +10,9 @@ const { proveMainCutoverOwner, proveUnchangedCutoverBusiness } = require('./rebu
 const { transactOnce } = require('./rebuildRelayInstallTransaction');
 const { createMongoOnlyLocks } = require('./rebuildMongoOnlyLocks');
 const inFlight = require('./rebuildInFlight');
+const {processPin,processGone,validIntent,sameProcess,unproved}=require('./rebuildOnlineDeleteRecovery');
+const deleteOwners=new WeakMap(), recoveringDeletes=new Set();
+const onlineDeleteOwner=retain=>deleteOwners.get(retain);
 const error = code => Object.assign(new Error(code), {code});
 const installOwners = new WeakMap();
 const installOwner = retain => installOwners.get(retain);
@@ -239,6 +242,55 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         try { return await reader; }
         finally { pathReaders.delete(reader); }
     }
+    const validDelete = (row, id) => row?._id===rowId && validGeneration(row.token) && row.allowStaleUnlock===false &&
+        Object.keys(row).length===5 && row.heartbeat instanceof Date && Number.isFinite(+row.heartbeat) &&
+        row.onlineDelete?.operationId===id && validIntent(row.onlineDelete);
+    const writeDelete = async (prior, intent, session) => {
+        const options=session?{session,collation}:cutoverWrite;
+        const reply=await store.updateMany(exactLock(prior),{$set:{onlineDelete:intent}},options);
+        if(!one(reply,'matchedCount')||reply.modifiedCount!==1)throw unproved();
+        const row={...prior,onlineDelete:intent};
+        if(!session&&!await store.findOne(exactLock(row),cutoverRead))throw unproved();
+        return row;
+    };
+    async function withOnlineDeleteRecovery(db,id,mutate,work){
+        if(!sameDb(db)||!validGeneration(id))throw unproved();
+        const first=await store.findOne({_id:rowId},cutoverRead);
+        if(!validDelete(first,id))return null;
+        const {token,onlineDelete:intent}=first;
+        const busy=()=>error('REBUILD_BUSY');
+        if(active.has(token)||recoveringDeletes.has(token)||!intent.drained&&!processGone(intent.writer))throw busy();
+        const here=processPin();
+        if(intent.recoverer&&!sameProcess(intent.recoverer,here)&&!processGone(intent.recoverer))throw busy();
+        recoveringDeletes.add(token);
+        try{
+            return await withIdleNodes(intent.nodes.map(row=>row.nodeId),async()=>{
+                let row=first;
+                const owns=intent.nodes.map(node=>nodeLockVerifier(node.nodeId));
+                let live=true;
+                const now=()=>live&&owns.every(check=>check())&&!active.has(token);
+                const verify=async session=>{
+                    if(!now()||!await store.findOne(exactLock(row),session?{session,collation}:cutoverRead)||!now())throw busy();
+                };
+                try{
+                    await verify();
+                    return await work({generation:token,intent,verify,now,async claim(current){
+                        if(!mutate||!now()||current?.()!==true)throw unproved();
+                        await verify();
+                        if(current()!==true)throw unproved();
+                        if(!sameProcess(row.onlineDelete.recoverer,here))
+                            row=await writeDelete(row,{...row.onlineDelete,recoverer:here});
+                        await verify();
+                        if(current()!==true)throw unproved();
+                    },async remove(session){
+                        if(!mutate||!sameProcess(row.onlineDelete.recoverer,here)||!session?.inTransaction())throw unproved();
+                        await verify(session);
+                        if(!one(await store.deleteMany(exactLock(row),{session,collation}),'deletedCount'))throw unproved();
+                    }});
+                }finally{live=false;}
+            });
+        }finally{recoveringDeletes.delete(token);}
+    }
     const exactMembership = (row, id) => row?._id === rowId && validGeneration(row.token) &&
         row.allowStaleUnlock === false && row.membershipOperation === id &&
         Object.keys(row).length === 6 && row.heartbeat instanceof Date && Number.isFinite(+row.heartbeat) &&
@@ -461,7 +513,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         }
         if (result === notStarted) throw error('BACKUP_RESTORE_NOT_STARTED');
     }
-    const run=async (fn,{allowStaleUnlock=true,ordinaryMembership=false,reclaimHealthOrphan=true,binaryUpdate=false,heldOperation,mongoOnly=false}={},kind)=>{
+    const run=async (fn,{allowStaleUnlock=true,ordinaryMembership=false,reclaimHealthOrphan=true,binaryUpdate=false,heldOperation,mongoOnly=false,onlineDelete=false}={},kind)=>{
         const token=randomUUID(), beat=()=>new Date(clock());
         // Stamp this generation at acquisition, before any Install reservation or dispatch.
         // Marking it only on retain() would leave a crash window after the first write.
@@ -492,7 +544,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         } catch(e) { if(health)active.delete(token); if(e?.code===11000)throw error('REBUILD_BUSY'); throw e; }
         active.add(token);let lost=false, heartbeat, reservation, handedBack=false;
         let live=true, lastBeat=row.heartbeat, cutoverPhase, cutoverFilter, checks=0, drainFailed=false;
-        let membershipOperation, membershipReleased=false, binaryPin;
+        let membershipOperation, membershipReleased=false, binaryPin, deletePin, openingDelete;
         const canVerifyCutover = () => live && !lost && (cutoverPhase === 'promoted' || cutoverPhase === 'settling');
         const verifyCutover = async note => {
             if (!canVerifyCutover()) {
@@ -529,7 +581,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         };
         const verify=note=>verifyCurrent(undefined,typeof note==='function'?note:undefined);
         const timer=setInterval(()=>{
-            if (!heartbeat && !cutoverPhase && !membershipOperation) {
+            if (!heartbeat && !cutoverPhase && !membershipOperation && !openingDelete) {
                 const nextBeat=beat();
                 heartbeat=store.updateOne({_id:rowId,token},{$set:{heartbeat:nextBeat}})
                     .then(x=>{if(x.matchedCount!==1)lost=true;else lastBeat=nextBeat;},()=>{lost=true;})
@@ -538,6 +590,50 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         },15000);timer.unref();
         let completed=false, retained=false, callbackResult, noDispatchProof, terminalProof, unreachableRecord, releaseNodeQueues;
         const retain=()=>{retained=true;};
+        if(onlineDelete===true&&!row.allowStaleUnlock&&!health)deleteOwners.set(retain,async(db,input)=>{
+            if(!sameDb(db)||!live||lost||retained||openingDelete||!validIntent(input)||!sameProcess(input.writer,processPin())||
+                input.drained||input.db!=='open'||input.recoverer||input.nodes.some(node=>node.phase!=='ready'))throw unproved();
+            const owns=input.nodes.map(node=>nodeLockVerifier(node.nodeId));
+            const assert=()=>{if(!live||lost||retained||!owns.every(check=>check()))throw unproved();};
+            assert();
+            openingDelete=true;
+            clearInterval(timer);
+            try{
+                await heartbeat;
+                assert();
+                deletePin=await writeDelete({...row,heartbeat:lastBeat},input);
+                assert();
+            }catch(error){retain();throw error;}
+            const change=async(next,session)=>{
+                assert();
+                const pin=await writeDelete(deletePin,next,session);
+                assert();
+                if(!session)deletePin=pin;
+            };
+            return Object.freeze({
+                async step(id,from,to,peerAfter){
+                    const intent=deletePin.onlineDelete;
+                    const node=intent.nodes.find(node=>node.nodeId===id);
+                    if(intent.db!=='open'||node?.phase!==from||
+                        !['ready:staging','staging:staged','sending:done',...(node.bound?
+                            ['staged:preparing','preparing:prepared','prepared:sending']:['staged:sending'])].includes(`${from}:${to}`))throw unproved();
+                    const next={...intent,nodes:intent.nodes.map(node=>node.nodeId===id?{...node,phase:to,
+                        ...(peerAfter!==undefined&&{peerAfter})}:node)};
+                    if(!validIntent(next))throw unproved();
+                    await change(next);
+                },
+                async arm(){
+                    const intent=deletePin.onlineDelete;
+                    if(intent.db!=='open'||intent.nodes.some(node=>node.phase!=='done'))throw unproved();
+                    await change({...intent,db:'committing'});
+                },
+                async commit(session){
+                    const intent=deletePin.onlineDelete;
+                    if(!session?.inTransaction()||intent.db!=='committing')throw unproved();
+                    await change({...intent,db:'committed'},session);
+                },
+            });
+        });
         // Agent writers normally need only their node queue. Publish the
         // exact component in the same non-expiring singleton before SSH so
         // those writers remain fenced on panel/transport loss.
@@ -724,6 +820,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
             installOwners.delete(retain);
             unreachableOwners.delete(retain);
             membershipOwners.delete(retain);
+            deleteOwners.delete(retain);
             let released=false;
             try {
                 // The exact singleton predicate matches at most one row. Use
@@ -738,6 +835,17 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                         released=one(ack,'deletedCount');
                         if (!released) logTerminalCheck(ack?.acknowledged===true && ack.deletedCount===0
                             ? 'lock-delete-exact-row' : 'lock-delete-ack');
+                    }
+                } else if(openingDelete){
+                    if(deletePin){
+                        const current=await store.findOne({_id:rowId,token},cutoverRead);
+                        const expected=deletePin.onlineDelete, seen=current?.onlineDelete;
+                        if(validDelete(current,expected.operationId)&&!seen.recoverer&&
+                            (isDeepStrictEqual(seen,expected)||expected.db==='committing'&&isDeepStrictEqual(seen,{...expected,db:'committed'}))){
+                            if(!retained&&!lost&&(completed&&seen.db==='committed'||seen.nodes.every(node=>node.phase==='ready')))
+                                released=one(await store.deleteMany(exactLock(current),cutoverWrite),'deletedCount');
+                            else await writeDelete(current,{...seen,drained:true});
+                        }
                     }
                 } else if (membershipOperation) {
                     released = membershipReleased;
@@ -917,9 +1025,10 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         const blocked = () => error('REBUILD_AGENT_WRITER_BLOCKED');
         if (!ownsNode()) throw blocked();
         try {
-            const row = await store.findOne({ _id: rowId, $or: [{cutover: {$exists: true}}, {membershipOperation: {$exists: true}}, {binaryUpdate: {$exists: true}}] },
-                { ...lockRead, projection: { _id: 0, cutoverNodes: 1, membershipNodes: 1, binaryUpdate: 1 } });
-            const nodes = row && (Object.hasOwn(row,'binaryUpdate') ? row.binaryUpdate?.nodes : row.membershipNodes ?? row.cutoverNodes);
+            const row = await store.findOne({ _id: rowId, $or: [{cutover: {$exists: true}}, {membershipOperation: {$exists: true}}, {binaryUpdate: {$exists: true}}, {onlineDelete: {$exists: true}}] },
+                { ...lockRead, projection: { _id: 0, cutoverNodes: 1, membershipNodes: 1, binaryUpdate: 1, onlineDelete:1 } });
+            const nodes = row && (Object.hasOwn(row,'onlineDelete') ? (validIntent(row.onlineDelete)?row.onlineDelete.nodes.map(node=>node.nodeId):null)
+                : Object.hasOwn(row,'binaryUpdate') ? row.binaryUpdate?.nodes : row.membershipNodes ?? row.cutoverNodes);
             if (!ownsNode() || (row !== null && (!Array.isArray(nodes) || writerRoster(nodes).includes(nodeKey(nodeId))))) throw blocked();
         } catch { throw blocked(); }
     }
@@ -963,7 +1072,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
             return {reason:'RETAINED_LOCK'};
         },
         runRestore:fn=>afterPathReaders(()=>runRestore(fn)),withIdlePathSource,status,unlock,releaseCutover,readInstallRecovery,assertAgentWriterAllowed,
-        withMainCutoverRecovery,withMembershipRecovery,membershipActive:id=>activeMembership.has(id), resolveMongoOnly:mongoOnlyLocks.resolve};
+        withMainCutoverRecovery,withMembershipRecovery,withOnlineDeleteRecovery,membershipActive:id=>activeMembership.has(id), resolveMongoOnly:mongoOnlyLocks.resolve};
 }
 const assertAgentWriterAllowed = async nodeId => makeLocks().assertAgentWriterAllowed(nodeId);
-module.exports={withNode,withNodes,withIdleNodes,withClassicAgentWriter,nodeLockVerifier,applyWriterVerifier,makeLocks,installOwner,cutoverOwner,membershipOwner,noDispatchHandedBack,assertAgentWriterAllowed,persistUnreachableIntent,REBUILD_LOCK_COLLECTION:lockName};
+module.exports={withNode,withNodes,withIdleNodes,withClassicAgentWriter,nodeLockVerifier,applyWriterVerifier,makeLocks,installOwner,cutoverOwner,membershipOwner,onlineDeleteOwner,noDispatchHandedBack,assertAgentWriterAllowed,persistUnreachableIntent,REBUILD_LOCK_COLLECTION:lockName};

@@ -50,6 +50,104 @@ test('listenerless native bridge is enabled; parser failure cannot stop or resta
     }
 });
 
+test('only recovery-bound DELETE staging accepts the exact BRIDGE-not-found exit 1',async()=>{
+    const pair=[{profile:'bridge',config:{inbounds:[],outbounds:[]}}];
+    const absent={code:1,stdout:'not-found\n',stderr:''};
+    const machineId='a'.repeat(32);
+    for(const [entry,reply,expected] of [
+        ['stageOnlineDeletePair',absent,true],
+        ['stagePair',absent,false],
+        ['stageOnlineDeletePair',{...absent,code:2},false],
+        ['stageOnlineDeletePair',{...absent,stdout:'loaded\n'},false],
+        ['stageOnlineDeletePair',{...absent,stdout:'not-found\n\n'},false],
+        ['stageOnlineDeletePair',{...absent,stderr:'manager unavailable\n'},false],
+    ]){
+        const commands=[];
+        const execute=async (command,opts)=>{
+            if(command==='/usr/bin/head -c 34 /etc/machine-id')return {code:0,stdout:`${machineId}\n`,stderr:''};
+            ({command}=rebuildApplyMachineGuard(command));
+            commands.push(command);
+            if(command==='systemctl show -p LoadState --value xray-bridge.service')return reply;
+            if(command.includes(' run -test -config '))assert.ok(opts.stdin);
+            else assert.match(command,/^rm -f -- /);
+            return {code:0,stdout:'',stderr:''};
+        };
+        class SSH {
+            async connectDirectOnce(){return execute;}
+            exec=execute;
+            disconnect(){}
+        }
+        const transport=createTransport({},SSH,{machineId,verify:async()=>true});
+        try{
+            await transport.attest();
+            if(expected)await transport[entry](pair);
+            else await assert.rejects(transport[entry](pair),{code:'REBUILD_NODE_COMMAND_FAILED'});
+        }finally{await transport.close();}
+        assert.equal(commands.length,expected?3:1);
+        assert.equal(commands.some(command=>command.includes(' run -test -config ')),expected);
+    }
+});
+
+test('DIRECT DELETE stage joins the original SSH exit and stderr EOF before treating BRIDGE as absent',{timeout:10000},async t=>{
+    const {EventEmitter}=require('node:events');
+    const NodeSSH=require('../nodeSSH');
+    t.after(()=>require('../sshPoolService').closeAll());
+    const {execFailureReason}=require('../sshExecFailure');
+    const node={_id:'1'.repeat(24),ip:'fixture.invalid',ssh:{port:22,username:'fixture'}};
+    const machineId='a'.repeat(32), query='systemctl show -p LoadState --value xray-bridge.service';
+    for(const [name,late] of [['clean EOF',null],['late stderr','manager unavailable\n'],['output limit','x'.repeat(257)]]){
+        await t.test(name,async()=>{
+            const client=new EventEmitter();
+            client.end=()=>{};
+            let open,stageWrites=0;
+            const opened=new Promise(resolve=>{open=resolve;});
+            let cleanupCalls=0;
+            client.exec=(command,respond)=>{
+                const stream=new EventEmitter();
+                stream.stderr=new EventEmitter();
+                stream.destroy=()=>{};
+                stream.write=(_chunk,cb)=>{stageWrites++;cb?.();return true;};
+                stream.end=cb=>{cb?.();queueMicrotask(()=>{stream.stderr.emit('end');stream.emit('close',0);});};
+                respond(null,stream);
+                if(command===query){open(stream);return;}
+                if(command.includes(' run -test -config '))return;
+                const cleanup=command.includes('rm -f -- ');
+                if(cleanup)cleanupCalls++;
+                else assert.equal(command,'/usr/bin/head -c 34 /etc/machine-id');
+                queueMicrotask(()=>{
+                    if(!cleanup)stream.emit('data',Buffer.from(machineId+'\n'));
+                    stream.stderr.emit('end');stream.emit('close',0);
+                });
+            };
+            class SSH extends NodeSSH {
+                async _openDirectClient(){return client;}
+            }
+            const transport=createTransport(node,SSH,{machineId,mainApply:false,verify:async()=>true,
+                sshOptions:{expectedEndpoint:{ip:node.ip,...node.ssh},expectedHostKeySha256:'a'.repeat(64)}});
+            try{
+                await transport.attest();
+                let settled=false;
+                const reply=transport.stageOnlineDeletePair([{profile:'bridge',config:{inbounds:[],outbounds:[]}}])
+                    .then(()=>null,error=>error).finally(()=>{settled=true;});
+                const stream=await opened;
+                stream.emit('data',Buffer.from('not-found\n'));
+                stream.emit('close',1);
+                await new Promise(resolve=>setImmediate(resolve));
+                const premature={settled,stageWrites};
+                if(late)stream.stderr.emit('data',Buffer.from(late));
+                stream.stderr.emit('end');
+                const error=await reply;
+                assert.deepEqual(premature,{settled:false,stageWrites:0});
+                if(late===null)assert.equal(error,null);
+                else if(name==='output limit')assert.equal(execFailureReason(error),'output-limit');
+                else assert.equal(error?.code,'REBUILD_NODE_COMMAND_FAILED');
+                assert.equal(stageWrites,late===null?1:0);
+            }finally{await transport.close();}
+            assert.equal(cleanupCalls,late===null?1:0);
+        });
+    }
+});
+
 test('machine-id read failures and an observed mismatch stay distinct without any retry', async t => {
     const {markExecFailure, markExecConnectionFailure}=require('../sshExecFailure');
     const {publicOperationErrorCode,operationErrorMessage}=require('../rebuildOperationErrors');

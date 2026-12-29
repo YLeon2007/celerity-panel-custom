@@ -7,6 +7,7 @@ const {mount,persistence,pathFor,base}=require('../../services/tests/helpers/reb
 const {sessionBinding}=require('../../services/rebuildOperationProgress');
 const {createOrdinaryRecoveryPanel,stageWriters}=require('../../services/rebuildOrdinaryRecovery');
 const {applyOperationIds}=require('../../services/rebuildOrdinaryApplyObservation');
+const {deleteRecoveryWriters,deleteReleaseTickets}=require('../../services/rebuildOnlineDeleteRecovery');
 const {withIdleNodes,withNode,nodeLockVerifier}=require('../../services/rebuildLocks');
 const deferred=require('../../../scripts/test-helpers/with-resolvers.cjs');
 
@@ -52,6 +53,74 @@ test('bound unknown Apply survives 60 terminal operations in the same history',a
     for(let i=0;i<60;i++){data.advance(1);await seed(data);}
     assert.ok(data.rows.has(id));
     assert.equal(data.rows.size,51);
+});
+
+test('mounted DELETE recovery uses its own journal, admin sessions and explicit confirmation',async t=>{
+    const data=persistence(), a=row(1), id=randomUUID(), applyId=await seed(data,[a]);
+    const linkId='a'.repeat(24), target=`${base}/links/${linkId}`, route=`${pathFor(id)}/delete-recovery`;
+    let released=false, sent=0;
+    const app=await mount(t,{
+        async execute(input){
+            const writer=deleteRecoveryWriters.get(input);
+            assert.equal(writer.operationId,id);
+            assert.equal(await writer.save([a]),true);
+            throw refused('REBUILD_DELETE_OUTCOME_UNKNOWN');
+        },
+        onlineDeleteRecoveryPanel(get,claim){
+            const panel=fake(get,{claimDispatch:claim});
+            const tickets=deleteReleaseTickets({
+                async inspect(id,binding){
+                    const status=await panel.inspect(id,binding);
+                    if(!status)return null;
+                    return {...status,kind:'delete',linkState:'not-committed',
+                        ...(released?{released:true,nodes:[]}:{proof:{linkId}})};
+                },
+                async release(operation,proof,current,isCurrent){
+                    assert.equal(operation,id);
+                    assert.deepEqual(proof,{linkId});
+                    assert.equal(await current(),true);
+                    assert.equal(isCurrent(),true);
+                    sent++;
+                    released=true;
+                    return {state:'released',linkState:'not-committed'};
+                },
+            });
+            return {...tickets,release:tickets.act,act:panel.act};
+        },
+    },data.newStore(),{},{},undefined,{realRecoveryAuth:true});
+    const response=await app.send(target,{method:'DELETE',id,body:{expectedPreview:'b'.repeat(64)}}).result;
+    assert.equal(response.body.deleteOutcome,'unknown');
+    assert.equal(response.body.operationId,id);
+    const get=(opts={})=>app.send(route,opts).result;
+    const post=(suffix,confirmation,opts={})=>app.send(`${route}/${suffix}`,
+        {method:'POST',body:{confirmation,confirmed:true},...opts}).result;
+    const seen=await get({session:'second'});
+    assert.equal(seen.status,200);
+    assert.equal(seen.headers['cache-control'],'no-store');
+    assert.equal(seen.body.nodes[0].nodeName,'Relay 1');
+    for(const secret of [a.authority,a.stageId,owner,'events','proof'])assert.equal(JSON.stringify(seen.body).includes(secret),false);
+    assert.equal((await read(app,id)).status,404);
+    assert.equal((await app.send(`${pathFor(applyId)}/delete-recovery`).result).status,404);
+    const catalog=(await app.send(`${base}/rebuild/ordinary-recovery`,{session:'second'}).result).body.operations;
+    assert.deepEqual(catalog.filter(entry=>entry.kind==='delete').map(entry=>entry.operationId),[id]);
+    const release=seen.body.releaseConfirmation;
+    for(const session of ['api','api-read','revoked','loggedout','mixed','anonymous']){
+        assert.ok([401,403].includes((await get({session})).status));
+        assert.ok([401,403].includes((await post('release',release,{session})).status));
+    }
+    for(const opts of [{csrf:'bad'},{origin:null},{origin:'http://other.invalid'}])
+        assert.equal((await post('release',release,{session:'second',...opts})).status,403);
+    assert.equal((await post('release',release,{session:'second',body:{confirmation:release,confirmed:true,stageId:a.stageId}})).status,400);
+    assert.equal((await post('release',release)).body.reason,'CONFIRMATION_STALE');
+    const {confirmation}=seen.body.nodes[0];
+    assert.equal((await post(`${a.nodeId}/complete`,confirmation)).body.reason,'CONFIRMATION_STALE');
+    assert.equal((await post(`${a.nodeId}/complete`,confirmation,{session:'second'})).body.reason,'APPLIED_LOCALLY');
+    assert.equal((await post('release',release,{session:'second'})).body.state,'released');
+    assert.equal((await post('release',release,{session:'second'})).body.reason,'CONFIRMATION_STALE');
+    assert.equal((await get({session:'second'})).body.released,true);
+    assert.equal((await app.poll(id,'second')).status,404);
+    assert.equal(data.rows.get(id).status,'unknown');
+    assert.equal(sent,1);
 });
 
 test('credential rotation retaining the SID invalidates an earlier recovery confirmation',async t=>{

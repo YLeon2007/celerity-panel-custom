@@ -2131,7 +2131,7 @@
     },
     "ordinaryApplyRecovery": {
       "directory": "Unfinished Apply operations",
-      "directoryEmpty": "No unfinished Apply operations have a recovery record.",
+      "directoryEmpty": "No unfinished Apply or link DELETE operations have a recovery record.",
       "inspect": "Check nodes for this Apply",
       "more": "Next page",
       "lastUpdate": "Last journal update: {time}",
@@ -2148,6 +2148,51 @@
       "operation": "Original Apply: {id}",
       "notice": "These results are local to each node. They do not confirm the original Apply. Once no node is pending and no lock remains, run a fresh Preview before confirming a new Apply. If this tab still blocks Apply, use the existing controls in the dialog to check the original operation.",
       "bindingUnsaved": "Apply was not sent: the recovery record could not be saved. Check the journal storage, its recovery index and the available recovery slots.",
+      "deleteBindingUnsaved": "DELETE was not sent: the recovery record could not be saved. Check the journal storage, its recovery index and the available recovery slots.",
+      "deleteRecovery": {
+        "directory": "Unfinished Apply and link DELETE operations",
+        "inspect": "Check nodes for this link DELETE",
+        "title": "Link DELETE recovery",
+        "operation": "Original link DELETE: {id}",
+        "recordRunning": "Original DELETE: no final result in the journal",
+        "recordUnknown": "Original DELETE outcome unknown",
+        "link": "Link {id}",
+        "notice": "Node recovery changes only the selected node. It does not delete the link in the database or release the operation lock.",
+        "empty": "No node recovery records were found for this DELETE.",
+        "unavailable": "Recovery status is unavailable for this DELETE.",
+        "peerPreflightUnproved": "Deletion stopped: the neighboring node's starting state could not be verified. Check its stored identity, profiles, and Xray service state.",
+        "release": "Release this DELETE operation lock",
+        "confirmRelease": "Release the lock for DELETE operation {id}? This will not delete the link or change any node.",
+        "released": "The DELETE operation lock has been released.",
+        "releaseSent": "Release was already requested in this tab. Check the status again; do not repeat the request.",
+        "releaseUnknown": "Could not confirm release. Check the status again; do not repeat the request.",
+        "releaseRefused": "The request to release the DELETE operation lock was refused.",
+        "waitForRelease": "The link remains. Do not try to delete it again until the operation lock is released.",
+        "nextPreview": "The link remains. To delete it, open a fresh DELETE Preview, review it, then explicitly confirm a new DELETE.",
+        "nextNoRepeat": "The link has already been deleted. Do not repeat DELETE.",
+        "nextUnproved": "Do not repeat DELETE while the database outcome is unverified.",
+        "linkState": {
+          "committed": "Database: link deleted.",
+          "not-committed": "Database: link still present.",
+          "unproved": "Database: link state not verified."
+        },
+        "profileState": {
+          "before": "Verified profile: matches the state before deletion.",
+          "after": "Verified profile: matches the planned state after deletion."
+        },
+        "reason": {
+          "DELETE_PEER_AFTER": "This node matches the planned profile after deletion.",
+          "DELETE_PEER_BEFORE": "This node matches the profile before deletion.",
+          "DELETE_PEER_UNPROVED": "Could not verify this node's identity, profiles, or Xray service state.",
+          "DELETE_DATABASE_UNPROVED": "Could not verify the link's state in the database.",
+          "DELETE_RELEASE_UNPROVED": "Could not confirm that it was safe to release the operation lock."
+        },
+        "confirm": {
+          "return": "Restore the previous state on node {id}? This does not change the link in the database.",
+          "complete": "Complete recovery locally on node {id}? This does not change the link in the database.",
+          "restart": "Restart Xray on node {id}? This may briefly interrupt traffic. A restart does not complete recovery or change the link in the database."
+        }
+      },
       "read": "Read or refresh node status",
       "node": "Node {id}",
       "reason": "Reason code: {code}",

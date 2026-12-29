@@ -4,6 +4,7 @@ const {requireScope}=require('../middleware/auth');
 const {issuePanelCsrfToken, originMatchesHost, requirePanelCsrf}=require('./panel/csrf');
 const {createRebuildService,mainMarkRefusalAfterHandback,mainMarkRefusedBeforeDispatch}=require('../services/rebuildService');
 const {stageWriters,nodeId:recoveryNodeId}=require('../services/rebuildOrdinaryRecovery');
+const {deleteRecoveryWriters}=require('../services/rebuildOnlineDeleteRecovery');
 const {removalRefusalForError}=require('../services/rebuildRemovalPlan');
 const {deletionApplied}=require('../services/rebuildDeletionReceipt');
 const {noDispatchHandedBack}=require('../services/rebuildLocks');
@@ -450,8 +451,11 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
                 .replace('{nodes}',()=>prerequisite.names.join(lang==='zh-CN'?'、':', '))
             :t('network.relayReserve.identityRequired',lang)}:undefined)
             ??(restartRefusal?{code,outcome:'not-dispatched',message:operationErrorMessage(code,lang)}:undefined)
-            ??(kind==='apply'&&code==='REBUILD_ORDINARY_RECOVERY_BINDING_UNSAVED'?
-                {code,outcome:'not-dispatched',message:t('network.ordinaryApplyRecovery.bindingUnsaved',lang)}:undefined)
+            ??((kind==='apply'||kind==='delete')&&code==='REBUILD_ORDINARY_RECOVERY_BINDING_UNSAVED'?
+                {code,outcome:'not-dispatched',message:t(kind==='delete'?'network.ordinaryApplyRecovery.deleteBindingUnsaved':
+                    'network.ordinaryApplyRecovery.bindingUnsaved',lang)}:undefined)
+            ??(kind==='delete'&&code==='REBUILD_DELETE_RECOVERY_UNPROVED'?
+                {code,message:t('network.ordinaryApplyRecovery.deleteRecovery.peerPreflightUnproved',lang)}:undefined)
             ??(code===portalCoreUnsupported&&outcome.preview&&!outcome.removal&&req.path==='/rebuild/preview'
                 ?formatPortalCoreRefusal(e,lang):undefined)
             ??(code===ACCOUNT_EXIT_LAYOUT_LEGACY?{code,retryAllowed:false,
@@ -863,8 +867,12 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     }catch{return res.sendStatus(503);}
  });
  const ordinaryPath='/rebuild/operations/:id/ordinary-recovery';
+ const deleteRecoveryPath='/rebuild/operations/:id/delete-recovery';
  const localRecovery=service.ordinaryRecoveryPanel?.(id=>operations.readOrdinaryRecovery(id),
     (id,row,action)=>operations.claimOrdinaryRecovery(id,row,action));
+ const localDelete=service.onlineDeleteRecoveryPanel?.(id=>operations.readOrdinaryRecovery(id,'delete'),
+    (id,row,action)=>operations.claimOrdinaryRecovery(id,row,action,'delete'),
+    (...args)=>operations.recordDeleteRelease(...args));
  const recoverySession=(req,res,next)=>applySession(req)?next():res.sendStatus(403);
  const recoveryOrigin=(req,res,next)=>{
     const origin=req.get('Origin');
@@ -899,12 +907,14 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     finally {access?.close();}
  });
  // No status/settlement or unlock route is involved in the local operation.
- router.get(ordinaryPath,lockNoStore,read,recoverySession,draftOrigin,async(req,res)=>{
+ for(const [path,panel,actions] of [[ordinaryPath,localRecovery,['complete','restart','return']],
+    [deleteRecoveryPath,localDelete,['complete','restart','return','release']]]){
+ router.get(path,lockNoStore,read,recoverySession,draftOrigin,async(req,res)=>{
     if(!applyId(req.params.id))return res.sendStatus(404);
     const access=recoveryAuthority(req);
     try{
         if(!await access?.verify()||!access.current())return res.sendStatus(403);
-        const result=await localRecovery?.inspect(req.params.id,recoveryBinding(req));
+        const result=await panel?.inspect(req.params.id,recoveryBinding(req));
         if(!result)return res.sendStatus(404);
         const names=await recoveryNames(result.nodes);
         if(!await access.verify()||!access.current())return res.sendStatus(403);
@@ -912,10 +922,10 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     }catch{return res.sendStatus(503);}
     finally {access?.close();}
  });
- for(const action of ['complete','restart','return'])router.post(`${ordinaryPath}/:nodeId/${action}`,lockNoStore,
+ for(const action of actions)router.post(action==='release'?`${path}/release`:`${path}/:nodeId/${action}`,lockNoStore,
     requireScope('nodes:write'),recoverySession,recoveryOrigin,requirePanelCsrf,async(req,res)=>{
     const {id,nodeId}=req.params, body=req.body;
-    if(!applyId(id)||!recoveryNodeId(nodeId)||!req.is('application/json')||!body||
+    if(!applyId(id)||action!=='release'&&!recoveryNodeId(nodeId)||!req.is('application/json')||!body||
         Object.getPrototypeOf(body)!==Object.prototype||Reflect.ownKeys(body).length!==2||
         !Object.hasOwn(body,'confirmed')||!Object.hasOwn(body,'confirmation')||body.confirmed!==true||!applyId(body.confirmation))
         return res.sendStatus(400);
@@ -925,14 +935,16 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         const current=async()=>await access?.verify()===true&&access.current();
         if(!await current())return res.sendStatus(403);
         const binding=recoveryBinding(req);
-        admission=await admitPanel(req,'rebuild-ordinary-recovery',{nodeId});
+        admission=await admitPanel(req,path===deleteRecoveryPath?'rebuild-delete-recovery':'rebuild-ordinary-recovery',nodeId?{nodeId}:{});
         if(!await current())return res.sendStatus(403);
-        const result=await localRecovery?.act(id,binding,nodeId,action,body.confirmation,current,access.current);
+        const result=action==='release' ? await panel?.release(id,binding,body.confirmation,current,access.current)
+            : await panel?.act(id,binding,nodeId,action,body.confirmation,current,access.current);
         if(!access.current())return res.sendStatus(403);
-        return result?res.json(result):res.sendStatus(404);
+        return result?res.json(action==='release'?{operationId:id,...result}:result):res.sendStatus(404);
     }catch(error){return res.sendStatus(adminAdmissionStatus(error)??503);}
     finally{access?.close();admission?.finish();}
  });
+ }
  router.post('/rebuild/operations/:id/resolve',lockNoStore,requireScope('nodes:write'),(req,res,next)=>{
     if(!applySession(req))return res.sendStatus(403);
     return requirePanelCsrf(req,res,next);
@@ -1163,6 +1175,8 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
     }
     watch(req,outcome,'delete',id);
     const input=removalInput(req,false,outcome.deleteOperation);
+    if(exact&&!input.acceptClientChanges)deleteRecoveryWriters.set(input,{operationId:id,
+        save:stages=>outcome.progress?.saveOrdinaryStages?.(stages)});
     outcome.removalLinkId=input.linkId;
     outcome.flight?.selectLink(input.linkId);
     if(outcome.progress){

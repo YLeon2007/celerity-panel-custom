@@ -11,7 +11,7 @@ const {nativeDetailForError,projectNativeDetail}=require('./rebuildOrdinaryScope
 const {createOrdinaryScopedReadBatch}=require('./rebuildOrdinaryScopedReadBatch');
 const {checkNeighborRefusal,componentPreviewSshRefusal}=require('./rebuildNeighborRefusal');
 const {operationSshFailureForError,markIncidentLink}=require('./rebuildOperationErrors');
-const {withNodes,makeLocks,cutoverOwner,membershipOwner,nodeLockVerifier,persistUnreachableIntent,applyWriterVerifier}=require('./rebuildLocks');
+const {withNodes,makeLocks,cutoverOwner,membershipOwner,onlineDeleteOwner,nodeLockVerifier,persistUnreachableIntent,applyWriterVerifier}=require('./rebuildLocks');
 const {composeRebuildProfiles,composeRebuildProfilesWithAccountExits,EXTRA_INBOUND_RULE_PREFIX,REBUILD_POLICY_RULE_PREFIX,
     egressTag,emptyRebuildBridgeProfile}=require('../modules/relay-l2tp/services/rebuildTopologyComposer');
 const {resolveAccountExit}=require('../modules/relay-l2tp/domain/rebuildAccountExit');
@@ -54,6 +54,7 @@ const {transactOnce,AcknowledgedCommitCleanupError}=require('./rebuildRelayInsta
 const {randomBytes,randomUUID,hkdfSync,createHash}=require('node:crypto');
 const {applyOperationIds}=require('./rebuildOrdinaryApplyObservation');
 const {uuid,stageWriters,digestBinding,stateFor,createOrdinaryRecoveryPanel}=require('./rebuildOrdinaryRecovery');
+const {deleteRecoveryWriters,cardDigest,profileDigest,stageDigest,linksDigest,processPin,deleteReleaseTickets,observeDeletePeer,unproved}=require('./rebuildOnlineDeleteRecovery');
 const {publicFromPrivate}=require('./rebuildClientChanges');
 const {publicationField,appliedExtraRows,prepareExtraPublication,managedInboundSha256,extraEndpointForCard,
     extraNaming,describeExtraNaming,matchesExtraReceipt}=require('./rebuildExtraInboundPublication');
@@ -275,10 +276,11 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         state.routingMode==='follow-relay'&&state.routingVersion===1&&state.routeGroup==null&&
         !Object.hasOwn(state,accountMapField)&&state.rebuildMachineId===binding.binding.machineId&&
         /^[a-f0-9]{32}(?![\s\S])/.test(state.backupId)&&uuid(state.rebuildInstallToken);
-    function ordinaryRecoveryPanel(readStages,claimDispatch){
+    function ordinaryRecoveryPanel(readStages,claimDispatch,control){
         const unlocked=async nodeId=>{
             gate();
             if(nodeId!==undefined)await assertNoRelayAccountIntent();
+            if(control)return control.unlocked(nodeId);
             return await locks.ordinaryRecoveryIdle?.(nodeId)===true;
         };
         const roundTrip=async(operationId,row,action,verifyStage,onSend,reserve,allowedNow)=>{
@@ -318,9 +320,163 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 }:undefined);
             });
         };
-        return createOrdinaryRecoveryPanel({readStages,claimDispatch,unlocked,idle:(ids,work)=>locks.withOrdinaryRecoveryNode(ids,work),
-            block:()=>{gate();return locks.ordinaryRecoveryBlock();},
+        return createOrdinaryRecoveryPanel({readStages,claimDispatch,unlocked,idle:control?.idle??((ids,work)=>locks.withOrdinaryRecoveryNode(ids,work)),
+            block:()=>{gate();return control?Promise.resolve(null):locks.ordinaryRecoveryBlock();},
             probe:(operationId,row)=>roundTrip(operationId,row,'observe'),run:roundTrip});
+    }
+
+    function onlineDeleteRecoveryPanel(readStages,claimDispatch,recordRelease){
+        const {AsyncLocalStorage}=require('node:async_hooks');
+        const scope=new AsyncLocalStorage();
+        const locked=(id,mutate,work)=>{
+            gate();
+            return locks.withOnlineDeleteRecovery(Link.db,id,mutate,work);
+        };
+        const panel=ordinaryRecoveryPanel(readStages,async(id,row,action,current)=>{
+            const fence=scope.getStore();
+            await fence.claim(current);
+            if(!current())throw unproved();
+            return claimDispatch(id,row,action);
+        },{
+            async unlocked(id){
+                const fence=scope.getStore();
+                if(fence?.intent.db!=='open'||fence.outcome!=='not-committed'||
+                    id!==undefined&&!fence.intent.nodes.some(node=>node.nodeId===id&&node.phase==='sending'))return false;
+                await fence.verify();
+                return fence.now();
+            },
+            async idle(ids,work){
+                const fence=scope.getStore();
+                if(!fence||ids.length!==1||!fence.intent.nodes.some(node=>node.nodeId===ids[0]&&node.bound&&node.phase==='sending'))throw unproved();
+                return work(fence.now);
+            },
+        });
+        const fromRecord=(id,record)=>({operationId:id,kind:'delete',status:record.status,updatedAt:record.updatedAt});
+        const blocked=(id,record,reason)=>({...fromRecord(id,record),linkState:'unproved',
+            nodes:record.nodes.map(({nodeId})=>({nodeId,state:'stop',reason}))});
+        async function database(intent,session){
+            // If the writer died after arming but before a proved drain,
+            // a Mongo commit can still be in flight. Absence of the marker
+            // alone is not evidence of an abort.
+            if(intent.db==='committing'&&!intent.drained)return null;
+            if(intent.db==='committed'){
+                const query=Link.findById(intent.linkId).select('_id').read('primary').maxTimeMS(5000);
+                return await (session?query.session(session):query.readConcern('majority')).lean()?null:'committed';
+            }
+            const rows=(await observedLinks(session)).filter(row=>row.active===true||row.rebuildDelete===true);
+            const link=rows.find(row=>String(row._id)===intent.linkId);
+            if(!link)return null;
+            const ids=componentFor(rows,[String(link.portalNode),String(link.bridgeNode)]);
+            if(!isDeepStrictEqual([...ids].sort(),intent.nodes.map(row=>row.nodeId).sort()))return null;
+            const scope=new Set(ids);
+            return linksDigest(rows.filter(row=>scope.has(String(row.portalNode))&&scope.has(String(row.bridgeNode))),env.ENCRYPTION_KEY)===intent.linkVersion
+                ? 'not-committed':null;
+        }
+        function assertSelector(record,intent){
+            if(!record||record.deleteRelease||stageDigest(record.nodes)!==intent.stageDigest||!isDeepStrictEqual(record.nodes.map(row=>row.nodeId).sort(),
+                intent.nodes.filter(row=>row.bound).map(row=>row.nodeId).sort()))throw unproved();
+        }
+        async function census(id,record,fence,binding){
+            const {intent,verify}=fence;
+            assertSelector(record,intent);
+            await assertNoRelayAccountIntent();
+            const outcome=await database(intent).catch(()=>null);
+            const result=await scope.run({...fence,outcome},()=>panel.inspect(id,binding));
+            if(!result)return null;
+            const roster=intent.nodes.map(row=>row.nodeId);
+            const cards=await Node.find({_id:{$in:roster}}).select('ip ssh active type cascadeRole role useCustomConfig machineId sshHostKeySha256 xray.agentPort xray.agentTls xray.agentToken')
+                .read('primary').readConcern('majority').maxTimeMS(5000).lean();
+            const currentStates=await installedStates(roster,{});
+            const observed=new Map(result.nodes.map(row=>[row.nodeId,row]));
+            const hints=[];
+            for(const row of intent.nodes){
+                const {nodeId,bound,phase}=row, view=observed.get(nodeId);
+                const card=cards.find(node=>String(node._id)===nodeId);
+                let terminal, peerProof;
+                if(card&&card.active===true&&card.type==='xray'&&!card.useCustomConfig&&cardDigest(card)===row.card&&currentStates.has(nodeId)===bound){
+                    if(bound){
+                        if(['done','sending'].includes(phase)&&view?.state==='completed'&&view.reason==='APPLIED_LOCALLY')terminal='after';
+                        if(phase==='sending'&&view?.state==='completed'&&view.reason==='RETURNED_LOCALLY')terminal='before';
+                        if(['ready','staged','prepared'].includes(phase)&&view?.reason==='NO_BOUND_OUTCOME')terminal='before';
+                    }else if(['ready','staged','done'].includes(phase))terminal=phase==='done'?'after':'before';
+                    if(terminal){
+                        const expectation=row[terminal];
+                        const transports=new Map(), bindings=new Map();
+                        try{
+                            await usingTransports(transports,async()=>{
+                                if(!bound){
+                                    await openDeletePeer(card,transports,verify);
+                                    peerProof=await observeDeletePeer(transports.get(nodeId),expectation);
+                                    if(peerProof!==(terminal==='after'?row.peerAfter:row.peerBefore))throw unproved();
+                                    await verify();
+                                    return;
+                                }
+                                const check=await openTransports([card],currentStates.has(nodeId)?new Map([[nodeId,currentStates.get(nodeId)]]):new Map(),
+                                    transports,bindings,verify);
+                                if(digestBinding(bindings.get(nodeId),currentStates.get(nodeId))!==
+                                    record.nodes.find(stage=>stage.nodeId===nodeId)?.authority)throw unproved();
+                                const transport=transports.get(nodeId);
+                                if(typeof transport.checkActivation!=='function')throw unproved();
+                                await transport.verifyIdentity?.();
+                                await transport.checkActivation({readOnly:true,reattestRuntime:false});
+                                const main=await transport.read('main'), bridge=await transport.read('bridge');
+                                if(!main||profileDigest(main,bridge)!==expectation)throw unproved();
+                                await check(nodeId,bindings.get(nodeId));
+                                await verify();
+                            });
+                        }catch{terminal=undefined;}
+                    }
+                }
+                hints.push({node:{...(view??{nodeId,state:'stop',reason:terminal==='after'?'DELETE_PEER_AFTER':
+                    terminal==='before'?'DELETE_PEER_BEFORE':'DELETE_PEER_UNPROVED'}),...(terminal&&{profileState:terminal})},terminal,peerProof});
+            }
+            await verify();
+            const known=outcome&&await database(intent).catch(()=>null)===outcome;
+            const proof=known&&hints.every(row=>row.terminal&&(outcome!=='committed'||row.terminal==='after'))?{outcome,linkId:intent.linkId,generation:fence.generation,
+                stageDigest:intent.stageDigest,profiles:hints.map(row=>[row.node.nodeId,row.terminal,row.peerProof??null])}:null;
+            return {...fromRecord(id,record),nodes:hints.map(({node})=>{
+                if(known)return node;
+                const {action,confirmation,...shown}=node;
+                return shown;
+            }),linkState:known?outcome:'unproved',linkId:intent.linkId,proof};
+        }
+        const tickets=deleteReleaseTickets({
+            async inspect(id,binding){
+                const record=await readStages(id);
+                if(!record)return null;
+                if(record.deleteRelease)return {...fromRecord(id,record),nodes:[],linkState:record.deleteRelease,released:true};
+                try{return await locked(id,false,fence=>census(id,record,fence,binding))??blocked(id,record,'RETAINED_LOCK');}
+                catch(error){return blocked(id,record,error.code==='REBUILD_BUSY'?'WRITER_BUSY':'OBSERVATION_UNPROVED');}
+            },
+            async release(id,proof,current,isCurrent,binding){
+                let commitAttempted=false;
+                try{
+                    return await locked(id,true,async fence=>{
+                        const record=await readStages(id);
+                        if(!record||!await current())throw unproved();
+                        const fresh=await census(id,record,fence,binding);
+                        if(!fresh||!isDeepStrictEqual(fresh.proof,proof)||!await current())throw unproved();
+                        await fence.claim(isCurrent);
+                        await transactOnce(Link,Node,async session=>{
+                            await fence.verify(session);
+                            if(await database(fence.intent,session)!==proof.outcome||!fence.now()||!isCurrent())throw unproved();
+                            if(!await recordRelease(id,proof.outcome,session,Link.db))throw unproved();
+                            await fence.remove(session);
+                        },()=>{if(!fence.now()||!isCurrent())throw unproved();commitAttempted=true;});
+                        if((await readStages(id))?.deleteRelease!==proof.outcome)throw unproved();
+                        return {state:'released',linkState:proof.outcome};
+                    })??{state:'stop',reason:'RETAINED_LOCK'};
+                }catch(error){return commitAttempted?{state:'unknown',reason:'DELETE_RELEASE_UNKNOWN'}:
+                    {state:'stop',reason:error.code==='REBUILD_BUSY'?'WRITER_BUSY':'DELETE_RELEASE_UNPROVED'};}
+            },
+        });
+        return {inspect:tickets.inspect,release:tickets.act,async act(id,binding,nodeId,action,confirmation,current,isCurrent){
+            try{return await locked(id,true,async fence=>{
+                assertSelector(await readStages(id),fence.intent);
+                if(fence.intent.db!=='open'||await database(fence.intent)!=='not-committed'||!await current())throw unproved();
+                return scope.run({...fence,outcome:'not-committed'},()=>panel.act(id,binding,nodeId,action,confirmation,current,isCurrent));
+            });}catch(error){return {operationId:id,nodeId,state:'stop',reason:error.code==='REBUILD_BUSY'?'WRITER_BUSY':'OBSERVATION_UNPROVED'};}
+        }};
     }
     const ordinaryRelayPeers = (id, states, bindings, roles) => !states.has(id) && !bindings.has(id) &&
         states.size === bindings.size && [...states].every(([peer, state]) => roles.get(peer) === 'relay' &&
@@ -506,6 +662,13 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             await preflight(id,()=>transport.attest(admission));
         }
         return verifyBinding;
+    }
+    async function openDeletePeer(card,transports,verify){
+        const {mainCardIdentity}=require('./rebuildMainAuthority');
+        const {machineId,sshHostKeySha256}=mainCardIdentity(card);
+        if(!machineId||!sshHostKeySha256)throw unproved();
+        await openTransports([card],new Map(),transports,new Map(),verify,undefined,true,undefined,false,
+            {boundRelayRefusal:'REBUILD_DELETE_RECOVERY_UNPROVED'});
     }
     async function usingTransports(transports,fn){
         let failed=false;
@@ -1110,6 +1273,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         let cascadePlan, publicationEffects=false, publicationCommitted=false;
         if(exactRemoval&&(alreadyHeld!==undefined||settledRelay))throw fail('REBUILD_INVALID_REQUEST');
         let removalProjection, removalCards, removalComposition, removalAttempted=false, mainMarkRefusal, priorPairEffects=false;
+        let deleteWriter, deleteId, deleteStages;
+        const deletePeers=new Map();
         const noteMainMarkRefusal=error=>{mainMarkRefusal=error;};
         const removalUnknown=()=>Object.assign(fail('REBUILD_DELETE_OUTCOME_UNKNOWN'),{remoteOutcomeUncertain:true,retryAllowed:false});
         // Both graph and membership inspection precede the first stage/intent.
@@ -1284,7 +1449,8 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
             }
         },reserveConfirmation?{reclaimHealthOrphan:false,allowStaleUnlock:false,ordinaryMembership:true}:
             req.reserveProposal!==undefined?{reclaimHealthOrphan:false,allowStaleUnlock:false}:
-            req.ordinaryObservation||captureAppliedProfileScope||advisoryLinkPreview?{reclaimHealthOrphan:false,allowStaleUnlock:false}:(publicationConfirmed||membershipConfirmed||scopedConfirmed||exactRemoval&&!req.preview)?{allowStaleUnlock:false,ordinaryMembership:true}:
+            req.ordinaryObservation||captureAppliedProfileScope||advisoryLinkPreview?{reclaimHealthOrphan:false,allowStaleUnlock:false}:(publicationConfirmed||membershipConfirmed||scopedConfirmed||exactRemoval&&!req.preview)?{allowStaleUnlock:false,ordinaryMembership:true,
+                ...(exactRemoval&&!req.preview&&!req.acceptClientChanges&&{onlineDelete:true})}:
             (serialEligible&&!req.preview)||ordinaryConfirmed?{allowStaleUnlock:false}:undefined),withNodes:(ids,fn)=>withNodes(ids,()=>{
                 require('./rebuildInFlight').noteNodes(ids);
                 return usingTransports(ordinaryTransports,()=>usingTransports(transports,fn));
@@ -3123,6 +3289,55 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 try{saved=await stageWriters.get(req)(nodes)===true;}catch{}
                 if(!saved)throw fail('REBUILD_ORDINARY_RECOVERY_BINDING_UNSAVED');
             }}),
+            ...(exactRemoval&&!req.preview&&{async bindOnlineDelete({pairs,preimages,links}){
+                if(!states.size||states.size!==bindings.size||[...states].some(([id,state])=>roles.get(id)!=='relay'||
+                    !recoveryState(id,state,bindings.get(id))||!hasDirectLifecycle(state)))return;
+                const stages=[], nodes=[];
+                for(const [nodeId,pair] of pairs){
+                    const before=preimages.filter(row=>row.nodeId===nodeId);
+                    const bridge=rows=>rows.find(row=>row.profile==='bridge').config;
+                    const digest=rows=>profileDigest(rows.find(row=>row.profile==='main').config,bridge(rows));
+                    if(states.has(nodeId)){
+                        const transport=transports.get(nodeId);
+                        if(typeof transport.putOrdinaryPair!=='function'||typeof transport.ordinaryRecoveryStage!=='function')throw unproved();
+                        const stageId=transport.ordinaryRecoveryStage(pair);
+                        if(stageId===undefined||bridge(before)!==null&&transport.ordinaryRecoveryStage(before)!==stageId)return;
+                        stages.push({nodeId,stageId,authority:digestBinding(bindings.get(nodeId),states.get(nodeId))});
+                    }
+                    nodes.push({nodeId,before:digest(before),after:digest(pair),bound:states.has(nodeId),phase:'ready',
+                        card:cardDigest(removalCards.find(card=>String(card._id)===nodeId))});
+                }
+                if(!stages.length)return;
+                // Ordinary neighbors use their original persisted pins for
+                // witness and writes. Refuse before staging if a later census
+                // would have no verified stock predecessor on one of them.
+                const peers=new Map();
+                await usingTransports(peers,async()=>{
+                    for(const entry of nodes){
+                        const {nodeId,bound,before}=entry;
+                        if(bound)continue;
+                        const card=removalCards.find(card=>String(card._id)===nodeId);
+                        await openDeletePeer(card,peers,verifyApply);
+                        entry.peerBefore=await observeDeletePeer(peers.get(nodeId),before);
+                        deletePeers.set(nodeId,{expected:entry.after});
+                    }
+                    for(const [nodeId,transport] of peers){
+                        await transports.get(nodeId).close();
+                        transports.set(nodeId,transport);
+                        peers.delete(nodeId);
+                    }
+                });
+                if(nodes.some(({nodeId})=>typeof transports.get(nodeId).stageOnlineDeletePair!=='function'))throw unproved();
+                const request=deleteRecoveryWriters.get(req), pin=onlineDeleteOwner(retainApply);
+                let saved=false;
+                try{saved=!!pin&&uuid(request?.operationId)&&pairs.size<=16&&await request.save(stages)===true;}catch{}
+                if(!saved)throw fail('REBUILD_ORDINARY_RECOVERY_BINDING_UNSAVED');
+                deleteId=request.operationId;
+                deleteStages=new Set(stages.map(stage=>stage.nodeId));
+                deleteWriter=await pin(Link.db,{operationId:deleteId,linkId:req.linkId,
+                    linkVersion:linksDigest(links.filter(row=>row.active===true||row.rebuildDelete===true),keyRoot),
+                    stageDigest:stageDigest(stages),nodes,writer:processPin(),drained:false,db:'open'});
+            }}),
             async checkActivation(ids,retirement,{transitBlocked=false,accountExitPreviewOnly=false,clientConsentPreview=false,clientAccepted=false}={}){
                 if(exactRemoval&&!req.preview&&(!Link.db||Link.db!==Node.db||states.size&&Link.db!==State.db||
                     typeof Link.db.startSession!=='function'))throw fail('REBUILD_DELETE_SETTLEMENT_UNAVAILABLE');
@@ -3159,19 +3374,39 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 if(retire)await req.beforeEffects?.();
                 for(const id of ids){
                     const transport=transports.get(id);
+                    const protectedPrepare=deleteWriter&&deleteStages.has(id);
+                    if(protectedPrepare)await deleteWriter.step(id,'staged','preparing');
                     if(typeof transport.prepareActivation==='function'){
                         priorPairEffects=true;
                         if(exactRemoval)removalAttempted=true;
                         if(publicationConfirmed)publicationEffects=true;
                     }
                     await transport.prepareActivation?.();
+                    if(protectedPrepare)await deleteWriter.step(id,'preparing','prepared');
                 }
             },
-            stagePair:(id,pair)=>{if(retire)req.onEffect?.();return transports.get(id).stagePair(pair);},
-            putPair:(id,pair)=>{
+            async stagePair(id,pair){
+                if(retire)req.onEffect?.();
+                const transport=transports.get(id);
+                if(!deleteWriter)return transport.stagePair(pair);
+                await deleteWriter.step(id,'ready','staging');
+                await transport.stageOnlineDeletePair(pair);
+                await deleteWriter.step(id,'staging','staged');
+            },
+            putPair:async(id,pair)=>{
                 if(exactRemoval)removalAttempted=true;
                 if(publicationConfirmed)publicationEffects=true;
                 const transport=transports.get(id);
+                if(deleteWriter){
+                    const bound=deleteStages.has(id);
+                    await deleteWriter.step(id,bound?'prepared':'staged','sending');
+                    await verifyApply();
+                    await (bound?transport.putOrdinaryPair(pair,deleteId):transport.putPair(pair));
+                    const peer=deletePeers.get(id);
+                    if(peer)peer.proof=await observeDeletePeer(transport,peer.expected);
+                    await deleteWriter.step(id,'sending','done',peer?.proof);
+                    return;
+                }
                 if(!req.preview&&!req.remove&&!retire&&!exactRemoval&&transport.putOrdinaryPair)
                     return transport.putOrdinaryPair(pair,applyOperationId??=randomUUID());
                 return transport.putPair(pair);
@@ -3283,7 +3518,16 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     catch(error){if(error instanceof AcknowledgedCommitCleanupError){req.onCommit?.();throw fail('REBUILD_GRAPH_COMMITTED_CLEANUP_FAILED');}throw error;}
                     req.onCommit?.();
                 }else if(exactRemoval){
-                    await transactOnce(Link,Node,settle);
+                    if(deleteWriter){
+                        for(const [id,peer] of deletePeers){
+                            if(await observeDeletePeer(transports.get(id),peer.expected)!==peer.proof)throw unproved();
+                        }
+                        await deleteWriter.arm();
+                    }
+                    await transactOnce(Link,Node,async session=>{
+                        await settle(session);
+                        await deleteWriter?.commit(session);
+                    });
                     await verifyApply();
                     const rows=await observedLinks();
                     if(rows.some(row=>String(row._id)===req.linkId))throw fail('REBUILD_LINK_CHANGED');
@@ -3423,7 +3667,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         }
         return unreachable;
     };
-    return {execute,ordinaryRecoveryPanel,prepareAppliedProfileSnapshot,captureMissingReserveStock,recomposeLegacy,retireGraph,verifyDraftKcp,verifyDraftTls,verifyDraftRealityFingerprint,locks:guardedLocks,installRelay,recoverRelayInstall,reattestRelayMain,...relayRemoval,...relayRetire,
+    return {execute,ordinaryRecoveryPanel,onlineDeleteRecoveryPanel,prepareAppliedProfileSnapshot,captureMissingReserveStock,recomposeLegacy,retireGraph,verifyDraftKcp,verifyDraftTls,verifyDraftRealityFingerprint,locks:guardedLocks,installRelay,recoverRelayInstall,reattestRelayMain,...relayRemoval,...relayRetire,
         observeOrdinaryApply:observation=>runGraph({...observation.selector,preview:true,ordinaryObservation:observation}),
         resolveMainCutover:(id,report)=>mainRecovery(id,false,report),getMainCutover:id=>mainRecovery(id,true),
         resolveMembershipOperation:(id,binding)=>{gate();return membershipRecovery.resolve(id,binding);},

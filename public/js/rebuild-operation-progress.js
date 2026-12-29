@@ -141,6 +141,10 @@
     const recoveryNodes = recoveryPanel?.querySelector?.('[data-recovery-nodes]');
     const recoveryStatus = recoveryPanel?.querySelector?.('[data-recovery-status]');
     const recoveryOperation = recoveryPanel?.querySelector?.('[data-recovery-operation]');
+    const deleteCopy = localCopy?.deleteRecovery;
+    const deletePanel = recoveryPanel && journal.querySelector('[data-delete-recovery]');
+    const deleteUi = deletePanel && Object.fromEntries(['operation', 'status', 'nodes', 'read', 'database', 'next', 'release']
+        .map(key => [key, deletePanel.querySelector(`[data-delete-${key}]`)]));
     const recoveryActions = { 'can-return': 'return', 'can-complete': 'complete', 'can-restart': 'restart' };
     const recoveryProofs = { 'can-return': 'EXACT_PREIMAGE', 'can-complete': 'LAUNCH_PROVED', 'can-restart': 'MAIN_PREDECESSOR' };
     const recoveryResults = { complete: 'APPLIED_LOCALLY', return: 'RETURNED_LOCALLY', restart: 'RESTART_DISPATCHED' };
@@ -154,8 +158,8 @@
         'START_NOT_AFTER_PUBLICATION', 'CONFIRMATION_STALE', 'APPLIED_LOCALLY', 'RETURNED_LOCALLY',
         'ACTION_ALREADY_CLAIMED', 'RUNNING_UNPROVED', 'STALE_UNLOCK_REQUIRED', 'RETAINED_LOCK']);
     const recoveryNodeId = id => typeof id === 'string' && /^[a-f0-9]{24}(?![\s\S])/.test(id);
-    const recoveryPath = id => `/rebuild/operations/${id}/ordinary-recovery`;
-    const activeRecovery = view => recoveryView === view && view.isCurrent();
+    const recoveryPath = view => `/rebuild/operations/${view.id}/${view.kind === 'delete' ? 'delete' : 'ordinary'}-recovery`;
+    const activeRecovery = view => recoveryView === view && view.isCurrent() && (view.kind !== 'delete' || view.opening === journalOpening);
     const canUseRecovery = view => activeRecovery(view) && journal.open && !view.busy;
     const actionKey = (nodeId, action) => `${nodeId}/${action}`;
     const withoutOffers = nodes => nodes.map(row => row.action ? { nodeId: row.nodeId, nodeName: row.nodeName, state: 'unknown' } : row);
@@ -167,25 +171,38 @@
 
     function clearOrdinaryApplyRecovery(id) {
         if (!recoveryView || id && id !== recoveryView.id) return;
+        if (recoveryView.kind === 'delete') {
+            deletePanel.hidden = true;
+            deleteUi.nodes.replaceChildren();
+            deleteUi.release.replaceChildren();
+            for (const key of ['status', 'operation', 'database', 'next']) deleteUi[key].textContent = '';
+        }
         recoveryView = undefined;
         recoveryPanel.hidden = true;
         recoveryNodes.replaceChildren();
         recoveryStatus.textContent = recoveryOperation.textContent = '';
     }
 
-    function ordinaryRecoveryRows(data, view) {
+    function ordinaryRecoveryRows(data, view, deletion) {
         if (data?.operationId !== view.id || !['running','unknown'].includes(data.status) || !Array.isArray(data.nodes) || data.nodes.length > 16) return;
         const nodes = [], seen = new Set();
         for (const row of data.nodes) {
-            if (!recoveryNodeId(row?.nodeId)) continue;
+            if (!recoveryNodeId(row?.nodeId)) {
+                if (deletion) return;
+                continue;
+            }
             const { nodeId, state, reason, action, confirmation } = row;
             if (seen.has(nodeId)) return; // A conflicting row must not grant authority.
             seen.add(nodeId);
             const safe = { nodeId, nodeName:node({nodeName:row.nodeName},false), state: state === 'stop' || label(recoveryActions, state) ? 'stop' : 'unknown', reason: recoveryStops.has(reason) ? reason : undefined };
+            if (deletion && label(deleteCopy.reason, reason)) safe.reason = reason;
+            if (deletion && label(deleteCopy.profileState, row.profileState)) safe.profileState = row.profileState;
             if (state === 'completed' && [recoveryResults.complete, recoveryResults.return].includes(reason)) Object.assign(safe, { state, reason });
             const offered = label(recoveryActions, state);
             if (offered && action === offered && reason === recoveryProofs[state] && uuid(confirmation)) {
-                if (!view.suppressed.has(actionKey(nodeId, action))) Object.assign(safe, { state, action, confirmation });
+                if (!view.suppressed.has(actionKey(nodeId, action)) && (!deletion || !deletion.released && deletion.linkState === 'not-committed')) {
+                    Object.assign(safe, { state, action, confirmation });
+                }
                 else safe.reason = undefined;
             }
             nodes.push(safe);
@@ -193,21 +210,83 @@
         return nodes;
     }
 
+    const linkStates = ['committed', 'not-committed', 'unproved'];
+    const releasedLinkState = state => state === 'committed' || state === 'not-committed';
+    const exactKeys = (data, ...keys) => data && Object.keys(data).length === keys.length && keys.every(key => Object.hasOwn(data, key));
+    function readDeleteInfo(data, view) {
+        if (data?.kind !== 'delete' || !recoveryTime(data.updatedAt) || !linkStates.includes(data.linkState) ||
+            data.linkId !== undefined && !recoveryNodeId(data.linkId) ||
+            data.released !== undefined && (data.released !== true || !releasedLinkState(data.linkState)) ||
+            view.suppressed.has('released') && data.released !== true) return;
+        const { linkState, linkId, released, releaseConfirmation: confirmation } = data;
+        return { linkState, linkId, released, confirmation: !released && data.nodes?.length > 0 && releasedLinkState(linkState) &&
+            !view.suppressed.has('release') && uuid(confirmation) ? confirmation : undefined };
+    }
+
+    function confirmDeleteReleased(view) {
+        view.suppressed.add('released');
+        // A bound release permits a new Preview. It does not acknowledge the
+        // original DELETE as successful or clear a different kind of attempt.
+        try {
+            const storage = window.sessionStorage;
+            if (storage?.getItem('c3.rebuild.pendingDelete') === view.id &&
+                ['c3.rebuild.pendingApply', 'c3.rebuild.pendingReservePreparation'].every(key => storage.getItem(key) !== view.id)) {
+                window.C3RebuildPreview?.finishApply?.(view.id);
+            }
+        } catch (_) { /* Keep the stock tab guard if its kind cannot be verified. */ }
+    }
+
+    function recoveryHeading(view, status, updatedAt) {
+        const copy = view.kind === 'delete' ? deleteCopy : localCopy;
+        return [format(copy.operation, { id: view.id }), status && copy[status === 'running' ? 'recordRunning' : 'recordUnknown'],
+            recoveryDateText('lastUpdate', updatedAt)].filter(Boolean).join(' · ');
+    }
+
+    function renderDeleteDisposition(view) {
+        const info = view.deleteInfo;
+        const state = info?.linkState ?? 'unproved';
+        deleteUi.database.textContent = [info?.linkId && format(deleteCopy.link, { id: info.linkId }), deleteCopy.linkState[state]].filter(Boolean).join(' · ');
+        const guidance = state === 'committed' ? deleteCopy.nextNoRepeat : state === 'unproved' ? deleteCopy.nextUnproved
+            : info.released ? deleteCopy.nextPreview : deleteCopy.waitForRelease;
+        deleteUi.next.textContent = [info?.released && deleteCopy.released, guidance].filter(Boolean).join(' ');
+        deleteUi.release.replaceChildren();
+        if (view.busy || !info?.confirmation) return;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'btn btn-sm btn-outline';
+        button.textContent = deleteCopy.release;
+        button.onclick = event => {
+            if (event.detail > 1 || !canUseRecovery(view) || view.deleteInfo !== info) return;
+            return submitDeleteRecovery(view, { action: 'release', confirmation: info.confirmation });
+        };
+        deleteUi.release.append(button);
+    }
+
     function renderOrdinaryRecovery(view) {
-        recoveryRead.disabled = view.busy;
-        recoveryStatus.textContent = view.message;
-        recoveryNodes.replaceChildren(...view.nodes.map(row => {
+        const deleting = view.kind === 'delete';
+        const ui = deleting ? deleteUi : { read: recoveryRead, status: recoveryStatus, nodes: recoveryNodes };
+        if (deleting) renderDeleteDisposition(view);
+        ui.read.disabled = view.busy;
+        ui.status.textContent = view.message;
+        ui.nodes.replaceChildren(...view.nodes.map(row => {
             const item = document.createElement('li');
             const result = document.createElement('div');
             const outcome = ['completed', 'dispatched'].includes(row.state) ? label(localCopy.result, row.reason) : '';
             const blocked = label({RETAINED_LOCK:localCopy.retainedLock,WRITER_BUSY:localCopy.writerBusy,
                 ACTION_ALREADY_CLAIMED:localCopy.claimed},row.reason);
-            result.textContent = `${recoveryNodeLabel(row)} · ${outcome || label(localCopy.state, row.state, localCopy.state.unknown)}`;
+            const state = deleting && row.state === undefined ? '' : outcome || label(localCopy.state, row.state, localCopy.state.unknown);
+            result.textContent = [recoveryNodeLabel(row), state].filter(Boolean).join(' · ');
             item.append(result);
             if (row.reason) {
                 const reason = document.createElement('small');
-                reason.textContent = blocked || format(localCopy.reason, { code: row.reason });
+                const detail = deleting ? label(deleteCopy.reason, row.reason) : '';
+                reason.textContent = blocked || [detail, format(localCopy.reason, { code: row.reason })].filter(Boolean).join(' ');
                 item.append(reason);
+            }
+            if (deleting && row.profileState) {
+                const profile = document.createElement('div');
+                profile.textContent = deleteCopy.profileState[row.profileState];
+                item.append(profile);
             }
             if (!view.busy && row.action) {
                 const button = document.createElement('button');
@@ -217,7 +296,7 @@
                 button.setAttribute('aria-label', `${button.textContent} · ${recoveryNodeLabel(row)}`);
                 button.onclick = event => {
                     if (event.detail > 1 || !canUseRecovery(view) || !view.nodes.includes(row)) return;
-                    return submitOrdinaryRecovery(view, row);
+                    return deleting ? submitDeleteRecovery(view, row) : submitOrdinaryRecovery(view, row);
                 };
                 const actions = document.createElement('div');
                 actions.append(button);
@@ -227,16 +306,35 @@
         }));
     }
 
-    async function refreshOrdinaryRecovery() {
-        const view = recoveryView;
-        if (!view || !canUseRecovery(view)) return;
+    async function refreshOrdinaryRecovery(kind = 'apply') {
+        const view = recoveryView, deleting = kind === 'delete';
+        if (!view || deleting !== (view.kind === 'delete') || !canUseRecovery(view)) return;
+        const opening = journalOpening;
+        if (deleting) view.deleteInfo = undefined;
         Object.assign(view, { busy: true, message: localCopy.reading, nodes: withoutOffers(view.nodes) });
         renderOrdinaryRecovery(view);
         const session = window._networkCsrfToken;
         let reply;
-        try { reply = await view.request(recoveryPath(view.id), { timeout: 60000, allowNotFound: true }); } catch (_) { /* Read only. */ }
-        if (!activeRecovery(view)) return;
-        const nodes = session === window._networkCsrfToken && reply?.status === 200 && ordinaryRecoveryRows(reply.data, view);
+        try { reply = await view.request(recoveryPath(view), { timeout: 60000, allowNotFound: true }); } catch (_) { /* Read only. */ }
+        if (!activeRecovery(view) || deleting && (!journal.open || opening !== journalOpening)) return;
+        const data = session === window._networkCsrfToken && reply?.status === 200 && reply.data;
+        const deletion = deleting && readDeleteInfo(data, view);
+        const nodes = data && (!deleting || deletion) && ordinaryRecoveryRows(data, view, deletion);
+        if (deleting) {
+            const roster = new Map(view.nodes.map(({ nodeId, nodeName }) => [nodeId, { nodeId, nodeName }]));
+            if (nodes) {
+                if (deletion.released) confirmDeleteReleased(view);
+                view.deleteInfo = deletion;
+                for (const row of nodes) roster.set(row.nodeId, { ...row, nodeName: row.nodeName || roster.get(row.nodeId)?.nodeName });
+                deleteUi.operation.textContent = recoveryHeading(view, data.status, data.updatedAt);
+            }
+            view.nodes = [...roster.values()];
+            view.message = nodes ? deletion.released ? '' : view.suppressed.has('release') ? deleteCopy.releaseSent : nodes.length ? '' : deleteCopy.empty
+                : reply?.status === 404 ? deleteCopy.unavailable : localCopy.readFailed;
+            view.busy = false;
+            renderOrdinaryRecovery(view);
+            return;
+        }
         if (nodes) {
             view.nodes = nodes;
             recoveryOperation.textContent = [format(localCopy.operation,{id:view.id}),recoveryRecordLabel(reply.data.status),
@@ -263,7 +361,7 @@
                 view.suppressed.add(key);
                 result = { nodeId, state: 'unknown' };
                 message = '';
-                const { status, data } = await view.request(`${recoveryPath(view.id)}/${nodeId}/${action}`, {
+                const { status, data } = await view.request(`${recoveryPath(view)}/${nodeId}/${action}`, {
                     method: 'POST', csrf, body: { confirmed: true, confirmation }, timeout: 120000,
                 });
                 if (session === window._networkCsrfToken) {
@@ -285,10 +383,60 @@
         renderOrdinaryRecovery(view);
     }
 
-    recoveryRead?.addEventListener('click', refreshOrdinaryRecovery);
+    async function submitDeleteRecovery(view, { nodeId, nodeName, action, confirmation }) {
+        const opening = journalOpening, session = window._networkCsrfToken, info = view.deleteInfo;
+        const current = () => activeRecovery(view) && journal.open && journalOpening === opening && session === window._networkCsrfToken;
+        const release = action === 'release', key = release ? 'release' : actionKey(nodeId, action);
+        const question = release ? format(deleteCopy.confirmRelease, { id: view.id })
+            : format(deleteCopy.confirm[action], { id: nodeName ? `${nodeName} (${nodeId})` : nodeId });
+        if (view.suppressed.has(key) || !window.confirm(question) || !current() || view.busy) return;
+        Object.assign(view, { busy: true, message: localCopy.sending, nodes: withoutOffers(view.nodes), deleteInfo: { ...info, confirmation: undefined } });
+        renderOrdinaryRecovery(view);
+        let result, message = localCopy.refused;
+        try {
+            const csrf = await view.getCsrf();
+            if (csrf && current()) {
+                // DELETE recovery actions are one-shot for this page, even after a close or an explicit refusal.
+                view.suppressed.add(key);
+                const suffix = release ? 'release' : `${nodeId}/${action}`;
+                message = release ? deleteCopy.releaseUnknown : '';
+                if (!release) result = { state: 'unknown' };
+                const { status, data } = await view.request(`${recoveryPath(view)}/${suffix}`, {
+                    method: 'POST', csrf, body: { confirmed: true, confirmation }, timeout: 120000,
+                });
+                if (!current()) return;
+                if (status === 200 && data?.operationId === view.id) {
+                    const { state, reason, profileState } = data;
+                    if (release) {
+                        if (state === 'released' && exactKeys(data, 'operationId', 'state', 'linkState') && data.linkState === info.linkState) {
+                            confirmDeleteReleased(view);
+                            view.deleteInfo.released = true;
+                            message = '';
+                        } else if (state === 'stop' && exactKeys(data, 'operationId', 'state', 'reason') &&
+                            ['CONFIRMATION_STALE', 'RETAINED_LOCK', 'WRITER_BUSY', 'DELETE_RELEASE_UNPROVED'].includes(reason)) {
+                            message = [deleteCopy.releaseRefused, label(deleteCopy.reason, reason), format(localCopy.reason, { code: reason })].filter(Boolean).join(' ');
+                        }
+                    } else if (data.nodeId === nodeId && (exactKeys(data, 'operationId', 'nodeId', 'state', 'reason') ||
+                        label(deleteCopy.profileState, profileState) && exactKeys(data, 'operationId', 'nodeId', 'state', 'reason', 'profileState'))) {
+                        const success = state === (action === 'restart' ? 'dispatched' : 'completed') && reason === recoveryResults[action];
+                        if (success || state === 'stop' && (recoveryStops.has(reason) || label(deleteCopy.reason, reason)) ||
+                            state === 'unknown' && reason === 'ACTION_OUTCOME_UNKNOWN') result = { state, reason, profileState };
+                    }
+                }
+            }
+        } catch (_) { /* A lost reply never authorizes a resend. */ }
+        if (!current()) return;
+        Object.assign(view, { busy: false, message, nodes: result ? view.nodes.map(row => row.nodeId === nodeId
+            ? { nodeId, nodeName: row.nodeName, ...result } : row) : view.nodes });
+        renderOrdinaryRecovery(view);
+    }
+
+    recoveryRead?.addEventListener('click', () => refreshOrdinaryRecovery());
+    deleteUi?.read?.addEventListener('click', () => refreshOrdinaryRecovery('delete'));
     function bindOrdinaryApplyRecovery(id, isCurrent, request, getCsrf, suppressed, directory = false) {
         if (!recoveryRead || !localCopy || !uuid(id) || !isCurrent()) return;
-        if (recoveryView?.id !== id) {
+        if (recoveryView?.id !== id || recoveryView.kind === 'delete') {
+            if (recoveryView?.kind === 'delete') clearOrdinaryApplyRecovery();
             if (!directory && (lastDetail?.kind !== 'apply' || lastDetail.operationId !== id)) render('unknown');
             recoveryView = { id, isCurrent, request, getCsrf, suppressed, nodes: [], message: '', busy: false };
             recoveryPanel.hidden = false;
@@ -311,7 +459,7 @@
         const more=document.getElementById('rebuildRecoveryDirectoryMore'), refresh=document.getElementById('rebuildRecoveryDirectoryRead');
         const original=journal.querySelector('[data-original-journal]');
         let next, generation=0;
-        const suppressed=new Map();
+        const suppressed=new Map(), deleteSuppressed=new Map();
         async function page(after) {
             const turn=++generation, session=window._networkCsrfToken;
             status.textContent=localCopy.reading;
@@ -327,36 +475,46 @@
                 for(const op of operations){
                     if(!uuid(op?.operationId)||!['running','unknown'].includes(op.status)||!recoveryTime(op.updatedAt)||
                         !Array.isArray(op.nodes)||!op.nodes.length||op.nodes.length>16||!op.nodes.every(row=>recoveryNodeId(row?.nodeId)))throw new Error();
+                    if(op.kind!==undefined&&op.kind!=='delete')throw new Error();
+                    const deleting=op.kind==='delete';
                     const item=document.createElement('li'), button=document.createElement('button'), heading=document.createElement('div');
-                    heading.textContent=[format(localCopy.operation,{id:op.operationId}),recoveryRecordLabel(op.status),
-                        recoveryDateText('lastUpdate',op.updatedAt)].join(' · ');
+                    heading.textContent=recoveryHeading({id:op.operationId,kind:op.kind},op.status,op.updatedAt);
                     const roster=document.createElement('p');
                     roster.textContent=op.nodes.map(recoveryNodeLabel).join('; ');
-                    button.type='button'; button.className='btn btn-sm btn-outline'; button.textContent=localCopy.inspect;
+                    button.type='button'; button.className='btn btn-sm btn-outline'; button.textContent=deleting?deleteCopy.inspect:localCopy.inspect;
                     button.onclick=()=>{
                         if(turn!==generation||session!==window._networkCsrfToken||journal.open||recoveryView?.busy)return;
-                        if(!suppressed.has(op.operationId))suppressed.set(op.operationId,new Set());
                         const previous=recoveryView;
-                        const fence=previous?.id===op.operationId?previous.suppressed:suppressed.get(op.operationId);
-                        suppressed.set(op.operationId,fence);
+                        const ledger=deleting?deleteSuppressed:suppressed;
+                        const fence=(!deleting&&previous?.kind!=='delete'&&previous?.id===op.operationId?previous.suppressed:ledger.get(op.operationId))??new Set();
+                        ledger.set(op.operationId,fence);
                         clearOrdinaryApplyRecovery();
-                        const open=bindOrdinaryApplyRecovery(op.operationId,()=>session===window._networkCsrfToken,request,getCsrf,
-                            fence,true);
+                        const isCurrent=()=>session===window._networkCsrfToken;
+                        if(deleting){
+                            recoveryView={id:op.operationId,kind:'delete',opening:journalOpening+1,isCurrent,request,getCsrf,suppressed:fence,message:'',busy:false,
+                                nodes:op.nodes.map(({nodeId,nodeName})=>({nodeId,nodeName:node({nodeName},false)}))};
+                            deletePanel.hidden=false;
+                            deleteUi.operation.textContent=heading.textContent;
+                            openJournal();
+                        }else{
+                            const open=bindOrdinaryApplyRecovery(op.operationId,isCurrent,request,getCsrf,fence,true);
+                            if(!open?.())return;
+                        }
                         const shown=recoveryView;
-                        if(!open?.())return;
                         if(original)original.hidden=true;
                         journal.addEventListener('close',()=>{
+                            if(journal.open&&recoveryView&&recoveryView!==shown&&(deleting||recoveryView.kind==='delete'))return;
                             if(original)original.hidden=false;
                             if(recoveryView!==shown)return;
                             clearOrdinaryApplyRecovery();
-                            if(previous?.isCurrent()){
+                            if(previous?.kind!=='delete'&&previous?.isCurrent()){
                                 recoveryView=previous;
                                 recoveryPanel.hidden=false;
                                 recoveryOperation.textContent=format(localCopy.operation,{id:previous.id});
                                 renderOrdinaryRecovery(previous);
                             }
                         },{once:true});
-                        void refreshOrdinaryRecovery();
+                        void refreshOrdinaryRecovery(deleting?'delete':'apply');
                     };
                     item.append(heading,roster,button);items.push(item);
                 }

@@ -17,6 +17,7 @@ const key = 'c3.rebuild.pendingApply';
 const ids = ['a', 'b', 'c', 'd', 'e'].map(char => char.repeat(24));
 const [one, two, three, four, five] = ids;
 const target = id => `/api/cascade/rebuild/operations/${id}/ordinary-recovery`;
+const deleteTarget = id => `/api/cascade/rebuild/operations/${id}/delete-recovery`;
 const observation = (operationId, ...nodes) => ({ operationId, status: 'unknown', nodes });
 const offer = (nodeId, action, reason) => ({ nodeId, state: `can-${action}`, reason, action, confirmation: randomUUID() });
 const response = (data, status = 200) => ({ data, status });
@@ -76,9 +77,17 @@ async function fixture({ lang = 'en', storage = new Map(), token = csrf, mainten
             '[data-recovery-nodes]': nodes, '[data-recovery-read]': read })[selector];
         pane.append(operation, notice, nodes, read);
     }
+    const deletePane = html.includes('data-delete-recovery hidden') ? new Element('section') : null;
+    const deleteUi = Object.fromEntries(['operation', 'status', 'nodes', 'read', 'database', 'next', 'release'].map(
+        key => [key, new Element(key === 'read' ? 'button' : 'div')]));
+    if (deletePane) {
+        deletePane.hidden = true;
+        deletePane.querySelector = selector => Object.entries(deleteUi).find(([key]) => selector === `[data-delete-${key}]`)?.[1];
+        deletePane.append(...Object.values(deleteUi));
+    }
     const originalJournal = html.includes('data-original-journal') ? new Element('div') : null;
     journal.querySelector = selector => ({ tbody: body, '[data-operation-empty]': new Element('p'), '[data-ordinary-recovery]': pane,
-        '[data-original-journal]': originalJournal })[selector];
+        '[data-delete-recovery]': deletePane, '[data-original-journal]': originalJournal })[selector];
     const calls = [], prompts = [];
     let recoveryGet, recoveryPost, consent = true, now = 0;
     const window = {
@@ -103,8 +112,8 @@ async function fixture({ lang = 'en', storage = new Map(), token = csrf, mainten
                 assert.equal(headers['X-Rebuild-Operation-Id'], storage.get(key));
                 assert.equal(headers['X-Rebuild-Operation-Journal'], '1');
                 throw new Error('lost original Apply response');
-            } else if (/\/ordinary-recovery$/.test(path) && method === 'GET') reply = await recoveryGet?.(path);
-            else if (/\/ordinary-recovery\//.test(path) && method === 'POST') reply = await recoveryPost?.(path);
+            } else if (/\/(?:ordinary|delete)-recovery$/.test(path) && method === 'GET') reply = await recoveryGet?.(path);
+            else if (/\/(?:ordinary|delete)-recovery\//.test(path) && method === 'POST') reply = await recoveryPost?.(path);
             else if (method !== 'GET' || !path.startsWith('/api/cascade/rebuild/operations/')) assert.fail(`unexpected request: ${method} ${path}`);
             const { data, status, type = 'application/json' } = reply ?? response({}, 404);
             return { status, url, redirected: false, headers: { get: () => type }, json: async () => data };
@@ -122,7 +131,7 @@ async function fixture({ lang = 'en', storage = new Map(), token = csrf, mainten
         headers: window.C3RebuildProgress.headers(id),
     });
     const open = () => { const button = get('rebuildPreviewJournal'); assert.ok(button && !button.hidden); button.click(); assert.ok(journal.open); };
-    return { window, storage, get, meter, meterButton, journal, originalJournal, pane, operation, read, nodes, notice, calls, prompts, open, recover, originalApply,
+    return { window, storage, get, meter, meterButton, journal, originalJournal, pane, operation, read, nodes, notice, deletePane, deleteUi, calls, prompts, open, recover, originalApply,
         consent: value => { consent = value; }, posts: () => calls.filter(call => call.method === 'POST') };
 }
 
@@ -333,4 +342,201 @@ test('a new tab discovers operations without its old journal; names, statuses an
         assert.deepEqual(ui.posts().map(x=>x.path),[`${target(id)}/${one}/complete`]);
         assert.equal(ui.storage.size,0);
     }
+});
+
+const directoryPath = '/api/cascade/rebuild/ordinary-recovery';
+const deleteRecord = (operationId, nodes) => ({ operationId, kind: 'delete', status: 'running', updatedAt: Date.now(), nodes });
+const deleteCopy = (lang, key) => copy(lang, `deleteRecovery.${key}`);
+
+async function openDeleteRecovery(ui, record, get, post) {
+    ui.recover(path => path === directoryPath ? response({ operations: [record], next: null }) : get(path), post);
+    ui.get('rebuildRecoveryDirectoryRead').click();
+    await tick();
+    const inspect = ui.get('rebuildRecoveryDirectoryRows').buttons[0];
+    assert.ok(inspect);
+    inspect.click();
+    await tick();
+    assert.deepEqual(ui.calls.map(({ method, path }) => [method, path]), [['GET', directoryPath], ['GET', deleteTarget(record.operationId)]]);
+    assert.equal(ui.journal.open, true);
+    assert.equal(ui.originalJournal.hidden, true);
+    assert.equal(ui.pane.hidden, true);
+    assert.equal(ui.deletePane.hidden, false);
+    return inspect;
+}
+
+test('DELETE recovery shows original status, DB outcome and every named node in both locales; release never submits a new DELETE', async () => {
+    for (const [lang, linkState] of [['en', 'not-committed'], ['ru', 'committed']]) {
+        const ui = await fixture({ lang }), id = randomUUID(), confirmation = randomUUID();
+        const record = deleteRecord(id, [{ nodeId: one, nodeName: 'Portal One' }]);
+        let nodes = [{ ...record.nodes[0], state: 'completed', reason: 'APPLIED_LOCALLY', profileState: 'after' },
+            { nodeId: two, nodeName: 'Bridge Two', state: 'stop', reason: 'DELETE_PEER_AFTER', profileState: 'after' },
+            { nodeId: three, nodeName: 'Bridge Three', state: 'stop', reason: 'DELETE_PEER_BEFORE', profileState: 'before' },
+            { nodeId: four, nodeName: 'Bridge Four', state: 'stop', reason: 'DELETE_PEER_UNPROVED' }];
+        let ready = false;
+        await openDeleteRecovery(ui, record, () => response({ ...record, nodes, linkState, linkId: five, ...(ready && { releaseConfirmation: confirmation }) }),
+            () => response({ operationId: id, state: 'released', linkState }));
+        const { operation, database, next, nodes: roster, release, read } = ui.deleteUi;
+        assert.ok(operation.textContent.includes(deleteCopy(lang, 'recordRunning')));
+        assert.ok(database.textContent.includes(deleteCopy(lang, `linkState.${linkState}`)));
+        assert.ok(database.textContent.includes(five));
+        for (const { nodeId, nodeName } of nodes) {
+            assert.ok(roster.textContent.includes(nodeId));
+            assert.ok(roster.textContent.includes(nodeName));
+        }
+        for (const code of ['DELETE_PEER_AFTER', 'DELETE_PEER_BEFORE', 'DELETE_PEER_UNPROVED']) {
+            assert.ok(roster.textContent.includes(code));
+            assert.ok(roster.textContent.includes(deleteCopy(lang, `reason.${code}`)));
+        }
+        for (const state of ['before', 'after']) assert.ok(roster.textContent.includes(deleteCopy(lang, `profileState.${state}`)));
+        assert.equal(release.buttons.length, 0);
+        nodes = nodes.map(row => linkState === 'not-committed' && row.profileState === 'before' ? row :
+            { ...row, reason: row.state === 'completed' ? 'APPLIED_LOCALLY' : 'DELETE_PEER_AFTER', profileState: 'after' });
+        ready = true;
+        read.click(); await tick();
+        assert.ok(!ui.deletePane.textContent.includes(confirmation));
+        const button = release.buttons[0];
+        assert.ok(button);
+        ui.consent(false);
+        await button.click();
+        assert.deepEqual(ui.posts(), []);
+        assert.ok(!next.textContent.includes(deleteCopy(lang, 'nextPreview')));
+        ui.consent(true);
+        await button.click();
+        assert.deepEqual(ui.posts(), [{ method: 'POST', path: `${deleteTarget(id)}/release`, body: { confirmed: true, confirmation }, csrf }]);
+        assert.ok(next.textContent.includes(deleteCopy(lang, linkState === 'committed' ? 'nextNoRepeat' : 'nextPreview')));
+        assert.equal(release.buttons.length, 0);
+    }
+});
+
+test('DELETE recovery rejects stale or unbound offers and reopens lost node and release replies with GET only', async () => {
+    const ui = await fixture(), id = randomUUID(), linkState = 'not-committed';
+    const record = deleteRecord(id, [{ nodeId: one, nodeName: 'Relay One' }, { nodeId: two, nodeName: 'Bridge Two' }]);
+    const privateText = '<img src=/private/key onerror=secret()>', late = deferred();
+    let read = () => response({ ...record, kind: undefined, linkState, releaseConfirmation: randomUUID(), nodes: [offer(one, 'return', 'EXACT_PREIMAGE')] });
+    const inspect = await openDeleteRecovery(ui, record, () => read(), path => {
+        if (path.endsWith('/release')) return late.promise;
+        throw new Error('fixture: reply lost');
+    });
+    const { nodes, read: refresh, release, next, status } = ui.deleteUi;
+    assert.equal(status.textContent, copy('en', 'readFailed'));
+    assert.deepEqual([...nodes.buttons, ...release.buttons], []);
+    read = () => response({ ...record, linkState: 'unproved', releaseConfirmation: randomUUID(),
+        nodes: [{ nodeId: one, state: 'stop', reason: 'DELETE_DATABASE_UNPROVED' }, offer(two, 'restart', 'MAIN_PREDECESSOR')] });
+    refresh.click(); await tick();
+    assert.ok(nodes.textContent.includes('DELETE_DATABASE_UNPROVED'));
+    assert.deepEqual([...nodes.buttons, ...release.buttons], []);
+
+    const available = () => response({ ...record, linkState, releaseConfirmation: randomUUID(),
+        nodes: [{ ...offer(one, 'return', 'EXACT_PREIMAGE'), detail: privateText }, offer(two, 'restart', 'MAIN_PREDECESSOR')] });
+    read = available;
+    refresh.click(); await tick();
+    const stale = nodes.buttons[0];
+    const current = available();
+    read = () => current;
+    refresh.click(); await tick();
+    await stale.click();
+    assert.deepEqual(ui.posts(), []);
+    assert.ok(!ui.deletePane.textContent.includes(privateText));
+    await nodes.buttons[0].click();
+    assert.ok(nodes.textContent.includes(copy('en', 'state.unknown')));
+    assert.deepEqual(ui.posts(), [{ method: 'POST', path: `${deleteTarget(id)}/${one}/return`,
+        body: { confirmed: true, confirmation: current.data.nodes[0].confirmation }, csrf }]);
+    assert.equal(release.buttons.length, 0);
+    ui.journal.close(); await tick();
+    read = available;
+    inspect.click(); await tick();
+    assert.deepEqual(nodes.buttons.map(button => button.textContent), [copy('en', 'action.restart')]);
+
+    const send = release.buttons[0].click();
+    await tick();
+    ui.journal.close(); await tick();
+    inspect.click(); await tick();
+    assert.equal(release.buttons.length, 0);
+    late.reject(new Error('fixture: release reply lost after close'));
+    await send;
+    assert.ok(!next.textContent.includes(deleteCopy('en', 'nextPreview')));
+    read = () => response({ ...record, status: 'unknown', linkState, released: true, nodes: [] });
+    refresh.click(); await tick();
+    assert.ok(next.textContent.includes(deleteCopy('en', 'nextPreview')));
+    assert.equal(release.buttons.length, 0);
+    assert.equal(nodes.buttons.length, 0);
+    assert.equal(ui.posts().length, 2);
+    assert.deepEqual(ui.posts().map(({ path }) => path), [`${deleteTarget(id)}/${one}/return`, `${deleteTarget(id)}/release`]);
+    assert.equal(ui.storage.size, 0);
+});
+
+test('DELETE release withholds follow-up on a typed unknown, stop, wrong ID or contradictory disposition', async () => {
+    for (const [properties, refused] of [
+        [{ state: 'unknown', reason: 'DELETE_RELEASE_UNKNOWN' }, false],
+        [{ state: 'stop', reason: 'DELETE_RELEASE_UNPROVED' }, true],
+        [{ operationId: randomUUID(), state: 'released', linkState: 'not-committed' }, false],
+        [{ state: 'released', linkState: 'committed' }, false],
+    ]) {
+        const ui = await fixture(), id = randomUUID();
+        const record = deleteRecord(id, [{ nodeId: one, nodeName: 'Portal One' }]);
+        const readback = () => response({ ...record, nodes: [{ ...record.nodes[0], state: 'completed', reason: 'APPLIED_LOCALLY' }],
+            linkState: 'not-committed', releaseConfirmation: randomUUID() });
+        const inspect = await openDeleteRecovery(ui, record, readback, () => response({ operationId: id, ...properties }));
+        const { release, status, next } = ui.deleteUi;
+        const obsolete = release.buttons[0];
+        ui.journal.close();
+        ui.meterButton.click(); // The native close callback can still be queued.
+        await obsolete.click();
+        assert.deepEqual(ui.posts(), []);
+        ui.journal.close(); await tick();
+        inspect.click(); await tick();
+        await release.buttons[0].click();
+        assert.ok(status.textContent.includes(deleteCopy('en', refused ? 'releaseRefused' : 'releaseUnknown')));
+        assert.ok(!next.textContent.includes(deleteCopy('en', 'nextPreview')));
+        ui.journal.close(); await tick();
+        inspect.click(); await tick();
+        assert.equal(release.buttons.length, 0);
+        assert.equal(ui.posts().length, 1);
+    }
+});
+
+test('DELETE node recovery discards prior-session tickets and preserves a bound local completion without treating it as release', async () => {
+    const ui = await fixture(), id = randomUUID(), nextCsrf = 'y'.repeat(43);
+    const record = deleteRecord(id, [{ nodeId: one, nodeName: 'Portal One' }]);
+    let proof = offer(one, 'complete', 'LAUNCH_PROVED');
+    await openDeleteRecovery(ui, record, () => response({ ...record, nodes: [proof], linkState: 'not-committed' }), () =>
+        response({ operationId: id, nodeId: one, state: 'completed', reason: 'APPLIED_LOCALLY', profileState: 'after' }));
+    const { nodes, next, release } = ui.deleteUi;
+    const obsolete = nodes.buttons[0];
+    ui.window._networkCsrfToken = nextCsrf;
+    await obsolete.click();
+    assert.deepEqual(ui.posts(), []);
+    assert.equal(ui.prompts.length, 0);
+    ui.journal.close(); await tick();
+    proof = offer(one, 'complete', 'LAUNCH_PROVED');
+    ui.get('rebuildRecoveryDirectoryRead').click(); await tick();
+    ui.get('rebuildRecoveryDirectoryRows').buttons[0].click(); await tick();
+    await nodes.buttons[0].click();
+    assert.deepEqual(ui.posts(), [{ method: 'POST', path: `${deleteTarget(id)}/${one}/complete`,
+        body: { confirmed: true, confirmation: proof.confirmation }, csrf: nextCsrf }]);
+    assert.ok(nodes.textContent.includes(copy('en', 'result.APPLIED_LOCALLY')));
+    assert.ok(nodes.textContent.includes(deleteCopy('en', 'profileState.after')));
+    assert.ok(next.textContent.includes(deleteCopy('en', 'waitForRelease')));
+    assert.equal(release.buttons.length, 0);
+});
+
+test('only exact released DELETE recovery clears the matching original tab guard for a fresh Preview', async () => {
+    const id = randomUUID(), pendingDelete = 'c3.rebuild.pendingDelete';
+    const ui = await fixture({ storage: new Map([[pendingDelete, id]]) });
+    const unknownDialog = ui.get('rebuildPreview');
+    if (unknownDialog.open) { ui.get('rebuildPreviewCancel').click(); await tick(); }
+    const record = deleteRecord(id, [{ nodeId: one, nodeName: 'Portal One' }]);
+    const preview = ui.window.C3RebuildPreview;
+    let reply = { ...record, linkState: 'not-committed' };
+    await openDeleteRecovery(ui, record, () => response(reply));
+    const { read } = ui.deleteUi;
+    assert.equal(preview.applyPending(), true);
+    reply = { ...reply, operationId: randomUUID(), released: true, nodes: [] };
+    read.click(); await tick();
+    assert.equal(preview.applyPending(), true);
+    reply = { ...reply, operationId: id };
+    read.click(); await tick();
+    assert.equal(preview.applyPending(), false);
+    assert.equal(ui.storage.has(pendingDelete), false);
+    assert.deepEqual(ui.posts(), []);
 });

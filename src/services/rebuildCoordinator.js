@@ -1094,6 +1094,10 @@ async function runGraph(d, req, retire = false) {
                 for(const {nodeId,profile,config} of preimages)
                     if(!equal(await d.read(nodeId,profile,true),config))throw fail('REBUILD_PREVIEW_CHANGED');
                 await recheck();
+                if(!memberId&&!accepts&&!scoped&&!accountScope&&!publicationChanged&&!pairControllers&&!needsIpv6&&!kcpVersions?.length&&
+                    !removal?.binding?.affected?.length&&!links.some(row=>row.rebuildRelayReserve!=null||
+                        row.rebuildAppliedRelayReserve!=null||Object.hasOwn(row,'rebuildRelayReserveFor')))
+                    await d.bindOnlineDelete?.({pairs,preimages,links});
                 const publishPeers=async({driftTicket}={})=>{
                     if(publishing||finished)throw fail('REBUILD_LINK_CHANGED');
                     // The selected MAIN may already have changed through the

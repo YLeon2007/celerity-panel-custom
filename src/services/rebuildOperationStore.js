@@ -21,9 +21,9 @@ const read = { ...opts, readConcern: { level: 'majority' }, readPreference: 'pri
 const date = value => value instanceof Date && Number.isFinite(value.getTime());
 const expiry = at => new Date(+at + ttlMs);
 const projectError = error => errors.includes(error) ? error : 'unconfirmed';
-const openRecovery = at => ({kind:'apply',status:{$in:['running','unknown']},expiresAt:{$gt:at},
+const openRecovery = (at,kind={$in:['apply','delete']}) => ({kind,status:{$in:['running','unknown']},expiresAt:{$gt:at},
     ordinaryRecoveryStages:{$exists:true}});
-const recoveryProjection = {_id:1,status:1,updatedAt:1,finishedAt:1,expiresAt:1,ordinaryRecoveryStages:1};
+const recoveryProjection = {_id:1,kind:1,status:1,updatedAt:1,finishedAt:1,expiresAt:1,ordinaryRecoveryStages:1,deleteRelease:1};
 const slotFilter = {ordinaryRecoverySlot:{$exists:true}};
 const slotKey = {ordinaryRecoverySlot:1};
 
@@ -51,13 +51,13 @@ async function occupiedSlots(collection, at) {
         projection:{ordinaryRecoverySlot:1,kind:1,updatedAt:1,expiresAt:1}}).limit(recoveryHistory+1).toArray();
     let rows = await load();
     const oldest = new Date(+at - ttlMs);
-    const expired = rows.filter(row => uuid(row._id) && row.kind==='apply' && date(row.expiresAt) &&
+    const expired = rows.filter(row => uuid(row._id) && ['apply','delete'].includes(row.kind) && date(row.expiresAt) &&
         +row.expiresAt<=+at && date(row.updatedAt) && +row.updatedAt<=+oldest).map(row => row._id);
     if (expired.length) {
         // Recheck both dates in the atomic delete: a late heartbeat may win
         // the race. Once deleted, the old journal writer cannot revive it
         // (updates never upsert). Do not depend on an installed TTL index.
-        const ack = await collection.deleteMany({_id:{$in:expired},kind:'apply',...slotFilter,
+        const ack = await collection.deleteMany({_id:{$in:expired},kind:{$in:['apply','delete']},...slotFilter,
             expiresAt:{$lte:at},updatedAt:{$lte:oldest},$expr:{$and:[
                 {$eq:[{$type:'$expiresAt'},'date']},{$eq:[{$type:'$updatedAt'},'date']},
             ]}},write);
@@ -139,7 +139,7 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
             const { heartbeat: _heartbeat, finish, ...observer } = progress;
             const observerHandle = { ...observer, async saveOrdinaryStages(rows) {
                 const nodes=projectStages(rows);
-                if(kind!=='apply'||finished||!uuid(id)||!nodes)return false;
+                if(!['apply','delete'].includes(kind)||finished||!uuid(id)||!nodes)return false;
                 const journal=await opened;
                 if(!journal||finished)return false;
                 const {db,collection}=journal;
@@ -152,14 +152,14 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
                 // consume capacity until expiry, and their population cannot
                 // grow under the single active, upgraded panel.
                 const at=now();
-                const legacy=await collection.countDocuments({...openRecovery(at),ordinaryRecoverySlot:{$exists:false}},
+                const legacy=await collection.countDocuments({...openRecovery(at),ordinaryRecoverySlot:{$exists:false},deleteRelease:{$exists:false}},
                     {...read,limit:recoveryHistory});
                 if(!Number.isSafeInteger(legacy)||legacy<0||legacy>=recoveryHistory||finished)return false;
                 const slots=await occupiedSlots(collection,at);
                 if(!slots||slots.size+legacy>=recoveryHistory||finished)return false;
                 const slot=Array.from({length:recoveryHistory-legacy},(_,i)=>i).find(i=>!slots.has(i));
                 if(slot===undefined||finished)return false;
-                const filter={_id:id,binding,kind:'apply',status:'running',expiresAt:{$gt:now()}};
+                const filter={_id:id,binding,kind,status:'running',expiresAt:{$gt:now()}};
                 const ack=await collection.updateMany({...filter,ordinaryRecoveryStages:{$exists:false}},
                     {$set:{ordinaryRecoveryStages:nodes,ordinaryRecoverySlot:slot}},write);
                 if(ack?.acknowledged!==true||ack.matchedCount!==1||ack.modifiedCount!==1)return false;
@@ -181,30 +181,39 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
             const page=rows.slice(0,recoveryPage), cursor=page.at(-1)?._id;
             return {operations:page.flatMap(row=>{
                 const record=recoveryRecord(row,at);
-                return record?[{operationId:row._id,status:record.status,updatedAt:record.updatedAt,
+                return record?[{operationId:row._id,status:record.status,updatedAt:record.updatedAt,...(row.kind==='delete'&&{kind:'delete'}),
                     nodes:record.nodes.map(({nodeId})=>({nodeId}))}]:[];
             }),next:rows.length>recoveryPage&&uuid(cursor)?cursor:null};
         },
-        async readOrdinaryRecovery(id){
+        async readOrdinaryRecovery(id,kind='apply'){
             if(!uuid(id))return null;
-            const {collection}=connect();
-            const row=await collection.findOne({_id:id,...openRecovery(now())},{...read,
+            const {collection}=connect(), at=now();
+            const row=await collection.findOne({_id:id,...openRecovery(at,kind)},{...read,
                 projection:{...recoveryProjection,ordinaryRecoveryDispatch:1}});
             const record=recoveryRecord(row,now());
             if(!record)return null;
+            if(kind==='delete'&&['committed','not-committed'].includes(row.deleteRelease))record.deleteRelease=row.deleteRelease;
             record.claimed=(nodeId,action)=>excludesAction(action).some(other=>Object.hasOwn(row.ordinaryRecoveryDispatch?.[nodeId]??{},other));
             return record;
         },
-        async claimOrdinaryRecovery(id,row,action){
+        async claimOrdinaryRecovery(id,row,action,kind='apply'){
             if(!uuid(id)||!projectStages([row])||!Object.hasOwn(actions,action)||action==='observe')return false;
             const {collection}=connect(), claim=`ordinaryRecoveryDispatch.${row.nodeId}.${action}`;
-            const filter={_id:id,...openRecovery(now()),ordinaryRecoveryStages:{$elemMatch:row}};
+            const filter={_id:id,...openRecovery(now(),kind),ordinaryRecoveryStages:{$elemMatch:row},
+                ...(kind==='delete'&&{deleteRelease:{$exists:false}})};
             const ack=await collection.updateMany({...filter,...Object.fromEntries(excludesAction(action).map(other=>
                 [`ordinaryRecoveryDispatch.${row.nodeId}.${other}`,{$exists:false}]))},{$set:{[claim]:true}},write);
             // No adoption on lost ACK. A durable intent can require manual
             // inspection even when process death preceded the actual send.
             if(ack?.acknowledged!==true||ack.matchedCount!==1||ack.modifiedCount!==1)return false;
             return !!await collection.findOne({...filter,[claim]:true},{...read,projection:{_id:1}});
+        },
+        async recordDeleteRelease(id,outcome,session,db){
+            const journal=connect();
+            if(journal.db!==db.db||!session?.inTransaction()||!uuid(id)||!['committed','not-committed'].includes(outcome))return false;
+            const result=await journal.collection.updateMany({_id:id,...openRecovery(now(),'delete'),deleteRelease:{$exists:false}},
+                {$set:{deleteRelease:outcome},$unset:{ordinaryRecoverySlot:''}},{session});
+            return result?.acknowledged===true&&result.matchedCount===1&&result.modifiedCount===1;
         },
         // Private selector, never included in the regular journal projection.
         async getOrdinaryRecoveryStages(id,binding) {

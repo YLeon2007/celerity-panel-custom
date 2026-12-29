@@ -136,7 +136,7 @@ function createOrdinaryRecoveryPanel({readStages, claimDispatch, probe, run, idl
             let reserved=false;
             const reserve=async()=>{
                 if(ticket.until<=now())throw Object.assign(new Error('CONFIRMATION_STALE'),{code:'CONFIRMATION_STALE'});
-                if(claimDispatch&&await claimDispatch(operationId,row,action)!==true)return false;
+                if(claimDispatch&&await claimDispatch(operationId,row,action,()=>ticket.until>now()&&sessionCurrent()===true)!==true)return false;
                 reserved=true;
                 return true;
             };

@@ -33,6 +33,16 @@ if (showOrdinaryApplyRecovery) {
         state: ['can-return', 'can-complete', 'can-restart', 'stop', 'unknown'],
         result: ['APPLIED_LOCALLY', 'RETURNED_LOCALLY', 'RESTART_DISPATCHED'],
     })) words[group] = Object.fromEntries(keys.map(key => [key, r(group + '.' + key)]));
+    const d = key => r('deleteRecovery.' + key);
+    const deletion = words.deleteRecovery = Object.fromEntries([
+        'operation', 'inspect', 'recordRunning', 'recordUnknown', 'link', 'empty', 'unavailable', 'confirmRelease', 'release',
+        'released', 'releaseSent', 'releaseUnknown', 'releaseRefused', 'waitForRelease', 'nextPreview', 'nextNoRepeat', 'nextUnproved',
+    ].map(key => [key, d(key)]));
+    for (const [group, keys] of Object.entries({
+        linkState: ['committed', 'not-committed', 'unproved'], profileState: ['before', 'after'],
+        reason: ['DELETE_PEER_AFTER', 'DELETE_PEER_BEFORE', 'DELETE_PEER_UNPROVED', 'DELETE_DATABASE_UNPROVED', 'DELETE_RELEASE_UNPROVED'],
+        confirm: ['return', 'complete', 'restart'],
+    })) deletion[group] = Object.fromEntries(keys.map(key => [key, d(group + '.' + key)]));
 }
 if (maintenanceMode) {
     const steps = ['backup', 'trigger', 'write-tag', 'pull', 'fetch', 'checkout', 'build', 'rollback-checkout', 'recreate', 'verify-version',
@@ -47,7 +57,7 @@ if (maintenanceMode) {
 <link rel="stylesheet" href="/css/rebuild-progress.css?v=9e735847cee481fd">
 <% if (showOrdinaryApplyRecovery) { %>
 <details id="rebuildRecoveryDirectory">
-    <summary><%= r('directory') %></summary>
+    <summary><%= r('deleteRecovery.directory') %></summary>
     <p><%= r('pendingNote') %></p>
     <button type="button" class="btn btn-sm btn-outline" id="rebuildRecoveryDirectoryRead"><%= t('network.refresh') %></button>
     <p id="rebuildRecoveryDirectoryStatus" role="status"></p>
@@ -89,7 +99,18 @@ if (maintenanceMode) {
         <p data-recovery-status role="status"></p>
         <ul data-recovery-nodes aria-live="polite" style="max-height:min(14rem, 32vh);overflow:auto;margin:0"></ul>
     </section>
+    <section data-delete-recovery hidden aria-labelledby="rebuildDeleteRecoveryTitle">
+        <h3 id="rebuildDeleteRecoveryTitle"><%= r('deleteRecovery.title') %></h3>
+        <p data-delete-operation></p>
+        <p data-delete-database aria-live="polite"></p>
+        <p><%= r('deleteRecovery.notice') %></p>
+        <button type="button" class="btn btn-sm btn-outline" data-delete-read><%= r('read') %></button>
+        <p data-delete-status role="status"></p>
+        <ul data-delete-nodes aria-live="polite" style="max-height:min(14rem, 32vh);overflow:auto;margin:0"></ul>
+        <div data-delete-release></div>
+        <p data-delete-next role="status"></p>
+    </section>
     <% } %>
     <form method="dialog"><button class="btn btn-outline" type="submit"><%= t('common.close') %></button></form>
 </dialog>
-<script src="/js/rebuild-operation-progress.js?v=4e4a03788c33d73e"></script>
+<script src="/js/rebuild-operation-progress.js?v=e6481055ffc2bddb"></script>

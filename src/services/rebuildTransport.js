@@ -1444,11 +1444,23 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
     async function requireSupportedCore(){return (await requireSupportedCoreIdentity()).version;}
     const activeProfile=(profile,config)=>profile==='main'||config.inbounds.length>0||
         config.outbounds.some(o=>o.protocol==='vless'&&o.settings?.reverse?.tag);
-    async function stagePair(pair,account=false){
+    async function stagePair(pair,account=false,onlineDelete=false){
         for(const {profile,config} of pair){
             const path=paths[profile],file=temp(profile),dir=path.slice(0,path.lastIndexOf('/')),unit=services[profile];
             // Never replace a custom executable, config path or symlink silently.
-            const state=(await check(`systemctl show -p LoadState --value ${unit}.service`,undefined,false,account)).trim();
+            const query=`systemctl show -p LoadState --value ${unit}.service`;
+            let state;
+            if(onlineDelete&&profile==='bridge'){
+                // Some managers report a missing unit with exit 1 as well as
+                // the exact LoadState value. No other nonzero reply is a state.
+                // DIRECT and classic both need stderr EOF and the bounded reply
+                // on the original connection; legacy ssh.exec does not join it.
+                if(typeof execPinned!=='function')throw fail('REBUILD_L2TP_TRANSPORT_NOT_ATTESTED');
+                const reply=await run(query,{timeout:60000,maxOutputBytes:256},false,undefined,execPinned);
+                if(reply?.stderr!==''||!(reply?.code===0&&reply.stdout==='loaded\n' ||
+                    (reply?.code===0||reply?.code===1)&&reply.stdout==='not-found\n'))throw fail('REBUILD_NODE_COMMAND_FAILED');
+                state=reply.stdout.slice(0,-1);
+            }else state=(await check(query,undefined,false,account)).trim();
             if(state!=='loaded' && !(profile==='bridge'&&state==='not-found'))throw fail('REBUILD_SERVICE_LAYOUT');
             if(state==='loaded'){
                 const start=await check(`systemctl show -p ExecStart --value ${unit}.service`,undefined,false,account);
@@ -1647,7 +1659,8 @@ function createTransport(node, SSH=require('./nodeSSH'), authority) {
         try{if(!accountProfileUsed)await clearStages();}
         finally{closed=true;if(connected||attestationStarted)ssh.disconnect();}
     }
-    const transport={read,readMainSha256,requireSupportedCore,requireSupportedCoreIdentity,stagePair:pair=>stagePair(pair),putPair(_pair,onMainPublication){
+    const transport={read,readMainSha256,requireSupportedCore,requireSupportedCoreIdentity,stagePair:pair=>stagePair(pair),
+        ...(authority&&{stageOnlineDeletePair:pair=>stagePair(pair,false,true)}),putPair(_pair,onMainPublication){
         if(onMainPublication===undefined)return putPair();
         if(!ordinaryPortal||typeof onMainPublication!=='function')return Promise.reject(fail('REBUILD_MEMBERSHIP_AGENT_SEQUENCE'));
         // Synchronous phase notification, not an asynchronous authorization hook.
