@@ -19,7 +19,7 @@ import vm
 import vm_guest as guest
 import vm_prepare as prep
 
-MODE = 'five-recovery'
+MODE = 'five-recovery-apply'
 NONCE = 'a' * 32
 BOOT = '00000000-0000-0000-0000-000000000001'
 
@@ -30,13 +30,18 @@ def proof_bytes(row):
 
 
 class RecoveryAdmissionTests(unittest.TestCase):
-    def test_recovery_uses_one_dedicated_slot_for_every_revision(self):
+    def test_recovery_uses_distinct_fixed_slots_for_every_revision(self):
         for commit, tree in ((admission.ORIGINAL_INSERT, admission.ORIGINAL_INSERT_TREE),
                              (admission.ORIGINAL_ORDINARY, admission.ORIGINAL_TREE),
                              ('a' * 40, 'b' * 40)):
             source = admission._source(commit, tree, 'vm', MODE)
             self.assertEqual(admission._slot(source), MODE)
         self.assertNotIn(MODE, admission.RETRY_SCHEMAS)
+        self.assertEqual(admission.RECOVERY_SLOTS,launcher.VM_FIVE_RECOVERY)
+        self.assertEqual(admission._slot(admission._source('a'*40,'b'*40,'vm','five-recovery-delete')),
+                         'five-recovery-delete')
+        with self.assertRaisesRegex(admission.Refusal,'FIVE_SOURCE'):
+            admission._source('a'*40,'b'*40,'vm','five-recovery')
 
     def test_public_entry_cannot_reach_launch_without_recovery_main(self):
         with patch.object(admission, 'read_main', side_effect=admission.Refusal('FIVE_MAIN_MISSING')) as read, \
@@ -123,13 +128,15 @@ class RecoveryAdmissionTests(unittest.TestCase):
 
     def test_recovery_terminal_needs_original_book_kind_and_exact_schema(self):
         pin = 'a' * 64
-        case = {'schema': 'c3-test-b-five-recovery/v1', 'bookSha256': pin}
-        self.assertEqual(guest.recovery_case(case, {pin: 'five-recovery-book'}), case)
+        case = {'schema': guest.RECOVERY_SCHEMA, 'bookSha256': pin, 'operation': 'apply'}
+        self.assertEqual(guest.recovery_case(case, {pin: 'five-recovery-book'}, operation='apply'), case)
+        with self.assertRaisesRegex(RuntimeError, 'FIVE_RECOVERY_CASE'):
+            guest.recovery_case(case, {pin:'five-recovery-book'}, operation='delete')
         for evidence in ({}, {pin: 'five-recovery-step'}, {pin: 'five-insert-point'}):
             with self.subTest(evidence=evidence), self.assertRaisesRegex(RuntimeError, 'FIVE_RECOVERY_CASE'):
-                guest.recovery_case(case, evidence)
+                guest.recovery_case(case, evidence, operation='apply')
         with self.assertRaisesRegex(RuntimeError, 'FIVE_RECOVERY_CASE'):
-            guest.recovery_case({**case, 'extra': True}, {pin: 'five-recovery-book'})
+            guest.recovery_case({**case, 'extra': True}, {pin: 'five-recovery-book'}, operation='apply')
 
     def test_activation_flag_must_match_the_recovery_seed(self):
         manifest = {'role': 'P', 'files': {**dict.fromkeys(guest.RECOVERY_ROSTER), 'lac_debs': [0, 'c'*64],
@@ -143,8 +150,8 @@ class RecoveryAdmissionTests(unittest.TestCase):
             seeds[role] = {'slot': guest.slot(role), 'filesSha256': '1'*64, 'diskSha256': f'{i:064x}'}
         args = (NONCE, 10, rows, seeds, {'challenge': 'b'*32}, {'role': 'R1', 'archiveSha256': 'c'*64}, BOOT)
         old = vm.activation_command(*args)
-        new = vm.activation_command(*args, recovery=True)
-        self.assertIs(guest.activation_args(new, manifest)['fiveRecovery'], True)
+        new = vm.activation_command(*args, recovery='apply')
+        self.assertEqual(guest.activation_args(new, manifest)['fiveRecovery'], 'apply')
         with self.assertRaisesRegex(RuntimeError, 'FIVE_RECOVERY_SCOPE'):
             guest.activation_args(old, manifest)
         manifest['files'] = {k: v for k, v in manifest['files'].items() if k not in guest.RECOVERY_SOURCES}
@@ -197,7 +204,7 @@ def install_exercise_traces(*args, **kwargs):
             file('panel_payload', payload, b'model')
             role = {'nonce': NONCE}
             manifest = {'role': 'P', 'mac': vm.mac('P'), 'files': files}
-            activation = {'roles': {'P': role}, 'fiveRecovery': True}
+            activation = {'roles': {'P': role}, 'fiveRecovery': 'apply'}
             phases = []
 
             def report(phase):
@@ -261,18 +268,19 @@ class RecoverySerialTests(unittest.TestCase):
             reopened = load(case['bookSha256'], 'five-recovery-book')
             self.assertEqual(load(reopened['stepSha256'], 'five-recovery-step'), step)
 
-        def activate(_, context):
+        def activate(_, context, operation):
+            self.assertEqual(operation,'apply')
             self.assertEqual(context.recovery_remaining(), 9)
             self.assertEqual(context.bind_recovery_observer(lambda **params: params['target'], target='test-observer'),
                              'test-observer')
             context.retain(step_pin, step_raw)
             context.retain(book_pin, book_raw)
-            return {'schema': guest.RECOVERY_SCHEMA, 'bookSha256': book_pin}
+            return {'schema': guest.RECOVERY_SCHEMA, 'bookSha256': book_pin, 'operation': 'apply'}
 
         model.activate, model.validate_proof, model.validate_book = activate, validate_proof, validate_book
         manifest = {'role': 'P', 'files': dict.fromkeys(guest.RECOVERY_ROSTER)}
         activation = {'nonce': NONCE, 'roles': {}, 'seeds': {}, 'relay': None, 'hostBoot': BOOT, 'sshChallenge': 'b' * 32,
-                      'fiveRecovery': True}
+                      'fiveRecovery': 'apply'}
         frames = []
         with tempfile.TemporaryDirectory(prefix='five-recovery-serial-model-') as directory, \
              patch.dict(sys.modules, {'vm_five_recovery': model}), patch.object(sys, 'path', sys.path.copy()), \
@@ -291,12 +299,12 @@ class RecoverySerialTests(unittest.TestCase):
             joined = launcher.load(work/'activation-receipt.json')
             self.assertEqual(joined['recoveryEvidence'], {step_pin: step['kind'], book_pin: book['kind']})
             root = work/'native-evidence'
-            vm.check_recovery_case(joined['case'], ledger, root, joined['recoveryEvidence'])
+            vm.check_recovery_case(joined['case'], ledger, root, joined['recoveryEvidence'], operation='apply')
             self.assertGreaterEqual(len(verified), 6)
             for raw in (step_raw + b'\n', b'{}'):
                 (root/(step_pin+'.json')).write_bytes(raw)
                 with self.assertRaisesRegex(launcher.Hold, 'FIVE_RECOVERY_EVIDENCE_READBACK'):
-                    vm.check_recovery_case(joined['case'], ledger, root, joined['recoveryEvidence'])
+                    vm.check_recovery_case(joined['case'], ledger, root, joined['recoveryEvidence'], operation='apply')
 
     def test_wrong_chunk_and_legacy_mode_refuse_new_evidence(self):
         proof = {'kind': 'five-recovery-step', 'rows': 'a'*guest.LOG_CHUNK}

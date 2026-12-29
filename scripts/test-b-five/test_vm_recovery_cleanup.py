@@ -201,7 +201,7 @@ class SandboxDisposal(unittest.TestCase):
 
     def test_cleanup_only_and_expired_budget_still_attempts_every_fabric_close(self):
         cleanup = recovery.Cleanup(vm.time.monotonic())
-        fabric = vm.RecoveryFabric(cleanup, exercise=vm.l.VM_FIVE_RECOVERY)
+        fabric = vm.RecoveryFabric(cleanup, exercise='five-recovery-apply')
         sockets = [Mock(), Mock(), Mock()]
         fabric._guest['P'], fabric._guest['R1'], fabric._ports['P'] = sockets
         fault = OSError('close acknowledgement lost')

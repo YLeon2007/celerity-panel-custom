@@ -1314,6 +1314,7 @@ def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None,
     worker_sha = manifest['files']['panel_worker'][1]
     phase = 'NETWORK'
     result = None
+    outcome = None
 
     def check():
         need(not cancelled(), 'PANEL_CANCELLED')
@@ -1369,7 +1370,13 @@ def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None,
                     code = str(exc)
                     if not literal(r'(?:SIMPLE_FORK|PANEL_ACTIVATION|PANEL_EXERCISE|PPP|R1|SUBSCRIBER|FORK_PPP|FORK_TRAFFIC|SETUP_IDENTITY|WIZARD|FIVE_TOPOLOGY|FIVE_CLIENT)_[A-Z0-9_]{1,58}', code):
                         code = 'PANEL_ACTIVATION_FAILED'
-                emit(serial_frame('PANEL_CASE_HOLD', {'nonce': nonce, 'reason': code}))
+                if recovery:
+                    try:
+                        emit(serial_frame('PANEL_CASE_HOLD', {'nonce': nonce, 'reason': code}))
+                    except Exception:
+                        BaseException.add_note(exc, 'Recovery cleanup: case-hold-send')
+                else:
+                    emit(serial_frame('PANEL_CASE_HOLD', {'nonce': nonce, 'reason': code}))
                 raise
         try:
             options = {}
@@ -1421,18 +1428,31 @@ def panel_probe(nonce, timeout, manifest, report, cancelled, *, activation=None,
                 result = panel.probe(PANEL_RUNTIME, plan, nonce, timeout=remaining, app=Path('/app'),
                                      progress=progress, cancelled=cancelled, **options)
         except panel.Refusal as exc:
-            return {**receipt, 'status': 'HOLD', 'reason': str(exc), 'waits': exc.waits, 'disposed': exc.disposed}
+            outcome = {**receipt, 'status': 'HOLD', 'reason': str(exc), 'waits': exc.waits, 'disposed': exc.disposed}
+            return outcome
         progress('NETWORK_AFTER')
         network_ok('P', manifest['mac'], *net(), wizard_origin=WIZARD_SOURCE in manifest['files'])
-        return {**result, **receipt}
+        outcome = {**result, **receipt}
+        return outcome
     except Exception as exc:
         code = (str(exc) if ((recovery and recovery_reason(str(exc))) or
                              (type(exc) is RuntimeError and re.fullmatch(r'PANEL_[A-Z0-9_]+', str(exc))))
                 else 'PANEL_'+phase+'_'+type(exc).__name__.upper())
-        return {**receipt, 'status': 'HOLD', 'reason': code, 'waits': result['waits'] if result else {},
-                'disposed': result['disposed'] if result else False}
+        outcome = {**receipt, 'status': 'HOLD', 'reason': code, 'waits': result['waits'] if result else {},
+                   'disposed': result['disposed'] if result else False}
+        return outcome
     finally:
-        PANEL_PAYLOAD.unlink(missing_ok=True)
+        if not recovery:
+            PANEL_PAYLOAD.unlink(missing_ok=True)
+        else:
+            try:
+                PANEL_PAYLOAD.unlink(missing_ok=True)
+            except OSError:
+                if outcome is not None and outcome['status'] != 'HOLD':
+                    waits = outcome['waits']  # an unlink failure cannot invent or erase waits
+                    outcome.clear()
+                    outcome.update(receipt, status='HOLD', reason='FIVE_RECOVERY_CLEANUP_UNKNOWN',
+                                   waits=waits, disposed=False)
 
 
 def start_panel(nonce, timeout, activation=None):
@@ -1452,6 +1472,44 @@ def cancel_panel(child):
             # address its original group; never signal the serial worker.
             os.killpg(child.pid, signal.SIGKILL)
             child.wait(timeout=scaled(2))
+
+
+def recovery_panel_cleanup(manifest, end):
+    # At this boot-supervisor boundary exercise modules are not on sys.path.
+    raw, _ = exercise_source(manifest, 'vm_recovery_panel.py')
+    namespace = {'__name__': 'vm_recovery_supervisor_cleanup'}
+    exec(compile(raw, 'vm_recovery_panel.py', 'exec'), namespace)
+    return namespace['Cleanup'](end)
+
+
+def dispose_panel_worker(child, cleanup, *, cancel):
+    if cancel and child.returncode is None:
+        # Close both pipes even when TERM, escalation, or the original wait fails.
+        cleanup.attempt('guest-panel-term', child.terminate)
+        try:
+            child.wait(timeout=max(0, cleanup.left()-scaled(2)))
+        except sp.TimeoutExpired:
+            pass  # routine escalation, not a lost final wait
+        except Exception as exc:
+            cleanup.errors.append(('guest-panel-grace', exc))
+        if child.returncode is None:
+            # Only this creator waits; never address a reaped group leader.
+            cleanup.attempt('guest-panel-kill', os.killpg, child.pid, signal.SIGKILL)
+            cleanup.attempt('guest-panel-wait', child.wait, timeout=cleanup.left())
+    for stream, name in ((child.stdout, 'stdout'), (child.stdin, 'stdin')):
+        if stream is not None:
+            cleanup.attempt('guest-panel-'+name, stream.close)
+
+
+def recovery_poweroff(wire, command, cleanup):
+    while b'\n' not in command:
+        left = cleanup.left()
+        need(left > 0 and select.select([wire], [], [], left)[0], 'GUEST_POWEROFF_COMMAND')
+        data = os.read(wire.fileno(), 128-len(command))
+        command += data
+        need(data and b'POWEROFF\n'.startswith(command), 'GUEST_POWEROFF_COMMAND')
+    need(cleanup.left() > 0, 'GUEST_POWEROFF_COMMAND')
+    return command.strip()
 
 
 def serial_frame(tag, record=None):
@@ -1479,14 +1537,19 @@ def supervise_panel(wire, send, request, manifest, ssh_challenge=None):
     else:
         nonce, timeout = panel_args(request, manifest)
     prefix = f'PANEL_PHASE {nonce} '.encode()
+    cleanup = recovery_panel_cleanup(manifest, time.monotonic()+timeout+scaled(PANEL_CANCEL_SECONDS+16)) if (
+        activation and recovery_scope(manifest)) else None
     send(prefix + b'ACCEPTED\n')
     child = start_panel(nonce, timeout, request if activation else None)
     out = child.stdout
-    assert out is not None
     command, buffer, terminal = b'', b'', None
     pending = None
-    seq, deadline = 0, time.monotonic()+timeout+scaled(PANEL_CANCEL_SECONDS+16)
+    seq, deadline = 0, (time.monotonic()+timeout+scaled(PANEL_CANCEL_SECONDS+16) if cleanup is None else
+                        cleanup.end-scaled(PANEL_CANCEL_SECONDS+2))
+    primary = None
+    retired = False
     try:
+        assert out is not None
         while True:
             left = deadline-time.monotonic()
             need(left > 0, 'GUEST_PANEL_SUPERVISOR_DEADLINE')
@@ -1520,10 +1583,21 @@ def supervise_panel(wire, send, request, manifest, ssh_challenge=None):
             if not data:
                 # Publish a terminal receipt only after its original worker
                 # exits normally. No result can be produced by cancel_panel.
-                if child.wait(timeout=scaled(1)) != 0 or buffer or terminal is None or pending is not None:
+                wait = scaled(1) if cleanup is None else cleanup.left(scaled(1))
+                if child.wait(timeout=wait) != 0 or buffer or terminal is None or pending is not None:
                     terminal = serial_frame('PANEL', {**panel_identity(nonce, manifest), 'status': 'HOLD',
                                             'reason': 'PANEL_WORKER_EXIT', 'waits': {}, 'disposed': False})
+                if cleanup is not None:
+                    retired = True  # do not repeat either close on uncertainty
+                    dispose_panel_worker(child, cleanup, cancel=False)
+                    if cleanup.errors or cleanup.left() <= 0:
+                        row = recovery_object(terminal[6:])
+                        if row.get('status') != 'HOLD':
+                            terminal = serial_frame('PANEL', {**panel_identity(nonce, manifest), 'status': 'HOLD',
+                                'reason': 'FIVE_RECOVERY_CLEANUP_UNKNOWN', 'waits': row.get('waits', {}), 'disposed': False})
                 send(terminal)
+                if cleanup is not None:
+                    return recovery_poweroff(wire, command, cleanup)
                 return (command + wire.readline(128)).strip()
             buffer += data
             while b'\n' in buffer:
@@ -1547,11 +1621,21 @@ def supervise_panel(wire, send, request, manifest, ssh_challenge=None):
                     need(row.startswith(b'PANEL '), 'PANEL_WORKER_FRAME')
                     terminal = row+b'\n'
             need(len(buffer) < SERIAL_LIMIT, 'PANEL_WORKER_FRAME')
+    except BaseException as exc:
+        primary = exc
+        raise
     finally:
-        cancel_panel(child)
-        out.close()
-        if child.stdin is not None:
-            child.stdin.close()
+        if cleanup is None:
+            cancel_panel(child)
+            out.close()
+            if child.stdin is not None:
+                child.stdin.close()
+        elif not retired:
+            cleanup.limit(scaled(PANEL_CANCEL_SECONDS+2))
+            dispose_panel_worker(child, cleanup, cancel=True)
+            cleanup.finish(primary)
+        elif primary is not None:
+            cleanup.finish(primary)
 
 
 def memory_diagnostics(proc=Path('/proc')):

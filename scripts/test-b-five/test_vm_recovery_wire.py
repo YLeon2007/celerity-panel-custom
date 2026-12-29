@@ -226,6 +226,7 @@ mod._load=function(name,...args){return name==='mongodb'?model:old.call(this,nam
         self.assertEqual(reverse['defaultRoute'],['rebuild-rp-egress-00000022']*3)
         self.assertEqual([edge['id'] for edge in reverse['graph']['edges'] if edge['state']=='removed'],['0'*22+'23'])
         book=wire.Wire.__new__(wire.Wire)
+        book.operation,book.deadline='apply',float('inf')
         book.node_id='0'*23+'2'; book.geo_id='0'*23+'3'; book.target='0'*22+'23'
         book._portal_id='0'*23+'1'; book._port=25103
         book._nodes={row['nodeId'] for row in reverse['applyReport']}
@@ -243,6 +244,7 @@ mod._load=function(name,...args){return name==='mongodb'?model:old.call(this,nam
 
     def test_io_failure_keeps_one_shot_handle_and_session_fenced(self):
         book=wire.Wire.__new__(wire.Wire)
+        book.operation,book.deadline='apply',float('inf')
         session=wire.panel.PanelSession(lambda:1,'test-cookie','test-csrf')
         book._session,book._thread=session,wire.get_ident()
         session._five_recovery_wire=book
@@ -291,6 +293,7 @@ mod._load=function(name,...args){return name==='mongodb'?model:old.call(this,nam
 
     def _exercise_original_http(self, outcome):
         book = wire.Wire.__new__(wire.Wire)
+        book.operation,book.deadline='apply',float('inf')
         session = wire.panel.PanelSession(lambda:10,'test-cookie','test-csrf')
         book._session,book._thread,session._five_recovery_wire = session,wire.get_ident(),book
         book._lease,book._spent,book._pending = lambda:10,set(),None
@@ -360,7 +363,13 @@ mod._load=function(name,...args){return name==='mongodb'?model:old.call(this,nam
                         elif outcome=='ordered-eof':
                             peer.shutdown(socket.SHUT_WR)
                         elif outcome=='abort':
-                            handle.abort()
+                            from vm_five_recovery import cancel_dispatch
+                            cleanup_end = min(deadline,time.monotonic()+0.5)
+                            primary = RuntimeError('FIVE_RECOVERY_JOURNAL_MISSING')
+                            cancel_dispatch(handle,worker,cleanup_end,primary)
+                            self.assertLess(time.monotonic(),cleanup_end)
+                            self.assertFalse(worker.is_alive())
+                            self.assertFalse(getattr(primary,'__notes__',None))
                             self.assertEqual(peer.recv(1),b'')
                             left.sendall(b'independent')
                             right.settimeout(0.5)
@@ -404,6 +413,7 @@ mod._load=function(name,...args){return name==='mongodb'?model:old.call(this,nam
 
     def test_lost_release_ack_cannot_open_a_fresh_write(self):
         book=wire.Wire.__new__(wire.Wire)
+        book.operation,book.deadline='apply',float('inf')
         session=wire.panel.PanelSession(lambda:1,'test-cookie','test-csrf')
         book._session,book._thread=session,wire.get_ident()
         session._five_recovery_wire=book
@@ -419,6 +429,7 @@ mod._load=function(name,...args){return name==='mongodb'?model:old.call(this,nam
 
     def test_acknowledged_request_waits_for_the_async_terminal_journal_using_only_reads(self):
         book=wire.Wire.__new__(wire.Wire)
+        book.operation,book.deadline='apply',float('inf')
         session=wire.panel.PanelSession(lambda:1,'test-cookie','test-csrf')
         book._session,book._thread=session,wire.get_ident()
         session._five_recovery_wire=book
@@ -447,6 +458,7 @@ mod._load=function(name,...args){return name==='mongodb'?model:old.call(this,nam
 
     def test_observe_rejects_both_sources_agreeing_on_a_replacement_cut_stage(self):
         book=wire.Wire.__new__(wire.Wire)
+        book.operation,book.deadline='apply',float('inf')
         book._op={OP:'apply'}
         book._role={'boot':'1a0d345a-7c6f-4ceb-a898-123400000001'}
         book._port,book.target,book.node_id=25103,LINK,R1
@@ -467,6 +479,7 @@ mod._load=function(name,...args){return name==='mongodb'?model:old.call(this,nam
 
     def test_opening_joins_marker_and_live_main_to_distinct_accepted_snapshot_fields(self):
         book = wire.Wire.__new__(wire.Wire)
+        book.operation,book.deadline='apply',float('inf')
         base, installed = 'a'*64, 'b'*64
         book.node_id, book._opening, book._opening_hashes = R1, OP, (base, installed)
         book.target, book._port, book._geo_domain = LINK, 25103, 'full:geo.testb.invalid'
@@ -478,7 +491,7 @@ mod._load=function(name,...args){return name==='mongodb'?model:old.call(this,nam
         slot = dict(nodeId=R1,profile='main',sha256=installed,installBaseMainSha256=base)
         xray = dict(bridge=dict(active='inactive',sub='dead',pid=0,job=0,reload=False),
                     main={'profileSha256':installed},geoPort=25103,geoListener='main')
-        links = [dict(id=id,source=s,destination=d,port=p,mainSha256=base,applied=True,geo=[book._geo_domain])
+        links = [dict(id=id,source=s,destination=d,port=p,mainSha256=base,applied=True,edited=False,geo=[book._geo_domain])
                  for id,(s,d,p) in book._links.items()]
         db = dict(status=status,lock={'locked':False},links=links,snapshot=slot)
         book._mongo = lambda *_a, **_kw: db
@@ -529,6 +542,7 @@ mod._load=function(name,...args){return name==='mongodb'?model:old.call(this,nam
                     'REBUILD_ORDINARY_SCOPED_NATIVE_READINESS')):
             with self.subTest(status=status):
                 book=wire.Wire.__new__(wire.Wire)
+                book.operation,book.deadline='apply',float('inf')
                 session=wire.panel.PanelSession(lambda:1,'test-cookie','test-csrf')
                 book._session,book._thread,session._five_recovery_wire=session,wire.get_ident(),book
                 book._lease,book._spent,book._pending,book._preview=lambda:1,set(),None,None

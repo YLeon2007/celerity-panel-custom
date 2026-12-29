@@ -136,13 +136,25 @@ class Checkpoints:
         self._failed = False
         return row
 
-    def close(self):
+    def close(self, *, cleanup=None):
         ppp.need(self._exit is None and not self._failed and len(self._rows) == len(self._labels)+1,
                  'PPP_CALLER_INCOMPLETE')
-        self._checkpoint('closing', b'CLOSE\n')
-        status = self._proc.wait(timeout=self._limit())
+        if cleanup is None:
+            self._checkpoint('closing', b'CLOSE\n')
+            status = self._proc.wait(timeout=self._limit())
+        else:
+            end = min(self._deadline, cleanup.end)
+            self._checkpoint('closing', b'CLOSE\n', deadline=end)
+            status = self._proc.wait(timeout=cleanup.left(self._limit()))
+            # A descendant holding the pipe can survive its creator's wait.
+            left = cleanup.left(self._limit())
+            ppp.need(status == 0 and not self._buf and left > 0 and
+                     select.select([self._proc.stdout], [], [], left)[0] and
+                     time.monotonic() < end, 'PPP_SSH_EXIT')
         ppp.need(status == 0 and not self._buf and not os.read(self._proc.stdout.fileno(), 1), 'PPP_SSH_EXIT')
         self._gate()
+        if cleanup is not None:
+            ppp.need(time.monotonic() < end, 'PPP_CALLER_TIMEOUT')
         self._exit = status
         self._joined_ns = time.monotonic_ns()
 
@@ -177,7 +189,7 @@ def validate_identity(row, iface):
 
 
 @contextmanager
-def window(gate, source, pin, *, boot, dmi, labels, iface='ppp0', seconds=180, deadline=None):
+def window(gate, source, pin, *, boot, dmi, labels, iface='ppp0', seconds=180, deadline=None, cleanup=None):
     """On P, use the existing pinned SSH route. Call checkpoint around each
     already-authorized operation; publish receipt only after clean context exit.
     Callers are responsible for the expected label/operation roster and traffic.
@@ -191,6 +203,25 @@ def window(gate, source, pin, *, boot, dmi, labels, iface='ppp0', seconds=180, d
     opened = time.monotonic()
     deadline = opened+seconds if deadline is None else min(deadline,opened+seconds)
     ppp.need(deadline > opened, 'PPP_CALLER_TIMEOUT')
+    if cleanup is not None:
+        ppp.need(cleanup.left() > 0, 'PPP_CALLER_TIMEOUT')
+        proc = sp.Popen(argv, env=ENV, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.DEVNULL, bufsize=0)
+        before = len(cleanup.errors)
+        try:
+            session = Checkpoints(proc, gate, nonce, boot, dmi, iface, deadline, labels, pin)
+            session._checkpoint('opening')
+            yield session
+            cleanup.attempt('r1-close', session.close, cleanup=cleanup)
+        finally:
+            if proc.returncode is None:
+                cleanup.attempt('r1-kill', proc.kill)
+                cleanup.attempt('r1-wait', proc.wait, timeout=cleanup.left(scaled(3)))
+            for name, stream in (('r1-stdout', proc.stdout), ('r1-stdin', proc.stdin)):
+                if stream is not None:
+                    cleanup.attempt(name, stream.close)
+        if len(cleanup.errors) != before:
+            raise RuntimeError('FIVE_RECOVERY_CLEANUP_UNKNOWN')
+        return
     with sp.Popen(argv, env=ENV, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.DEVNULL, bufsize=0) as proc:
         session = Checkpoints(proc, gate, nonce, boot, dmi, iface, deadline, labels, pin)
         try:

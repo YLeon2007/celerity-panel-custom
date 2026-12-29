@@ -12,9 +12,10 @@ R1 continuity window. On HOLD do not replay or send panel recovery/cleanup;
 the original owner disposes the guests. No CLI or host dispatch entry point.
 """
 from collections import Counter
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
+from functools import partial
 import base64
 import ctypes
 import errno
@@ -179,22 +180,46 @@ def _remaining(deadline, cap):
     return left
 
 
-def _native(deadline, cap, *argv, ok=(0,), env=stock.ENV, data=None, observe_exit=None):
+def _cleanup_command(cleanup, deadline, cap, argv, env):
+    # subprocess.run's POSIX timeout path kills then waits without a timeout.
+    # Keep the original child and spend its reap reserve within the same end.
+    end = min(deadline, cleanup.end, time.monotonic()+scaled(cap))
+    _remaining(end, cap)
+    proc = sp.Popen(argv, env=env, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL, bufsize=0)
+    try:
+        left = _remaining(end, cap)
+        raw, _ = proc.communicate(timeout=left-min(scaled(.1), left/2))
+        _remaining(end, cap)
+        return proc.returncode, raw
+    finally:
+        if proc.returncode is None:
+            cleanup.attempt('lac-command-kill', proc.kill)
+            cleanup.attempt('lac-command-wait', proc.wait, timeout=cleanup.left(end-time.monotonic()))
+        if not proc.stdout.closed:
+            cleanup.attempt('lac-command-pipe', proc.stdout.close)
+
+
+def _native(deadline, cap, *argv, ok=(0,), env=stock.ENV, data=None, observe_exit=None, cleanup=None):
     """Fixed argv; never return stderr, exception operands, or command output to receipts."""
     try:
-        input_args = {'stdin': sp.DEVNULL} if data is None else {'input': data}
-        out = sp.run(argv, env=env, **input_args, stdout=sp.PIPE, stderr=sp.DEVNULL,
-                     timeout=_remaining(deadline, cap))
+        if cleanup is None:
+            input_args = {'stdin': sp.DEVNULL} if data is None else {'input': data}
+            out = sp.run(argv, env=env, **input_args, stdout=sp.PIPE, stderr=sp.DEVNULL,
+                         timeout=_remaining(deadline, cap))
+            rc, raw = out.returncode, out.stdout
+        else:
+            assert data is None
+            rc, raw = _cleanup_command(cleanup, deadline, cap, argv, env)
     except (sp.SubprocessError, OSError):
         raise Hold('FORK_PPP_NATIVE_WAIT') from None
     if observe_exit is not None:
-        observe_exit(out.returncode)
-    need(out.returncode in ok and len(out.stdout) <= 65536, 'NATIVE_STATUS')
-    return out.stdout
+        observe_exit(rc)
+    need(rc in ok and len(raw) <= 65536, 'NATIVE_STATUS')
+    return raw
 
 
-def _inactive(deadline, *units):
-    return _native(deadline, 5, SYSTEMCTL, 'show', '--value', '-p', 'ActiveState', *units).split() == [b'inactive']*len(units)
+def _inactive(deadline, *units, run=None):
+    return (run or _native)(deadline, 5, SYSTEMCTL, 'show', '--value', '-p', 'ActiveState', *units).split() == [b'inactive']*len(units)
 
 
 def _p_device(deadline):
@@ -305,12 +330,15 @@ def _seal(fd, contents):
 
 
 @contextmanager
-def _memconfigs(password, psk, *, stage=None):
+def _memconfigs(password, psk, *, stage=None, cleanup=None):
     with ExitStack() as stack:
         files = {}
         for name in ('ppp', 'xl2tp'):
             fd = os.memfd_create('testb-lac-' + name, os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
-            stack.callback(os.close, fd)
+            if cleanup is None:
+                stack.callback(os.close, fd)
+            else:
+                stack.callback(cleanup.attempt, 'lac-memfd-'+name, os.close, fd)
             files[name] = (fd, f'/proc/{os.getpid()}/fd/{fd}')
         cfg = compile_lac(str(WORK), files['ppp'][1], password, psk)
         if stage is not None:
@@ -321,17 +349,21 @@ def _memconfigs(password, psk, *, stage=None):
         yield {name: path for name, (_, path) in files.items()}
 
 
+def _remove_lac_file(path, before):
+    current = path.lstat()
+    need(os.path.samestat(before,current) and stat.S_ISREG(current.st_mode) and current.st_nlink == 1 and
+         (current.st_uid,current.st_gid,stat.S_IMODE(current.st_mode)) == (0,0,0o600), 'P_IPSEC_FILE_OWNER')
+    path.unlink()
+
+
 def _remove_lac_ipsec(owned):
     for path,before in reversed(tuple(owned.items())):
-        current = path.lstat()
-        need(os.path.samestat(before,current) and stat.S_ISREG(current.st_mode) and current.st_nlink == 1 and
-             (current.st_uid,current.st_gid,stat.S_IMODE(current.st_mode)) == (0,0,0o600), 'P_IPSEC_FILE_OWNER')
-        path.unlink()
+        _remove_lac_file(path, before)
 
 
-def _stage_lac_ipsec(cfg):
+def _stage_lac_ipsec(cfg, *, cleanup=None, owned=None):
     """Called only after P's boot/device/fabric fence and inactive-service check."""
-    owned = {}
+    owned = {} if owned is None else owned
     try:
         for path,data in ((LAC_IPSEC_CONF,cfg.ike),(LAC_IPSEC_PSK,cfg.secrets),(LAC_SWAN_DROPIN,cfg.strongswan)):
             parent = path.parent.lstat()
@@ -339,7 +371,8 @@ def _stage_lac_ipsec(cfg):
                  not parent.st_mode & 0o022, 'P_IPSEC_FILES')
             owned[path] = stock.owned_new(path,data,0o600)
     except BaseException:
-        _remove_lac_ipsec(owned)
+        if cleanup is None:
+            _remove_lac_ipsec(owned)
         raise
     return owned
 
@@ -419,8 +452,8 @@ def _systemd_argv(unit, seconds, paths):
             '-p', str(WORK/'pid'), '-C', str(WORK/'control'))
 
 
-def _service(deadline, unit):
-    raw = _native(deadline, 3, SYSTEMCTL, 'show', '-p', 'ActiveState,SubState,MainPID,InvocationID,ControlGroup', unit)
+def _service(deadline, unit, *, run=None):
+    raw = (run or _native)(deadline, 3, SYSTEMCTL, 'show', '-p', 'ActiveState,SubState,MainPID,InvocationID,ControlGroup', unit)
     rows = raw.decode('ascii').splitlines()
     fields = dict(line.split('=', 1) for line in rows)
     need(len(fields) == len(rows) == 5 and set(fields) == {'ActiveState','SubState','MainPID','InvocationID','ControlGroup'}, 'UNIT_SHAPE')
@@ -550,9 +583,9 @@ def _ipsec_ready(deadline):
                                                 states[P.encode(),R1.encode()])
 
 
-def _p_routes(deadline):
+def _p_routes(deadline, *, run=None):
     def query(*args):
-        return json.loads(_native(deadline, 3, IP, '-j', *args))
+        return json.loads((run or _native)(deadline, 3, IP, '-j', *args))
     return query('addr', 'show'), query('-4','route','show','table','all'), query('-6','route','show','table','all'), query('-4','rule','show'), query('-6','rule','show')
 
 
@@ -656,9 +689,10 @@ def _lac_failure_item(exc, unit=None, state=None):
 
 
 @contextmanager
-def _lac_unwind(stop, snapshot, stop_state, retain, *, insert_failure=None):
-    """Snapshot the primary fault before stopping any of the owned units."""
+def _lac_unwind(stop, snapshot, stop_state, retain, *, insert_failure=None, recovery_cleanup=None):
+    """Stop the original units; recovery defers diagnostics until teardown."""
     owned, cleanup = [], []
+    stop_faults = []
     cause = None
     primary = None
     try:
@@ -682,6 +716,10 @@ def _lac_unwind(stop, snapshot, stop_state, retain, *, insert_failure=None):
             try:
                 stop(unit,identity)
             except Exception as fault:
+                if recovery_cleanup is not None:
+                    recovery_cleanup.errors.append(('lac-stop-'+unit, fault))
+                    stop_faults.append((unit, fault))
+                    continue  # do not sample the first failure before stopping its sibling
                 state = None
                 try:
                     state = stop_state(unit)
@@ -692,6 +730,12 @@ def _lac_unwind(stop, snapshot, stop_state, retain, *, insert_failure=None):
                     primary, cause = item, fault
                 else:
                     cleanup.append(item)
+        for unit, fault in stop_faults:
+            item = _lac_failure_item(fault,unit)
+            if primary is None:
+                primary = item  # failure ledger only; boundary classifies cleanup-only HOLD
+            else:
+                cleanup.append(item)
         if primary is not None and retain is not None:
             try:
                 raw = json.dumps({'kind':'fork-ppp-failure','primary':primary,'cleanup':cleanup},
@@ -703,9 +747,9 @@ def _lac_unwind(stop, snapshot, stop_state, retain, *, insert_failure=None):
         raise cause.with_traceback(cause.__traceback__)
 
 
-def _lac_stop_state(unit, deadline=None):
-    raw = _native(deadline if deadline is not None else time.monotonic()+scaled(3), 3, SYSTEMCTL, 'show','--no-pager','--all',
-                  '-p',','.join(vm_guest.LAC_STOP_KEYS),unit)
+def _lac_stop_state(unit, deadline=None, *, run=None):
+    raw = (run or _native)(deadline if deadline is not None else time.monotonic()+scaled(3), 3,
+                           SYSTEMCTL, 'show','--no-pager','--all','-p',','.join(vm_guest.LAC_STOP_KEYS),unit)
     rows = dict(line.split('=',1) for line in raw.decode('ascii').splitlines() if '=' in line)
     return {k:v for k,v in rows.items() if k in vm_guest.LAC_STOP_KEYS and re.fullmatch(r'[A-Za-z0-9_.,/@: -]{0,170}',v)}
 
@@ -745,10 +789,10 @@ def _xl_stop_journal(raw, identity, requested, observed):
     return tuple(found) if None not in found else None
 
 
-def _observe_xl_stop(cutoff, identity, requested):
+def _observe_xl_stop(cutoff, identity, requested, *, run=None):
     daemon,manager = _xl_stop_matches(identity)
     while True:
-        raw = _native(cutoff, 3, '/usr/bin/journalctl', '-b','--no-pager','-q','-o','json','-n','3',
+        raw = (run or _native)(cutoff, 3, '/usr/bin/journalctl', '-b','--no-pager','-q','-o','json','-n','3',
                       '--output-fields=MESSAGE,_PID,_SYSTEMD_UNIT,_SYSTEMD_INVOCATION_ID,UNIT,MESSAGE_ID,JOB_TYPE,JOB_RESULT',
                       *daemon,'+',*manager)
         observed = _monotonic_us()
@@ -832,7 +876,7 @@ def _lac_stop_snapshot(identity):
     return {'atUs':at,'cgroup':status,'processes':processes,'truncated':truncated}
 
 
-def _lac_stop_logs(identity, private, deadline):
+def _lac_stop_logs(identity, private, deadline, *, cleanup=None):
     invocation = identity[0]
     result = {}
     common = ('/usr/bin/journalctl','-b','--no-pager','-q','--truncate-newline','-o','short-monotonic')
@@ -840,10 +884,15 @@ def _lac_stop_logs(identity, private, deadline):
         lines,cap = _STOP_JOURNALS[name]
         row = {'exit':None,'text':'','truncated':False}
         try:
-            out = sp.run((*common,'-n',str(lines),*filters), env=stock.ENV, stdin=sp.DEVNULL,
-                         stdout=sp.PIPE, stderr=sp.DEVNULL, timeout=_remaining(deadline,.45))
-            text,trimmed = _stop_log(out.stdout,private,lines,cap) if out.returncode == 0 else ('',False)
-            row = {'exit':out.returncode,'text':text,'truncated':trimmed}
+            argv = (*common,'-n',str(lines),*filters)
+            if cleanup is None:
+                out = sp.run(argv, env=stock.ENV, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL,
+                             timeout=_remaining(deadline,.45))
+                rc, raw = out.returncode, out.stdout
+            else:
+                rc, raw = _cleanup_command(cleanup, deadline, .45, argv, stock.ENV)
+            text,trimmed = _stop_log(raw,private,lines,cap) if rc == 0 else ('',False)
+            row = {'exit':rc,'text':text,'truncated':trimmed}
         except (Hold, OSError, sp.SubprocessError):
             pass
         result[name] = row
@@ -917,21 +966,27 @@ def check_lac_stop(proof):
         ok(not _stop_saw_sigkill(snapshots['afterStop'],times[0]))
 
 
-def _stop_lac_unit(unit, identity, retain, private=()):
+def _stop_lac_unit(unit, identity, retain, private=(), *, cutoff=None, observe_stopped=None, cleanup=None):
+    options = {} if cleanup is None else {'cutoff':cutoff, 'observe_stopped':observe_stopped, 'cleanup':cleanup}
     if unit == XL_UNIT and retain is not None:
         with ThreadPoolExecutor(max_workers=2) as pool:
-            return _stop_lac_unit_impl(unit,identity,retain,private,pool)
-    return _stop_lac_unit_impl(unit,identity,retain,private,None)
+            return _stop_lac_unit_impl(unit,identity,retain,private,pool,**options)
+    return _stop_lac_unit_impl(unit,identity,retain,private,None,**options)
 
 
-def _stop_lac_unit_impl(unit, identity, retain, private, pool):
-    cutoff = time.monotonic()+scaled(9)
+def _stop_lac_unit_impl(unit, identity, retain, private, pool, *, cutoff=None, observe_stopped=None, cleanup=None):
+    bounded = cleanup is not None
+    cutoff = time.monotonic()+scaled(9) if not bounded else min(cutoff, time.monotonic()+scaled(9))
+    run = partial(_native, cleanup=cleanup) if bounded else _native
+    native_options = {'run':run} if bounded else {}
     trace = {'before':None,'exit':None}
     requested = after = post = None
 
     def sample():
         cgroup = _lac_stop_snapshot(identity)
-        return cgroup, pool.submit(_lac_stop_logs,identity,private,time.monotonic()+scaled(1))
+        end = time.monotonic()+scaled(1)
+        return cgroup, pool.submit(_lac_stop_logs,identity,private,min(cutoff, end) if bounded else end,
+                                   **({'cleanup':cleanup} if bounded else {}))
 
     def finish(pair):
         cgroup, logs = pair
@@ -947,11 +1002,12 @@ def _stop_lac_unit_impl(unit, identity, retain, private, pool):
         retain(stock.sha(raw),raw)
 
     try:
-        try:
-            trace['before'] = _lac_stop_state(unit, cutoff)
-        except (Hold,OSError,ValueError):
-            if unit == XL_UNIT:
-                raise Hold('FORK_PPP_UNIT_STOP_PREIMAGE') from None
+        if not bounded or unit == XL_UNIT:
+            try:
+                trace['before'] = _lac_stop_state(unit, cutoff, **native_options)
+            except (Hold,OSError,ValueError):
+                if unit == XL_UNIT:
+                    raise Hold('FORK_PPP_UNIT_STOP_PREIMAGE') from None
         if unit == XL_UNIT:
             before = trace['before']
             need(before.keys() == set(vm_guest.LAC_STOP_KEYS) and
@@ -960,21 +1016,33 @@ def _stop_lac_unit_impl(unit, identity, retain, private, pool):
                  ('loaded','active','running','success','',identity[0],str(identity[1]),identity[2],'0','0'),
                  'UNIT_STOP_PREIMAGE')
         else:
-            row = _service(cutoff, unit)
+            row = _service(cutoff, unit, **native_options)
             need(row['InvocationID'] == identity[0] and row['ControlGroup'] == identity[2], 'UNIT_OWNER_LOST')
         requested = _monotonic_us()
+        stop_error = None
         try:
-            _native(cutoff, 6, SYSTEMCTL, '--no-ask-password', 'stop', unit,
-                    observe_exit=lambda rc: trace.update(exit=rc))
+            run(cutoff, 6, SYSTEMCTL, '--no-ask-password', 'stop', unit,
+                observe_exit=lambda rc: trace.update(exit=rc))
+        except BaseException as exc:
+            stop_error = exc
+            raise
         finally:
             if pool is not None:
-                post = sample()
+                try:
+                    post = sample()
+                except Exception:
+                    if not bounded or stop_error is None:
+                        raise
+                    BaseException.add_note(stop_error, 'Recovery cleanup: lac-stop-sample')
         if unit != XL_UNIT:
-            need(_inactive(cutoff, unit), 'UNIT_STOP_UNVERIFIED')
+            need(_inactive(cutoff, unit, **native_options), 'UNIT_STOP_UNVERIFIED')
+            if observe_stopped is not None:
+                _remaining(cutoff, 1)
+                observe_stopped(unit)
             return
-        after = _lac_stop_state(unit, cutoff)
+        after = _lac_stop_state(unit, cutoff, **native_options)
         need(trace['exit'] == 0 and vm_guest.lac_xl_stopped(after, identity[0]), 'UNIT_STOP_UNVERIFIED')
-        sigterm,stopped,observed = _observe_xl_stop(cutoff, identity, requested)
+        sigterm,stopped,observed = _observe_xl_stop(cutoff, identity, requested, **native_options)
         if post is not None:
             after_stop = finish(post)
             need(not _stop_saw_sigkill(after_stop,requested), 'UNIT_STOP_SIGKILL')
@@ -989,6 +1057,9 @@ def _stop_lac_unit_impl(unit, identity, retain, private, pool):
             except (RuntimeError,OSError,ValueError,sp.SubprocessError):
                 pass  # diagnostic transport cannot replace or clear the original HOLD
         raise
+    if observe_stopped is not None:
+        _remaining(cutoff, 1)
+        observe_stopped(unit)
     if retain is not None:
         publish(None,after_stop,sigterm=sigterm,stopped=stopped,observed=observed)
 
@@ -1034,8 +1105,55 @@ def _lac_epoch(xl, pp, pidfd, process, index):
     return LacEpoch(pp, process['startTicks'], index, st.st_ino, tuple(ids))
 
 
+def _dispose_recovery_lac(cleanup, attempted, stopped, ipsec_files, work_id, before):
+    # Configuration consumption belongs to the IPsec unit; do not let the
+    # XL wait or a diagnostic publication fault gate its independent unlink.
+    unknown = attempted - stopped
+    if IPSEC_UNIT not in unknown:
+        for path, identity in reversed(tuple(ipsec_files.items())):
+            cleanup.attempt('lac-ipsec-file', _remove_lac_file, path, identity)
+    if unknown:
+        cleanup.attempt('lac-work-retained', need, False, 'P_TEARDOWN')
+        return
+
+    def verify_work():
+        cutoff = min(cleanup.end, time.monotonic()+scaled(5))
+        run = partial(_native, cleanup=cleanup)
+        need(os.path.samestat(WORK.lstat(), work_id) and
+             run(cutoff, 3, IP, 'xfrm', 'state', 'list', 'nokeys') == b'' and
+             run(cutoff, 3, IP, 'xfrm', 'policy', 'list') == b'' and _p_routes(cutoff, run=run) == before,
+             'P_TEARDOWN')
+        return True
+
+    def remove(name):
+        need(os.path.samestat(WORK.lstat(), work_id), 'WORK_OWNER_LOST')
+        path = WORK/name
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            return
+        need(st.st_uid == 0 and (stat.S_ISFIFO(st.st_mode) if name == 'control' else stat.S_ISREG(st.st_mode)),
+             'WORK_OWNER_LOST')
+        path.unlink()
+
+    if cleanup.attempt('lac-work-proof', verify_work) is True:
+        cleanup.attempt('lac-work-control', remove, 'control')
+        cleanup.attempt('lac-work-pid', remove, 'pid')
+        def rmdir():
+            need(os.path.samestat(WORK.lstat(), work_id), 'WORK_OWNER_LOST')
+            WORK.rmdir()
+        cleanup.attempt('lac-work-directory', rmdir)
+
+
+def _recovery_pin(stack, cleanup, name, context):
+    value = context.__enter__()
+    stack.callback(cleanup.attempt, name, context.__exit__, None, None, None)
+    return value
+
+
 @contextmanager
-def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None, *, insertion=False, insert_failure=None):
+def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None, *, insertion=False, insert_failure=None,
+          cleanup=None):
     gate()
     stock.guest_identity('P', prep.p_boot, prep.p_dmi)
     _p_device(deadline)
@@ -1052,20 +1170,54 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None,
     owned = {}
     private = (password, psk)
     ipsec_files = {}
+    attempted, stopped = set(), set()
     in_ppp = False
     def stop(unit, identity):
-        _stop_lac_unit(unit, identity, retain, private)
+        if cleanup is None:
+            _stop_lac_unit(unit, identity, retain, private)
+        else:
+            # Leave the other original unit its own attempt within this same end.
+            end = cleanup.end-scaled(2) if unit == XL_UNIT and IPSEC_UNIT in owned else cleanup.end
+            _stop_lac_unit(unit, identity, deferred_retain, private, cutoff=end, observe_stopped=stopped.add, cleanup=cleanup)
 
     def primary_snapshot(item):
-        if in_ppp and retain is not None:
+        if cleanup is None and in_ppp and retain is not None:
             _ppp_failure_snapshot(prep, time.monotonic()+scaled(17), private, item['code'], retain)
 
-    with _memconfigs(password, psk, stage=lambda cfg: ipsec_files.update(_stage_lac_ipsec(cfg))) as paths:
-        del password, psk
-        with (_lac_unwind(stop, primary_snapshot, _lac_stop_state, retain, insert_failure=insert_failure) as own,
+    def stage(cfg):
+        if cleanup is None:
+            ipsec_files.update(_stage_lac_ipsec(cfg))
+        else:
+            _stage_lac_ipsec(cfg, cleanup=cleanup, owned=ipsec_files)
+
+    reports = []
+    def queue_report(*args):
+        reports.append(args)
+
+    def finish_recovery():
+        _dispose_recovery_lac(cleanup, attempted, stopped, ipsec_files, work_id, before)
+        for args in reports:
+            if cleanup.left() <= 0:
+                cleanup.attempt('lac-evidence-deadline', need, False, 'DEADLINE')
+                break
+            cleanup.attempt('lac-evidence', retain, *args)
+        if not cleanup.errors and cleanup.left() > 0:
+            cleanup.attempt('lac-closed-record', record, {'kind':'fork-ppp-lac-closed','role':'P','fabricUnchanged':True})
+
+    deferred_retain = queue_report if cleanup is not None and retain is not None else retain
+    with (ExitStack() if cleanup is not None else nullcontext()) as files:
+        if cleanup is not None:
+            files.callback(finish_recovery)
+        paths_context = _memconfigs(password, psk, stage=stage, **({'cleanup':cleanup} if cleanup is not None else {}))
+        with (paths_context as paths,
+              _lac_unwind(stop, primary_snapshot, _lac_stop_state, deferred_retain, insert_failure=insert_failure,
+                          **({'recovery_cleanup':cleanup} if cleanup is not None else {})) as own,
               ExitStack() as pins):
+            del password, psk
             def diagnose(unit, fault):
-                if retain is not None:
+                # Recovery keeps the bounded failure ledger; a new diagnostic
+                # child or a broken report must not delay original-unit stop.
+                if cleanup is None and retain is not None:
                     try:
                         _lac_start_diagnostic(unit, str(fault), min(deadline, time.monotonic()+scaled(8)), private, retain)
                     except (RuntimeError, OSError, ValueError, sp.SubprocessError):
@@ -1076,6 +1228,7 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None,
                 remaining = int(_remaining(deadline, 900))
                 phase = 'ipsec' if unit == IPSEC_UNIT else 'xl2tpd'
                 record({'kind':'fork-ppp-lac-unit-intent','phase':phase})
+                attempted.add(unit)
                 try:
                     _native(deadline, 18 if unit == IPSEC_UNIT else 5, *_systemd_argv(unit, remaining, paths))
                     identity = _invocation(_service(deadline, unit), unit)
@@ -1091,7 +1244,7 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None,
             try:
                 _wait(ike_end, gate, lambda: _ipsec_ready(ike_end), bool)
             except Hold as fault:
-                if retain is not None and str(fault) == 'FORK_PPP_DEADLINE':
+                if cleanup is None and retain is not None and str(fault) == 'FORK_PPP_DEADLINE':
                     try:
                         _ike_timeout_snapshot(prep, min(deadline,time.monotonic()+scaled(23)), private, retain)
                     except (RuntimeError,OSError,ValueError,sp.SubprocessError):
@@ -1113,7 +1266,10 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None,
             record({'kind':'fork-ppp-lac-connect-intent'})
             if insertion:
                 dial_started = time.monotonic()
-                hard_end = _insertion_ppp_end(dial_started,deadline)
+                hard_end = _insertion_ppp_end(dial_started,deadline if cleanup is None else cleanup.end)
+                if cleanup is not None:
+                    cleanup.end = min(cleanup.end, hard_end)
+                    link_end = min(link_end, hard_end-scaled(INSERT_CLEANUP_SECONDS))
             try:
                 _native(link_end, 4, '/usr/sbin/xl2tpd-control', '-c', str(WORK/'control'), 'connect-lac', LOGIN)
             except Hold as fault:
@@ -1128,8 +1284,12 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None,
             netns = os.stat('/proc/self/ns/net').st_ino
             ppp_proc = observer.process(pp, observer.PPP, xp[2], netns, parent=xp[1])
             if insertion:
-                events = pins.enter_context(observer.link_monitor())
-                pidfd = pins.enter_context(observer.pin_process(pp))
+                if cleanup is None:
+                    events = pins.enter_context(observer.link_monitor())
+                    pidfd = pins.enter_context(observer.pin_process(pp))
+                else:
+                    events = _recovery_pin(pins, cleanup, 'lac-link-monitor', observer.link_monitor())
+                    pidfd = _recovery_pin(pins, cleanup, 'lac-pidfd', observer.pin_process(pp))
                 epoch = _lac_epoch(xp[1],pp,pidfd,ppp_proc,link[0])
 
             def check(end=deadline):
@@ -1149,18 +1309,22 @@ def _dial(prep, gate, deadline, password, psk, local, peer, record, retain=None,
                         try:
                             raw = json.dumps({'kind':'fork-ppp-fabric','reason':str(fault),'boot':prep.p_boot,
                                               'tables':fault.tables}, sort_keys=True,separators=(',',':')).encode()
-                            retain(stock.sha(raw),raw)
+                            deferred_retain(stock.sha(raw),raw)
                         except (RuntimeError,OSError,ValueError):
-                            record({'kind':'fork-ppp-fabric-diagnostic-unavailable'})
+                            if cleanup is None:
+                                record({'kind':'fork-ppp-fabric-diagnostic-unavailable'})
                     raise
                 if insertion:
                     need(_lac_epoch(xp[1],pp,pidfd,ppp_proc,link[0]) == epoch, 'P_SESSION_CHANGED')
                     observer.drain(events, link[0], 'ppp0')
                     observer.process_live(pidfd)
                     _remaining(end, 1)
-            check()
+            work_end = hard_end-scaled(INSERT_CLEANUP_SECONDS) if cleanup is not None and insertion else deadline
+            check(work_end)
             yield (check,epoch,hard_end) if insertion else check
-            check()
+            check(work_end)
+    if cleanup is not None:
+        return
     # Known local teardown only. Any missing start ACK or lost ownership is a
     # HOLD and leaves the original VM owner responsible for disposal.
     cutoff = time.monotonic()+scaled(5)
@@ -1906,6 +2070,21 @@ class _InsertionWatch:
 
 
 @contextmanager
+def _recovery_cleanup_boundary(cleanup):
+    try:
+        yield
+    except BaseException as primary:
+        cleanup.finish(primary)
+        raise
+    if cleanup.left() <= 0:
+        cleanup.attempt('lac-cleanup-deadline', need, False, 'DEADLINE')
+    if cleanup.errors:
+        fault = RuntimeError('FIVE_RECOVERY_CLEANUP_UNKNOWN')
+        cleanup.finish(fault)
+        raise fault
+
+
+@contextmanager
 def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_source_sha256, deadline, record, retain,
            continuation=False, ordinary=False, insertion=False, recovery=None):
     """Use the same acknowledged baseline session; hold LAC across the caller's work.
@@ -1987,9 +2166,17 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
         if five is not None:
             five.before_dial(password,local)
         with ExitStack() as cleanup:
-            dial = cleanup.enter_context(_dial(prep, gate, deadline, password, psk, local, peer, record, retain,
+            cleanup_options = {}
+            if recovering:
+                from vm_recovery_panel import Cleanup
+                disposal = Cleanup(deadline)
+                cleanup.enter_context(_recovery_cleanup_boundary(disposal))
+                cleanup_options = {'cleanup':disposal}
+            dial_deadline = deadline-scaled(INSERT_CLEANUP_SECONDS) if recovering else deadline
+            dial = cleanup.enter_context(_dial(prep, gate, dial_deadline, password, psk, local, peer, record, retain,
                                                **({'insertion':True, 'insert_failure':lambda: caller_failure}
-                                                  if long_watch else {})))
+                                                  if long_watch else {}),
+                                               **cleanup_options))
             del psk
             if long_watch:
                 check, epoch, hard_end = dial
@@ -2004,7 +2191,7 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
                 lifecycle.deadline = min(lifecycle.deadline,watch_end)
                 with runner.window_from_substrate(gate, r1_source, r1_source_sha256, prep.runtime,
                                                   labels=recovery if recovering else INSERT_PPP_LABELS,
-                                                  seconds=seconds, deadline=watch_end) as r1:
+                                                  seconds=seconds, deadline=watch_end, **cleanup_options) as r1:
                     five.one(r1,lambda: check(watch_end))
                     five.require_clean()
                     need(five.active_verified, 'INSERT_CENSUS')
@@ -2072,8 +2259,11 @@ def active(session, baseline, prep, r1_preparation, *, readback, r1_source, r1_s
             five.require_clean()
     except Exception as exc:
         session._unknown = True
-        if recovering and vm_guest.recovery_reason(str(caller_failure)):
-            raise caller_failure from None
+        if recovering:
+            if caller_failure is not None and exc is not caller_failure:
+                raise caller_failure from None
+            if vm_guest.recovery_reason(str(exc)):
+                raise
         if insertion and vm_guest.five_insert_reason(caller_failure) is not None:
             if exc is caller_failure:
                 raise

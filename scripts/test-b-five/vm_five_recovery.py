@@ -5,7 +5,7 @@ from threading import Thread, get_ident
 import time
 from uuid import uuid4
 
-from vm_recovery_panel import valid_pin
+from vm_recovery_panel import Cleanup, valid_pin
 from vm_recovery_wire import PHASES, Wire, encode, sha, literal, UUID, SHA, OID
 from vm_timing import scaled
 from vm_guest import RECOVERY_SCHEMA as SCHEMA
@@ -94,13 +94,14 @@ def dispatch_worker(handle):
     return result, thread
 
 
-def cancel_dispatch(handle, thread, deadline):
+def cancel_dispatch(handle, thread, deadline, primary=None):
     # Closing the original socket is never an EOF witness. No executor exit
     # waiting on the transport's much longer default HTTP timeout.
-    try:
-        handle.abort()
-    finally:
-        thread.join(max(0,min(scaled(2),deadline-time.monotonic())))
+    cleanup=Cleanup(deadline)
+    cleanup.attempt('original-http-abort',handle.abort)
+    cleanup.attempt('original-http-join',thread.join,min(scaled(2),cleanup.left()))
+    cleanup.attempt('original-http-reaped',need,not thread.is_alive(),'CLEANUP_UNKNOWN')
+    cleanup.finish(primary)
 
 
 def expect_pending(handle, received):
@@ -381,6 +382,7 @@ class Scenario:
         send=wire.dispatch(kind,first,deadline=cut_end)
         op=send.operation_id
         future,thread=dispatch_worker(send)
+        primary=None
         try:
             j=acquire_journal(wire,send,future,self.gate,cut_end)
             need(time.monotonic()<cut_end,'JOURNAL_MISSING')
@@ -392,7 +394,10 @@ class Scenario:
 
             cut=kill_guard(self.panel.cut(old,pending=still_pending),old)
             cut_after=time.monotonic_ns()
-            response=result_of(future,max(0,min(scaled(5),cut_end-time.monotonic())))
+            try:
+                response=future.result(timeout=max(0,min(scaled(5),cut_end-time.monotonic())))
+            except (RuntimeError,OSError,ValueError,JoinTimeout):
+                need(False,'CUT_UNPROVED')
             if type(response) is dict and response.get('status')=='succeeded':
                 need(False,'FINISHED_BEFORE_CUT')
             if send.eof_ns is None:
@@ -400,8 +405,11 @@ class Scenario:
             eof_ns=send.require_cut(cut['signalNs'])
             ack(response,kind,op,'eof')
             need(send.sent_ns<cut_before<=cut['signalNs'][0]<cut['signalNs'][1]<=eof_ns,'CUT_UNPROVED')
+        except BaseException as exc:
+            primary=exc
+            raise
         finally:
-            cancel_dispatch(send,thread,min(self.end,cut_end))
+            cancel_dispatch(send,thread,min(self.end,cut_end),primary)
         after=wire.observe(kind,op)
         require_retained(after)
         wire.confirm_cut(kind,op,kill=cut,journal=j,after=after)
@@ -447,6 +455,30 @@ class Scenario:
         post=wire.settle(kind,second.operation_id)
         self.point(kind+'-settled',kind,second.operation_id,{'ack':reply},state=post)
         return second.operation_id
+
+    def run(self, opening_op):
+        self.wire.deadline=self.watch.end
+        # Refuse before the scenario's draft/dispatch if the independent window is too small.
+        admit_window((self.operation,),self.gate())
+        parent_kind,parent_op='apply',opening_op
+        self.point('opening',parent_kind,parent_op,{},state=self.wire.preflight())
+        if self.operation=='apply':
+            edited=self.wire.edit()
+            parent_kind,parent_op='link-draft',edited['operationId']
+            self.point('edited',parent_kind,parent_op,{'edit':edited})
+        return self.episode(self.operation,parent_kind,parent_op)
+
+    def seal(self, target, r1):
+        # The observer publishes recovery_identity only after its closing
+        # checkpoint, original wait and PPP shutdown have been joined.
+        book=dict(kind='five-recovery-book',schema=SCHEMA,steps=self.pins,ppp=self.watch.recovery_identity,target=target,
+                  r1=r1,operation=self.operation)
+        raw=encode(book); pin=sha(raw); self.local[pin]=json.loads(raw)
+        case=dict(schema=SCHEMA,bookSha256=pin,operation=self.operation)
+        validate_book(case,lambda h,k:self.local[h])
+        need(self.wire.settled(),'WIRE_UNSETTLED')
+        self.keep(book)
+        return case
 
 
 def activate(session, context, operation):
@@ -503,22 +535,7 @@ def activate(session, context, operation):
             need(traffic.recovery_wires(wires) and len(wires)==3,'CARRIER_SCOPE')
             s=Scenario(wire,session._recovery_panel,watch,recovery_probe(traffic,fixture,captured,login,tproxy),
                        context,wires,operation)
-            wire.deadline=watch.end
-            # Refuse before the scenario's draft/dispatch if the independent window is too small.
-            admit_window((operation,),s.gate())
-            parent_kind,parent_op='apply',captured.apply_operation_id
-            s.point('opening',parent_kind,parent_op,{},state=wire.preflight())
-            if operation=='apply':
-                edited=wire.edit()
-                parent_kind,parent_op='link-draft',edited['operationId']
-                s.point('edited',parent_kind,parent_op,{'edit':edited})
-            s.episode(operation,parent_kind,parent_op)
-    book=dict(kind='five-recovery-book',schema=SCHEMA,steps=s.pins,ppp=watch.recovery_identity,target=target,
-              r1=owner.plan.primary,operation=operation)
-    raw=encode(book); pin=sha(raw); s.local[pin]=json.loads(raw)
-    case=dict(schema=SCHEMA,bookSha256=pin,operation=operation)
-    validate_book(case,lambda h,k:s.local[h])
-    need(wire.settled(),'WIRE_UNSETTLED')
-    s.keep(book)
+            s.run(captured.apply_operation_id)
+    case=s.seal(target,owner.plan.primary)
     session._recovery_settled=True
     return case

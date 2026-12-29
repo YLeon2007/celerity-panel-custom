@@ -4,12 +4,32 @@ from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import vm_five_recovery as recovery
 
 
 class RecoveryModel(unittest.TestCase):
+    def test_exact_caller_rosters_reach_real_window_spawn_boundary(self):
+        import r1_ppp_runner as runner
+        source=Path(runner.__file__).with_name('r1_ppp.py').read_bytes()
+        for kind in ('apply','delete'):
+            with self.subTest(kind=kind), patch.object(runner.sp,'Popen',side_effect=StopIteration) as spawn:
+                labels=recovery.ppp_labels(kind)
+                self.assertNotIn('opening',labels)
+                self.assertNotIn('closing',labels)
+                with self.assertRaisesRegex(RuntimeError,'generator raised StopIteration'):
+                    with runner.window(lambda:None,source,recovery.sha(source),boot=uuid(1),dmi=uuid(2),labels=labels):
+                        self.fail('unexpected observer birth')
+                spawn.assert_called_once()
+
+    def test_joint_window_does_not_arm_a_second_cut(self):
+        from vm_timing import scaled
+        with self.assertRaisesRegex(RuntimeError,'^FIVE_RECOVERY_BUDGET_BEFORE_SECOND_CUT$'):
+            recovery.admit_window(('apply','delete'),scaled(585))
+        for kind in ('apply','delete'):
+            recovery.admit_window((kind,),scaled(555))
+
     def test_natural_finish_is_not_panel_cut(self):
         done = Future()
         done.set_result({'status': 'succeeded'})
@@ -50,14 +70,14 @@ def panel_pin(n):
     return dict(pid=340+n, start=12+n, namespace=30+n, boot=uuid(1), data=[2, 3], lock=[2, 4])
 
 
-def modeled_book():
+def modeled_book(kind='apply'):
     import r1_ppp as ppp
     target, relay = 'a'*24, 'b'*24
     h = 'c'*64
     opening, edited = ({'id':target, 'source':relay, 'edited':flag} for flag in (False, True))
     checkpoints = []
     rows=[]
-    for i, label in enumerate(recovery.STEPS):
+    for i, label in enumerate(recovery.steps_for(kind)):
         t = 1000 + i*100
         phase = recovery.form(label)
         deleting = label.startswith('delete-')
@@ -80,7 +100,7 @@ def modeled_book():
         if phase in ('down','restarted') or phase=='action' and deleting:
             state['lock']=lock
         if label in ('opening','edited') or phase=='preview':
-            state['status']['operationId']=uuid(5 if label=='opening' else 6 if not deleting else 12)
+            state['status']['operationId']=uuid(5 if label=='opening' or deleting else 6)
         effect={}
         if label=='edited':
             effect['edit']=dict(operationId=uuid(6))
@@ -101,7 +121,7 @@ def modeled_book():
         elif phase=='settled':
             effect={'ack':dict(operationId=op,kind=label.split('-')[0],status='succeeded')}
         traffic=[]
-        for j,lane in enumerate(recovery.LANES):
+        for j,lane in enumerate(recovery.LANES if phase in recovery.PROBE_STEPS else ()):
             path=['R1','B'] if lane=='ppp' else ['P','R1','A' if lane=='geo' and not is_final_delete else 'B']
             nonce=f'{i*3+j:032x}'
             proof=dict(path=path, origin=dict(nonce=nonce,gateway=path[-1]), tlsSha256=h,
@@ -110,14 +130,14 @@ def modeled_book():
             traffic.append(dict(lane=lane, nonce=nonce, proof=proof, r1Epoch=[77,'13'], r1ProfileSha256=h,
                                 atNs=[t+3+j*3,t+4+j*3]))
         rows.append(dict(kind='five-recovery-step', label=label, state=state, effect=effect, traffic=traffic, atNs=[t,t+22]))
-    for i,label in enumerate(('opening',*recovery.PPP_LABELS,'closing')):
+    for i,label in enumerate(('opening',*recovery.ppp_labels(kind),'closing')):
         t=rows[i-5]['atNs'][0]+18 if 5 <= i < 5+len(rows) else 20+3*i if i<5 else rows[-1]['atNs'][1]+3*i
         checkpoints.append(dict(label=label, guestNs=40+i, callerBeforeNs=t, callerAfterNs=t+1))
     def proc(binary,pid):
         return dict(pid=pid,startTicks=15,exeDev=1,exeInode=3,exeSha256=ppp.STOCK[binary])
     r1=dict(ifname='ppp0',ifindex=14,netnsInode=55,xl2tpd=dict(proc(ppp.XL,85),invocation='f'*32),pppd=proc(ppp.PPP,86),
             l2tp=dict(socketInode=43,ids=[30,40,10,20],ipv4Mode='pass'))
-    return rows, dict(kind='five-recovery-book',schema=recovery.SCHEMA,target=target,r1=relay,steps=[],
+    return rows, dict(kind='five-recovery-book',schema=recovery.SCHEMA,target=target,r1=relay,steps=[],operation=kind,
                       ppp=dict(pBoot=uuid(1),r1Boot=uuid(2),r1SourceSha256=h,p={'ids':[10,20,30,40]},r1=r1,
                                sshExit=0,callerIntentNs=1,callerJoinedNs=4000,checkpoints=checkpoints))
 
@@ -137,17 +157,20 @@ class BookModel(unittest.TestCase):
         pin=keep(book)
         ledger={'carriers':[], 'restores':[], 'unwound':False}
         evidence=dict.fromkeys(book['steps'],'five-recovery-step') | {pin:'five-recovery-book'}
-        return vm.check_recovery_case(dict(schema=recovery.SCHEMA,bookSha256=pin),ledger,root,evidence,
-                                      boots=(uuid(1),uuid(2)),ppp_source='c'*64)
+        return vm.check_recovery_case(dict(schema=recovery.SCHEMA,bookSha256=pin,operation=book['operation']),ledger,root,evidence,
+                                      boots=(uuid(1),uuid(2)),ppp_source='c'*64,operation=book['operation'])
 
-    def test_two_cuts_complete_book_and_refuse_resealed_false_receipts(self):
+    def test_split_cuts_complete_books_and_refuse_resealed_false_receipts(self):
         rows,book=modeled_book()
         with TemporaryDirectory() as tmp:
             self.closed(rows,deepcopy(book),Path(tmp))
+        with TemporaryDirectory() as tmp:
+            d,b=modeled_book('delete')
+            self.closed(d,b,Path(tmp))
         cases = (
             ('CUT_UNPROVED',lambda r,b:r[3]['effect']['cut'].update(wait=0)),
-            ('CUT_JOIN',lambda r,b:r[3]['effect'].update(eofNs=r[3]['effect']['cut']['signalNs'][0])),
-            ('EARLY_UNLOCK',lambda r,b:r[10]['state'].update(lock={'locked':False})),
+            ('CUT_UNPROVED',lambda r,b:r[3]['effect'].update(eofNs=r[3]['effect']['cut']['signalNs'][0])),
+            ('EARLY_UNLOCK',lambda r,b:r[3]['state'].update(lock={'locked':False})),
             ('DIRECT_EXIT',lambda r,b:r[3]['traffic'][0]['proof'].update(path=['P','R1'])),
             ('RECEIPT_LOST',lambda r,b:r[-1]['effect'].update(ack=None)),
             ('GUEST_GENERATION',lambda r,b:b['ppp'].update(pBoot=uuid(3))),

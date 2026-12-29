@@ -1,7 +1,7 @@
 'use strict';
 
-// Preview only; never load the VM launcher or send Apply. Use the existing
-// installed-edit Mongo fixture in a fresh netns, with HTTP on a private socket.
+// Never load the VM launcher or send Apply. DELETE is one-shot and stops at
+// the modeled native boundary. Mongo is disposable; HTTP uses a private socket.
 // Requires C3_MONGOD, FIVE_OUTER_NET and the pinned NODE_PATH; never attaches
 // to an existing DB. The opening order is corroborated by the retained
 // 170-testb/06-five-ordinary-census-retry/run/vm/activation-progress.jsonl
@@ -33,6 +33,10 @@ const canary = 'full:recovery-unused.testb.invalid';
 const good = stdout => ({ code: 0, stdout, stderr: '' });
 const line = value => JSON.stringify(value) + '\n';
 const fields = (object, keys) => keys.filter(key => Object.hasOwn(object, key));
+const activeBridge = bytes => {
+    const bridge = JSON.parse(bytes);
+    return bridge.inbounds.length > 0 || bridge.outbounds.some(o => o.protocol === 'vless' && o.settings?.reverse?.tag);
+};
 
 function isolate() {
     assert.match(process.env.FIVE_OUTER_NET ?? '', /^net:\[\d+\]$/);
@@ -47,12 +51,16 @@ function isolate() {
     assert.equal(process.env.C3_INSTALLED_EDIT_MONGO_EVIDENCE, undefined);
 }
 
-function hostModel(t, cards, runtime, binding, installation, locks) {
+function hostModel(t, cards, runtime, binding, installation, locks, journals) {
     const NodeSSH = require('../../src/services/nodeSSH');
     const { nodeLockVerifier } = require('../../src/services/rebuildLocks');
     const { rebuildApplyMachineGuard } = require('../../src/services/tests/helpers/rebuildApplyMachineGuard');
     const { unframeDirectStdin } = require('../../src/services/tests/helpers/unframeDirectStdin');
     const opened = new WeakMap(), active = new Set(), reads = new Set(), direct = [], rejected = [], contacts = new Set();
+    const deletePeers = [], boundary = [], stageOrder = [], modeledWrites = [], staged = new Map();
+    let deleteOperation;
+    const proof = sha('modeled settled DIRECT network');
+    const peerBoot = randomUUID();
     const deny = label => { rejected.push(label); throw Error(`fixture denied: ${label}`); };
     async function open(mode) {
         const node = String(this.node._id), card = cards.find(row => String(row._id) === node);
@@ -67,7 +75,7 @@ function hostModel(t, cards, runtime, binding, installation, locks) {
         const run = async (wire, options = {}) => {
             assert.ok(verify());
             assert.ok(nodeLockVerifier(node)());
-            const { command, accepts } = mode === 'direct' ? rebuildApplyMachineGuard(wire) : { command: wire };
+            const { command, accepts } = mode !== 'ordinary' ? rebuildApplyMachineGuard(wire) : { command: wire };
             if (accepts) assert.ok(accepts(card.machineId));
             if (command === '/usr/bin/head -c 34 /etc/machine-id') return good(`${card.machineId}\n`);
             if (command === '/usr/local/bin/xray version') return good('Xray 26.11.9 (fixture)\n');
@@ -100,16 +108,90 @@ function hostModel(t, cards, runtime, binding, installation, locks) {
                 reads.add(key);
                 return good(`${Buffer.from(runtime.get(key)).toString('base64')}\n`);
             }
+            const peerPhase = ['before', 'after'].find(phase => command.endsWith(` ${phase} ${paths.main} ${paths.bridge}`));
+            if (deleteOperation && mode === 'apply' && peerPhase && command.includes('assert abs(offset()-start)<=10**8')) {
+                assert.equal(options.stdin, undefined);
+                deletePeers.push([node, peerPhase]);
+                const bytes = ['main', 'bridge'].map(p => runtime.get(slot(node, p)));
+                const after = peerPhase === 'after';
+                assert.ok(!after || node === P && modeledWrites.includes('restart-main'));
+                return good(line([peerBoot, bytes.map((b, i) => [sha(b), ['1', String(i + (after ? 4 : 2)), '3', '4', String(Buffer.byteLength(b))]]),
+                    [after ? ['102', 'c'.repeat(32), '12347'] : ['100', 'a'.repeat(32), '12345'],
+                        activeBridge(bytes[1]) ? ['101', 'b'.repeat(32), '12346'] : null]]));
+            }
+            if (deleteOperation) {
+                for (const [profile, file] of Object.entries(paths)) {
+                    const stage = command.match(/\/usr\/local\/bin\/xray run -test -config (\S+) >\/dev\/null 2>&1$/)?.[1];
+                    const key = slot(node, profile);
+                    if (stage?.startsWith(`${file}.rebuild-`) && command.startsWith('set -eu; umask 077; test ! -L ') &&
+                        command.includes(`(set -C; cat > ${stage}); `)) {
+                        const token = stage.slice(`${file}.rebuild-`.length, -'.json'.length);
+                        assert.match(token, /^[a-f0-9-]{36}$/);
+                        assert.ok(accepts && !staged.has(key) && stage.endsWith('.json'));
+                        assert.equal(typeof JSON.parse(options.stdin), 'object');
+                        staged.set(key, { name: stage, token, bytes: options.stdin });
+                        stageOrder.push(key);
+                        return good('');
+                    }
+                    const image = staged.get(key);
+                    if (node === P && mode === 'apply' && accepts && image &&
+                        command.endsWith(`; mv -fT ${image.name} ${file}`)) {
+                        assert.equal(options.stdin, undefined);
+                        runtime.set(key, image.bytes);
+                        modeledWrites.push(profile);
+                        return good('');
+                    }
+                }
+                if (node === P && mode === 'apply' && accepts && options.stdin === undefined) {
+                    const commandRole = new Map([
+                        ['systemctl stop xray-bridge.service', 'stop-bridge'],
+                        ['systemctl enable xray.service && systemctl restart xray.service && systemctl is-active --quiet xray.service', 'restart-main'],
+                        ['systemctl disable xray-bridge.service', 'disable-bridge'],
+                    ]).get(command);
+                    if (commandRole) { modeledWrites.push(commandRole); return good(''); }
+                }
+                const temporary = ['main', 'bridge'].map(p => staged.get(slot(node, p))?.name);
+                if (accepts && temporary.every(Boolean) && command === `rm -f -- ${temporary.join(' ')}`) {
+                    assert.equal(options.stdin, undefined);
+                    return good('');
+                }
+            }
             if (command.startsWith('/usr/bin/timeout -k 4s 125s ') && mode === 'direct') {
                 const request = JSON.parse(unframeDirectStdin(command, options.stdin));
-                if (request.action !== 'check-apply-network') return deny('non-read DIRECT frame');
                 const { action, machineId, backupId, network } = request;
                 assert.ok(machineId === binding.machineId && backupId === installation.backupId);
                 const { clientCidr, tproxyPort, fwmark, routeTable } = installation;
                 assert.deepEqual(network, { clientCidr, tproxyPort, fwmark, routeTable });
-                assert.deepEqual(Object.keys(request).sort(), ['action', 'backupId', 'machineId', 'network']);
+                const keys = ['action', 'backupId', 'machineId', 'network'];
                 direct.push(action);
-                return good(line({ ok: true, backupId, proof: sha('modeled settled DIRECT network') }));
+                if (deleteOperation && action === 'publish-apply-profiles') {
+                    const [owner, operation] = await Promise.all([
+                        locks.findOne({ _id: 'apply' }, majority), journals.findOne({ _id: deleteOperation }, majority),
+                    ]);
+                    // DIRECT derives bridge activity from staged bytes, not a
+                    // caller-supplied field. Don't execute the journal writer.
+                    const bridge = staged.get(slot(R1, 'bridge'));
+                    const checks = { r1: request.nodeId === R1, operationId: request.operationId === deleteOperation,
+                        inactiveBridge: Boolean(bridge && !activeBridge(bridge.bytes)),
+                        proof: request.proof === proof,
+                        keys: isDeepStrictEqual(Object.keys(request).sort(), [...keys, 'bridgeUnit', 'nodeId',
+                            'operationId', 'profiles', 'proof', 'stageId'].sort()),
+                        profiles: isDeepStrictEqual(Object.keys(request.profiles ?? {}).sort(), ['bridge', 'main']) };
+                    for (const profile of ['main', 'bridge']) {
+                        const image = staged.get(slot(R1, profile));
+                        checks[profile] = Boolean(image && image.token === request.stageId && sha(image.bytes) === request.profiles?.[profile]);
+                    }
+                    boundary.push({ node, mode, owner, operation, operationId: request.operationId, stageId: request.stageId, checks });
+                    throw Error('fixture stops before the R1 DIRECT journal-writing RPC');
+                }
+                if (deleteOperation && action === 'verify-apply-network') {
+                    assert.equal(request.proof, proof);
+                    keys.push('proof');
+                } else if (action !== 'check-apply-network' && !(deleteOperation && action === 'prepare-apply-network')) {
+                    return deny('unrecognized DIRECT frame');
+                }
+                assert.deepEqual(Object.keys(request).sort(), keys);
+                return good(line({ ok: true, backupId, proof }));
             }
             return deny('unrecognized host command');
         };
@@ -125,10 +207,11 @@ function hostModel(t, cards, runtime, binding, installation, locks) {
         return opened.get(this)?.(...args) ?? deny('unopened SSH command');
     });
     t.mock.method(NodeSSH.prototype, 'disconnect', function () { return opened.get(this)?.dispose(); });
-    return { active, reads, direct, rejected, contacts };
+    return { active, reads, direct, rejected, contacts, deletePeers, boundary, stageOrder, modeledWrites,
+        beginDelete(id) { assert.equal(deleteOperation, undefined); deleteOperation = id; } };
 }
 
-async function mount(t, models, service, env, session, safeErrors) {
+async function mount(t, models, service, env, session, safeErrors, kind) {
     const express = require('express');
     const { issuePanelCsrfToken } = require('../../src/routes/panel/csrf');
     const { routerForRebuild } = require('../../src/routes/cascadeRebuild');
@@ -143,16 +226,20 @@ async function mount(t, models, service, env, session, safeErrors) {
     let stage = 0;
     const target = `/api/cascade/links/${RA}`;
     const preview = '/api/cascade/rebuild/preview';
-    const editOp = randomUUID(), previewOp = randomUUID();
+    const editOp = randomUUID(), previewOp = randomUUID(), deleteOp = randomUUID();
     const journalPath = id => `/api/cascade/rebuild/operations/${id}/journal`;
     app.use(express.json(), (req, res, next) => {
-        // No Apply endpoint or other writer is reachable, even on failure.
-        if ((stage === 0 && req.method === 'PUT' && req.path === target) ||
-            (stage === 1 && req.method === 'POST' && req.path === preview)) {
+        // The sole DELETE can follow its Preview. No Apply, Resolve, retry or
+        // other writer is reachable, even on failure.
+        if ((kind === 'apply' && stage === 0 && req.method === 'PUT' && req.path === target) ||
+            (stage === (kind === 'apply' ? 1 : 0) && req.method === 'POST' && req.path === preview) ||
+            (kind === 'delete' && stage === 1 && req.method === 'DELETE' && req.path === target &&
+                req.get('x-rebuild-operation-id') === deleteOp)) {
             stage++;
-        } else if (req.method === 'GET' && (stage >= 1 && req.path === journalPath(editOp) ||
-                   stage === 2 && req.path === journalPath(previewOp))) {
-            // Only the two admitted operation IDs may be observed.
+        } else if (req.method === 'GET' && (kind === 'apply' && stage >= 1 && req.path === journalPath(editOp) ||
+                   stage >= (kind === 'apply' ? 2 : 1) && req.path === journalPath(previewOp) ||
+                   kind === 'delete' && stage === 2 && req.path === journalPath(deleteOp))) {
+            // Only the fixture's operation IDs may be observed.
         } else { safeErrors.push('unexpected HTTP dispatch'); return res.sendStatus(405); }
         Object.assign(req, { session, sessionID: 'mounted-recovery-preview' });
         next();
@@ -201,7 +288,10 @@ async function mount(t, models, service, env, session, safeErrors) {
         } while (performance.now() < end);
         assert.fail('original journal did not reach a terminal state');
     }
-    return { edit: body => send('PUT', target, body, editOp), preview: () => send('POST', preview, { linkId: RA }, previewOp),
+    return { edit: body => send('PUT', target, body, editOp), deleteOp,
+        remove: expectedPreview => send('DELETE', target, { expectedPreview }, deleteOp),
+        deleteJournal: () => send('GET', journalPath(deleteOp)),
+        preview: () => send('POST', preview, { linkId: RA, ...(kind === 'delete' && { remove: true }) }, previewOp),
         editJournal: () => terminal(editOp, 'link-draft'), previewJournal: () => terminal(previewOp, 'preview') };
 }
 
@@ -223,7 +313,7 @@ function report(reply) {
     };
 }
 
-test('stock recovery Geo edit previews ordinary Apply with installed L2TP on Pâ†’R1â†’{A,B}', { timeout: 45_000 }, async t => {
+async function settledFork(t, kind) {
     isolate();
     // Drop eager file/console logging without replacing any response handling.
     const safeErrors = [];
@@ -256,6 +346,7 @@ test('stock recovery Geo edit previews ordinary Apply with installed L2TP on Pâ†
     await Promise.all([User.init(), Admin.init()]);
     const db = mongo.connection.db;
     const locks = db.collection(REBUILD_LOCK_COLLECTION);
+    const journals = db.collection('rebuild_operations');
     const grants = db.collection(GRANTS);
     const snapshots = db.collection(COLLECTION);
     const models = { Link, Node, State };
@@ -353,9 +444,9 @@ test('stock recovery Geo edit previews ordinary Apply with installed L2TP on Pâ†
     assert.ok(installedPin.sha256 === sha(runtime.get(r1Main)) && installedPin.installBaseMainSha256 === preInstallSha &&
         installedPin.sha256 !== preInstallSha, 'stock Capture distinguishes installed and pre-Install MAIN pins');
     await snapshots.insertOne(snapshot, write);
-    const host = hostModel(t, cards, runtime, binding, installed, locks);
+    const host = hostModel(t, cards, runtime, binding, installed, locks, journals);
     const service = createRebuildService({ ...models, env, L2tpUser, grantDb: mongo.connection });
-    const panel = await mount(t, models, service, env, session, safeErrors);
+    const panel = await mount(t, models, service, env, session, safeErrors, kind);
     const rawPin = value => sha(BSON.serialize({ value }));
     const read = collection => collection.find({}, majority).sort({ _id: 1 }).toArray();
     const facts = async () => ({ links: (await readLinks()).map(rawPin), nodes: (await read(Node.collection)).map(rawPin),
@@ -365,6 +456,13 @@ test('stock recovery Geo edit previews ordinary Apply with installed L2TP on Pâ†
     const opening = await facts();
     assert.equal(opening.links.length, 3);
     assert.equal(opening.snapshots.length, 1);
+    return { panel, facts, opening, readLinks, openingRows, locks, roles, nodeLockVerifier, host, safeErrors,
+        preInstallSha, installedPin, runtime, journals };
+}
+
+test('stock recovery Geo edit previews ordinary Apply with installed L2TP on Pâ†’R1â†’{A,B}', { timeout: 45_000 }, async t => {
+    const { panel, facts, opening, readLinks, openingRows, locks, roles, nodeLockVerifier, host, safeErrors,
+        preInstallSha, installedPin, runtime } = await settledFork(t, 'apply');
     const ack = await panel.edit({ geoRouting: { enabled: true, domains: [geo, canary], geoip: [] }, autoDeploy: false });
     assert.equal(ack.status, 200, `save refusal: ${report(ack).error ?? 'unknown'}`);
     assert.ok(ack.body.linkId === RA && ack.body.executionMode === 'rebuild' && ack.body.desiredSaved === true && ack.body.status === 'saved');
@@ -412,7 +510,104 @@ test('stock recovery Geo edit previews ordinary Apply with installed L2TP on Pâ†
             assert.deepEqual(profile.sections, delta ? ['routing'] : []);
         }
     }
+    assert.deepEqual(validateWirePreview('apply', reply.body), { changes: { main: 'replace', bridge: 'unchanged' } });
     assert.deepEqual(host.reads, new Set(runtime.keys()));
     assert.deepEqual(host.direct, ['check-apply-network']);
     await panel.previewJournal();
+});
+
+function validateWirePreview(kind, raw) {
+    // Only call the real, pure Wire validator. No Wire constructor, launcher,
+    // HTTP transport or native probe. Feed the unmodified HTTP JSON via stdin.
+    const script = `
+import json, re, sys
+from vm_recovery_wire import Hold, Wire
+kind, raw, roster = json.load(sys.stdin)
+wire = object.__new__(Wire)
+wire.node_id, wire._portal_id, wire.geo_id, wire.target, links = roster
+wire._links = {key: tuple(edge) for key, edge in links.items()}
+wire._port = wire._links[wire.target][2]
+wire._nodes = {node for edge in wire._links.values() for node in edge[:2]}
+try:
+    _, changes = wire._validate_preview(kind, raw, 1)
+    print(json.dumps({'changes': changes}))
+except Hold as error:
+    assert re.fullmatch(r'FIVE_RECOVERY_[A-Z_]+', str(error))
+    print(json.dumps({'refusal': str(error)}))`;
+    return JSON.parse(execFileSync('/usr/bin/python3', ['-E', '-B', '-c', script], {
+        cwd: __dirname, timeout: 3000, encoding: 'utf8',
+        input: JSON.stringify([kind, raw, [R1, P, A, RA, { [PR]: [P, R1, 25101], [RB]: [R1, B, 25102], [RA]: [R1, A, 25103] }]]),
+    }));
+}
+
+test('stock recovery DELETE Preview and dispatch on a freshly settled L2TP fork', { timeout: 45_000 }, async t => {
+    const { panel, facts, opening, openingRows, locks, roles, nodeLockVerifier, host, safeErrors, journals } = await settledFork(t, 'delete');
+    assert.ok(openingRows.every(row => row.status === 'online' && !row.rebuildDesiredEdited));
+    const reply = await panel.preview();
+    const wire = validateWirePreview('delete', reply.body);
+    t.diagnostic(JSON.stringify({ ...report(reply), wire, hostReads: host.reads.size,
+        directReads: host.direct, rejected: host.rejected, safeErrors }));
+    assert.deepEqual(await facts(), opening, 'DELETE Preview preserves all rows, captured scope and host bytes');
+    assert.equal(await locks.countDocuments({}, majority), 0);
+    assert.ok([...roles.keys()].every(node => !nodeLockVerifier(node)()), 'component locks released');
+    assert.equal(host.active.size, 0, 'host sessions disposed');
+    assert.deepEqual(host.rejected, []);
+    assert.deepEqual(safeErrors, []);
+    assert.equal(reply.status, 200);
+    assert.equal(host.reads.size, 8);
+    assert.deepEqual(host.direct, ['check-apply-network'], 'only a read-only DIRECT probe in DELETE Preview');
+    assert.deepEqual(host.stageOrder, []);
+    assert.deepEqual(wire, { changes: { main: 'replace', bridge: 'unchanged' } });
+    await panel.previewJournal();
+
+    host.beginDelete(panel.deleteOp);
+    const ack = await panel.remove(reply.body.previewId);
+    let row, poll;
+    const end = performance.now() + 5000;
+    do {
+        row = await journals.findOne({ _id: panel.deleteOp }, majority);
+        poll = await panel.deleteJournal();
+        if (row && row.status !== 'running' && poll.status === 200 && poll.body.status !== 'running') break;
+        await delay(30);
+    } while (performance.now() < end);
+    const effect = host.boundary[0], intent = effect?.owner?.onlineDelete;
+    t.diagnostic(JSON.stringify({ dispatch: report(ack), peers: host.deletePeers.map(([node, phase]) => [labels.get(node), phase]),
+        boundary: effect && { node: labels.get(effect.node), mode: effect.mode, checks: effect.checks },
+        intent: intent?.nodes.map(n => ({ node: labels.get(n.nodeId), phase: n.phase, bound: n.bound })),
+        stages: effect?.operation?.ordinaryRecoveryStages?.map(n => labels.get(n.nodeId)), advisoryStatus: row?.status,
+        directActions: host.direct, staged: host.stageOrder.map(key => [labels.get(key.split(':')[0]), key.split(':')[1]]),
+        modeledPortalWrites: host.modeledWrites, rejected: host.rejected, safeErrors }));
+    assert.deepEqual(host.rejected, []);
+    assert.deepEqual(safeErrors, []);
+    assert.deepEqual(host.stageOrder, [P, R1, A, B].flatMap(node => ['main', 'bridge'].map(p => slot(node, p))));
+    assert.deepEqual(host.direct, ['check-apply-network', 'check-apply-network', 'prepare-apply-network',
+        'verify-apply-network', 'publish-apply-profiles']);
+    assert.deepEqual(host.modeledWrites, ['stop-bridge', 'bridge', 'main', 'restart-main', 'disable-bridge']);
+    assert.equal(host.boundary.length, 1, 'exactly one attempted DIRECT publication');
+    assert.ok(Object.values(effect.checks).every(Boolean), 'native frame is bound to the staged R1 pair and original DELETE');
+    assert.ok(intent, 'stock online DELETE owner existed at DIRECT publication');
+    assert.equal(effect.node, R1);
+    assert.equal(effect.mode, 'direct');
+    assert.ok(intent.operationId === panel.deleteOp && effect.operationId === panel.deleteOp);
+    assert.equal(intent.linkId, RA);
+    assert.ok(intent.db === 'open' && intent.drained === false && effect.owner.allowStaleUnlock === false);
+    assert.deepEqual(intent.nodes.map(n => [n.nodeId, n.phase, n.bound]), [
+        [P, 'done', false], [R1, 'sending', true], [A, 'staged', false], [B, 'staged', false],
+    ]);
+    assert.ok(effect.operation?.kind === 'delete' && effect.operation.status === 'running');
+    assert.deepEqual(effect.operation.ordinaryRecoveryStages.map(n => [n.nodeId, n.stageId]), [[R1, effect.stageId]]);
+    assert.ok(isDeepStrictEqual(row.ordinaryRecoveryStages, effect.operation.ordinaryRecoveryStages));
+    assert.equal(ack.status, 409);
+    assert.equal(report(ack).error, 'REBUILD_DELETE_OUTCOME_UNKNOWN');
+    assert.ok(row.kind === 'delete' && row.status === 'unknown');
+    assert.ok(poll.status === 200 && poll.body.operationId === panel.deleteOp && poll.body.kind === 'delete' && poll.body.status === 'unknown');
+    const remaining = await locks.findOne({ _id: 'apply' }, majority);
+    assert.ok(remaining?.token === effect.owner.token && remaining.allowStaleUnlock === false &&
+        isDeepStrictEqual(remaining.onlineDelete, { ...intent, drained: true }), 'drained writer retains exact online DELETE ownership');
+    assert.equal(host.active.size, 0, 'host sessions disposed');
+    const after = await facts();
+    assert.deepEqual({ ...after, runtime: undefined }, { ...opening, runtime: undefined }, 'no business commit');
+    assert.deepEqual(after.runtime.filter(([key]) => key !== slot(P, 'main')),
+        opening.runtime.filter(([key]) => key !== slot(P, 'main')), 'only the modeled portal MAIN changed');
+    assert.notDeepEqual(after.runtime, opening.runtime);
 });
