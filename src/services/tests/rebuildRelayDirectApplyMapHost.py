@@ -5,6 +5,7 @@ runs unmodified in a private mount view. Systemd and Xray identity are modeled;
 nft, ip, disk pins, the receiver, its flock and durable writes are real.
 """
 import contextlib
+import errno
 import fcntl
 import io
 import json
@@ -94,6 +95,8 @@ class ApplyMap(unittest.TestCase):
         h = self.h
         src = Path(os.environ.get('DIRECT_APPLY_MAP_TEST_SOURCE', SOURCE))
         exec(compile(src.read_bytes(), str(src), 'exec'), h)
+        self.real_reattest_process = h['reattest_process']
+        self.real_sock_rows = h['sock_rows']
         for k, p in [('SYSTEM', 'etc/systemd'), ('VAULT', 'vault'), ('NFT_DIR', 'etc/policy'), ('NETWORK_RUN', 'run')]:
             h[k] = str(self.root / p)
             Path(h[k]).mkdir(parents=True, mode=0o700)
@@ -130,11 +133,16 @@ class ApplyMap(unittest.TestCase):
                                ExecStartPre='{ path=/usr/bin/systemctl ; argv[]=' + h['NETWORK_START_CHECK']
                                             + ' ; ignore_errors=no ; }')
         self.main_sample = dict(LoadState='loaded', ActiveState='active', SubState='running', InvocationID='d' * 32,
-                                MainPID='42', PrivateNetwork='no', NeedDaemonReload='no')
+                                MainPID='42', PrivateNetwork='no', NeedDaemonReload='no', DropInPaths='',
+                                After='', ExecStartPre='')
         self.rows = [(proto, '0.0.0.0', p, ['42']) for proto in ('tcp', 'udp') for p in [*PORTS, NETWORK['tproxyPort']]]
         self.units = {h['NET_UNIT']: self.net_sample, h['X']: self.main_sample}
 
         def command(*args, data=None, **kwargs):
+            if args == ('/usr/bin/ss', '-H', '-lntup'):
+                return ''.join(f'{p} {"LISTEN" if p == "tcp" else "UNCONN"} 0 0 {a}:{n} *:*'
+                               + (' users:(' + ','.join(f'("fixture",pid={pid},fd=3)' for pid in owners) + ')'
+                                  if owners else '') + '\n' for p, a, n, owners in self.rows).encode()
             if args == ('/usr/sbin/nft', '-f', '-'):
                 assert isinstance(data, bytes)
                 if data.startswith(f'delete table inet {TABLE}\ncreate table inet {TABLE} '.encode()):
@@ -151,9 +159,12 @@ class ApplyMap(unittest.TestCase):
                             ('/usr/sbin/ip', '-j', '-N', '-4', 'route', 'show', 'table', 'all')), args
             return native(*args)
 
+        def sockets(**kwargs):
+            return self.real_sock_rows(**kwargs) if kwargs else self.rows
+
         h.update(directory=directory, command=command, require_machine=lambda m: self.assertEqual(m, MACHINE),
                  no_jobs=lambda names: self.assertEqual(names, h['UNITS']), unit=lambda name: dict(self.units[name]),
-                 sock_rows=lambda: self.rows, xray_argv=lambda x: x['MainPID'], reattest_process=lambda p, x: 17,
+                 sock_rows=sockets, xray_argv=lambda x: x['MainPID'], reattest_process=lambda p, x: 17,
                  main_loaded_after_file=lambda x, ticks, gen: self.assertEqual(ticks, 17),
                  preflight=lambda m: dict(ppp=True, unitsLoaded=True, masked=False),
                  boot=lambda: '12345678-1234-1234-1234-123456789abc')
@@ -403,7 +414,7 @@ class ApplyMap(unittest.TestCase):
         targets = [str(self.manifest), h['MAIN'], h['BRIDGE'], h['NET'], h['NFT_FILE']]
         before = [h['apply_profile_read'](path) for path in targets]
         effects = (tuple(self.events), tuple(self.batches), tuple(self.policy_batches), native(*LIST))
-        observations, writes = [], []
+        observations, writes, staged = [], [], []
         actual_write = h['write']
         actual_sockets = h['sock_rows']
         fault_reached = []
@@ -416,6 +427,7 @@ class ApplyMap(unittest.TestCase):
             result = observe(info, pin)
             if pin is not None:
                 observations.append(result)
+                staged.extend(path.name for path in self.manifest.parent.glob('.direct-*'))
             return result
 
         def load_other_guard():
@@ -426,7 +438,7 @@ class ApplyMap(unittest.TestCase):
             self.assertTrue(observe(info))
             self.assertFalse(observe(info, expected))
 
-        def sockets():
+        def sockets(**kwargs):
             if fault == 'drift' and not fault_reached:
                 # This observer is reached after the real snapshot's guard
                 # check, before the first writer call. Only the fixture moves.
@@ -434,7 +446,7 @@ class ApplyMap(unittest.TestCase):
                 self.assertEqual(writes, [])
                 load_other_guard()
                 fault_reached.append(True)
-            return actual_sockets()
+            return actual_sockets(**kwargs)
 
         if fault == 'unloaded':
             self.main_sample.update(DropInPaths='', After='', ExecStartPre='')
@@ -448,12 +460,14 @@ class ApplyMap(unittest.TestCase):
         self.assertEqual(fault_reached, [True] if fault == 'drift' else [])
         after = [h['apply_profile_read'](path) for path in targets]
         self.assertEqual((tuple(self.events), tuple(self.batches), tuple(self.policy_batches), native(*LIST)), effects)
-        if fault != 'drift':
-            self.assertEqual(observations, [False])
         phase = json.loads(self.manifest.read_bytes())['phase']
         observed = (result, writes, [path for path, a, b in zip(map(os.path.basename, targets), before, after) if a != b])
         print(f'Guard pre-write witness: {fault}, {observations=}, {phase=}, {observed=}', flush=True)
-        self.assertEqual(observed, ((70, None, 'DIRECT_ROLLBACK_DRIFT\n'), [], []))
+        self.assertEqual(observed, ((70, None, 'DIRECT_ROLLBACK_DRIFT\n'),
+                                    ['manifest.json'] if fault == 'drift' else [], []))
+        self.assertEqual(observations, [True, False] if fault == 'drift' else [False])
+        self.assertEqual(len(staged), 1 if fault == 'drift' else 0)
+        self.assertEqual(list(self.manifest.parent.glob('.direct-*')), [])
 
     def test_ordinary_unloaded_account_guard_refuses_before_write(self):
         self.assert_prewrite_guard_refusal('unloaded')
@@ -463,6 +477,290 @@ class ApplyMap(unittest.TestCase):
 
     def test_ordinary_account_guard_drift_refuses_before_write(self):
         self.assert_prewrite_guard_refusal('drift')
+
+    def assert_account_journal_boundary(self, fault):
+        h = self.h
+        proc_fault = fault in ('cgroup', 'cgroup-read', 'proc-stat')
+        policy_fault = fault in ('mapped-policy', 'mapped-chain', 'policy-read', 'policy-shape', 'mapped-table-row',
+                                 'stock-policy-shape', 'stock-table-row', 'mapped-route-row', 'stock-route-row',
+                                 'mapped-empty-route', 'stock-empty-route', 'mapped-rows-route', 'stock-chain-route',
+                                 'mapped-bad-dst', 'stock-bad-dst-chain')
+        unproved = fault in ('cgroup-read', 'proc-stat', 'policy-read', 'policy-shape', 'stock-policy-shape',
+                             'sockets-read', 'socket-process-read', 'dropin-read', 'manager-read', 'guard-exec-read',
+                             'mapped-table-row', 'stock-table-row', 'mapped-route-row', 'stock-route-row', 'socket-peer-read',
+                             'mapped-empty-route', 'stock-empty-route', 'mapped-rows-route', 'stock-chain-route',
+                             'mapped-bad-dst', 'stock-bad-dst-chain')
+        mapped = fault in ('after-check', 'guard-exec-read') or proc_fault or (policy_fault and not fault.startswith('stock-'))
+        old = [[OTHER, PORTS[1]]] if mapped else []
+        new = old if mapped else [[TARGET, PORTS[0]]]
+        if proc_fault:
+            # Keep the real proc parser and move only its modeled cgroup record.
+            proc = self.root / 'proc' / '42'
+            proc.mkdir(parents=True)
+            (proc / 'cgroup').write_text('0::/xray\n', encoding='ascii')
+            (proc / 'stat').write_bytes(b'42 (xray) S ' + b'0 ' * 18 + b'42\n')
+
+            def proc_open(path, *args, **kwargs):
+                if path in ('/proc/42/cgroup', '/proc/42/stat'):
+                    path = proc / Path(path).name
+                return open(path, *args, **kwargs)
+
+        self.seed(old, mapped=mapped, lifecycle=True)
+        if proc_fault:
+            h.update(open=proc_open, reattest_process=self.real_reattest_process)
+        fields = self.publication(self.prepare(), old, new)
+        guard = Path(h['account_guard_path']())
+        targets = tuple(map(str, (self.manifest, self.nft, self.net, Path(h['MAIN']), Path(h['BRIDGE']))))
+        before = [h['apply_profile_read'](path) for path in targets]
+        events = tuple(self.events)
+        injected, renames = [], []
+        old_guard = h['apply_profile_read'](str(guard))
+        actual_command = h['command']
+        actual_sockets, actual_argv, actual_directory = (h[k] for k in ('sock_rows', 'xray_argv', 'directory'))
+
+        def command(*args, **kwargs):
+            if injected and args == LIST and fault in ('policy-read', 'policy-shape', 'stock-policy-shape'):
+                return b'{' if fault == 'policy-read' else b'{"nftables":null}'
+            if injected and fault == 'sockets-read' and args == ('/usr/bin/ss', '-H', '-lntup'):
+                return b'tcp LISTEN 0 5\n'
+            if injected and fault == 'socket-process-read' and args == ('/usr/bin/ss', '-H', '-lntup'):
+                fixture_rows = actual_command(*args, **kwargs)
+                return fixture_rows.replace(b'pid=42,fd=3))', b'pid=168,', 1)
+            if injected and fault == 'socket-peer-read' and args == ('/usr/bin/ss', '-H', '-lntup'):
+                fixture_rows = actual_command(*args, **kwargs)
+                return fixture_rows.replace(b' *:* users:(("fixture",pid=42,', b' ? users:(("fixture",pid=168,', 1)
+            if injected and fault in ('mapped-table-row', 'stock-table-row') and args == ('/usr/sbin/nft', '-j', 'list', 'tables'):
+                meta = json.loads(actual_command(*args, **kwargs))['nftables'][0]
+                return json.dumps({'nftables': [meta, {'table': {'name': 'fixture_other', 'handle': 321}}]}).encode() + b'\n'
+            if injected and fault in ('mapped-route-row', 'stock-route-row', 'mapped-empty-route', 'stock-empty-route',
+                                      'mapped-rows-route', 'stock-chain-route', 'mapped-bad-dst', 'stock-bad-dst-chain') and args == (
+                    '/usr/sbin/ip', '-j', '-N', '-4', 'route', 'show', 'table', 'all'):
+                route_rows = json.loads(actual_command(*args, **kwargs))
+                if fault.endswith('-empty-route'):
+                    route_rows.append({})
+                elif fault in ('mapped-bad-dst', 'stock-bad-dst-chain'):
+                    route_rows.append({'dst': '?'})
+                else:
+                    route, = (item for item in route_rows if str(item.get('table')) == str(NETWORK['routeTable']))
+                    del route['table']
+                return json.dumps(route_rows).encode() + b'\n'
+            return actual_command(*args, **kwargs)
+
+        def sockets(**kwargs):
+            if injected and fault in ('sockets-read', 'socket-process-read', 'socket-peer-read'):
+                return self.real_sock_rows(**kwargs)
+            return actual_sockets(**kwargs)
+
+        def directory(path, *args, **kwargs):
+            if injected and fault == 'dropin-read' and path == str(guard.parent):
+                raise OSError(errno.EIO, 'fixture drop-in directory read')
+            return actual_directory(path, *args, **kwargs)
+
+        def argv(info):
+            if injected and fault == 'dropin-read':
+                h['xray_dropin'](info, h['MAIN'], [h['XRAY'], 'run', '-config', h['MAIN']])
+            return actual_argv(info)
+
+        def other_guard():
+            guard.parent.mkdir(mode=0o755, exist_ok=True)
+            record = h['account_guard_record'](NETWORK, 'c' * 32)
+            self.persist(guard, h['raw'](record), record['mode'])
+
+        def stale_loaded_guard():
+            other_guard()
+            self.reload_main_guard()
+            guard.unlink()
+
+        class JournalOperations:
+            def __getattr__(self, name):
+                return getattr(os, name)
+
+            def fsync(self, fd):
+                path = Path(os.readlink(f'/proc/self/fd/{fd}'))
+                if renames and path == manifest.parent:
+                    if fault == 'after-replace-eio':
+                        injected.append(fault)
+                    if fault in ('after-replace-eio', 'mapped-empty-route', 'stock-empty-route', 'mapped-bad-dst'):
+                        raise OSError(errno.EIO, 'fixture journal directory sync')
+                os.fsync(fd)
+                if injected or not path.name.startswith('.direct-'):
+                    return
+                if fault == 'before-guard-link' and path.parent == guard.parent:
+                    stale_loaded_guard()
+                    injected.append(fault)
+                    return
+                if path.parent != manifest.parent:
+                    return
+                if fault == 'disk-only':
+                    other_guard()
+                elif fault == 'loaded-only':
+                    stale_loaded_guard()
+                elif fault == 'owner':
+                    fixture.main_sample['InvocationID'] = '7' * 32
+                elif fault in ('policy', 'mapped-chain', 'stock-chain-route', 'stock-bad-dst-chain'):
+                    native('/usr/sbin/nft', '-f', '-', data=f'add chain inet {TABLE} fixture_extra\n'.encode())
+                elif fault in ('mapped-policy', 'mapped-rows-route'):
+                    native('/usr/sbin/nft', '-f', '-', data=(
+                        f'add element inet {TABLE} acct {{ {TARGET} : {PORTS[1]} }}\n').encode())
+                elif fault == 'cgroup':
+                    (proc / 'cgroup').write_text('0::/different\n', encoding='ascii')
+                elif fault == 'cgroup-read':
+                    (proc / 'cgroup').write_text('0::/different', encoding='ascii')
+                elif fault == 'proc-stat':
+                    (proc / 'stat').write_bytes(b'42 (xray) S\n')
+                elif fault == 'socket-owner':
+                    fixture.rows = [(p, a, n, ['168'] if n == NETWORK['tproxyPort'] else owners)
+                                    for p, a, n, owners in fixture.rows]
+                elif fault == 'manager-read':
+                    fixture.main_sample.pop('DropInPaths')
+                elif fault == 'guard-exec-read':
+                    fixture.main_sample['ExecStartPre'] = fixture.main_sample['ExecStartPre'][:-2]
+                elif fault in ('policy-read', 'policy-shape', 'stock-policy-shape', 'sockets-read', 'dropin-read',
+                               'socket-process-read', 'socket-peer-read', 'mapped-table-row', 'stock-table-row',
+                               'mapped-route-row', 'stock-route-row', 'mapped-empty-route', 'stock-empty-route', 'mapped-bad-dst'):
+                    pass  # Next read returns an incomplete observation, not verified drift.
+                else:
+                    return
+                injected.append(fault)
+
+            def replace(self, source, name, **kwargs):
+                if name == manifest.name:
+                    renames.append(name)
+                    if fault == 'after-check':
+                        other_guard()
+                        fixture.reload_main_guard()
+                        injected.append(fault)
+                    elif fault == 'after-check-loaded-only':
+                        stale_loaded_guard()
+                        injected.append(fault)
+                return os.replace(source, name, **kwargs)
+
+        fixture, manifest = self, self.manifest
+        with patch.dict(h, os=JournalOperations(), command=command, sock_rows=sockets, directory=directory, xray_argv=argv):
+            reply = self.wire('publish-apply-profiles', **fields)
+        after = [h['apply_profile_read'](path) for path in targets]
+        self.assertEqual(injected, [fault])
+        self.assertEqual(tuple(self.events), events)
+        self.assertEqual(self.batches, [])
+        self.assertEqual(self.policy_batches, [])
+        self.assertEqual(list(self.manifest.parent.glob('.direct-*')), [])
+        self.assertEqual(list(guard.parent.glob('.direct-*')), [])
+        self.assertEqual(after[1:], before[1:])
+        if proc_fault or (policy_fault and mapped):
+            self.assertEqual(h['apply_profile_read'](str(guard)), old_guard)
+            self.assertEqual(table_rows(), [[TARGET, PORTS[1]], *old] if fault in ('mapped-policy', 'mapped-rows-route') else old)
+        phase = json.loads(self.manifest.read_bytes())['phase']
+        print(f'Journal boundary: {fault}, {reply=}, {renames=}, {phase=}', flush=True)
+        if fault in ('after-replace-eio', 'after-check', 'after-check-loaded-only', 'before-guard-link'):
+            self.assertEqual(reply, (75, None, ''))
+            self.assertEqual(renames, ['manifest.json'])
+            self.assertNotEqual(after[0], before[0])
+            self.assertEqual(phase, 'apply-profiles-pending')
+        else:
+            self.assertEqual(reply, (75, None, '') if unproved
+                             else (70, None, 'DIRECT_ROLLBACK_DRIFT\n'))
+            self.assertEqual(renames, [])
+            self.assertEqual(after, before)
+            self.assertEqual(phase, 'installed')
+
+    def test_ordinary_empty_roster_refuses_guard_file_before_replace(self):
+        self.assert_account_journal_boundary('disk-only')
+
+    def test_ordinary_empty_roster_refuses_loaded_guard_before_replace(self):
+        self.assert_account_journal_boundary('loaded-only')
+
+    def test_ordinary_first_journal_refuses_owner_drift_before_replace(self):
+        self.assert_account_journal_boundary('owner')
+
+    def test_ordinary_first_journal_refuses_policy_drift_before_replace(self):
+        self.assert_account_journal_boundary('policy')
+
+    def test_ordinary_first_journal_refuses_mapped_policy_drift_before_replace(self):
+        self.assert_account_journal_boundary('mapped-policy')
+
+    def test_ordinary_first_journal_refuses_cgroup_drift_before_replace(self):
+        self.assert_account_journal_boundary('cgroup')
+
+    def test_ordinary_first_journal_unproved_policy_read_is_unknown(self):
+        self.assert_account_journal_boundary('policy-read')
+
+    def test_ordinary_first_journal_unproved_policy_shape_is_unknown(self):
+        self.assert_account_journal_boundary('policy-shape')
+
+    def test_ordinary_first_journal_unproved_stock_policy_shape_is_unknown(self):
+        self.assert_account_journal_boundary('stock-policy-shape')
+
+    def test_ordinary_first_journal_refuses_mapped_chain_drift_before_replace(self):
+        self.assert_account_journal_boundary('mapped-chain')
+
+    def test_ordinary_first_journal_refuses_socket_owner_drift_before_replace(self):
+        self.assert_account_journal_boundary('socket-owner')
+
+    def test_ordinary_first_journal_unproved_socket_read_is_unknown(self):
+        self.assert_account_journal_boundary('sockets-read')
+
+    def test_ordinary_first_journal_unproved_dropin_read_is_unknown(self):
+        self.assert_account_journal_boundary('dropin-read')
+
+    def test_ordinary_first_journal_unproved_manager_read_is_unknown(self):
+        self.assert_account_journal_boundary('manager-read')
+
+    def test_ordinary_first_journal_unproved_mapped_table_row_is_unknown(self):
+        self.assert_account_journal_boundary('mapped-table-row')
+
+    def test_ordinary_first_journal_unproved_stock_table_row_is_unknown(self):
+        self.assert_account_journal_boundary('stock-table-row')
+
+    def test_ordinary_first_journal_unproved_socket_process_read_is_unknown(self):
+        self.assert_account_journal_boundary('socket-process-read')
+
+    def test_ordinary_first_journal_unproved_guard_exec_read_is_unknown(self):
+        self.assert_account_journal_boundary('guard-exec-read')
+
+    def test_ordinary_first_journal_unproved_mapped_route_is_unknown(self):
+        self.assert_account_journal_boundary('mapped-route-row')
+
+    def test_ordinary_first_journal_unproved_stock_route_is_unknown(self):
+        self.assert_account_journal_boundary('stock-route-row')
+
+    def test_ordinary_first_journal_unproved_socket_peer_is_unknown(self):
+        self.assert_account_journal_boundary('socket-peer-read')
+
+    def test_ordinary_first_journal_unproved_mapped_route_with_nft_drift_is_unknown(self):
+        self.assert_account_journal_boundary('mapped-rows-route')
+
+    def test_ordinary_first_journal_unproved_stock_route_with_nft_drift_is_unknown(self):
+        self.assert_account_journal_boundary('stock-chain-route')
+
+    def test_ordinary_first_journal_refuses_empty_mapped_route_row_before_replace(self):
+        self.assert_account_journal_boundary('mapped-empty-route')
+
+    def test_ordinary_first_journal_refuses_empty_stock_route_row_before_replace(self):
+        self.assert_account_journal_boundary('stock-empty-route')
+
+    def test_ordinary_first_journal_refuses_invalid_mapped_route_destination_before_replace(self):
+        self.assert_account_journal_boundary('mapped-bad-dst')
+
+    def test_ordinary_first_journal_unproved_stock_route_destination_with_nft_drift_is_unknown(self):
+        self.assert_account_journal_boundary('stock-bad-dst-chain')
+
+    def test_ordinary_first_journal_unproved_cgroup_read_is_unknown(self):
+        self.assert_account_journal_boundary('cgroup-read')
+
+    def test_ordinary_first_journal_unproved_proc_stat_is_unknown(self):
+        self.assert_account_journal_boundary('proc-stat')
+
+    def test_ordinary_first_journal_sync_failure_is_unknown(self):
+        self.assert_account_journal_boundary('after-replace-eio')
+
+    def test_ordinary_guard_drift_after_staged_check_is_unknown(self):
+        self.assert_account_journal_boundary('after-check')
+
+    def test_ordinary_stale_load_after_journal_refuses_guard_creation(self):
+        self.assert_account_journal_boundary('after-check-loaded-only')
+
+    def test_ordinary_stale_load_at_guard_publication_refuses_link(self):
+        self.assert_account_journal_boundary('before-guard-link')
 
     def wire(self, action=OBSERVE, **fields):
         envelope = dict(action=action, machineId=MACHINE, backupId=TOKEN, network=NETWORK)

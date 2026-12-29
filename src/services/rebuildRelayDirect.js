@@ -1382,6 +1382,9 @@ const accountProfileReceivers = new Map([
     // DIRECT reclaims only the networkd directory proved to be created by Install.
     ['fb407b6c6cb94e65acbb995684a2ea3d5f9bf60acb6889bc19f25e02f768cce3',
         '64b1b82a4a1c6b6ef500be47f27e73e382ffdbc229a282f69419a1cb3ee16f56'],
+    // Recheck the account guard at the first Apply journal publication.
+    ['b7d5e8913aafaf2e09712763b100905bcd0cad451e7e0c0bba3411305c587884',
+        '70662de0780cc93dee02f157ae575d41cda719b2f3fc415e46a7beb0ad0e314a'],
 ]);
 function supportsAccountProfileApply() {
     try {

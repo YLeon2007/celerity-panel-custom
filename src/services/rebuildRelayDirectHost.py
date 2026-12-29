@@ -1777,14 +1777,55 @@ def networkd_prelude(path, backup):
     return os.path.join(os.path.dirname(path), NETWORKD_PRELUDE), marker, record
 
 
-def sock_rows():
+def ss_listen_endpoint(value, *, peer=False):
+    address, sep, port = value.rpartition(':')
+    if not sep or not address:
+        return False
+    if peer and port != '*':
+        return False
+    if not peer and (not re.fullmatch(r'[0-9]{1,5}', port) or not 0 < int(port) <= 65535):
+        return False
+    if address.startswith('['):
+        inside, close, suffix = address[1:].partition(']')
+        if not close or (suffix and (not suffix.startswith('%') or '%' in inside)):
+            return False
+        address = inside + suffix
+    host, zone, interface = address.partition('%')
+    if zone and not re.fullmatch(r'[^%\s\x00\[\]]+', interface):
+        return False
+    if host == '*':
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return not peer or ip.is_unspecified
+
+
+def sock_rows(*, framed=False):
     rows = []
-    for line in command('/usr/bin/ss', '-H', '-lntup').decode().splitlines():
+    text = command('/usr/bin/ss', '-H', '-lntup').decode()
+    if framed:
+        need((not text or text.endswith('\n')) and not any(ch in text for ch in '\x00\r\v\f'), 'RUNTIME_UNPROVED')
+    for line in (text.removesuffix('\n').split('\n') if framed and text else text.splitlines()):
         cols = line.split(maxsplit=6)
         need(len(cols) >= 6 and cols[0] in ('tcp', 'udp') and ':' in cols[4], 'RUNTIME_UNPROVED')
         address, port = cols[4].rsplit(':', 1)
         need(port.isdecimal(), 'RUNTIME_UNPROVED')
-        rows.append((cols[0], address, int(port), sorted(set(re.findall(r'\bpid=(\d+),', cols[6] if len(cols) == 7 else '')))))
+        users = cols[6] if len(cols) == 7 else ''
+        if framed:
+            # Do not infer a foreign owner from a PID token in an incomplete
+            # users field, or from a token inside a quoted process name.
+            record = r'\("(?:[^"\\\r\n]|\\[^\r\n])*",pid=([1-9][0-9]*),fd=[0-9]+\)'
+            need((cols[0], cols[1]) in (('tcp', 'LISTEN'), ('udp', 'UNCONN'))
+                 and all(re.fullmatch(r'[0-9]+', n) for n in cols[2:4])
+                 and ss_listen_endpoint(cols[4]) and ss_listen_endpoint(cols[5], peer=True)
+                 and (not users or re.fullmatch(r'users:\(' + record + '(?:,' + record + r')*\)', users)),
+                 'RUNTIME_UNPROVED')
+            pids = re.findall(record, users)
+        else:
+            pids = re.findall(r'\bpid=(\d+),', users)
+        rows.append((cols[0], address, int(port), sorted(set(pids))))
     return rows
 
 
@@ -2918,7 +2959,7 @@ def map_nft_pin(backup):
 '''
 
 
-def account_map_policy_source():
+def account_map_policy_source(*, classify_rows=False):
     pre, _, rest = NETWORK_POLICY_SOURCE.partition('    tables = nft_rows(run,')
     table_check, _, rest = rest.partition('    common = dict(')
     grammar, _, rest = rest.partition('    chains, rules, table =')
@@ -2931,7 +2972,7 @@ def account_map_policy_source():
             require(account_map is None)
             account_map = value
         elif key == 'chain':""")
-    return pre + '    common = dict(' + grammar + '''    ports, rows = d['accountMapPorts'], d['accountRows']
+    source = pre + '    common = dict(' + grammar + '''    ports, rows = d['accountMapPorts'], d['accountRows']
     selected = dict(map=dict(key=src['match']['left'], data='@acct'))
     rpf = match(dict(fib=dict(result='oif', flags=['saddr', 'iif'])), True)
     expected['prerouting'][:0] = [
@@ -2955,6 +2996,15 @@ def account_map_policy_source():
             and table == table_image and canonical(chains) == canonical(chain_image) and canonical(rules) == canonical(expected))
     return digest
 ''' + observe + ACCOUNT_MAP_CODEC
+    if classify_rows:
+        # Only a disagreement between validated row sets is a typed mismatch.
+        # The installed boot scripts still use the original source bytes.
+        source = replace_map_source(source, '            and canonical(map_rows(d, ports, elements)) == canonical(rows)\n', '')
+        source = replace_map_source(source, 'and canonical(rules) == canonical(expected))\n    return digest',
+                                    'and canonical(rules) == canonical(expected))\n'
+                                    '    check_account_map_rows(canonical(map_rows(d, ports, elements)), canonical(rows))\n'
+                                    '    return digest')
+    return source
 
 
 def replace_map_source(text, old, new):
@@ -2962,8 +3012,32 @@ def replace_map_source(text, old, new):
     return text.replace(old, new)
 
 
+class AccountMapRowsMismatch(ValueError):
+    pass
+
+
+def check_account_map_rows(observed, expected):
+    if observed != expected:
+        raise AccountMapRowsMismatch('unexpected policy state')
+
+
 _ACCOUNT_MAP: dict[str, Any] = {}
 exec(account_map_policy_source(), _ACCOUNT_MAP)
+
+
+def journal_policy_observer(source):
+    # The stock boot and ordinary readback accept a projection with separately
+    # missing rule/route. The staged writer needs both proved before nft can
+    # signal a typed disagreement, including when two observations fail.
+    source = replace_map_source(source, '    return dict(nft=firewall(',
+                                '    require(bool(own) and bool(selected))\n    return dict(nft=firewall(')
+    scope = {'check_account_map_rows': check_account_map_rows}
+    exec(source, scope)
+    return scope['observe_policy']
+
+
+_JOURNAL_STOCK_POLICY = journal_policy_observer(NETWORK_POLICY_SOURCE)
+_JOURNAL_MAPPED_POLICY = journal_policy_observer(account_map_policy_source(classify_rows=True))
 
 
 ACCOUNT_MAP_BOOT = r'''
@@ -6434,14 +6508,74 @@ def account_original_network(backup):
     return 'pinned', entry(data, 0o644)
 
 
-def account_apply_owner(d, ports, excluded, invocation, main=None, *, wait=False):
+class ApplyJournalDrift(Refusal):
+    """Positive mismatch observed by the first Apply journal's staged check."""
+
+
+def journal_policy_command(token, *args):
+    data = command(*args)
+    if args in (('/usr/sbin/ip', '-j', '-N', '-4', 'rule', 'show'),
+                ('/usr/sbin/ip', '-j', '-N', '-4', 'route', 'show', 'table', 'all')):
+        key = 'src' if args[4] == 'rule' else 'dst'
+        rows = json.loads(data)
+        need(type(rows) is list and all(type(row) is dict and type(row.get(key)) is str and row[key]
+                                        for row in rows), 'RUNTIME_UNPROVED')
+        # Validate selectors before the observer discards unrelated tables.
+        # iproute2 emits IPv4 addresses/prefixes or the two special labels.
+        default = 'all' if key == 'src' else 'default'
+        for row in rows:
+            if row[key] != default:
+                value, _, prefix = row[key].partition('/')
+                ipaddress.IPv4Address(value)
+                need('/' not in row[key] or (re.fullmatch(r'[0-9]{1,2}', prefix) and int(prefix) <= 32),
+                     'RUNTIME_UNPROVED')
+        return data
+    detail = args == ('/usr/sbin/nft', '-j', '-s', '-a', 'list', 'table', 'inet', TABLE)
+    if not detail and args != ('/usr/sbin/nft', '-j', 'list', 'tables'):
+        return data
+    rows = json.loads(data)['nftables']
+    # Confirm a native chain record, not an observer's generic parse refusal.
+    # Leave the ordinary observer responsible for all other policy validation.
+    need(type(rows) is list and bool(rows)
+         and all(type(row) is dict and len(row) == 1 and type(next(iter(row.values()))) is dict for row in rows)
+         and type(rows[0].get('metainfo', {}).get('json_schema_version')) is int
+         and rows[0]['metainfo']['json_schema_version'] == 1, 'RUNTIME_UNPROVED')
+    if not detail:
+        # A partial inventory is not evidence that the managed table is gone.
+        need(all('table' in row and type(row['table'].get('family')) is str
+                 and row['table']['family'] in ('inet', 'ip', 'ip6', 'arp', 'bridge', 'netdev')
+                 and type(row['table'].get('name')) is str and bool(row['table']['name'])
+                 and type(row['table'].get('handle')) is int and row['table']['handle'] > 0
+                 for row in rows[1:]), 'RUNTIME_UNPROVED')
+        return data
+    tables = [row['table'] for row in rows if 'table' in row]
+    need(len(tables) == 1 and tables[0].get('family') == 'inet' and tables[0].get('name') == TABLE
+         and type(tables[0].get('handle')) is int and tables[0]['handle'] > 0
+         and tables[0].get('comment') == token, 'RUNTIME_UNPROVED')
+    for row in rows:
+        chain = row.get('chain')
+        if chain is None or set(chain) != {'family', 'table', 'name', 'handle'}:
+            continue
+        if (chain['family'] == 'inet' and chain['table'] == TABLE
+                and type(chain['handle']) is int and chain['handle'] > 0
+                and type(chain['name']) is str and re.fullmatch(r'[A-Za-z0-9_]+', chain['name'])
+                and chain['name'] not in ('prerouting', 'input', 'forward')):
+            raise ApplyJournalDrift('ROLLBACK_DRIFT')
+    return data
+
+
+def account_apply_owner(d, ports, excluded, invocation, main=None, *, wait=False, journal=False):
     bad = 'RUNTIME_UNPROVED'
     x = unit(X)
     need(x['InvocationID'] == invocation and x['PrivateNetwork'] == 'no' and working(x), bad)
     pid = xray_argv(x)
     ticks = reattest_process(pid, x)
     need(unit(X) == x, bad)
-    if not account_socket_ready(sock_rows(), [d['tproxyPort'], *ports], excluded, pid):
+    sockets = sock_rows(framed=True) if journal else sock_rows()
+    if journal and any(owners and (n in excluded or (n in (d['tproxyPort'], *ports) and owners != [pid]))
+                       for _, _, n, owners in sockets):
+        raise ApplyJournalDrift('ROLLBACK_DRIFT')
+    if not account_socket_ready(sockets, [d['tproxyPort'], *ports], excluded, pid):
         need(wait, bad)
         return None
     if main is not None:
@@ -6536,10 +6670,17 @@ def publish_apply_profiles(request, path, manifest, backup, live):
             account_stock_network(backup, after['net'])
         elif 'accountStockNet' in backup:
             account_original_network(backup)
-        if old_ports:
-            account_policy_live(d, token, old_ports, rows)
-        else:
-            need(all(pinned_network_projection(d, token, False).values()), bad)
+        def predecessor_policy():
+            if old_ports:
+                # The mapped observer compares the live policy with the exact
+                # pinned port roster and rows, including the rule and route.
+                account_policy_live(d, token, old_ports, rows)
+                return dict(nft=account_map_hash(d, token, old_ports, rows), rule=True, route=True)
+            observed = pinned_network_projection(d, token, False)
+            need(all(observed.values()), bad)
+            return observed
+
+        policy = predecessor_policy()
         owner = account_apply_owner(d, old_ports, added, live, before['main'][1])
         need(apply_profile_read(NFT_FILE) == nft, bad)
         account = dict(before=prior, after=desired, ports=ports, nft=file_pin(*nft), owner=owner)
@@ -6568,16 +6709,100 @@ def publish_apply_profiles(request, path, manifest, backup, live):
     if placeholder:
         need(same_placeholder() and apply_profile_read(BRIDGE) == before['bridge'], BRIDGE_PLACEHOLDER_UNPROVED)
     need(generation is not None and len(raw(proof)) <= 2 * MAX_FILE and time.monotonic() < DEADLINE, bad)
+
+    def guard_absent(x):
+        guard_path = account_guard_path()
+        return (ACCOUNT_GUARD_DROPIN not in x['DropInPaths'] and read(guard_path, 65536) is None
+                and remove_generation(guard_path) is None)
+
+    def journal_require(ok):
+        if not ok:
+            raise ApplyJournalDrift(bad)
+
+    def check_journal_guard(x):
+        need(all(type(x.get(key)) is str for key in ('DropInPaths', 'After', 'ExecStartPre')), 'RUNTIME_UNPROVED')
+        need(all(re.fullmatch(r'/[^\x00\r\n]+\.conf', path) for path in x['DropInPaths'].split())
+             and all(re.fullmatch(r'[^\x00\r\n]+\.(?:service|socket|target|device|mount|automount|swap|timer|path|slice|scope)', name)
+                     for name in x['After'].split()), 'RUNTIME_UNPROVED')
+        start = x['ExecStartPre']
+        need(not start or re.fullmatch(r'\{ path=/[^ ;{}\r\n]+ ; argv\[\]=[^{}\r\n]+ ; '
+                                       r'ignore_errors=(?:yes|no) ;[^{}\r\n]*\}', start), 'RUNTIME_UNPROVED')
+        journal_require(account_guard_loaded(x, backup['accountGuard']) if old_ports else guard_absent(x))
+
+    def journal_unit():
+        x = unit(X)
+        need(re.fullmatch(r'(?:[0-9a-f]{32})?', x['InvocationID']) is not None
+             and re.fullmatch(r'[0-9]+', x['MainPID']) is not None
+             and x['NeedDaemonReload'] in ('yes', 'no') and x['PrivateNetwork'] in ('yes', 'no'), 'RUNTIME_UNPROVED')
+        journal_require(working(x) and x['PrivateNetwork'] == 'no' and [x['InvocationID'], x['MainPID']] == owner[:2])
+        return x
+
+    def owner_cgroup_changed():
+        # RUNTIME_FOREIGN_CHANGE also covers a failed /proc/PID/stat check.
+        # Require a positive, complete observation of a different cgroup.
+        x = unit(X)
+        invocation, pid, _ = owner
+        group = x.get('ControlGroup', '')
+        if (x.get('MainPID') != pid or x.get('InvocationID') != invocation or not working(x)
+                or not re.fullmatch(r'/[^\x00\r\n]*', group)):
+            return False
+        with open('/proc/' + pid + '/cgroup', 'rb') as handle:
+            data = handle.read(65537)
+        if len(data) > 65536 or not data.endswith(b'\n'):
+            return False
+        paths = [line[3:] for line in data.split(b'\n') if line.startswith(b'0::')]
+        return (len(paths) == 1 and re.fullmatch(rb'/[^\x00\r\n]*', paths[0]) is not None
+                and paths[0] != os.fsencode(group) and unit(X) == x)
+
+    def before_journal_publish(*_):
+        journal_require(network_witness_absent(network_witness_path(token)))
+        # Do not use the stock wrapper here: it maps malformed observations
+        # onto the same refusal as drift. The raw observers keep them apart.
+        observe = _JOURNAL_MAPPED_POLICY if old_ports else _JOURNAL_STOCK_POLICY
+        layout = dict(d, accountMapPorts=old_ports, accountRows=rows) if old_ports else d
+        try:
+            run = lambda *args: journal_policy_command(token, *args)
+            observed = observe(run, layout, token, TABLE, PRIORITY)
+        except AccountMapRowsMismatch:
+            raise ApplyJournalDrift(bad) from None
+        journal_require(observed['nft'] == policy['nft'])
+        x = journal_unit()
+        check_journal_guard(x)
+        try:
+            journal_require(account_apply_owner(d, old_ports, added, live, before['main'][1], journal=True) == owner)
+        except Refusal as error:
+            if str(error) != RUNTIME_FOREIGN_CHANGE or not owner_cgroup_changed():
+                raise
+            raise ApplyJournalDrift(bad) from None
+        journal_require(apply_profile_read(NFT_FILE) == nft and apply_profile_read(MAIN) == before['main'])
+        y = journal_unit()
+        check_journal_guard(y)
+        need(y == x, 'RUNTIME_UNPROVED')
+
+    already_entered = NETWORK_UPGRADE_ENTERED
     NETWORK_UPGRADE_ENTERED = True
-    journal_generation = write(path, manifest, proof, generation=generation, witness=True)
+    try:
+        journal_generation = write(path, manifest, proof, generation=generation, witness=True,
+                                   staged_check=before_journal_publish if account is not None else None)
+    except ApplyJournalDrift:
+        # This exception can only originate in the staged check, before the
+        # rename. It escapes write() only if staged-file cleanup did not fail.
+        # Do not clear uncertainty for I/O errors, timeouts or later failures.
+        if (read(path, 2 * MAX_FILE) == manifest and remove_generation(path) == generation
+                and time.monotonic() < DEADLINE):
+            NETWORK_UPGRADE_ENTERED = already_entered
+        raise Refusal(bad) from None
     if account is not None:
         guard_path = account_guard_path()
         guard = account_guard_record(d, token)
         if not old_ports:
             # Only account-enabled MAIN needs an early ingress hook. Do not
             # move or rewrite the stock NET unit or its :12345 boot ordering.
+            # A stale manager can report this drop-in even with no file. Check
+            # that preimage again before creating it after the journal rename.
+            need(guard_absent(unit(X)), bad)
             mkdir(os.path.dirname(guard_path), 0o755, exist_ok=True)
-            guard_gen = write(guard_path, None, guard, witness=True)
+            guard_gen = write(guard_path, None, guard, witness=True, staged_check=lambda *_: need(guard_absent(unit(X)), bad))
             sc('daemon-reload', wait=12)
         else:
             guard_gen = remove_generation(guard_path)
