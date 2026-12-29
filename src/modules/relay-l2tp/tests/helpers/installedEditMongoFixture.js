@@ -17,7 +17,8 @@ const portClosed = port => new Promise(resolve => {
     socket.once('connect', () => { socket.destroy(); resolve(false); });
     socket.once('error', error => resolve(error.code === 'ECONNREFUSED'));
 });
-function fixture({ shutdownTimeoutMs = 15000, readPreference = 'primary' } = {}) {
+function fixture({ shutdownTimeoutMs = 15000, readPreference = 'primary', connectionOptions = {}, registerModels = true,
+    testCommands = false } = {}) {
     let child, directory, connection, database, port, models, evidence;
     const commands = [], lifecycle = {}, sessions = [];
     const guarded = () => {
@@ -57,6 +58,7 @@ function fixture({ shutdownTimeoutMs = 15000, readPreference = 'primary' } = {})
             const replicaSet = `c3_edit_${process.pid}`;
             const logpath = path.join(evidence || directory, 'mongod.log');
             child = spawn(process.env.C3_MONGOD, ['--dbpath', directory, '--port', String(port), '--bind_ip', '127.0.0.1',
+                ...(testCommands ? ['--setParameter', 'enableTestCommands=1'] : []),
                 '--replSet', replicaSet, '--wiredTigerCacheSizeGB', '0.25', '--oplogSize', '32', '--logpath', logpath],
             { stdio: ['ignore', 'ignore', 'pipe'] });
             let stderr = ''; child.stderr.on('data', data => { stderr += data; });
@@ -75,7 +77,7 @@ function fixture({ shutdownTimeoutMs = 15000, readPreference = 'primary' } = {})
             } catch (error) { error.message += `; owned mongod stderr: ${stderr}`; throw error; }
             finally { await direct.close(); }
             await mongoose.connect(`mongodb://127.0.0.1:${port}/${database}?replicaSet=${replicaSet}&appName=c3-installed-edit`, {
-                monitorCommands: true, serverSelectionTimeoutMS: 5000, maxPoolSize: 4, readPreference });
+                monitorCommands: true, serverSelectionTimeoutMS: 5000, maxPoolSize: 4, readPreference, ...connectionOptions });
             connection = mongoose.connection; guarded();
             connection.getClient().on('commandStarted', event => {
                 const c = event.command, name = event.commandName;
@@ -88,9 +90,11 @@ function fixture({ shutdownTimeoutMs = 15000, readPreference = 'primary' } = {})
                     updateFields: c.updates?.map(row => Object.keys(row.u.$set || {})),
                     filterFields: Object.keys(c.filter || {}), readPreference: c.$readPreference });
             });
-            models = { ...require('../..').registerModels(), HyNode: require('../../../../models/hyNodeModel'),
-                CascadeLink: require('../../../../models/cascadeLinkModel') };
-            for (const model of Object.values(models)) { assert.ok(model.db === connection); await model.init(); }
+            if (registerModels) {
+                models = { ...require('../..').registerModels(), HyNode: require('../../../../models/hyNodeModel'),
+                    CascadeLink: require('../../../../models/cascadeLinkModel') };
+                for (const model of Object.values(models)) { assert.ok(model.db === connection); await model.init(); }
+            }
             await save();
         },
         async reset() {

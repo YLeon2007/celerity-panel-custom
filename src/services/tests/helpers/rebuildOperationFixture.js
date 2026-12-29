@@ -93,7 +93,10 @@ function persistence(monotonicNow) {
             for (const [id, row] of rows) if (matches(row, match)) rows.delete(id);
         },
     };
-    const db = { async command(command) {
+    const db = { runCursorCommand(command) {
+        assert.deepEqual(command,{listIndexes:collection.collectionName,includeBuildUUIDs:true});
+        return collection.listIndexes();
+    }, async command(command) {
         commands.push(structuredClone(command));
         assert.equal(command.insert, collection.collectionName);
         assert.equal(command.ordered, true);

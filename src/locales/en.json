@@ -2147,7 +2147,7 @@
       "title": "Local node recovery",
       "operation": "Original Apply: {id}",
       "notice": "These results are local to each node. They do not confirm the original Apply. Once no node is pending and no lock remains, run a fresh Preview before confirming a new Apply. If this tab still blocks Apply, use the existing controls in the dialog to check the original operation.",
-      "bindingUnsaved": "Apply was not sent: the recovery record could not be saved.",
+      "bindingUnsaved": "Apply was not sent: the recovery record could not be saved. Check the journal storage, its recovery index and the available recovery slots.",
       "read": "Read or refresh node status",
       "node": "Node {id}",
       "reason": "Reason code: {code}",

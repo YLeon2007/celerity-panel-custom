@@ -25,6 +25,50 @@ const openRecovery = at => ({kind:'apply',status:{$in:['running','unknown']},exp
     ordinaryRecoveryStages:{$exists:true}});
 const recoveryProjection = {_id:1,status:1,updatedAt:1,finishedAt:1,expiresAt:1,ordinaryRecoveryStages:1};
 const slotFilter = {ordinaryRecoverySlot:{$exists:true}};
+const slotKey = {ordinaryRecoverySlot:1};
+
+async function slotIndexReady(db, collection) {
+    const name = collection.collectionName;
+    const readIndex = async () => (await db.runCursorCommand({listIndexes:name,includeBuildUUIDs:true},
+        {...opts,readPreference:'primary'}).toArray()).find(row => (row.spec ?? row).name === recoveryIndex);
+    const exact = index => index?.name === recoveryIndex && index.unique === true && !index.sparse && !index.hidden &&
+        !index.prepareUnique && !Object.hasOwn(index,'buildUUID') && !Object.hasOwn(index,'expireAfterSeconds') &&
+        (!index.collation || isDeepStrictEqual(index.collation,{locale:'simple'})) &&
+        isDeepStrictEqual(index.key,slotKey) && isDeepStrictEqual(index.partialFilterExpression,slotFilter);
+    const existing = await readIndex();
+    if (existing) return exact(existing); // Neither replace a foreign definition nor adopt a live build.
+    // PROD disables autoIndex/autoCreate. The journal insert above this path has
+    // already established the namespace. Provision only this index, on demand,
+    // and never start or wait for DDL as part of panel startup.
+    const ack = await db.command({createIndexes:name,indexes:[{name:recoveryIndex,key:slotKey,unique:true,
+        partialFilterExpression:slotFilter,collation:{locale:'simple'}}],writeConcern:write.writeConcern},opts);
+    if (ack?.ok !== 1 || ack.writeConcernError || ack.writeConcernErrors?.length || ack.writeErrors?.length) return false;
+    return exact(await readIndex());
+}
+
+async function occupiedSlots(collection, at) {
+    const load = () => collection.find(slotFilter,{...read,hint:recoveryIndex,
+        projection:{ordinaryRecoverySlot:1,kind:1,updatedAt:1,expiresAt:1}}).limit(recoveryHistory+1).toArray();
+    let rows = await load();
+    const oldest = new Date(+at - ttlMs);
+    const expired = rows.filter(row => uuid(row._id) && row.kind==='apply' && date(row.expiresAt) &&
+        +row.expiresAt<=+at && date(row.updatedAt) && +row.updatedAt<=+oldest).map(row => row._id);
+    if (expired.length) {
+        // Recheck both dates in the atomic delete: a late heartbeat may win
+        // the race. Once deleted, the old journal writer cannot revive it
+        // (updates never upsert). Do not depend on an installed TTL index.
+        const ack = await collection.deleteMany({_id:{$in:expired},kind:'apply',...slotFilter,
+            expiresAt:{$lte:at},updatedAt:{$lte:oldest},$expr:{$and:[
+                {$eq:[{$type:'$expiresAt'},'date']},{$eq:[{$type:'$updatedAt'},'date']},
+            ]}},write);
+        if (ack?.acknowledged !== true) return null;
+        rows = await load();
+    }
+    const slots = new Set(rows.map(row => row.ordinaryRecoverySlot));
+    return rows.length===slots.size && [...slots].every(slot => Number.isInteger(slot)&&slot>=0&&slot<recoveryHistory)
+        ? slots : null;
+}
+
 function recoveryRecord(row,at){
     if(!uuid(row?._id)||!date(row.updatedAt)||!date(row.expiresAt)||+row.expiresAt<=+at||
         !(row.status==='running'||row.status==='unknown'&&date(row.finishedAt)))return null;
@@ -75,12 +119,13 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
                 if (ack?.ok === 1 && ack.n === 1 && !ack.writeConcernError && !ack.writeConcernErrors?.length && !ack.writeErrors?.length) {
                     markJournal(observerHandle);
                     if (!finished) heartbeat = setInterval(progress.heartbeat, staleMs / 4).unref();
-                    return collection;
+                    return {db,collection};
                 }
             }).catch(() => undefined);
             const progress = createProgress(async state => {
-                const collection = await opened;
-                if (!collection) return;
+                const journal = await opened;
+                if (!journal) return;
+                const {collection} = journal;
                 const inactive = state.status !== 'running';
                 const update = { ...state, expiresAt: expiry(state.updatedAt), ...(inactive && { finishedAt: state.updatedAt }),
                     ...(state.status === 'unknown' && ordinaryObservation && { ordinaryObservation }) };
@@ -95,23 +140,23 @@ function createRebuildOperationStore({ connect = defaultConnection, now = () => 
             const observerHandle = { ...observer, async saveOrdinaryStages(rows) {
                 const nodes=projectStages(rows);
                 if(kind!=='apply'||finished||!uuid(id)||!nodes)return false;
-                const collection=await opened;
-                if(!collection||finished)return false;
+                const journal=await opened;
+                if(!journal||finished)return false;
+                const {db,collection}=journal;
                 // A delayed write after loss of its ACK must not exceed the
                 // limit. Check the unique slot index, then let Mongo arbitrate
                 // duplicates even when the majority snapshot is behind.
-                const indexes=await collection.listIndexes(opts).toArray();
-                if(!indexes.some(index=>index.name===recoveryIndex&&index.unique===true&&!index.sparse&&
-                    isDeepStrictEqual(index.key,{ordinaryRecoverySlot:1})&&isDeepStrictEqual(index.partialFilterExpression,slotFilter)))return false;
+                try { if(!await slotIndexReady(db,collection))return false; }
+                catch { return false; }
                 // Rows from the preceding 1.7.1 candidate have no slot. They
                 // consume capacity until expiry, and their population cannot
                 // grow under the single active, upgraded panel.
-                const legacy=await collection.countDocuments({...openRecovery(now()),ordinaryRecoverySlot:{$exists:false}},
+                const at=now();
+                const legacy=await collection.countDocuments({...openRecovery(at),ordinaryRecoverySlot:{$exists:false}},
                     {...read,limit:recoveryHistory});
                 if(!Number.isSafeInteger(legacy)||legacy<0||legacy>=recoveryHistory||finished)return false;
-                const occupied=await collection.find(slotFilter,{...read,hint:recoveryIndex,projection:{_id:0,ordinaryRecoverySlot:1}})
-                    .limit(recoveryHistory).toArray();
-                const slots=new Set(occupied.map(row=>row.ordinaryRecoverySlot));
+                const slots=await occupiedSlots(collection,at);
+                if(!slots||slots.size+legacy>=recoveryHistory||finished)return false;
                 const slot=Array.from({length:recoveryHistory-legacy},(_,i)=>i).find(i=>!slots.has(i));
                 if(slot===undefined||finished)return false;
                 const filter={_id:id,binding,kind:'apply',status:'running',expiresAt:{$gt:now()}};

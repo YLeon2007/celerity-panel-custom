@@ -21,7 +21,7 @@ function fixtureModule(specifier, exports) {
 }
 fixtureModule('../../utils/logger', { warn() {} });
 fixtureModule('../sshPoolService', {
-    ...require('./helpers/sshPoolIdentityEpochs')(), hostKeyOptions: (_, options) => options,
+    ...require('./helpers/sshPoolIdentityEpochs')(), hostKeyOptions: (_, options) => options, closeAll() {},
 });
 fixtureModule('../cryptoService', {});
 fixtureModule('../cascadeService', { _invalidateTopologyCache() {} });
@@ -144,8 +144,13 @@ const sha = value => createHash('sha256').update(value).digest('hex');
 const query = rows => ({ select() { return this; }, read() { return this; }, readConcern() { return this; },
     session() { return this; }, maxTimeMS() { return this; }, async lean() { return structuredClone(rows); } });
 
-async function fixture(t) {
-    t.mock.method(net.Socket.prototype, 'connect', () => assert.fail('fixture must not connect sockets'));
+async function fixture(t, mongoPort) {
+    const connect=net.Socket.prototype.connect;
+    t.mock.method(net.Socket.prototype, 'connect', function (...args) {
+        const target=Array.isArray(args[0])?args[0][0]:args[0];
+        assert.ok(mongoPort&&target?.host==='127.0.0.1'&&target.port===mongoPort,'fixture must not connect outside its Mongo socket');
+        return connect.apply(this,args);
+    });
     t.mock.method(net.Server.prototype, 'listen', () => assert.fail('fixture must not listen on sockets'));
     const child = spawn('/usr/bin/python3', ['-I', '-B', '-c', hostProgram, join(__dirname, 'rebuildRelayDirectApplyRecoveryHost.py')],
         { cwd: tmpdir(), env: {TMPDIR:tmpdir()} });
@@ -341,13 +346,14 @@ async function fixture(t) {
     },
     sync: { async _getUsersForNode() { return []; } }, cache: { async invalidateAllSubscriptions() { effects.invalidate++; } } });
     const preview = () => service.execute({ linkId: added._id, preview: true });
-    const apply = (expectedPreview,operationId,fullSync=false) => {
+    const apply = (expectedPreview,operationId,fullSync=false,saveStages) => {
         const input={linkId:added._id,expectedPreview};
         if(operationId){
             applyOperationIds.set(input,operationId);
             stageWriters.set(input,nodes=>{
                 assert.equal(trace.some(row=>row.action==='prepare-apply-network'),false);
                 assert.deepEqual(effects,{stage:0,put:0,invalidate:0});
+                if(saveStages)return saveStages(nodes);
                 if(!saveAllowed)return false;
                 savedStages.set(operationId,{nodes:structuredClone(nodes),expiresAt:Date.now()+300000});
                 return true;
@@ -568,6 +574,71 @@ for(const fullSync of [false,true])test(`unconfirmed stage save causes no activa
     assert.equal(await f.panel.inspect(id,'owner'),null);
     assert.deepEqual(await f.locks.status(),{locked:false});
 });
+
+test('ordinary Apply reaches the host model only after provisioning and reading back the slot in native Mongo',
+    {skip:!process.env.C3_MONGOD,timeout:30000},async t=>{
+        const mongo=require('../../modules/relay-l2tp/tests/helpers/installedEditMongoFixture').fixture({
+            connectionOptions:{autoIndex:false,autoCreate:false},registerModels:false,testCommands:true});
+        t.after(()=>mongo.stop());
+        await mongo.start();
+        const f=await fixture(t,mongo.connection.port);
+        const {createRebuildOperationStore}=require('../rebuildOperationStore');
+        const db=mongo.connection.db,rows=db.collection('rebuild_operations'),admin=mongo.connection.getClient().db('admin');
+        const operationStore=createRebuildOperationStore();
+        const binding='ordinary-apply-provisioning-fixture',index='ordinary_recovery_slot_unique';
+        const names=async()=> (await rows.listIndexes().toArray()).map(row=>row.name);
+        const id=randomUUID();
+        await rows.insertOne({_id:randomUUID(),kind:'preview',status:'succeeded'});
+        assert.deepEqual(await names(),['_id_']);
+        const opening=await f.preview();
+        const dials=()=>({effects:{...f.effects},transactions:f.transactions,trace:f.trace.length});
+        const initial=dials();
+        const attempts=[];
+        mongo.connection.getClient().on('commandStarted',e=>{
+            if(e.commandName==='createIndexes'&&e.command.createIndexes===rows.collectionName)attempts.push(e.command.indexes.length);
+        });
+        const tryApply=async opts=>{
+            const trial=randomUUID(),progress=operationStore.track(trial,binding,'apply');
+            try {
+                if(opts)await admin.command({configureFailPoint:'failCommand',mode:{times:1},
+                    data:{failCommands:['createIndexes'],...opts}});
+                await assert.rejects(f.apply(opening.previewId,trial,false,progress.saveOrdinaryStages),
+                    {code:'REBUILD_ORDINARY_RECOVERY_BINDING_UNSAVED'});
+            } finally {
+                await admin.command({configureFailPoint:'failCommand',mode:'off'});
+                await progress.finish('refused');
+            }
+            assert.deepEqual(dials(),initial);
+            const row=await rows.findOne({_id:trial});
+            assert.equal(row.status,'failed');
+            assert.equal(row.ordinaryRecoveryStages,undefined);
+        };
+        await tryApply({errorCode:13});
+        assert.deepEqual(await names(),['_id_']);
+        await tryApply({closeConnection:true});
+        assert.deepEqual(await names(),['_id_']);
+        await tryApply({writeConcernError:{code:64,errmsg:'fixture: index completion uncertain'}});
+        assert.deepEqual(await names(),['_id_',index]);
+        assert.deepEqual(attempts,[1,1,1]);
+
+        // This successful Apply is the first use of the newly committed index;
+        // a later explicit Apply can observe it, but the uncertain one could not.
+        const progress=operationStore.track(id,binding,'apply');
+        try {
+            const applied=await f.apply(opening.previewId,id,false,async nodes=>{
+                const saved=await progress.saveOrdinaryStages(nodes);
+                assert.equal(saved,true);
+                const record=await rows.findOne({_id:id},{readConcern:{level:'majority'}});
+                assert.deepEqual(record.ordinaryRecoveryStages,nodes);
+                assert.equal(record.ordinaryRecoverySlot,0);
+                return saved;
+            });
+            assert.equal(applied.allowed,true);
+            assert.deepEqual(f.effects,{stage:6,put:3,invalidate:1});
+            assert.equal(f.transactions,1);
+            assert.deepEqual(attempts,[1,1,1]);
+        } finally {await progress.finish('succeeded');}
+    });
 
 for(const action of ['complete','return','restart'])test(`lost ${action} response, one exact DIRECT action and no replay`,async t=>{
     const f=await fixture(t);

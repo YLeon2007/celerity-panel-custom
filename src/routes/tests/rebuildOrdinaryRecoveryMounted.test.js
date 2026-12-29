@@ -106,15 +106,26 @@ test('private majority binding is insert-owned, immutable, and available only on
 });
 
 test('native replica set persists and reads the exact private stage before publication', {skip:!process.env.C3_MONGOD}, async t=>{
-    const mongo=require('../../modules/relay-l2tp/tests/helpers/installedEditMongoFixture').fixture();
+    const {productionSchemaConnectionOptions}=require('../../modules/l2tpRuntimeLifecycleHook');
+    const {PRODUCTION_TOPOLOGY_EXECUTION_CONTEXT:prod}=require('../../modules/relay-l2tp/domain/topologyExecutionContext');
+    const connectionOptions=productionSchemaConnectionOptions({PANEL_DOMAIN:prod.hostIdentity});
+    assert.deepEqual(connectionOptions,{autoIndex:false,autoCreate:false});
+    const mongo=require('../../modules/relay-l2tp/tests/helpers/installedEditMongoFixture').fixture({connectionOptions,registerModels:false});
     t.after(()=>mongo.stop());
     await mongo.start();
     const model=require('../../models/rebuildOperationModel');
     const {createRebuildOperationStore}=require('../../services/rebuildOperationStore');
-    await model.init();
+    const rows=mongo.connection.db.collection(model.collection.name), write={writeConcern:{w:'majority',j:true}};
+    const original=randomUUID();
+    await rows.insertOne({_id:original,kind:'preview',status:'succeeded'},write);
+    assert.deepEqual((await rows.listIndexes().toArray()).map(i=>i.name),['_id_']);
+    const ddl=[];
+    mongo.connection.getClient().on('commandStarted',({commandName,command})=>{
+        if(['createIndexes','dropIndexes','collMod','create','drop'].includes(commandName))ddl.push(command);
+    });
     const id=randomUUID(), nodes=[row(1),row(2)], reader=createRebuildOperationStore();
     const writer=createRebuildOperationStore().track(id,owner,'apply');
-    assert.equal(await writer.saveOrdinaryStages(nodes),true);
+    assert.equal(await writer.saveOrdinaryStages(nodes),true,'first ordinary Apply must bind with automatic schema creation disabled');
     assert.equal(await writer.saveOrdinaryStages([row(3)]),false);
     const bindingWrite=mongo.commands.findIndex(c=>c.collection===model.collection.name&&c.name==='update'&&
         c.updateFields?.some(fields=>fields.includes('ordinaryRecoveryStages')));
@@ -145,14 +156,19 @@ test('native replica set persists and reads the exact private stage before publi
     assert.equal(raw.status,'unknown');
     assert.deepEqual(raw.ordinaryRecoveryDispatch,{[nodes[0].nodeId]:{complete:true},[nodes[1].nodeId]:{return:true}});
     assert.equal(Object.hasOwn(await reader.get(id,owner),'ordinaryRecoveryDispatch'),false);
-    const rows=mongo.connection.db.collection(model.collection.name), write={writeConcern:{w:'majority',j:true}};
     const legacy=randomUUID();
-    await rows.insertMany([{...persisted,_id:legacy,ordinaryRecoveryStages:[row(3)]},
-        ...Array.from({length:254},(_,i)=>({...persisted,_id:randomUUID(),ordinaryRecoverySlot:i+1}))]
-        .map(({ordinaryRecoverySlot,...document})=>document._id===legacy?document:{...document,ordinaryRecoverySlot}),write);
+    const {ordinaryRecoverySlot:_slot,...legacyDocument}=persisted;
+    await rows.insertOne({...legacyDocument,_id:legacy,ordinaryRecoveryStages:[row(3)]},write);
+    // Give the other slotted rows a later expiration than the first (slot 0).
+    const later=createRebuildOperationStore({now:()=>new Date(+persisted.updatedAt+10_000)});
+    for(let i=0;i<254;i++){
+        const another=later.track(randomUUID(),owner,'apply');
+        assert.equal(await another.saveOrdinaryStages([row(3)]),true);
+        await another.finish('unknown');
+    }
     const limited=createRebuildOperationStore().track(randomUUID(),owner,'apply');
     assert.equal(await limited.saveOrdinaryStages([row(4)]),false);
-    await limited.finish('failed');
+    await limited.finish('refused');
     const before=await rows.countDocuments({ordinaryRecoveryStages:{$exists:true}},{readConcern:{level:'majority'}});
     assert.equal(before,256);
     const expires=persisted.expiresAt;
@@ -160,15 +176,37 @@ test('native replica set persists and reads the exact private stage before publi
     assert.equal(await reopened.readOrdinaryRecovery(id),null);
     assert.equal(await reopened.readOrdinaryRecovery(legacy),null);
     assert.equal(+await rows.findOne({_id:legacy}).then(row=>row.expiresAt)-+persisted.updatedAt,30*24*60*60*1000);
-    await rows.updateMany({_id:{$nin:[id,legacy]}},{$unset:{ordinaryRecoverySlot:''},$set:{status:'succeeded'}},write);
-    const extra=createRebuildOperationStore().track(randomUUID(),owner,'apply');
+    const extraId=randomUUID(),extra=reopened.track(extraId,owner,'apply');
     assert.equal(await extra.saveOrdinaryStages([row(4)]),true);
-    await extra.finish('succeeded');
-    assert.equal(await rows.countDocuments({ordinaryRecoverySlot:{$exists:true}}),1);
+    await extra.finish('unknown');
+    assert.equal(await rows.findOne({_id:id}),null);
+    assert.equal((await rows.findOne({_id:extraId})).ordinaryRecoverySlot,0);
+    assert.equal(await rows.countDocuments({ordinaryRecoverySlot:{$exists:true}}),255);
+    const lastId=randomUUID(),last=reopened.track(lastId,owner,'apply');
+    assert.equal(await last.saveOrdinaryStages([row(4)]),true);
+    await last.finish('unknown');
+    assert.equal((await rows.findOne({_id:lastId})).ordinaryRecoverySlot,255);
+    const overflow=reopened.track(randomUUID(),owner,'apply');
+    assert.equal(await overflow.saveOrdinaryStages([row(4)]),false);
+    await overflow.finish('refused');
+    assert.equal(await rows.countDocuments({ordinaryRecoverySlot:{$exists:true}}),256);
+    assert.ok(await rows.findOne({_id:original}));
+    assert.deepEqual((await rows.listIndexes().toArray()).map(i=>i.name),['_id_','ordinary_recovery_slot_unique']);
+    assert.equal(ddl.length,1);
+    assert.equal(ddl[0].createIndexes,rows.collectionName);
+    assert.deepEqual(ddl[0].indexes,[{name:'ordinary_recovery_slot_unique',key:{ordinaryRecoverySlot:1},unique:true,
+        partialFilterExpression:{ordinaryRecoverySlot:{$exists:true}},collation:{locale:'simple'}}]);
+    assert.equal(ddl[0].writeConcern.w,'majority');
+    assert.equal(ddl[0].writeConcern.j,true);
     await rows.dropIndex('ordinary_recovery_slot_unique');
-    const withoutIndex=createRebuildOperationStore().track(randomUUID(),owner,'apply');
-    assert.equal(await withoutIndex.saveOrdinaryStages([row(4)]),false);
-    await withoutIndex.finish('failed');
+    await rows.createIndex({binding:1},{name:'ordinary_recovery_slot_unique'});
+    const wrongIndex=await rows.listIndexes().toArray(),ddlBeforeRefusal=ddl.length;
+    const refusedId=randomUUID(),conflict=reopened.track(refusedId,owner,'apply');
+    assert.equal(await conflict.saveOrdinaryStages([row(4)]),false);
+    await conflict.finish('refused');
+    assert.equal((await rows.findOne({_id:refusedId})).ordinaryRecoveryStages,undefined);
+    assert.deepEqual(await rows.listIndexes().toArray(),wrongIndex);
+    assert.equal(ddl.length,ddlBeforeRefusal);
 });
 
 test('two administrators race once; revocation at the last stdin gate closes a live authorization',async t=>{
