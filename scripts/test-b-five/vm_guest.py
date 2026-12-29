@@ -61,8 +61,7 @@ MAX_ACTIVATION_SECONDS = 1610
 AGENT_KIT_ROOT = Path('/var/lib/c3-testb-agent')
 AGENT_KIT_FILES = {'agent_manifest': 'SHA256SUMS', 'agent_amd64': 'cc-agent-linux-amd64', 'agent_arm64': 'cc-agent-linux-arm64'}
 SERIAL_LIMIT = 3899
-# Shared with all activation events. Window.run itself uses 94 non-timing
-# rows plus 12 summaries, leaving at most 278 sample rows before setup costs.
+# One serial sequence shared by all activation events, including insertion.
 ACTIVATION_EVENT_LIMIT = 384
 LOG_CHUNK = 2048
 RPC_WAIT_SECONDS = 5
@@ -103,6 +102,14 @@ EVIDENCE_KEYS = {
 INSERT_EVIDENCE_KINDS = frozenset(k for k in EVIDENCE_KEYS if k.startswith('five-insert-'))
 INSERT_DELETE_CONFIRMED = 'insert-delete-confirmed'
 INSERT_CARD_EVENTS = frozenset(('insert-card-drift','insert-card-telemetry'))
+INSERT_CARD_PHASES = ('bookend','state')
+INSERT_CARD_SETTING_FIELDS = 160
+INSERT_CARD_EVENT_FIELDS = 24
+INSERT_CARD_TELEMETRY_EVENTS = len(ROLES)*len(INSERT_CARD_PHASES)
+# A refusal can replace every setting name on every card. Keep the slots
+# for that single terminal comparison even if all other allowances are used.
+INSERT_CARD_DRIFT_EVENTS = len(ROLES)*((2*INSERT_CARD_SETTING_FIELDS+INSERT_CARD_EVENT_FIELDS-1)//INSERT_CARD_EVENT_FIELDS)
+INSERT_REGULAR_EVENTS = ACTIVATION_EVENT_LIMIT-INSERT_CARD_TELEMETRY_EVENTS-INSERT_CARD_DRIFT_EVENTS
 CARD_FIELD = re.compile(r'(?:[A-Za-z_][A-Za-z0-9_-]{0,47}\.){0,2}(?:[A-Za-z_][A-Za-z0-9_-]{0,47}|\$other)')
 INSERT_MIDDLE_CARRIER = ('R2','R1',25105)  # the insert P seed does not carry vm_fabric.py
 BOOT_ID = r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}'
@@ -772,10 +779,10 @@ def valid_insert_delete(row):
 def valid_insert_card_event(row):
     if type(row) is not dict or row.keys() != {'kind','phase','role','fields'} or (
             any(type(row[k]) is not str for k in ('kind','phase','role')) or
-            row['kind'] not in INSERT_CARD_EVENTS or row['phase'] not in ('state','bookend') or row['role'] not in ROLES):
+            row['kind'] not in INSERT_CARD_EVENTS or row['phase'] not in INSERT_CARD_PHASES or row['role'] not in ROLES):
         return False
     fields = row['fields']
-    return (type(fields) is list and 1 <= len(fields) <= 24 and
+    return (type(fields) is list and 1 <= len(fields) <= INSERT_CARD_EVENT_FIELDS and
             all(type(k) is str and CARD_FIELD.fullmatch(k) for k in fields) and fields == sorted(set(fields)))
 
 
@@ -874,6 +881,8 @@ class ActivationContext:
         self._carriers = None
         self._spent = set()
         self._record_count = 0
+        self._regular_count = self._card_drift_count = 0
+        self._card_telemetry = {}
         self._evidence = {}
         self._peer_snapshots = set()
         self._insert_arm = self._insert_deleted = None
@@ -883,18 +892,34 @@ class ActivationContext:
         return self._session.check()
 
     def _insert_scope(self):
-        return (self._manifest['role'] == 'P' and not self.l2tp_install_continuation and
-                INSERT_ROSTER == {name for name in self._manifest['files'] if name.startswith(SOURCE_PREFIX)})
+        return (self._manifest.get('role') == 'P' and not self.l2tp_install_continuation and
+                INSERT_ROSTER == {name for name in self._manifest.get('files', ()) if name.startswith(SOURCE_PREFIX)})
 
     def record(self, row):
         # Export only a digest, closed labels and typed proof fields.
-        self.remaining()
-        need(type(row) is dict and self._record_count < ACTIVATION_EVENT_LIMIT, 'PANEL_ACTIVATION_EVENT_BOUND')
-        insert_timing = row.get('kind') in INSERT_TIMING_KINDS
-        insert_delete = row.get('kind') == INSERT_DELETE_CONFIRMED
-        insert_card = row.get('kind') in INSERT_CARD_EVENTS
-        if insert_card:
+        need(type(row) is dict, 'PANEL_ACTIVATION_EVENT_BOUND')
+        kind = row.get('kind')
+        if kind in INSERT_CARD_EVENTS:
             need(self._insert_scope() and valid_insert_card_event(row), 'PANEL_ACTIVATION_INSERT_CARD_EVENT')
+            if kind == 'insert-card-telemetry':
+                buckets = self._card_telemetry
+                need(buckets is not None, 'PANEL_ACTIVATION_INSERT_CARD_EVENT')
+                key = row['phase'],row['role']
+                fields = buckets.get(key,set()).union(row['fields'])
+                need(len(fields) <= INSERT_CARD_EVENT_FIELDS, 'PANEL_ACTIVATION_INSERT_CARD_EVENT')
+                buckets[key] = fields
+            else:
+                # Report observed drift before a cleanup guard can replace it.
+                # This is a bounded event on the existing channel, not wire I/O.
+                need(self._card_drift_count < INSERT_CARD_DRIFT_EVENTS, 'PANEL_ACTIVATION_EVENT_BOUND')
+                self._card_drift_count += 1
+                self._record_event(row,row)
+            return
+        self.remaining()
+        cap = INSERT_REGULAR_EVENTS if self._insert_scope() else ACTIVATION_EVENT_LIMIT
+        need(self._regular_count < cap, 'PANEL_ACTIVATION_EVENT_BOUND')
+        insert_timing = kind in INSERT_TIMING_KINDS
+        insert_delete = kind == INSERT_DELETE_CONFIRMED
         if insert_delete:
             need(self._insert_scope() and self._insert_deleted is None and valid_insert_delete(row),
                  'PANEL_ACTIVATION_INSERT_DELETE')
@@ -906,10 +931,7 @@ class ActivationContext:
                  not self.l2tp_install_continuation, 'PANEL_ACTIVATION_INSERT_SCOPE')
             # Check before encoding (including very large integers and nested values).
             check_insert_timing(row, path_type=tuple)
-        raw = json.dumps(row, sort_keys=True, separators=(',', ':')).encode()
-        need(len(raw) <= 65536, 'PANEL_ACTIVATION_EVENT_BOUND')
-        self._record_count += 1
-        if insert_timing or insert_delete or insert_card:
+        if insert_timing or insert_delete:
             public = row  # The exact checked projection is the original row.
         else:
             public = {k: row[k] for k in ('kind', 'phase') if literal(r'[a-z][a-z0-9-]{0,62}', row.get(k))}
@@ -925,8 +947,23 @@ class ActivationContext:
                 public.update(r2_runtime_fields(row))
             if literal(BOOT_ID, row.get('operationId')):
                 public['operationId'] = row['operationId']
+        self._record_event(row,public)
+        self._regular_count += 1
+
+    def _record_event(self, row, public):
+        raw = json.dumps(row, sort_keys=True, separators=(',', ':')).encode()
+        need(self._record_count < ACTIVATION_EVENT_LIMIT and len(raw) <= 65536, 'PANEL_ACTIVATION_EVENT_BOUND')
+        self._record_count += 1
         self._emit(serial_frame('PANEL_EVENT', {'nonce': self.nonce, 'seq': self._record_count, **public,
                                                 'sha256': hashlib.sha256(raw).hexdigest()}))
+
+    def flush_insert_card_telemetry(self):
+        buckets = self._card_telemetry
+        need(self._insert_scope() and buckets is not None, 'PANEL_ACTIVATION_INSERT_CARD_EVENT')
+        self._card_telemetry = None
+        for (phase,role), fields in sorted(buckets.items()):
+            row = dict(kind='insert-card-telemetry',phase=phase,role=role,fields=sorted(fields))
+            self._record_event(row,row)
 
     def retain(self, pin, raw):
         self.remaining()
@@ -1130,7 +1167,16 @@ def run_activation(panel, data, manifest, session, rpc, emit):
     sys.modules['vm_guest'] = sys.modules[__name__]
     sys.path.insert(0, str(EXERCISE_ROOT))
     if insertion:
-        case = insert_case(importlib.import_module('vm_five_insert').activate(session, context),context._evidence)
+        try:
+            raw_case = importlib.import_module('vm_five_insert').activate(session, context)
+        except Exception:
+            try:
+                context.flush_insert_card_telemetry()
+            except (OSError, RuntimeError):
+                pass  # A failed diagnostic write must not replace the original STOP.
+            raise
+        context.flush_insert_card_telemetry()
+        case = insert_case(raw_case,context._evidence)
         need(context._spent == {INSERT_MIDDLE_CARRIER} and context._insert_deleted is not None,
              'PANEL_ACTIVATION_INSERT_CASE')
         emit(serial_frame('PANEL_CASE', {'nonce': data['nonce'], 'case': case}))

@@ -259,7 +259,7 @@ class InsertSerial(unittest.TestCase):
         frame_sizes = []
 
         def produce(ctx, emit):
-            for _ in range(383):
+            for _ in range(guest.INSERT_REGULAR_EVENTS-1):
                 ctx.record({'kind':'state'})
             def save(frame):
                 frame_sizes.append(len(frame))
@@ -268,12 +268,11 @@ class InsertSerial(unittest.TestCase):
                 ctx.record(body)
                 with self.assertRaisesRegex(RuntimeError, '^PANEL_ACTIVATION_EVENT_BOUND$'):
                     ctx.record(FLOW)
-            emit(event(FLOW, seq=385))
 
-        raw = self.replay(produce, refusal='VM_ACTIVATION_EVENT')
+        raw = self.replay(produce)
         self.assertEqual(frame_sizes, [3835])
         rows = [json.loads(line) for line in raw.splitlines()]
-        self.assertEqual([r['seq'] for r in rows], list(range(1,385)))
+        self.assertEqual([r['seq'] for r in rows], list(range(1,guest.INSERT_REGULAR_EVENTS+1)))
         self.assertEqual({k:rows[-1][k] for k in body}, body)
         self.assertEqual(rows[-1]['sha256'], digest(body))
 
@@ -296,16 +295,96 @@ class InsertSerial(unittest.TestCase):
             ctx.record(drift)
             with self.assertRaisesRegex(RuntimeError, '^PANEL_ACTIVATION_INSERT_CARD_EVENT$'):
                 ctx.record(invalid)
+            ctx.flush_insert_card_telemetry()
         rows = [json.loads(row) for row in self.replay(produce).splitlines()]
         self.assertEqual([{k:v for k,v in row.items() if k not in ('nonce','seq','sha256','atNs')} for row in rows],
-                         [telemetry,drift])
-        self.assertEqual([row['sha256'] for row in rows],[digest(telemetry),digest(drift)])
+                         [drift,telemetry])
+        self.assertEqual([row['sha256'] for row in rows],[digest(drift),digest(telemetry)])
         for foreign, reason in ((invalid,'VM_ACTIVATION_INSERT_CARD_EVENT'),
                                  (dict(drift,fields=['foo', 'foo']),'VM_ACTIVATION_INSERT_CARD_EVENT')):
             with self.subTest(reason=reason, fields=foreign['fields']):
                 self.assertEqual(self.replay(lambda _,emit:emit(event(foreign)),refusal=reason),b'')
         self.assertEqual(self.replay(lambda _,emit:emit(event(telemetry)),exercise=l.VM_FIVE_ORDINARY,
                           guest_insert=False,refusal='VM_ACTIVATION_INSERT_SCOPE'),b'')
+
+    def test_card_storm_leaves_room_for_full_drift_and_core_progress(self):
+        roles = tuple(guest.ROLES)
+        def pin(settings, changes):
+            telemetry = {name: value*43 for name, value in changes.items()}
+            return dict(settings=settings, telemetry=telemetry, settingsSha256=digest(settings),
+                        telemetrySha256=digest(telemetry))
+
+        # 19 NativeRead calls: 19 bookends and 18 comparisons with the
+        # previous State. Assume that a cron write changes all five roles
+        # between every observation. Include a field first seen at the end.
+        def storm(ctx):
+            for n, phase in enumerate(('bookend','state')*18+('bookend',)):
+                extras = {'traffic.lastUpdate':'f'} if n>=35 else {}
+                before = (pin({}, {'onlineUsers':'a', 'traffic.tx':'b'}),)*5
+                after = (pin({}, {'onlineUsers':'c', 'traffic.tx':'d', **extras}),)*5
+                insert.compare_cards(before, after, ctx.record, phase)
+
+        storm_failures = []
+        def produce(ctx, emit):
+            for _ in range(304):
+                ctx.record({'kind':'state'})
+            try:
+                storm(ctx)
+            except RuntimeError as exc:
+                storm_failures.append(str(exc))
+                return
+            left = {f'parent.child.field{i:03d}':'e'*43 for i in range(160)}
+            right = {f'parent.other.field{i:03d}':'g'*43 for i in range(160)}
+            with self.assertRaisesRegex(insert.CardDrift, '^FIVE_INSERT_CARD_DRIFT$'):
+                insert.compare_cards((pin(left,{}),)*5, (pin(right,{}),)*5, ctx.record, 'state')
+            ctx.flush_insert_card_telemetry()
+            emit(event(FLOW, seq=385))
+
+        rows = [json.loads(line) for line in self.replay(produce, refusal='VM_ACTIVATION_EVENT').splitlines()]
+        self.assertEqual(storm_failures, [], 'telemetry consumed the activation event budget')
+        self.assertEqual(len(rows), guest.ACTIVATION_EVENT_LIMIT)
+        self.assertEqual([row['seq'] for row in rows], list(range(1,385)))
+        telemetry = [row for row in rows if row.get('kind')=='insert-card-telemetry']
+        self.assertEqual({(row['role'],row['phase']) for row in telemetry},
+                         {(role,phase) for role in roles for phase in ('state','bookend')})
+        self.assertEqual(len(telemetry), 10)
+        for row in telemetry:
+            self.assertEqual(row['fields'], ['onlineUsers','traffic.lastUpdate','traffic.tx'])
+        for role in roles:
+            fields = [f for row in rows if row.get('kind')=='insert-card-drift' and row['role']==role
+                      for f in row['fields']]
+            self.assertEqual(fields, sorted([f'parent.{part}.field{i:03d}'
+                                            for part in ('child','other') for i in range(160)]))
+
+    def test_insert_entry_flushes_at_success_or_hold_and_never_masks_primary(self):
+        telemetry = dict(kind='insert-card-telemetry',phase='state',role='R2',fields=['traffic.rx'])
+        for failure, broken_log in ((False,False),(True,False),(True,True)):
+            with self.subTest(failure=failure, broken_log=broken_log):
+                def produce(ctx, emit):
+                    def activate(_session, context):
+                        context.record(telemetry)
+                        if failure:
+                            raise insert.CardDrift()
+                        context._spent.add(guest.INSERT_MIDDLE_CARRIER)
+                        context._insert_deleted = 'modeled'
+                        return {'modeled':True}
+                    def sink(frame):
+                        if broken_log and frame.startswith(b'PANEL_EVENT '):
+                            raise OSError('modeled telemetry sink failure')
+                        emit(frame)
+                    with (patch.object(ctx,'_emit',sink), patch.object(ctx,'source'),
+                          patch.object(guest,'ActivationContext',return_value=ctx),
+                          patch.object(guest,'insert_case',side_effect=lambda case,_:case),
+                          patch.object(insert,'activate',side_effect=activate),
+                          patch.dict(guest.sys.modules), patch.object(guest.sys,'path',guest.sys.path.copy())):
+                        args = (vm.panel_runtime, {'nonce':NONCE}, ctx._manifest, ctx._session, None, emit)
+                        if failure:
+                            with self.assertRaisesRegex(insert.CardDrift,'^FIVE_INSERT_CARD_DRIFT$'):
+                                guest.run_activation(*args)
+                        else:
+                            guest.run_activation(*args)
+                rows = [json.loads(line) for line in self.replay(produce).splitlines()]
+                self.assertEqual([row['kind'] for row in rows], [] if broken_log else [telemetry['kind']])
 
 
 if __name__ == '__main__':

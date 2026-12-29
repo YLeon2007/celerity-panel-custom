@@ -9,7 +9,7 @@ import simple_fork_baseline as baseline
 from topology_window import Edge, LINKS, PRECHECK, PREVIEW, TopologyWindow, _StockWire, hexstr
 import vm_fork_ppp as ppp
 import vm_fork_traffic as traffic
-from vm_guest import CARD_FIELD, five_insert_reason
+from vm_guest import CARD_FIELD, INSERT_CARD_EVENT_FIELDS, INSERT_CARD_SETTING_FIELDS, five_insert_reason
 from vm_timing import max_cut_seconds, scaled
 
 EXERCISE = 'five-insert'
@@ -62,7 +62,7 @@ def preserve_insert_refusal(context):
 def card_pin(row):
     if type(row) is not dict or row.keys() != {'settings','telemetry','settingsSha256','telemetrySha256'}:
         return False
-    for key, cap in (('settings',160),('telemetry',24)):
+    for key, cap in (('settings',INSERT_CARD_SETTING_FIELDS),('telemetry',INSERT_CARD_EVENT_FIELDS)):
         fields = row[key]
         if not (type(fields) is dict and len(fields)<=cap and all(
                 type(k) is str and CARD_FIELD.fullmatch(k) and type(v) is str and len(v)==43 and
@@ -81,8 +81,8 @@ def compare_cards(before, after, record, phase):
     pairs = tuple(zip(baseline.ROLES, before, after, strict=True))
     drifts = [(role,card_changes(a,b,'settings')) for role,a,b in pairs if a['settingsSha256']!=b['settingsSha256']]
     def emit(kind, role, fields):
-        for i in range(0,len(fields),24):  # fit the existing serial line bound, even for long field names
-            record(dict(kind=kind,phase=phase,role=role,fields=fields[i:i+24]))
+        for i in range(0,len(fields),INSERT_CARD_EVENT_FIELDS):  # fit the original serial line bound
+            record(dict(kind=kind,phase=phase,role=role,fields=fields[i:i+INSERT_CARD_EVENT_FIELDS]))
     if drifts:
         try:
             for role, fields in drifts:
