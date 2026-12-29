@@ -1564,7 +1564,10 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
                            'VM_IKE_SNAPSHOT_BOOT')
                     if name == 'fork-ppp-ike':
                         l.save(WORK/'fork-ppp-ike-fabric.json', {'nonce':nonce, 'snapshotSha256':hashlib.sha256(raw).hexdigest(),
-                             'atNs':time.monotonic_ns(), 'udp':bridge.fabric.ike_snapshot()})
+                             'atNs':time.monotonic_ns(), **(bridge.fabric.ipsec_snapshot() if insert else
+                                                           {'udp':bridge.fabric.ike_snapshot()})})
+                    elif insert:
+                        bridge.record({'kind':'ipsec-counters','stage':name, **bridge.fabric.ipsec_snapshot()})
                 elif name == 'fork-ppp-fabric':
                     l.need(activation is not None and progress['phase'] == 'EXERCISE' and
                            check_evidence(hashlib.sha256(raw).hexdigest(), raw) == name and
@@ -1634,6 +1637,9 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
                     bridge.insert_no_direct = row['sha256']
                 if kind == 'five-insert-point':
                     label = json.loads(raw)['label']
+                    if label == 'before-apply-priority':
+                        bridge.record({'kind':'ipsec-counters','stage':label,'pointSha256':row['sha256'],
+                                       **bridge.fabric.ipsec_snapshot()})
                     if label in ('cut-during','cut-restored'):
                         l.need(label not in bridge.insert_points and len(bridge.spent)==1 and
                                ((bridge.current is not None and not bridge.receipts) if label=='cut-during' else

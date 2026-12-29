@@ -822,6 +822,24 @@ if (hostCounts || insertTrace) get('src/routes/panel/deletePrecheck').mount(app)
 app.use(get('src/middleware/i18n').i18nMiddleware);
 app.use((_req,res,next) => { Object.assign(res.locals,{ c3Rebuild:true, appVersion:get('package.json').version }); next(); });
 mountIndex('app.use((req, res, next) => {\n    const originalJson', '\n\napp.set(\'view engine\'', {});
+// One fixture-only framing negative on a read-only stock journal response.
+// The unmarked positive routes below retain the panel's original framing.
+let chunkedJournal = false;
+if (insertTrace) app.use((req,res,next) => {
+    if (req.method==='GET' && /^\/api\/cascade\/rebuild\/operations\/[a-f0-9-]{36}\/journal$/.test(req.path) &&
+        req.get('X-Fixture-Framing')==='chunked-journal') {
+        assert.equal(chunkedJournal,false);
+        chunkedJournal = true;
+        const json = res.json.bind(res);
+        res.json = value => {
+            if (res.statusCode!==200) return json(value);
+            res.type('application/json');
+            res.write(JSON.stringify(value));
+            return res.end();
+        };
+    }
+    next();
+});
 const auth = get('src/middleware/auth');
 const subscriptionRoutes = get('src/routes/subscription');
 if (hostCounts || insertTrace) {

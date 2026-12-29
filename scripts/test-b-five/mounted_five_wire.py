@@ -520,7 +520,7 @@ if args.insert:
     if args.insert_rate_control:
         print('STOCK_LIMIT_CONTROL: 100 x 200, 1 x 429')
         raise SystemExit(0)
-    print(json.dumps(insert_result,sort_keys=True))
+    print(json.dumps(dict(nodeVersion=ready['nodeVersion'], **insert_result),sort_keys=True))
     raise SystemExit(0)  # Credit the mounted HTTP seam only, never native acceptance.
 
 require(len(rows)==len({r['case'] for r in rows}),'CASE_DUPLICATE')

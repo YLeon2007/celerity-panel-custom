@@ -1,5 +1,7 @@
 """Finite tests: no guest kernel, host route, or product dispatch."""
 
+from contextlib import ExitStack
+from itertools import permutations
 import os
 import socket
 import struct
@@ -24,7 +26,103 @@ def ipv4(source, target, sport, dport, proto=6, fragment=0, source_ip=None):
     return frame(source, target)[:14] + head + payload
 
 
+def esp_frame(src, dst, *, payload_size=1400):
+    # PPP MTU is the inner IP size. Conservatively include a 14-byte L2TP
+    # header (L/S/O with zero gap) and four PPP header bytes. ESP transport
+    # AES-CBC pads the protected UDP datagram plus trailer to 16 bytes;
+    # SHA-256-128 adds a 16-byte ICV. Only the outer headers are interpreted.
+    protected = 8 + 14 + 4 + payload_size + 2
+    encrypted = ((protected + 15) // 16) * 16
+    esp = struct.pack('!II', 0x10203040, 1) + bytes(16 + encrypted + 16)
+    head = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20+len(esp), 7, 0x4000, 64, 50, 0,
+                       socket.inet_aton(l.ROLES[src]), socket.inet_aton(l.ROLES[dst]))
+    words = sum(struct.unpack('!10H',head))
+    checksum = ~((words & 0xffff)+(words >> 16)) & 0xffff
+    return frame(src,dst)[:14] + head[:10] + struct.pack('!H',checksum) + head[12:] + esp
+
+
 class FabricTests(unittest.TestCase):
+    def test_actual_pair_matrix_compares_stock_and_insert_on_local_sockets(self):
+        # Independent roster: logical arrows are not the TCP dial direction.
+        by_port = {25101:('R1','P'),25102:('B','R1'),25103:('A','R1'),
+                   25104:('B','R2'),25105:('R2','R1'),25106:None}
+        for exercise in (None,l.VM_FIVE_ORDINARY,l.VM_FIVE_INSERT):
+            strict = exercise == l.VM_FIVE_INSERT
+            with self.subTest(exercise=exercise), Fabric(exercise=exercise) as fabric, ExitStack() as stack:
+                ends = {role: stack.enter_context(fabric.take(role)) for role in l.ROLES}
+                for end in ends.values():
+                    end.settimeout(.6)
+                for src,dst in permutations(l.ROLES,2):
+                    pr1 = {src,dst} == {'P','R1'}
+                    echo = ipv4(src,dst,0,0,proto=1)
+                    cases = [(frame(src,dst,b'\x08\x06'),True),(echo,True),(ipv4(src,dst,43000,22),True),
+                             (ipv4(src,dst,43000,24001),True),(ipv4(src,dst,43000,22,fragment=0x2000),False),
+                             (ipv4(src,dst,500,500,proto=17),pr1),(ipv4(src,dst,4500,4500,proto=17),pr1),
+                             (ipv4(src,dst,1701,1701,proto=17),False),(esp_frame(src,dst),pr1)]
+                    for port, pair in by_port.items():
+                        cases.extend(((ipv4(src,dst,43000,port),pair==(src,dst)),
+                                      (ipv4(src,dst,port,43000),pair==(dst,src))))
+                    tx,rx = ends[src],ends[dst]
+                    # The same-source FIFO control drains every rejected case
+                    # without waiting on a timeout or mocking the switch.
+                    for packet, admissible in cases:
+                        with self.subTest(src=src,dst=dst,packet=packet[23],port=packet[34:38].hex()):
+                            tx.send(packet)
+                            tx.send(echo)
+                            if admissible or not strict:
+                                self.assertEqual(rx.recv(2048),packet)
+                            self.assertEqual(rx.recv(2048),echo)
+                    self.assertEqual(len(esp_frame(src,dst)),1514)
+                arp = frame('P',None,b'\x08\x06')
+                ends['P'].send(arp)
+                self.assertTrue(all(ends[r].recv(2048)==arp for r in l.ROLES if r!='P'))
+
+    def test_insert_rejects_spoofed_malformed_and_fragmented_esp(self):
+        with Fabric(exercise=l.VM_FIVE_INSERT) as fabric, ExitStack() as stack:
+            ends = {r:stack.enter_context(fabric.take(r)) for r in l.ROLES}
+            for r,end in ends.items():
+                end.settimeout(.6)
+            for src,dst in (('P','R1'),('R1','P')):
+                packet = esp_frame(src,dst)
+                echo = ipv4(src,dst,0,0,proto=1)
+                foreign = frame('A','B')
+                before = fabric.snapshot()[src]['rejected']
+                for bad,count in (
+                    (packet[:6]+foreign[6:12]+packet[12:],1),             # wrong source MAC
+                    (b'\x04'*6+packet[6:],1),                             # unknown destination MAC
+                    (foreign[:6]+packet[6:],1),                           # wrong enrolled destination MAC
+                    (b'\xff'*6+packet[6:],len(ends)-1),                   # no ESP broadcast
+                    (packet[:26]+socket.inet_aton(l.ROLES['A'])+packet[30:],1),
+                    (packet[:30]+socket.inet_aton(l.ROLES['B'])+packet[34:],1),
+                    (packet[:20]+b'\x20\x00'+packet[22:],1),             # first fragment (MF)
+                    (packet[:20]+b'\x00\x01'+packet[22:],1),             # subsequent fragment
+                    (packet[:14]+b'\x44'+packet[15:],1),                 # invalid IHL
+                    (packet[:16]+b'\x00\x1b'+packet[18:],1),             # not enough declared ESP bytes
+                    (packet[:-1],1), (packet+b'\x00',1),
+                    (ipv4(src,dst,1701,1701,proto=17),1)):
+                    ends[src].send(bad)
+                    ends[src].send(echo)
+                    self.assertEqual(ends[dst].recv(2048),echo)
+                    before += count
+                    self.assertEqual(fabric.snapshot()[src]['rejected'],before)
+                ends[src].send(packet)
+                self.assertEqual(ends[dst].recv(2048),packet)
+            self.assertEqual(fabric.ipsec_snapshot()['esp'],{
+                direction:{'forwarded':1,'undelivered':0} for direction in ('P>R1','R1>P')})
+
+    def test_insert_esp_send_failure_is_counted_but_not_forwarded(self):
+        with (Fabric(exercise=l.VM_FIVE_INSERT) as fabric, fabric.take('P') as p,
+              fabric.take('R1') as r, fabric.take('A') as a):
+            a.settimeout(.6)
+            r.close()
+            p.send(esp_frame('P','R1'))
+            sentinel = ipv4('P','A',43000,22)
+            p.send(sentinel)
+            self.assertEqual(a.recv(2048),sentinel)
+            self.assertEqual(fabric.ipsec_snapshot()['esp']['P>R1'],{'forwarded':0,'undelivered':1})
+            self.assertEqual(fabric.snapshot()['R1']['undelivered'],1)
+            self.assertEqual(fabric.snapshot()['P']['rejected'],0)
+
     def test_insert_watchdog_expires_with_scope_still_open_and_counts_ambiguous_tcp(self):
         with (Fabric(exercise=l.VM_FIVE_INSERT) as fabric, fabric.take('R2') as r2,
               fabric.take('R1') as r1):
