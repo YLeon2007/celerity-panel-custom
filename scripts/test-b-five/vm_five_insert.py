@@ -252,7 +252,7 @@ class ProbeWindow:
             def reply(body_read_start):
                 nonlocal settled, receipt_floor
                 now = time.monotonic()
-                need(writing is not None and settled is None and type(body_read_start) is float and
+                need(writing is not None and settled is None and type(body_read_start) in (int,float) and
                      writing <= body_read_start <= now < deadline, 'FLOW_REPLY')
                 receipt_floor, settled = body_read_start, now
 
