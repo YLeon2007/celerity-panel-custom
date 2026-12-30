@@ -1188,6 +1188,39 @@ for (const mode of ['preview', 'before dispatch', 'after dispatch']) {
     });
 }
 
+for (const [mode, code, outcome, wrongId] of [
+    ['unsaved journal', 'REBUILD_ORDINARY_RECOVERY_BINDING_UNSAVED', 'not-dispatched'],
+    ['unproved preflight', 'REBUILD_DELETE_RECOVERY_UNPROVED', 'not-dispatched'],
+    ['same code without pre-dispatch proof', 'REBUILD_DELETE_RECOVERY_UNPROVED', 'unknown'],
+    ['wrong operation', 'REBUILD_DELETE_RECOVERY_UNPROVED', 'not-dispatched', true],
+]) test(`surface: shipped DELETE dialog: ${mode}`, async () => {
+    const app = makeApp();
+    const ui = mountRemoval(app, call => {
+        if (call.method !== 'DELETE') return dispatch(app, call);
+        const operationId = new Headers(call.headers).get('x-rebuild-operation-id');
+        return response(call.url, { operationId: wrongId ? randomUUID() : operationId, kind: 'delete', deleteOutcome: outcome,
+            error: { code, message: privateText, ...(outcome === 'not-dispatched' && { outcome }) } }, 409);
+    });
+    assert.ok(ui.resources.includes(assetUrl('rebuild-preview.js')));
+    const labels = ui.context._networkRebuildPreviewI18n;
+    const copy = require('../../locales/en.json').network.ordinaryApplyRecovery;
+    const action = ui.context._cascadeDelete(linkId);
+    await ui.waitForDialog(action);
+    ui.get('Apply').onclick();
+    await ui.waitForDialog(action);
+    const known = !wrongId && outcome === 'not-dispatched';
+    assert.equal(ui.get('Title').textContent, known ? labels.refused : labels.applyUnknownTitle);
+    assert.equal(ui.get('Warning').textContent, known ? mode === 'unsaved journal' ? copy.deleteBindingUnsaved
+        : copy.deleteRecovery.peerPreflightUnproved : labels.deleteUnknownWarning);
+    assert.equal(ui.get('Warning').innerHTML, undefined);
+    assert.equal(ui.get('Apply').hidden, true);
+    assert.equal(ui.context.C3RebuildPreview.applyPending(), !known);
+    ui.get('Cancel').onclick();
+    await action;
+    assert.deepEqual(ui.requests.filter(call => ['POST', 'DELETE'].includes(call.method)).map(call => [call.method, call.pathname]),
+        [['POST', previewPath], ['DELETE', removePath]]);
+});
+
 async function mountPreview(view, lang, { exitImpact, protectedChanged = false, allowed = !protectedChanged,
     native = true, approve = true, reportId = previewId, clientChanges, deploy } = {}) {
     const opened = withResolversForTest();

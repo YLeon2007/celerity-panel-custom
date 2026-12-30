@@ -2168,6 +2168,7 @@
         "commitFenced": "The original transaction can no longer commit. The operation lock remains. Refresh to verify the link state and check whether release is available.",
         "confirmRelease": "Release the lock for DELETE operation {id}? This will not delete the link or change any node.",
         "released": "The DELETE operation lock has been released.",
+        "syncUsersAfterRelease": "Sync users on these nodes: {nodes}. User changes made while the lock was held did not reach them.",
         "releaseSent": "Release was already requested in this tab. Check the status again; do not repeat the request.",
         "releaseUnknown": "Could not confirm release. Check the status again; do not repeat the request.",
         "releaseRefused": "The request to release the DELETE operation lock was refused.",

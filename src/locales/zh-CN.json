@@ -2303,6 +2303,12 @@
       "verify-access": "验证初始访问",
       "complete-onboarding": "完成首次设置"
     },
+    "ordinaryApplyRecovery": {
+      "deleteRecovery": {
+        "released": "DELETE 操作的锁定已解除。",
+        "syncUsersAfterRelease": "请在这些节点上同步用户：{nodes}。锁定期间的用户变更未同步到这些节点。"
+      }
+    },
     "rebuildProgress": {
       "observationInterrupted": "观察已中断",
       "observationLast": "最后确认时间：{time}",

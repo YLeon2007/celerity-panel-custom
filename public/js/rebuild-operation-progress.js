@@ -250,7 +250,7 @@
         deleteUi.database.textContent = [info?.linkId && format(deleteCopy.link, { id: info.linkId }), deleteCopy.linkState[state]].filter(Boolean).join(' · ');
         const guidance = state === 'committed' ? deleteCopy.nextNoRepeat : state === 'unproved' ? deleteCopy.nextUnproved
             : info.released ? deleteCopy.nextPreview : deleteCopy.waitForRelease;
-        deleteUi.next.textContent = [info?.released && deleteCopy.released, guidance].filter(Boolean).join(' ');
+        deleteUi.next.textContent = [info?.released && deleteCopy.released, guidance, info?.released && view.releaseNotice].filter(Boolean).join(' ');
         deleteUi.release.replaceChildren();
         if (view.busy || !info?.confirmation) return;
         const button = document.createElement('button');
@@ -326,6 +326,10 @@
             const roster = new Map(view.nodes.map(({ nodeId, nodeName }) => [nodeId, { nodeId, nodeName }]));
             if (nodes) {
                 if (deletion.released) confirmDeleteReleased(view);
+                // Use only the sanitized roster from the same inspection as
+                // the release offer, not directory or earlier display rows.
+                if (deletion.confirmation && !deletion.fencePending)
+                    deletion.participantLabels = nodes.map(row => row.nodeName || `#${row.nodeId}`);
                 view.deleteInfo = deletion;
                 for (const row of nodes) roster.set(row.nodeId, { ...row, nodeName: row.nodeName || roster.get(row.nodeId)?.nodeName });
                 deleteUi.operation.textContent = recoveryHeading(view, data.status, data.updatedAt);
@@ -416,6 +420,7 @@
                         } else if (!fenceCommit && state === 'released' && exactKeys(data, 'operationId', 'state', 'linkState') && data.linkState === info.linkState) {
                             confirmDeleteReleased(view);
                             view.deleteInfo.released = true;
+                            view.releaseNotice = format(deleteCopy.syncUsersAfterRelease, { nodes: info.participantLabels.join(', ') });
                             message = '';
                         } else if (state === 'stop' && exactKeys(data, 'operationId', 'state', 'reason') &&
                             ['CONFIRMATION_STALE', 'RETAINED_LOCK', 'WRITER_BUSY', 'DELETE_RELEASE_UNPROVED',

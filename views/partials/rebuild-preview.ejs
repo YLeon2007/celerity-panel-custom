@@ -45,6 +45,10 @@ previewLabels.linkRemoval.reasons = Object.fromEntries([
 for (const code of ['REBUILD_LINK_CHANGED', 'REBUILD_CONFLICTING_LINK_LIFECYCLE']) {
     previewLabels.linkRemoval.reasons[code] = t('network.rebuildPreview.operationErrors.' + code);
 }
+previewLabels.linkRemoval.recoveryRefusals = {
+    REBUILD_ORDINARY_RECOVERY_BINDING_UNSAVED: t('network.ordinaryApplyRecovery.deleteBindingUnsaved'),
+    REBUILD_DELETE_RECOVERY_UNPROVED: t('network.ordinaryApplyRecovery.deleteRecovery.peerPreflightUnproved'),
+};
 const clientKey = 'network.rebuildPreview.clientChanges.';
 previewLabels.clientChanges = Object.fromEntries([
     'title', 'review', 'apply', 'warning', 'inbound', 'inboundAdded', 'inboundRemoved', 'changed', 'keyChanged',
@@ -348,4 +352,4 @@ window._networkRebuildPreviewI18n = <%- JSON.stringify(previewLabels).replace(/<
 <% if (locals.modernMap !== true) { %>
 <template id="rebuildPreviewGraphStyles"><link rel="stylesheet" href="/css/network-map.css?v=ea2d673928648a78"></template>
 <% } %>
-<script src="/js/rebuild-preview.js?v=229b20fe1eb1a4e7"></script>
+<script src="/js/rebuild-preview.js?v=7249e0f67f7e14ea"></script>

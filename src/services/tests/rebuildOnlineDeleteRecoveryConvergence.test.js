@@ -13,6 +13,7 @@ const { Types } = require('mongoose');
 const { rebuildApplyMachineGuard } = require('./helpers/rebuildApplyMachineGuard');
 const { unframeDirectStdin } = require('./helpers/unframeDirectStdin');
 const { fixture: mongoFixture } = require('../../modules/relay-l2tp/tests/helpers/installedEditMongoFixture');
+const deferred = require('../../../scripts/test-helpers/with-resolvers.cjs');
 
 function isolate(specifier, exports) {
     const id = require.resolve(specifier);
@@ -114,6 +115,39 @@ class Host(Recovery):
             return p.read_text() if p.exists() else None
         elif op == 'cut':
             self.cut = args[0]
+        elif op == 'boot':
+            self.boot = args[0] if args else self.old_boot
+        elif op == 'image':
+            return [sorted([key, repr(value)] for key, value in self.image().items()), self.units, self.restarts]
+        elif op == 'prior-operation':
+            operation, stage, main, bridge, unit, outcome = args
+            ready = self.call('prepare-apply-network')
+            self.assertEqual((ready[0], ready[2]), (0, ''))
+            files = {label: target + '.rebuild-' + stage + '.json' for label, target in [('main', h['MAIN']), ('bridge', h['BRIDGE'])]}
+            for label, content in [('main', main), ('bridge', bridge)]:
+                self.put(files[label], content.encode(), 0o600)
+            selector = dict(operationId=operation, stageId=stage)
+            self.prior_selector = selector
+            self.cut = None if outcome == 'applied' else 'return'
+            result = self.call('publish-apply-profiles', **selector, nodeId=self.node,
+                               profiles=dict(main=h['digest'](main.encode()), bridge=h['digest'](bridge.encode())),
+                               proof=json.loads(ready[1])['proof'], bridgeUnit=unit)
+            if outcome == 'applied':
+                self.assertEqual((result[0], result[2]), (0, ''))
+                proof = json.loads(result[1])['proof']
+                self.assertEqual(self.call('restart-apply-network', proof=proof)[0], 0)
+                self.assertEqual(self.call('finalize-apply-profiles', proof=proof)[0], 0)
+            else:
+                self.assertEqual(result, (75, '', ''))
+            if outcome == 'returned':
+                result = self.call('return-apply-recovery', **selector)
+                self.assertEqual((result[0], json.loads(result[1])), (0, dict(state='completed', reason='RETURNED_LOCALLY')))
+            for file in files.values():
+                self.physical(file).unlink()
+            return h['ordinary_boot_receipt']()[2]['state']
+        elif op == 'return-prior':
+            result = self.call('return-apply-recovery', **self.prior_selector)
+            self.assertEqual((result[0], json.loads(result[1])), (0, dict(state='completed', reason='RETURNED_LOCALLY')))
         elif op == 'snapshot':
             row = h['read_manifest'](self.token)[2]
             receipt = h['ordinary_boot_receipt']()[2]
@@ -147,7 +181,7 @@ const sha = value => createHash('sha256').update(value).digest('hex');
 const majority = { readPreference: 'primary', readConcern: { level: 'majority' } };
 const binding = 'fixture-delete-admin';
 
-async function joinedFixture(t) {
+async function joinedFixture(t, { surface = false, order = [0, 1, 2] } = {}) {
     const mongo = mongoFixture({ connectionOptions: { autoIndex: false, autoCreate: false }, registerModels: false });
     t.after(() => mongo.stop());
     await mongo.start();
@@ -155,10 +189,17 @@ async function joinedFixture(t) {
     const connectSocket = net.Socket.prototype.connect;
     t.mock.method(net.Socket.prototype, 'connect', function (...args) {
         const target = Array.isArray(args[0]) ? args[0][0] : args[0];
+        if (surface && /^rj-[\w-]+\/http$/.test(target?.path?.slice(tmpdir().length + 1)) && target.path.startsWith(`${tmpdir()}/`))
+            return connectSocket.apply(this, args);
         assert.ok(target?.host === '127.0.0.1' && target.port === db.port, 'only the fixture-owned Mongo socket is allowed');
         return connectSocket.apply(this, args);
     });
-    t.mock.method(net.Server.prototype, 'listen', () => assert.fail('unexpected fixture listener'));
+    const listen = net.Server.prototype.listen;
+    t.mock.method(net.Server.prototype, 'listen', function (...args) {
+        assert.ok(surface && typeof args[0] === 'string' && args[0].startsWith(`${tmpdir()}/`) &&
+            /^rj-[\w-]+\/http$/.test(args[0].slice(tmpdir().length + 1)), 'unexpected fixture listener');
+        return listen.apply(this, args);
+    });
 
     const child = spawn('/usr/bin/python3', ['-I', '-B', '-c', hostProgram, join(__dirname, 'rebuildRelayDirectApplyRecoveryHost.py')],
         { cwd: tmpdir(), env: { TMPDIR: tmpdir() }, stdio: ['pipe', 'pipe', 'ignore'] });
@@ -182,7 +223,7 @@ async function joinedFixture(t) {
     const Link = require('../../models/cascadeLinkModel');
     const State = require('../../modules/relay-l2tp/models/relayL2tpStateModel');
     const L2tpUser = require('../../modules/relay-l2tp/models/l2tpUserModel');
-    const nodes = ['relay', 'relay', 'bridge'].map((cascadeRole, i) => ({ _id: stringId(i + 1), name: `Fixture ${i + 1}`,
+    const nodes = ['relay', 'relay', 'bridge'].map((cascadeRole, i) => ({ _id: stringId(1 + order.indexOf(i)), name: `Fixture ${i + 1}`,
         ip: `node${i}.fixture.invalid`, type: 'xray', active: true, cascadeRole, port: 443,
         xray: { security: 'none', transport: 'tcp', apiPort: 10085 }, ssh: { port: 2222, username: 'root', password: 'fixture-only' } }));
     const [first, second, exit] = nodes.map(n => n._id);
@@ -215,13 +256,24 @@ async function joinedFixture(t) {
 
     const lockStore = db.collection(REBUILD_LOCK_COLLECTION);
     const lockRow = () => lockStore.findOne({ _id: 'apply' }, majority);
+    let stopBeforeStage, reachedStageCut=false;
+    const originalLockUpdate=lockStore.updateMany;
+    t.mock.method(lockStore,'updateMany',function(filter,update,...rest){
+        if(stopBeforeStage&&update.$set?.onlineDelete?.nodes.some(row=>row.nodeId===stopBeforeStage&&row.phase==='staging')){
+            stopBeforeStage=undefined;
+            reachedStageCut=true;
+            throw Object.assign(Error('fixture: cut before next staging phase CAS'),{remoteOutcomeUncertain:true});
+        }
+        return originalLockUpdate.call(this,filter,update,...rest);
+    });
     const operationsRows = db.db.collection('rebuild_operations');
     const makeOperations = () => createRebuildOperationStore({ connect: () => ({ db: db.db, collection: operationsRows }) });
     const operations = makeOperations();
-    const trace = [], ioFailures = [];
-    const staged = [];
+    const trace = [], ioFailures = [], peerObservations = [];
+    const staged = [], mutations = [];
     let dropAction, cutBefore, loseCommitReply, unprovedExitRuntime=false, exitEpoch=100, invalidations = 0, bridgeNotFound;
-    let hotExitPreimage=false, hotExitAfter=false;
+    let hotExitPreimage=false, hotExitAfter=false, beforeStage, exitCut, cutAt;
+    let exitFileGeneration = 0, exitMainPending = false;
     const ok = (stdout = '') => ({ code: 0, stdout, stderr: '' });
     const stagePath = `(?:${MAIN.replaceAll('.', '\\.')}|${BRIDGE.replaceAll('.', '\\.')})\\.rebuild-[a-f0-9-]{36}\\.json`;
     const stageCommand = new RegExp(`cat > (${stagePath})\\); /usr/local/bin/xray run -test -config \\1 >/dev/null 2>&1$`);
@@ -239,9 +291,15 @@ async function joinedFixture(t) {
             assert.ok(command.endsWith(` ${MAIN} ${BRIDGE}`) && command.includes('def serve(') && opts.stdin===undefined);
             const after=command.endsWith(` after ${MAIN} ${BRIDGE}`);
             assert.ok(after||command.endsWith(` before ${MAIN} ${BRIDGE}`));
-            if(unprovedExitRuntime||hotExitPreimage&&exitEpoch===100&&after||hotExitAfter&&after)return {code:70,stdout:'',stderr:''};
+            peerObservations.push(after ? 'after' : 'before');
+            if(after&&exitCut==='after'){
+                assert.ok(exitFileGeneration>0&&exitEpoch>100&&!exitMainPending);
+                exitCut=undefined;
+                throw Error('fixture: first stock postimage observation lost after restart');
+            }
+            if(unprovedExitRuntime||(hotExitPreimage&&exitEpoch===100||hotExitAfter||exitMainPending)&&after)return {code:70,stdout:'',stderr:''};
             const modified=hotExitPreimage&&exitEpoch===100?'1999999999999':'4';
-            const files=[MAIN,BRIDGE].map((path,i)=>exitFiles.has(path)?[sha(exitFiles.get(path)),['1',String(i+2),modified,modified,
+            const files=[MAIN,BRIDGE].map((path,i)=>exitFiles.has(path)?[sha(exitFiles.get(path)),['1',String(i+2+(i===0?exitFileGeneration:0)),modified,modified,
                 String(Buffer.byteLength(exitFiles.get(path)))]]:null);
             const bridge=JSON.parse(exitFiles.get(BRIDGE)??'null');
             const active=bridge&&(bridge.inbounds.length>0||bridge.outbounds.some(o=>o.protocol==='vless'&&o.settings?.reverse?.tag));
@@ -266,9 +324,11 @@ async function joinedFixture(t) {
             }
             const result = await host(node, 'wire', wire);
             trace.push({ node, action, operationId, stageId, code: result.code });
-            if (dropAction === action) {
+            if (!['observe-apply-recovery','check-apply-network','verify-apply-network'].includes(action)) mutations.push([node,action]);
+            if (dropAction === action || cutAt?.node === node && cutAt?.action === action) {
                 assert.equal(result.code, 0, 'loss must follow a completed original receiver invocation');
                 dropAction = undefined;
+                cutAt = undefined;
                 throw Error('fixture: response lost after receiver completion');
             }
             return result;
@@ -286,38 +346,59 @@ async function joinedFixture(t) {
         }
         const stage = stageCommand.exec(command);
         if (stage) {
+            await beforeStage?.();
             const held = await lockRow();
             const intent = held?.onlineDelete;
             assert.equal(held?.allowStaleUnlock, false);
-            assert.equal(intent?.nodes.find(p => p.nodeId === node)?.phase, 'staging');
-            const record = await operationsRows.findOne({ _id: intent.operationId }, majority);
-            assert.equal(record?.kind, 'delete');
-            assert.deepEqual(record.ordinaryRecoveryStages.map(row => row.nodeId).sort(), [first, second]);
-            if (state) assert.ok(stage[1].endsWith(`-${record.ordinaryRecoveryStages.find(row => row.nodeId === node).stageId}.json`));
-            staged.push({ operationId: intent.operationId, node, path: stage[1].startsWith(`${MAIN}.`) ? 'main' : 'bridge' });
+            if (intent || !surface) {
+                assert.equal(intent?.nodes.find(p => p.nodeId === node)?.phase, 'staging');
+                const record = await operationsRows.findOne({ _id: intent.operationId }, majority);
+                assert.equal(record?.kind, 'delete');
+                assert.deepEqual(record.ordinaryRecoveryStages.map(row => row.nodeId).sort(), [first, second].sort());
+                if (state) assert.ok(stage[1].endsWith(`-${record.ordinaryRecoveryStages.find(row => row.nodeId === node).stageId}.json`));
+            }
+            staged.push({ operationId: intent?.operationId, node, path: stage[1].startsWith(`${MAIN}.`) ? 'main' : 'bridge' });
+            mutations.push([node,'stage']);
             if (state) { assert.ok(accepts); await host(node, 'stage', stage[1], opts.stdin); }
             else exitFiles.set(stage[1], opts.stdin);
             return ok();
         }
         const clear = clearCommand.exec(command);
         if (clear) {
+            mutations.push([node,'clear']);
             if (state) { assert.ok(accepts); await host(node, 'clear', ...clear.slice(1)); }
             else clear.slice(1).forEach(path => exitFiles.delete(path));
             return ok();
         }
-        assert.equal(node === exit, true, 'unexpected DIRECT shell command');
+        if (node !== exit) {
+            // The legacy DIRECT path enables Xray from the panel before
+            // sending the pinned restart; recovery publication skips this tail.
+            assert.equal(command, 'systemctl enable xray.service');
+            assert.ok(surface && accepts);
+            trace.push({ node, action: 'enable-xray-legacy' });
+            return ok();
+        }
         const move = moveCommand.exec(command);
         if (move) {
+            mutations.push([node,'move']);
             assert.ok(exitFiles.has(move[1]));
             exitFiles.set(move[2], exitFiles.get(move[1]));
             exitFiles.delete(move[1]);
+            if(move[2]===MAIN){
+                exitFileGeneration++;
+                exitMainPending=true;
+                if(exitCut==='during')throw Error('fixture: stock MAIN replaced, runtime not reloaded');
+            }
             return ok();
         }
         assert.ok(['systemctl stop xray-bridge.service', 'systemctl disable xray-bridge.service',
             'systemctl enable xray.service && systemctl restart xray.service && systemctl is-active --quiet xray.service',
             'systemctl enable xray-bridge.service && systemctl restart xray-bridge.service && systemctl is-active --quiet xray-bridge.service'
         ].includes(command), 'unexpected ordinary shell command');
+        if(exitCut==='not-sent')throw Error('fixture: no stock put command delivered');
+        mutations.push([node,command]);
         if(command.includes('restart xray'))exitEpoch++;
+        if(command.includes('restart xray.service'))exitMainPending=false;
         return ok();
     }
     async function modeledExec(...args) {
@@ -377,9 +458,9 @@ async function joinedFixture(t) {
             (id, row, action) => reader.claimOrdinaryRecovery(id, row, action, 'delete'), (...args) => reader.recordDeleteRelease(...args));
     }
     const preview = () => service.execute({ linkId: selected._id, remove: true, preview: true });
-    const remove = async (expectedPreview, operationId = randomUUID(), save = progress => progress.saveOrdinaryStages) => {
+    const remove = async (expectedPreview, operationId = randomUUID(), save = progress => progress.saveOrdinaryStages, advance) => {
         const progress = operations.track(operationId, binding, 'delete');
-        const input = { linkId: selected._id, remove: true, preview: false, expectedPreview };
+        const input = { linkId: selected._id, remove: true, preview: false, expectedPreview, ...(advance&&{progress:{advance}}) };
         deleteRecoveryWriters.set(input, { operationId, save: save(progress) });
         let disposition = 'refused';
         try {
@@ -391,7 +472,17 @@ async function joinedFixture(t) {
             throw error;
         } finally { await progress.finish(disposition); }
     };
-    return { first, second, exit, survivor, after, host, trace, recovery, preview, remove, lockRow, staged,
+    return { first, second, exit, selected, survivor, after, host, trace, peerObservations, recovery, preview, remove,
+        lockRow, lockStore, staged, mutations, service, operations, Link, env,
+        async priorOperation(node, outcome='returned') {
+            return host(node, 'prior-operation', randomUUID(), randomUUID(), after.get(`${node}/main`), after.get(`${node}/bridge`),
+                require('../configGenerator').generateBridgeSystemdService(), outcome);
+        },
+        cutExit: mode => {exitCut=mode;},
+        cutBeforeStage: node => {stopBeforeStage=node;}, stagedCutReached: () => reachedStageCut,
+        replaceExit: (path, value) => {exitFiles.set(path,value);},
+        stockImage: () => [...exitFiles],
+        dropAt: (node,action) => {cutAt={node,action};},
         commands: mongo.commands, operation: id => operationsRows.findOne({ _id: id }, majority),
         setExitCard: changes => Node.collection.updateOne({_id:oid(exit)},{$set:changes},majority),exitPin,
         unprovedExitRuntime: value => {unprovedExitRuntime=value;},
@@ -405,6 +496,7 @@ async function joinedFixture(t) {
         states: () => State.collection.find({}, majority).sort({ _id: 1 }).toArray(),
         read: (node, path) => node === exit ? exitFiles.get(path) : host(node, 'read', path),
         cutBefore: (node, action) => { cutBefore = { node, action }; },
+        beforeStage: fn => { beforeStage = fn; },
         failDelete: () => { failDelete = true; }, loseCommitReply: () => { loseCommitReply = true; },
         dropNext: action => { dropAction = action; }, invalidations: () => invalidations };
 }
@@ -418,6 +510,157 @@ function assertTransaction(f, since, fields) {
     assert.ok(commands.every(x => x.lsid && x.lsid === commit.lsid && x.txnNumber === commit.txnNumber));
     return commands;
 }
+
+async function inspectWithoutEffects(f, id) {
+    const image = async () => [await f.lockRow(), await f.operation(id), await f.links(), await f.states(),
+        await f.host(f.first, 'image'), await f.host(f.second, 'image'), f.stockImage()];
+    const original = await image();
+    const since = f.commands.length, mutations = f.mutations.length;
+    const view = await f.recovery().inspect(id, binding);
+    assert.equal(view.linkState, 'not-committed');
+    assert.deepEqual(view.nodes.map(row => row.nodeId), original[0].onlineDelete.nodes.map(row => row.nodeId));
+    assert.ok(view.nodes.every(row => !row.action && !row.confirmation), 'census must not offer a host action');
+    assert.equal(f.mutations.length, mutations, 'census must not dispatch or clean up writes');
+    assert.ok(f.commands.slice(since).every(row => row.name === 'find'), 'census must not write Mongo');
+    assert.deepEqual(await image(), original, 'census must preserve files, runtime, rows and owner');
+    return view;
+}
+
+const permutations = a => a.length===1 ? [a] : a.flatMap(x=>permutations(a.filter(y=>y!==x)).map(rest=>[x,...rest]));
+for (const order of permutations([0, 1, 2])) test(`DELETE read-only evidence order ${order.join('')}`, async t => {
+    for (const role of order) for (const cut of ['before','during','after'])
+        await t.test(`${role===2?'stock':`bound-${role}`} ${cut}`, {timeout:30000}, async t => {
+            const f = await joinedFixture(t, { order }), roster=[f.first,f.second,f.exit], ordered=order.map(role=>roster[role]);
+            const target=roster[role], index=order.indexOf(role);
+            // Real returns from different operations preserve the exact live preimages.
+            for (const node of [f.first,f.second]) assert.equal(await f.priorOperation(node),'returned');
+            const opening=await f.preview(), id=randomUUID();
+            assert.equal(opening.allowed,true);
+            if(cut==='during'&&role!==2)await f.host(target,'cut','replacement');
+            if(cut==='after'&&role!==2)f.dropAt(target,'finalize-apply-profiles');
+            if(cut!=='before'&&role===2)f.cutExit(cut);
+            let reached=false;
+            await assert.rejects(f.remove(opening.previewId,id,undefined,(phase,_label,i)=>{
+                if(cut==='before'&&phase==='publish'&&i===index+1){reached=true;throw Error('fixture: before pair dispatch');}
+            }),{code:'REBUILD_DELETE_OUTCOME_UNKNOWN'});
+            if(cut==='before')assert.equal(reached,true);
+            const {onlineDelete:intent}=await f.lockRow();
+            assert.equal(intent.db,'open');
+            assert.equal(intent.drained,true);
+            assert.deepEqual(intent.nodes.map(row=>row.nodeId),ordered);
+            assert.deepEqual(intent.nodes.map(row=>row.phase),ordered.map((node,i)=>i<index?'done':
+                i===index&&cut!=='before'?'sending':node===f.exit?'staged':'prepared'));
+            const view=await inspectWithoutEffects(f,id);
+            const expected=ordered.map((_,i)=>i<index||i===index&&cut==='after'?'after':
+                i===index&&cut==='during'?undefined:'before');
+            assert.deepEqual(view.nodes.map(row=>row.profileState),expected,JSON.stringify(view.nodes.map(row=>[row.nodeId,row.reason])));
+            for (const [i,row] of view.nodes.entries()) {
+                if(expected[i]==='before'&&row.nodeId!==f.exit)assert.equal(row.reason,'FOREIGN_TERMINAL_RECEIPT');
+                if(row.nodeId===f.exit&&expected[i]===undefined)assert.equal(row.reason,'DELETE_PEER_UNPROVED');
+            }
+            assert.equal(typeof view.releaseConfirmation,cut==='during'?'undefined':'string');
+        });
+});
+
+test('DELETE read-only evidence for stock sending before effect and read refusals', {timeout:30000}, async t => {
+    const f=await joinedFixture(t,{ order: [2,0,1] }), id=randomUUID();
+    f.cutExit('not-sent');
+    // BEFORE is valid even when AFTER cannot prove that Xray loaded these bytes.
+    f.hotExitPreimage();
+    const opening=await f.preview();
+    assert.equal(opening.allowed,true);
+    await assert.rejects(f.remove(opening.previewId,id),{code:'REBUILD_DELETE_OUTCOME_UNKNOWN'});
+    assert.equal((await f.lockRow()).onlineDelete.nodes[0].phase,'sending');
+    const before=await inspectWithoutEffects(f,id);
+    const peer=view=>view.nodes.find(row=>row.nodeId===f.exit);
+    assert.equal(peer(before).reason,'DELETE_PEER_BEFORE');
+    assert.equal(typeof before.releaseConfirmation,'string');
+    const openingBridge=await f.read(f.exit,BRIDGE);
+    for (const fault of ['unreadable','mixed','different runtime']) await t.test(fault,async()=>{
+        if(fault==='unreadable')f.unprovedExitRuntime(true);
+        if(fault==='mixed')f.replaceExit(BRIDGE,JSON.stringify({inbounds:[],outbounds:[]}));
+        if(fault==='different runtime'){f.shiftExitEpoch(1);f.hotExitAfter();}
+        try {
+            const view=await inspectWithoutEffects(f,id);
+            assert.equal(peer(view).reason,'DELETE_PEER_UNPROVED');
+            assert.equal(peer(view).profileState,undefined);
+            assert.equal(view.releaseConfirmation,undefined);
+        } finally {
+            if(fault==='unreadable')f.unprovedExitRuntime(false);
+            if(fault==='mixed')f.replaceExit(BRIDGE,openingBridge);
+            if(fault==='different runtime'){f.shiftExitEpoch(-1);f.hotExitAfter(false);}
+        }
+    });
+});
+
+test('DELETE read-only evidence at real staged/ready boundary rejects foreign pending and another boot', {timeout:30000}, async t=>{
+    const f=await joinedFixture(t), id=randomUUID();
+    for(const node of [f.first,f.second])assert.equal(await f.priorOperation(node),'returned');
+    const opening=await f.preview();
+    assert.equal(opening.allowed,true);
+    f.cutBeforeStage(f.second);
+    await assert.rejects(f.remove(opening.previewId,id),{code:'REBUILD_DELETE_OUTCOME_UNKNOWN'});
+    assert.equal(f.stagedCutReached(),true);
+    assert.deepEqual((await f.lockRow()).onlineDelete.nodes.map(row=>row.phase),['staged','ready','ready']);
+    await f.host(f.first,'boot',syntheticUuid(88));
+    assert.equal(await f.priorOperation(f.second,'intent'),'intent');
+    const refused=await inspectWithoutEffects(f,id);
+    assert.deepEqual(refused.nodes.map(row=>[row.reason,row.profileState]),[
+        ['BOOT_CHANGED',undefined],['OPERATION_MISMATCH',undefined],['DELETE_PEER_BEFORE','before'],
+    ]);
+    assert.equal(refused.releaseConfirmation,undefined);
+    await f.host(f.first,'boot');
+    const staged=await inspectWithoutEffects(f,id);
+    assert.equal(staged.nodes[0].profileState,'before',staged.nodes[0].reason);
+    assert.equal(staged.nodes[0].reason,'FOREIGN_TERMINAL_RECEIPT');
+    assert.equal(staged.releaseConfirmation,undefined);
+    await f.host(f.second,'return-prior');
+    const clear=await inspectWithoutEffects(f,id);
+    assert.deepEqual(clear.nodes.map(row=>row.profileState),['before','before','before']);
+    assert.equal(typeof clear.releaseConfirmation,'string');
+    // Another completed Apply has installed the future image, not DELETE's
+    // pinned before. It must not turn a ready/staged peer into after or before.
+    assert.equal(await f.priorOperation(f.first,'applied'),'applied');
+    const substituted=await inspectWithoutEffects(f,id);
+    assert.equal(substituted.nodes[0].reason,'FOREIGN_TERMINAL_RECEIPT');
+    assert.equal(substituted.nodes[0].profileState,undefined);
+    assert.equal(substituted.releaseConfirmation,undefined);
+});
+
+test('DELETE read-only evidence does not credit a foreign receipt on a sending bound peer', {timeout:30000}, async t=>{
+    const f=await joinedFixture(t), id=randomUUID();
+    assert.equal(await f.priorOperation(f.first),'returned');
+    const opening=await f.preview();
+    assert.equal(opening.allowed,true);
+    f.cutBefore(f.first,'publish-apply-profiles');
+    await assert.rejects(f.remove(opening.previewId,id),{code:'REBUILD_DELETE_OUTCOME_UNKNOWN'});
+    assert.equal((await f.lockRow()).onlineDelete.nodes[0].phase,'sending');
+    const view=await inspectWithoutEffects(f,id);
+    assert.equal(view.nodes[0].profileState,undefined);
+    assert.ok(['OPERATION_MISMATCH','FOREIGN_TERMINAL_RECEIPT'].includes(view.nodes[0].reason));
+    assert.equal(view.releaseConfirmation,undefined);
+});
+
+test('DIRECT strictly projects a foreign-terminal receipt only for observe', async t=>{
+    const {ordinaryApplyRecovery}=require('../rebuildRelayDirect');
+    const machine='a'.repeat(32), operation=randomUUID(), stage=randomUUID();
+    const state={rebuildMachineId:machine,backupId:'b'.repeat(32),rebuildInstallToken:randomUUID(),
+        clientCidr:'10.60.0.0/24',tproxyPort:12456,fwmark:805,routeTable:210};
+    const invoke=(action, value)=>ordinaryApplyRecovery(async(command,{stdin})=>{
+        const sent=JSON.parse(unframeDirectStdin(command,stdin));
+        assert.deepEqual([sent.action,sent.operationId,sent.stageId],[`${action}-apply-recovery`,operation,stage]);
+        return {code:0,stderr:'',stdout:value};
+    },machine,state,action,operation,stage);
+    const result={state:'stop',reason:'FOREIGN_TERMINAL_RECEIPT'}, frame=`${JSON.stringify(result)}\n`;
+    const refused={code:'REBUILD_L2TP_REBUILD_ORDINARY_RECOVERY_UNPROVED'};
+    for(const action of ['return','complete','restart']) await t.test(`not a ${action} reply`,()=>
+        assert.rejects(invoke(action,frame),refused));
+    for(const [label,reply] of [['wrong state',{...result,state:'completed'}],['extra field',{...result,operationId:operation}],
+        ['wrong reason',{...result,reason:'FOREIGN_TERMINAL'}]])
+        await t.test(label,()=>assert.rejects(invoke('observe',`${JSON.stringify(reply)}\n`),refused));
+    await t.test('no other wire framing',()=>assert.rejects(invoke('observe',frame.trim()),refused));
+    await t.test('observational result only',async()=>assert.deepEqual(await invoke('observe',frame),result));
+});
 
 async function assertDeleted(f, id, since) {
     const commands = assertTransaction(f, since, ['update', 'update', 'update', 'delete', 'update']);
@@ -443,6 +686,119 @@ async function assertDeleted(f, id, since) {
         assert.equal(state.operationId, id);
     }
 }
+
+async function mountedDelete(t, f, operations = f.operations) {
+    const { base, mount } = require('./helpers/rebuildOperationFixture');
+    const app = await mount(t, f.service, operations, f.Link, f.env);
+    const link = `${base}/links/${f.selected._id}`;
+    return { app,
+        preview: opts => app.send(`${base}/rebuild/preview`, { method: 'POST', body: { linkId: f.selected._id, remove: true }, ...opts }).result,
+        remove: (expectedPreview, opts) => app.send(link, { method: 'DELETE', body: { expectedPreview }, ...opts }).result,
+    };
+}
+
+for (const surface of ['MCP', 'mounted API key without journal headers']) test(`surface: ${surface} uses legacy L2TP DELETE`,
+    { timeout: 30000 }, async t => {
+        const f = await joinedFixture(t, { surface: true });
+        f.unprovedExitRuntime(true); // Refusal only if the new peer witness is invoked.
+        let opening, remove;
+        if (surface === 'MCP') {
+            t.mock.method(require('../rebuildService'), 'createRebuildService', () => f.service);
+            const flag = process.env.C3_REBUILD_ENABLED;
+            process.env.C3_REBUILD_ENABLED = 'true';
+            t.after(() => { if (flag === undefined) delete process.env.C3_REBUILD_ENABLED; else process.env.C3_REBUILD_ENABLED = flag; });
+            const { manageCascade } = require('../../mcp/tools/cascade');
+            const id = f.selected._id;
+            opening = (await manageCascade({ action: 'preview_remove', id })).preview;
+            remove = async expectedPreview => {
+                const reply = await manageCascade({ action: 'delete', id, expectedPreview });
+                assert.equal(reply.success, true, `${reply.code}: ${JSON.stringify(f.trace.map(({ action, code }) => [action, code]))}`);
+                return reply;
+            };
+        } else {
+            const api = await mountedDelete(t, f);
+            const opts = { session: 'api' };
+            opening = (await api.preview(opts)).body;
+            remove = async expectedPreview => {
+                const reply = await api.remove(expectedPreview, opts);
+                assert.equal(reply.status, 200, `${reply.body.error?.code}: ${JSON.stringify(f.trace.map(({ action, code }) => [action, code]))}`);
+                return reply.body;
+            };
+        }
+        assert.equal(opening?.allowed, true);
+        const since = f.commands.length;
+        const result = await remove(opening.previewId);
+        assert.equal(result.deleted, f.selected._id);
+        assert.equal(Object.hasOwn(result, 'deleteOutcome'), false);
+        assert.deepEqual(f.peerObservations, []);
+        assert.equal(f.staged.length, 6);
+        assert.ok(f.staged.every(row => !row.operationId));
+        for (const node of [f.first, f.second]) {
+            const published = f.trace.filter(row => row.node === node && row.action === 'publish-apply-profiles');
+            assert.equal(published.length, 1);
+            assert.equal(published[0].code, 0);
+            assert.equal(published[0].operationId, undefined);
+            assert.ok(f.trace.some(row => row.node === node && row.action === 'enable-xray-legacy'));
+        }
+        assert.ok(!f.commands.slice(since).some(x => x.collection === 'rebuild_operations'));
+        assert.deepEqual((await f.links()).map(row => String(row._id)), [f.survivor._id]);
+        assert.equal(await f.lockRow(), null);
+        for (const node of [f.first, f.second, f.exit]) for (const [label, path] of [['main', MAIN], ['bridge', BRIDGE]])
+            assert.equal(await f.read(node, path), f.after.get(`${node}/${label}`));
+    });
+
+for (const mode of ['selector save lost', 'before proof missing', 'after proof missing']) test(`surface: mounted journal DELETE ${mode}`,
+    { timeout: 30000 }, async t => {
+        const f = await joinedFixture(t, { surface: true });
+        let saves = 0, finished;
+        const operations = { ...f.operations, track(...args) {
+            const progress = f.operations.track(...args);
+            return { ...progress, async saveOrdinaryStages(rows) {
+                saves++;
+                const saved = await progress.saveOrdinaryStages(rows);
+                if (mode === 'selector save lost') {
+                    assert.equal(saved, true);
+                    throw Error('fixture: lost original journal selector ACK');
+                }
+                return saved;
+            }, finish(...args) { return (finished = progress.finish(...args)); } };
+        } };
+        const api = await mountedDelete(t, f, operations), opening = await api.preview(), id = randomUUID();
+        assert.equal(opening.status, 200);
+        assert.equal(opening.body.allowed, true, opening.body.error?.code);
+        const links = await f.links(), states = await f.states();
+        if (mode === 'before proof missing') f.unprovedExitRuntime(true);
+        if (mode === 'after proof missing') f.hotExitAfter();
+        const { status, body } = await api.remove(opening.body.previewId, { id });
+        const after = mode === 'after proof missing';
+        const code = after ? 'REBUILD_DELETE_OUTCOME_UNKNOWN' : mode === 'selector save lost'
+            ? 'REBUILD_ORDINARY_RECOVERY_BINDING_UNSAVED' : 'REBUILD_DELETE_RECOVERY_UNPROVED';
+        assert.equal(status, 409);
+        assert.equal(body.error.code, code);
+        assert.deepEqual([body.operationId, body.kind, body.deleteOutcome], [id, 'delete', after ? 'unknown' : 'not-dispatched']);
+        await finished;
+        const journal = (await api.app.poll(id)).body;
+        const { pathFor } = require('./helpers/rebuildOperationFixture');
+        const poll = await api.app.send(`${pathFor(id)}/delete`).result;
+        assert.deepEqual(await f.links(), links);
+        assert.deepEqual(await f.states(), states);
+        if (after) {
+            assert.equal(saves, 1);
+            assert.ok(f.peerObservations.includes('after'));
+            assert.equal(f.staged.length, 6);
+            assert.equal((await f.lockRow()).onlineDelete.operationId, id);
+            assert.equal(body.error.outcome, undefined);
+            assert.equal(poll.status, 404);
+            assert.equal(journal.status, 'unknown');
+        } else {
+            assert.equal(saves, mode === 'selector save lost' ? 1 : 0);
+            assert.deepEqual(f.staged, []);
+            assert.equal(await f.lockRow(), null);
+            assert.deepEqual([poll.status, poll.body], [200, { operationId: id, kind: 'delete', status: 'not-dispatched' }]);
+            assert.deepEqual([journal.status, journal.error], ['failed', 'refused']);
+            assert.equal(body.error.outcome, 'not-dispatched');
+        }
+    });
 
 test('emitted ordinary peer observer checks stock absence and the exact running profile',async t=>{
     const {spawnSync}=require('node:child_process');
@@ -559,6 +915,102 @@ test('original DELETE joins real DIRECT publication to one majority business tra
     await assertDeleted(f, id, since);
     assert.deepEqual(f.trace.filter(row=>row.action==='loadstate-bridge-not-found').map(x=>x.node).sort(),[f.first,f.second]);
 });
+
+for (const mode of ['acknowledged', 'retained', 'delete-ack-lost']) test(`online DELETE queued agent delta: ${mode}`,
+    { timeout: 30000 }, async t => {
+        const f = await joinedFixture(t), opening = await f.preview(), id = randomUUID(), since = f.commands.length;
+        assert.equal(opening.allowed, true);
+        const Node = require('../../models/hyNodeModel'), User = require('../../models/hyUserModel');
+        const sync = require('../syncService');
+        const nodeId = oid(f.second), node = await Node.findById(nodeId).lean();
+        const stale = { email: 'fixture-stale', id: syntheticUuid(90) };
+        const current = { email: 'fixture-current', id: syntheticUuid(91) };
+        await User.collection.insertMany([stale, current].map(delta => ({ userId: delta.email, xrayUuid: delta.id,
+            nodes: [nodeId], enabled: true })), majority);
+        const send = t.mock.method(sync, '_sendAgentRequest', async (observed, verb, path, delta) => {
+            assert.equal(String(observed._id), f.second);
+            assert.equal(verb, 'POST');
+            assert.equal(path, '/users');
+            return delta;
+        });
+        const stage = deferred(), resumeStage = deferred(), deleted = deferred(), reply = deferred();
+        f.beforeStage(async () => { stage.resolve(); await resumeStage.promise; });
+        const originalFind = f.lockStore.findOne;
+        const agentRead = deferred();
+        const find = t.mock.method(f.lockStore, 'findOne', async function (filter, options) {
+            if (options?.projection?.onlineDelete === 1) {
+                agentRead.resolve();
+                // Let a premature waiter see real persisted absence instead
+                // of accidentally refusing on the still-present row.
+                if (mode !== 'retained') await deleted.promise;
+            }
+            return originalFind.call(this, filter, options);
+        });
+        const originalDelete = f.lockStore.deleteMany;
+        const lockDelete = t.mock.method(f.lockStore, 'deleteMany', async function (filter, options) {
+            if (!filter.$expr || options?.session) return originalDelete.call(this, filter, options);
+            assert.equal(filter.$expr.$eq[1].$literal.onlineDelete?.operationId, id);
+            const ack = await originalDelete.call(this, filter, options);
+            assert.equal(ack.acknowledged, true);
+            assert.equal(ack.deletedCount, 1);
+            deleted.resolve();
+            await reply.promise;
+            if (mode === 'delete-ack-lost') throw Error('fixture: exact DELETE executed, original acknowledgement lost');
+            return ack;
+        });
+        const outcome = promise => promise.then(value => ({ value }), error => ({ error: error.code }));
+        if (mode === 'retained') f.failDelete();
+        const removal = outcome(f.remove(opening.previewId, id));
+        let queued, premature;
+        try {
+            assert.equal(await Promise.race([stage.promise.then(() => 'stage'), removal]), 'stage');
+            queued = [stale, current].map(delta => outcome(sync._agentRequest(node, 'POST', '/users', delta)));
+            await User.collection.updateOne({ userId: stale.email }, { $set: { nodes: [oid(f.exit)] } }, majority);
+            resumeStage.resolve();
+            if (mode !== 'retained') {
+                assert.equal(await Promise.race([deleted.promise.then(() => 'deleted'), removal]), 'deleted');
+                assert.equal(await f.lockRow(), null, 'native delete removed the row before its reply');
+                premature = await Promise.race([agentRead.promise.then(() => true),
+                    new Promise(resolve => setTimeout(() => resolve(false), 100))]);
+            }
+        } finally {
+            resumeStage.resolve();
+            deleted.resolve();
+            reply.resolve();
+            await removal;
+            if (queued) await Promise.all(queued);
+        }
+        const result = await removal;
+        const blocked = { error: 'REBUILD_AGENT_WRITER_BLOCKED' };
+        const reads = find.mock.calls.filter(call => call.arguments[1]?.projection?.onlineDelete === 1);
+        if (mode === 'acknowledged') {
+            assert.equal(result.value?.allowed, true);
+            await assertDeleted(f, id, since);
+            assert.deepEqual(await Promise.all(queued), [blocked, { value: current }]);
+            assert.deepEqual(send.mock.calls.map(call => call.arguments[3]), [current]);
+            assert.equal(reads.length, 2);
+        } else {
+            assert.ok(result.error, 'original DELETE never returned success');
+            assert.deepEqual(await Promise.all(queued), [blocked, blocked]);
+            assert.equal(send.mock.callCount(), 0);
+            assert.equal(reads.length, 0, 'no queued waiter read absence as authority');
+            if (mode === 'retained') {
+                assert.equal(result.error, 'REBUILD_DELETE_OUTCOME_UNKNOWN');
+                const row = await f.lockRow();
+                assert.equal(row?.onlineDelete?.operationId, id);
+                assert.equal(row.onlineDelete.drained, true);
+                assert.equal(row.onlineDelete.db, 'committing');
+                assert.equal(lockDelete.mock.callCount(), 0);
+                assert.equal((await f.links()).length, 2);
+            } else {
+                assert.equal(result.error, 'REBUILD_LOCK_RELEASE_UNCONFIRMED');
+                assert.equal(await f.lockRow(), null);
+                assert.equal(lockDelete.mock.callCount(), 1);
+                assert.equal((await f.links()).length, 1);
+            }
+        }
+        if (mode !== 'retained') assert.equal(premature, false, 'queued agent lease opened before exact delete ACK');
+    });
 
 test('unacknowledged selector stops the original DELETE before any staging or node mutation', {timeout:30000},async t=>{
     const f=await joinedFixture(t), opening=await f.preview();

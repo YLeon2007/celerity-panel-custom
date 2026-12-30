@@ -1419,6 +1419,9 @@ const accountProfileReceivers = new Map([
     // Ordinary Apply same-boot, DIRECT-only completion.
     ['1a25b25e3427228a8080b53706aa8213dae6eb91c0fcea95ee1780c215347902',
         'd63c3894d78f2268288a5bf101b4d9cac036ffadcac6d633555b297a70a5fe1a'],
+    // Same-boot foreign-terminal observation for the DELETE peer census.
+    ['54a7ad7af87686cbfc5cef52d285ede73b0863a3105530b23a03fdf53452dacb',
+        '02a2f008ce079ae48328332cda1612af2d5c188900484a791c1f1939e8c78c53'],
 ]);
 function supportsAccountProfileApply() {
     try {

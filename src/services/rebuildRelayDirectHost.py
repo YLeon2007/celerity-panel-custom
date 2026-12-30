@@ -6766,7 +6766,7 @@ def ordinary_return_bridge(backup, binding):
         return False
 
 
-def ordinary_staging_residue(path, own_stage):
+def ordinary_staging_residue(path, own_stage, *, profile_stages=False):
     journal = os.path.dirname(path)
     locations = (journal, os.path.dirname(MAIN), os.path.dirname(BRIDGE), SYSTEM,
                  os.path.dirname(ordinary_recovery_path()))
@@ -6775,6 +6775,9 @@ def ordinary_staging_residue(path, own_stage):
             for count, row in enumerate(rows):
                 need(count < 4096 and time.monotonic() < DEADLINE, 'IN_FLIGHT')
                 if row.name.startswith('.direct-') and (parent != journal or row.name != own_stage):
+                    return True
+                if profile_stages and any(parent == os.path.dirname(target)
+                        and row.name.startswith(os.path.basename(target) + '.rebuild-') for target in (MAIN, BRIDGE)):
                     return True
     return False
 
@@ -6907,35 +6910,46 @@ def inspect_ordinary_recovery(request, *, own_stage=None):
         return result('JOURNAL_RESIDUE')
     witness, witness_gen, value = ordinary_boot_receipt()
     if binding is None:
-        if not value or value.get('backupId') != token:
+        if witness is None:
             return result('NO_BOUND_OUTCOME')
-        if any(request[k] != value.get(k) for k in ('operationId', 'stageId')):
+        if value.get('backupId') != token:
+            return result('INSTALLATION_MISMATCH')
+        foreign = request['operationId'] != value.get('operationId')
+        if (foreign or request['stageId'] != value.get('stageId')) and not (
+                foreign and request['action'] == ORDINARY_APPLY_OBSERVE
+                and all(type(value.get(k)) is str and re.fullmatch(APPLY_UUID4, value[k]) for k in ('operationId', 'stageId'))):
             return result('OPERATION_MISMATCH')
         if boot() != value.get('boot') or installed_boot(backup) != value.get('boot'):
             return result('BOOT_CHANGED')
         state = value.get('state')
         if state not in ('applied', 'returned'):
-            return result('NO_BOUND_OUTCOME')
+            return result('JOURNAL_GENERATION')
         pinned_units = value.get('units')
         if state == 'applied' and (type(pinned_units) is not list or len(pinned_units) != 2):
-            return result('NO_BOUND_OUTCOME')
+            return result('JOURNAL_GENERATION')
         receipt_binding = value
         if state == 'returned':
             if type(value.get('preimage')) is not dict or set(value['preimage']) != set(ORDINARY_PREIMAGE_KEYS):
-                return result('NO_BOUND_OUTCOME')
+                return result('JOURNAL_GENERATION')
             receipt_binding = {**value, **value['preimage']}
         launch_proof = value.get('launchProof')
         if encode(value) != encode(ordinary_receipt(backup, receipt_binding, manifest, generation, state, pinned_units, launch_proof)):
-            return result('NO_BOUND_OUTCOME')
+            return result('JOURNAL_GENERATION')
         reason = (ordinary_applied_state(backup, pinned_units, launch_proof) if state == 'applied'
                   else ordinary_preimage_state(backup, receipt_binding))
         if reason:
             return result(reason)
         if state == 'returned' and not ordinary_return_bridge(backup, receipt_binding):
             return result('BRIDGE_TRANSITION_UNFENCED')
+        if foreign and ordinary_staging_residue(path, None, profile_stages=True):
+            return result('JOURNAL_RESIDUE')
         if (boot() != value['boot'] or remove_generation(path) != generation
                 or ordinary_boot_receipt()[:2] != (witness, witness_gen)):
             return result('JOURNAL_GENERATION')
+        # This receipt attests an idle host, not this operation. Only a
+        # separate, exact preimage observation can use it for a peer census.
+        if foreign:
+            return result('FOREIGN_TERMINAL_RECEIPT')
         return result('APPLIED_LOCALLY' if state == 'applied' else 'RETURNED_LOCALLY', 'completed')
     state = value.get('state')
     if state not in ('intent', 'pair', 'restart-attempt', 'restart-settled') or encode(value) != encode(ordinary_receipt(backup, binding, manifest, generation, state)):

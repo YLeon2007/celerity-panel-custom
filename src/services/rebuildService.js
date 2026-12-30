@@ -400,17 +400,29 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     if(bound){
                         if(['done','sending'].includes(phase)&&view?.state==='completed'&&view.reason==='APPLIED_LOCALLY')terminal='after';
                         if(phase==='sending'&&view?.state==='completed'&&view.reason==='RETURNED_LOCALLY')terminal='before';
-                        if(['ready','staged','prepared'].includes(phase)&&view?.reason==='NO_BOUND_OUTCOME')terminal='before';
-                    }else if(['ready','staged','done'].includes(phase))terminal=phase==='done'?'after':'before';
+                        if(['ready','staged','prepared'].includes(phase)&&view?.state==='stop'&&
+                            ['NO_BOUND_OUTCOME','FOREIGN_TERMINAL_RECEIPT'].includes(view.reason))terminal='before';
+                    }else if(['ready','staged','sending','done'].includes(phase))terminal=phase==='done'?'after':'before';
                     if(terminal){
-                        const expectation=row[terminal];
                         const transports=new Map(), bindings=new Map();
                         try{
                             await usingTransports(transports,async()=>{
                                 if(!bound){
                                     await openDeletePeer(card,transports,verify);
-                                    peerProof=await observeDeletePeer(transports.get(nodeId),expectation,terminal);
-                                    if(peerProof!==(terminal==='after'?row.peerAfter:row.peerBefore))throw unproved();
+                                    const transport=transports.get(nodeId);
+                                    if(phase==='sending'){
+                                        // No ACK pin exists yet. BEFORE must reproduce the original
+                                        // full witness; AFTER needs the stock runtime/chronology proof
+                                        // of the exact target. Neither observation may replay a send.
+                                        peerProof=await observeDeletePeer(transport,row.before,'before').catch(()=>undefined);
+                                        if(peerProof!==row.peerBefore){
+                                            terminal='after';
+                                            peerProof=await observeDeletePeer(transport,row.after,'after');
+                                        }
+                                    }else{
+                                        peerProof=await observeDeletePeer(transport,row[terminal],terminal);
+                                        if(peerProof!==(terminal==='after'?row.peerAfter:row.peerBefore))throw unproved();
+                                    }
                                     await verify();
                                     return;
                                 }
@@ -423,7 +435,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                                 await transport.verifyIdentity?.();
                                 await transport.checkActivation({readOnly:true,reattestRuntime:false});
                                 const main=await transport.read('main'), bridge=await transport.read('bridge');
-                                if(!main||profileDigest(main,bridge)!==expectation)throw unproved();
+                                if(!main||profileDigest(main,bridge)!==row[terminal])throw unproved();
                                 await check(nodeId,bindings.get(nodeId));
                                 await verify();
                             });
@@ -1279,6 +1291,9 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         const incidentPreview=req.incidentNodeId!==undefined;
         const advisoryLinkPreview=incidentPreview||req.ownLinkNodeId!==undefined;
         const exactRemoval=!retire&&exactRemovalRequest(req);
+        // MCP and headerless API DELETE keep the original writer. A requested
+        // journal is different from no journal, even if its save later fails.
+        const onlineDeleteRequest=exactRemoval&&!req.preview&&!req.acceptClientChanges?deleteRecoveryWriters.get(req):undefined;
         let applyOperationId=applyOperationIds.get(req);
         const publicationConfirmed=!retire&&!req.preview&&isCascadePublicationPreview(req);
         let cascadePlan, publicationEffects=false, publicationCommitted=false;
@@ -1461,7 +1476,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
         },reserveConfirmation?{reclaimHealthOrphan:false,allowStaleUnlock:false,ordinaryMembership:true}:
             req.reserveProposal!==undefined?{reclaimHealthOrphan:false,allowStaleUnlock:false}:
             req.ordinaryObservation||captureAppliedProfileScope||advisoryLinkPreview?{reclaimHealthOrphan:false,allowStaleUnlock:false}:(publicationConfirmed||membershipConfirmed||scopedConfirmed||exactRemoval&&!req.preview)?{allowStaleUnlock:false,ordinaryMembership:true,
-                ...(exactRemoval&&!req.preview&&!req.acceptClientChanges&&{onlineDelete:true})}:
+                ...(onlineDeleteRequest&&{onlineDelete:true})}:
             (serialEligible&&!req.preview)||ordinaryConfirmed?{allowStaleUnlock:false}:undefined),withNodes:(ids,fn)=>withNodes(ids,()=>{
                 require('./rebuildInFlight').noteNodes(ids);
                 return usingTransports(ordinaryTransports,()=>usingTransports(transports,fn));
@@ -3300,7 +3315,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                 try{saved=await stageWriters.get(req)(nodes)===true;}catch{}
                 if(!saved)throw fail('REBUILD_ORDINARY_RECOVERY_BINDING_UNSAVED');
             }}),
-            ...(exactRemoval&&!req.preview&&{async bindOnlineDelete({pairs,preimages,links}){
+            ...(onlineDeleteRequest&&{async bindOnlineDelete({pairs,preimages,links}){
                 if(!states.size||states.size!==bindings.size||[...states].some(([id,state])=>roles.get(id)!=='relay'||
                     !recoveryState(id,state,bindings.get(id))||!hasDirectLifecycle(state)))return;
                 const stages=[], nodes=[];
@@ -3339,11 +3354,11 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                     }
                 });
                 if(nodes.some(({nodeId})=>typeof transports.get(nodeId).stageOnlineDeletePair!=='function'))throw unproved();
-                const request=deleteRecoveryWriters.get(req), pin=onlineDeleteOwner(retainApply);
+                const pin=onlineDeleteOwner(retainApply);
                 let saved=false;
-                try{saved=!!pin&&uuid(request?.operationId)&&pairs.size<=16&&await request.save(stages)===true;}catch{}
+                try{saved=!!pin&&uuid(onlineDeleteRequest.operationId)&&pairs.size<=16&&await onlineDeleteRequest.save(stages)===true;}catch{}
                 if(!saved)throw fail('REBUILD_ORDINARY_RECOVERY_BINDING_UNSAVED');
-                deleteId=request.operationId;
+                deleteId=onlineDeleteRequest.operationId;
                 deleteStages=new Set(stages.map(stage=>stage.nodeId));
                 deleteWriter=await pin(Link.db,{operationId:deleteId,linkId:req.linkId,
                     linkVersion:linksDigest(links.filter(row=>row.active===true||row.rebuildDelete===true),keyRoot),

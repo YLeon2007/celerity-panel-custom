@@ -182,6 +182,66 @@ class OrdinaryApplyRecovery(fixture['RuntimeReattest']):
         self.boot = '12345678-1234-1234-1234-123456789abd'
         self.observe('stop', 'BOOT_CHANGED')
 
+    def test_recovery_foreign_applied_receipt_is_read_only_on_same_boot_and_install(self):
+        params, port = self.prepare(direct=True)
+        proof = self.direct_publish(params)
+        self.model_apply_main_restart(port)
+        self.elapsed = 3000000000
+        self.assertEqual(self.call('restart-apply-network', proof=proof)[0], 0)
+        self.assertEqual(self.call('finalize-apply-profiles', proof=proof)[0], 0)
+        self.physical(self.h['MAIN'] + '.rebuild-' + params['stageId'] + '.json').unlink(missing_ok=True)
+        self.physical(self.h['BRIDGE'] + '.rebuild-' + params['stageId'] + '.json').unlink(missing_ok=True)
+        self.observe('completed', 'APPLIED_LOCALLY')
+        for action in (RETURN, COMPLETE, RESTART):
+            self.observe('stop', 'OPERATION_MISMATCH', action=action, operationId=NEXT)
+        self.observe('stop', 'OPERATION_MISMATCH', stageId=NEXT)
+        self.observe('stop', 'FOREIGN_TERMINAL_RECEIPT', operationId=NEXT, stageId=NEXT)
+
+    def test_recovery_foreign_returned_receipt_requires_clean_staging_and_live_preimage(self):
+        params, _ = self.prepare()
+        self.cut(params, 'before-pair')
+        self.observe('stop', 'OPERATION_MISMATCH', operationId=NEXT)  # foreign pending
+        self.assertEqual(json.loads(self.call(RETURN, **self.selector)[1])['reason'], 'RETURNED_LOCALLY')
+        h = self.h
+        for target in (h['MAIN'], h['BRIDGE']):
+            self.physical(target + '.rebuild-' + params['stageId'] + '.json').unlink(missing_ok=True)
+        for residue in (h['MAIN'] + '.rebuild-' + NEXT + '.json', h['SYSTEM'] + '/.direct-' + '7' * 32):
+            with self.subTest(residue=residue):
+                self.put(residue, b'fixture abandoned stage', 0o600)
+                try:
+                    self.observe('stop', 'JOURNAL_RESIDUE', operationId=NEXT)
+                finally:
+                    self.physical(residue).unlink()
+        self.boot = '12345678-1234-1234-1234-123456789abd'
+        self.observe('stop', 'BOOT_CHANGED', operationId=NEXT)
+        self.boot = self.old_boot
+        current = self.units[h['X']]['InvocationID']
+        self.units[h['X']]['InvocationID'] = 'f' * 32
+        self.observe('stop', 'RUNTIME_CHANGED', operationId=NEXT)
+        self.units[h['X']]['InvocationID'] = current
+        self.observe('stop', 'FOREIGN_TERMINAL_RECEIPT', operationId=NEXT)
+
+    def test_recovery_unrelated_install_or_uncertain_receipt_is_not_absence(self):
+        params, _ = self.prepare()
+        self.observe('stop', 'NO_BOUND_OUTCOME')
+        self.cut(params, 'before-pair')
+        self.assertEqual(json.loads(self.call(RETURN, **self.selector)[1])['reason'], 'RETURNED_LOCALLY')
+        h = self.h
+        for target in (h['MAIN'], h['BRIDGE']):
+            self.physical(target + '.rebuild-' + params['stageId'] + '.json').unlink(missing_ok=True)
+        path = h['ordinary_recovery_path']()
+        _, _, receipt = h['ordinary_boot_receipt']()
+        for overrides, reason in [({'backupId': 'f' * 32}, 'INSTALLATION_MISMATCH'),
+                                   ({'state': 'intent'}, 'JOURNAL_GENERATION'),
+                                   ({'operationId': 'invalid'}, 'OPERATION_MISMATCH'),
+                                   ({'stageId': 'invalid'}, 'OPERATION_MISMATCH'),
+                                   ({'manifest': []}, 'JOURNAL_GENERATION')]:
+            with self.subTest(reason=reason, fields=list(overrides)):
+                self.put(path, h['encode']({**receipt, **overrides}), 0o600)
+                self.observe('stop', reason, operationId=NEXT)
+        self.put(path, h['encode']({}), 0o600)
+        self.observe('stop', 'INSTALLATION_MISMATCH', operationId=NEXT)
+
     def test_recovery_return_exact_old_bytes_and_only_manifest_and_receipt(self):
         params, _ = self.prepare()
         h = self.h
@@ -371,7 +431,7 @@ class OrdinaryApplyRecovery(fixture['RuntimeReattest']):
         self.model_apply_main_restart(port)
         self.assertEqual(self.call('restart-apply-network', proof=proof)[0], 0)
         old = h['write']
-        for site, reason in [('before', 'ORDINARY_TAIL_UNFENCED'), ('after', 'NO_BOUND_OUTCOME')]:
+        for site, reason in [('before', 'ORDINARY_TAIL_UNFENCED'), ('after', 'JOURNAL_GENERATION')]:
             def cut(path, *args, **kwargs):
                 if path == self.manifest_path:
                     if site == 'after':
@@ -396,7 +456,7 @@ class OrdinaryApplyRecovery(fixture['RuntimeReattest']):
         params, _ = self.prepare()
         self.cut(params, 'before-pair')
         self.cut_return('before-receipt')
-        self.observe('stop', 'NO_BOUND_OUTCOME', action=RETURN)
+        self.observe('stop', 'JOURNAL_GENERATION', action=RETURN)
 
     def test_recovery_cut_after_return_receipt_does_not_write_on_repeat(self):
         params, _ = self.prepare()
@@ -640,7 +700,7 @@ class OrdinaryApplyRecovery(fixture['RuntimeReattest']):
         finally:
             h['write'] = old
         self.assertEqual(h['ordinary_boot_receipt']()[:2], original)
-        self.observe('stop', 'NO_BOUND_OUTCOME')
+        self.observe('stop', 'JOURNAL_GENERATION')
         self.no_late_direct_effect(params['proof'])
 
     def test_recovery_direct_main_disabled_keeps_legacy_path(self):
@@ -697,7 +757,7 @@ class OrdinaryApplyRecovery(fixture['RuntimeReattest']):
         self.direct_publish(params)
         self.direct_successor(port)
         h, old = self.h, self.h['write']
-        for path, reason in ((self.manifest_path, 'LAUNCH_PROVED'), (h['ordinary_recovery_path'](), 'NO_BOUND_OUTCOME')):
+        for path, reason in ((self.manifest_path, 'LAUNCH_PROVED'), (h['ordinary_recovery_path'](), 'JOURNAL_GENERATION')):
             def cut(target, *args, **kwargs):
                 if target == path:
                     raise OSError('modeled pre-write cut')

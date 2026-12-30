@@ -84,4 +84,7 @@ function validPanelLifetime(pin) {
 }
 
 const panelLifetimePin = () => acquired?.identity;
-module.exports = { startPanelLifetime, panelLifetimePin, validPanelLifetime };
+// A DELETE can join startup's attempt without starting one itself. Failure
+// still means there is no lifetime pin, not that ordinary DELETE is disabled.
+const waitForPanelLifetime = () => acquisition?.catch(() => false);
+module.exports = { startPanelLifetime, waitForPanelLifetime, panelLifetimePin, validPanelLifetime };

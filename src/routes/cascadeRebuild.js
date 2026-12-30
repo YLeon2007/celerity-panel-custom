@@ -441,6 +441,7 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
             ?reserveSnapshotRefusalFor(e):undefined;
         // The coordinator reserves this code for a refusal before reserve activation.
         const restartRefusal=outcome.portalRestartApply&&code===portalRestartRequired;
+        const preDispatchDelete=kind==='delete'&&deleteRefusedBeforeDispatch(e,outcome.deleteInput);
         const markRefusal=projectMainDriftRefusal(rawCode,key=>t(key,lang));
         const markHandback=!!markRefusal&&mainMarkRefusedBeforeDispatch(e,outcome.deleteInput??outcome.applyInput);
         if(markHandback)outcome.noDispatchConfirmed=true;
@@ -451,11 +452,11 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
                 .replace('{nodes}',()=>prerequisite.names.join(lang==='zh-CN'?'、':', '))
             :t('network.relayReserve.identityRequired',lang)}:undefined)
             ??(restartRefusal?{code,outcome:'not-dispatched',message:operationErrorMessage(code,lang)}:undefined)
-            ??((kind==='apply'||kind==='delete')&&code==='REBUILD_ORDINARY_RECOVERY_BINDING_UNSAVED'?
+            ??((kind==='apply'||preDispatchDelete)&&code==='REBUILD_ORDINARY_RECOVERY_BINDING_UNSAVED'?
                 {code,outcome:'not-dispatched',message:t(kind==='delete'?'network.ordinaryApplyRecovery.deleteBindingUnsaved':
                     'network.ordinaryApplyRecovery.bindingUnsaved',lang)}:undefined)
-            ??(kind==='delete'&&code==='REBUILD_DELETE_RECOVERY_UNPROVED'?
-                {code,message:t('network.ordinaryApplyRecovery.deleteRecovery.peerPreflightUnproved',lang)}:undefined)
+            ??(preDispatchDelete&&code==='REBUILD_DELETE_RECOVERY_UNPROVED'?
+                {code,outcome:'not-dispatched',message:t('network.ordinaryApplyRecovery.deleteRecovery.peerPreflightUnproved',lang)}:undefined)
             ??(code===portalCoreUnsupported&&outcome.preview&&!outcome.removal&&req.path==='/rebuild/preview'
                 ?formatPortalCoreRefusal(e,lang):undefined)
             ??(code===ACCOUNT_EXIT_LAYOUT_LEGACY?{code,retryAllowed:false,
@@ -519,10 +520,10 @@ function routerForRebuild({env=process.env,service=createRebuildService({env}),L
         }
         const deleteOperation=outcome.deleteOperation;
         const deleteRefused=(outcome.removal&&markHandback)||(deleteOperation&&(outcome.applyStarted
-            ? outcome.removalRefusal||deleteRefusedBeforeDispatch(e,outcome.deleteInput) : code==='REBUILD_INVALID_REQUEST'||code==='REBUILD_PREVIEW_REQUIRED'));
+            ? outcome.removalRefusal||preDispatchDelete : code==='REBUILD_INVALID_REQUEST'||code==='REBUILD_PREVIEW_REQUIRED'));
         if(deleteOperation&&deleteRefused)deleteOperation.row.status='not-dispatched';
         if(kind==='delete')outcome.uncertain=outcome.applyStarted&&!deleteRefused&&
-            !outcome.removalRefusal&&!deleteRefusedBeforeDispatch(e,outcome.deleteInput)&&code!=='REBUILD_BUSY';
+            !outcome.removalRefusal&&!preDispatchDelete&&code!=='REBUILD_BUSY';
         if(kind==='apply')outcome.uncertain=outcome.applyStarted&&!outcome.applySelecting&&!outcome.rolledBack&&
             !outcome.noDispatchConfirmed&&outcome.applyRow?.status!=='not-dispatched'&&code!=='REBUILD_BUSY'&&
             !preview&&refusal?.outcome!=='not-dispatched';

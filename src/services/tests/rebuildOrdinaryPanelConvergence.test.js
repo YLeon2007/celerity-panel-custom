@@ -223,7 +223,8 @@ async function fixture(t, mongoPort) {
     }, () => clock);
     const trace = [], publications = new Map();
     const savedStages=new Map();
-    let saveAllowed=true, accountIntent=false, dropAction, beforeGate, cutBeforePublish=false, orphanWriter=false;
+    let saveAllowed=true, accountIntent=false, dropAction, beforeGate, beforeAccountCheck, afterRecoverySend,
+        cutBeforePublish=false, orphanWriter=false;
     let transactions = 0;
     const effects = { stage: 0, put: 0, invalidate: 0 };
     const snapshot = node => host(node, 'snapshot');
@@ -238,6 +239,7 @@ async function fixture(t, mongoPort) {
         }
         const result = await host(node, 'wire', wire);
         trace.push({ node, action: request.action, ...result });
+        if (request.action === 'complete-apply-recovery') await afterRecoverySend?.();
         if(request.action===dropAction){dropAction=undefined;throw new Error('fixture: dropped action response');}
         return result;
     };
@@ -342,6 +344,7 @@ async function fixture(t, mongoPort) {
         return { async findOne() { assert.ok(held); return null; } };
     } } }, assertNoRelayAccountIntent: async () => {
         // This shared guard also supports the read-only, non-locking journal.
+        await beforeAccountCheck?.();
         if(accountIntent)throw Object.assign(new Error('fixture: account intent'),{code:'REBUILD_L2TP_ACCOUNTS_BLOCKED'});
     },
     sync: { async _getUsersForNode() { return []; } }, cache: { async invalidateAllSubscriptions() { effects.invalidate++; } } });
@@ -381,6 +384,8 @@ async function fixture(t, mongoPort) {
             ...selector }));
     };
     return { first, second, exit, links, states, preview, apply, recover, host, snapshot, trace, effects, locks,panel,savedStages,reopen,
+        claims, beforeAccountCheck: fn => { beforeAccountCheck = fn; }, afterRecoverySend: fn => { afterRecoverySend = fn; },
+        setStoredLock: row => { held = row; },
         interruptBeforePublish:()=>{cutBeforePublish=true;}, orphanWriter:()=>{orphanWriter=true;},
         storedLock:()=>structuredClone(held), beforeGate:fn=>{beforeGate=fn;},
         refuseSave:()=>{saveAllowed=false;}, setAccountIntent:value=>{accountIntent=value;}, dropReply:action=>{dropAction=action;},
@@ -543,7 +548,7 @@ for (const [cut, peerApplied] of [['complete', false], ['return', true], ['retur
     }
     const superseded = await f.recover(cutNode, 'observe-apply-recovery', oldSelector);
     assert.equal(superseded.code, 0, superseded.stderr);
-    assert.deepEqual(JSON.parse(superseded.stdout), { state: 'stop', reason: 'OPERATION_MISMATCH' });
+    assert.deepEqual(JSON.parse(superseded.stdout), { state: 'stop', reason: 'FOREIGN_TERMINAL_RECEIPT' });
     for (const row of f.links) {
         assert.equal(row.status, 'deployed');
         assert.deepEqual(row.rebuildApplied, appliedLink(row));
@@ -668,6 +673,94 @@ for(const action of ['complete','return','restart'])test(`lost ${action} respons
     assert.equal(f.transactions,0);
 });
 
+async function pendingComplete(t) {
+    const f = await fixture(t), id = randomUUID(), opening = await f.preview();
+    await f.host(f.first, 'cut', 'complete');
+    await assert.rejects(f.apply(opening.previewId, id), { code: 'REBUILD_L2TP_APPLY_NETWORK_OUTCOME_UNKNOWN' });
+    const panel = f.reopen();
+    const offer = async () => (await panel.inspect(id, 'owner')).nodes.find(row => row.nodeId === f.first);
+    const ticket = await offer();
+    assert.equal(ticket.action, 'complete');
+    const act = (confirmation = ticket.confirmation, current = () => true) =>
+        panel.act(id, 'owner', f.first, 'complete', confirmation, async () => current(), current);
+    const sent = () => f.trace.filter(row => row.node === f.first && row.action === 'complete-apply-recovery');
+    return { f, opening, offer, act, sent };
+}
+
+for (const kind of ['health', 'Preview', 'Apply']) for (const point of ['before claim', 'before stdin', 'after dispatch'])
+    test(`ordinary recovery waiter: ${kind} arrives ${point}`, { timeout: 8000 }, async t => {
+        const { f, opening, act, sent } = await pendingComplete(t);
+        const enter = deferred(), leave = deferred();
+        const pause = () => { enter.resolve(); return leave.promise; };
+        const setHook = point === 'before claim' ? f.beforeAccountCheck :
+            point === 'before stdin' ? f.beforeGate : f.afterRecoverySend;
+        setHook(pause);
+        const original = act();
+        let waiter, waiterFinished = false;
+        try {
+            assert.equal(await Promise.race([enter.promise.then(() => 'entered'), original]), 'entered');
+            assert.equal(f.claims.size, point === 'before claim' ? 0 : 1);
+            assert.equal(sent().length, point === 'after dispatch' ? 1 : 0);
+            const request = kind === 'health' ? f.locks.runLinkHealth(() => 'health') :
+                kind === 'Preview' ? f.preview() : f.apply(opening.previewId);
+            waiter = request.then(value => { waiterFinished = true; return { value }; },
+                error => { waiterFinished = true; return { error: error.code }; });
+            await assert.rejects(f.locks.withOrdinaryRecoveryNode([f.second], () => assert.fail('new reader entered')),
+                { code: 'REBUILD_BUSY' });
+            assert.equal(waiterFinished, false);
+            assert.equal(f.storedLock(), undefined, 'waiter must not publish before recovery drains');
+            assert.ok(['CONFIRMATION_STALE', 'ACTION_ALREADY_CLAIMED'].includes((await act()).reason));
+            assert.equal(f.claims.size, point === 'before claim' ? 0 : 1);
+        } finally {
+            setHook(undefined);
+            leave.resolve();
+            await original;
+            await waiter;
+        }
+        const result = await original;
+        assert.deepEqual([result.state, result.reason], ['completed', 'APPLIED_LOCALLY']);
+        assert.equal(f.claims.size, 1);
+        assert.equal(sent().length, 1);
+        assert.equal((await act()).reason, 'ACTION_ALREADY_CLAIMED');
+        assert.equal(sent().length, 1);
+        if (kind === 'health') assert.deepEqual(await waiter, { value: 'health' });
+        else assert.ok((await waiter).value !== undefined || (await waiter).error !== 'REBUILD_BUSY');
+    });
+
+test('ordinary recovery waiter: clean pre-admission denial records no claim', { timeout: 8000 }, async t => {
+    const { f, offer, act, sent } = await pendingComplete(t);
+    const enter = deferred(), leave = deferred();
+    const active = f.locks.run(async () => { enter.resolve(); await leave.promise; });
+    try {
+        await enter.promise;
+        assert.equal((await act()).reason, 'WRITER_BUSY');
+        assert.equal(f.claims.size, 0);
+        assert.equal(sent().length, 0);
+    } finally { leave.resolve(); await active; }
+    const fresh = await offer();
+    assert.equal((await act(fresh.confirmation)).reason, 'APPLIED_LOCALLY');
+    assert.equal(f.claims.size, 1);
+    assert.equal(sent().length, 1);
+});
+
+test('ordinary recovery waiter: genuine singleton and final session loss still block stdin', { timeout: 8000 }, async t => {
+    const { f, offer, act, sent } = await pendingComplete(t);
+    f.beforeAccountCheck(() => f.setStoredLock({ _id: 'apply', token: randomUUID(), heartbeat: new Date(), allowStaleUnlock: false }));
+    assert.equal((await act()).reason, 'WRITER_BUSY');
+    assert.equal(f.claims.size, 0);
+    assert.equal(sent().length, 0);
+    f.setStoredLock(undefined);
+    f.beforeAccountCheck(undefined);
+    const fresh = await offer();
+    let current = true;
+    f.beforeGate(() => { current = false; });
+    const refused = await act(fresh.confirmation, () => current);
+    assert.deepEqual([refused.state, refused.reason], ['stop', 'OBSERVATION_UNPROVED']);
+    assert.equal(f.claims.size, 1);
+    assert.equal(sent().length, 0);
+    assert.equal((await act(fresh.confirmation)).reason, 'ACTION_ALREADY_CLAIMED');
+});
+
 for(const cut of ['before','intent','published'])test(`cold panel, ${cut}: exact DIRECT read after stock lock handling`,{timeout:30000},async t=>{
     const f=await fixture(t), id=randomUUID(), opening=await f.preview();
     if(cut==='before')f.interruptBeforePublish();
@@ -732,21 +825,25 @@ test('retained non-stale singleton never opens ordinary recovery even after one 
     assert.equal(f.trace.some(row=>row.action.endsWith('-apply-recovery')),false);
 });
 
-for(const method of ['run','runLinkHealth'])test(`${method} announcing after the final async read cannot overlap recovery stdin`, {timeout:30000}, async t=>{
+for(const method of ['run','runLinkHealth'])test(`${method} waits behind recovery after the final async read`, {timeout:30000}, async t=>{
     const f=await fixture(t), id=randomUUID(), opening=await f.preview();
     await f.host(f.first,'cut','complete');
     await assert.rejects(f.apply(opening.previewId,id),{code:'REBUILD_L2TP_APPLY_NETWORK_OUTCOME_UNKNOWN'});
     const panel=f.reopen(), offer=(await panel.inspect(id,'owner')).nodes.find(x=>x.nodeId===f.first);
-    let entered=false, writer;
+    let entered=false, sendsAtWriterEntry, writer;
+    const sends=()=>f.trace.filter(x=>x.action==='complete-apply-recovery');
     f.beforeGate(()=>{
-        writer=f.locks[method](async()=>{entered=true;});
+        writer=f.locks[method](async()=>{sendsAtWriterEntry=sends().length;entered=true;});
         assert.equal(entered,false);
+        assert.equal(sends().length,0);
     });
     const result=await panel.act(id,'owner',f.first,'complete',offer.confirmation);
-    assert.equal(result.reason,'WRITER_BUSY');
     await writer;
+    assert.equal(result.reason,'APPLIED_LOCALLY');
     assert.equal(entered,true);
-    assert.equal(f.trace.some(x=>x.action==='complete-apply-recovery'),false);
+    assert.equal(sendsAtWriterEntry,1,'writer entered before recovery drained');
+    assert.equal(sends().length,1);
     const cold=f.reopen();
-    assert.equal((await cold.inspect(id,'second')).nodes.find(x=>x.nodeId===f.first).reason,'ACTION_ALREADY_CLAIMED');
+    assert.equal((await cold.act(id,'second',f.first,'complete',offer.confirmation)).reason,'ACTION_ALREADY_CLAIMED');
+    assert.equal(sends().length,1);
 });

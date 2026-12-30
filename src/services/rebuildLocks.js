@@ -11,6 +11,7 @@ const { transactOnce } = require('./rebuildRelayInstallTransaction');
 const { createMongoOnlyLocks } = require('./rebuildMongoOnlyLocks');
 const inFlight = require('./rebuildInFlight');
 const {processPin,processGone,validIntent,sameProcess,unproved}=require('./rebuildOnlineDeleteRecovery');
+const {waitForPanelLifetime}=require('./rebuildDeletePanelLifetime');
 const deleteOwners=new WeakMap(), recoveringDeletes=new Set();
 const onlineDeleteOwner=retain=>deleteOwners.get(retain);
 const error = code => Object.assign(new Error(code), {code});
@@ -225,17 +226,20 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
     const sameDb = db => db?.collection(lockName) === store;
     const mongoOnlyLocks = createMongoOnlyLocks({ store, sameDb, releaseOrphanHealth,
         wrapWriter: (verify, work) => applyWriter.run({ sameDb, verify }, work) });
-    async function withIdlePathSource(nodeId, read) {
+    const ordinaryRecoveryScope = new AsyncLocalStorage();
+    async function withPathSource(nodeId, read, recovery = false) {
         const key = nodeKey(nodeId);
-        if (writerAdmissions || queues.has(key)) return;
+        if (writerAdmissions || queues.has(key) || (recovery && healthAdmissions)) return;
         const reader = enqueueNode(key, async () => {
             const owns = nodeLockVerifier(key);
-            const allowed = () => writerAdmissions === 0 && owns() && queues.get(key) === ticket;
+            // Writers drain this reader before they can enter. Waiting bars
+            // fresh readers but must not revoke an admitted recovery lease.
+            const allowed = recovery ? owns : () => writerAdmissions === 0 && owns() && queues.get(key) === ticket;
             if (!allowed()) return;
-            const owner = await store.findOne({ _id: rowId, healthOnly: { $ne: true } },
+            const owner = await store.findOne({ _id: rowId, ...(!recovery && { healthOnly: { $ne: true } }) },
                 { ...lockRead, projection: { _id: 1 } });
             if (owner !== null || !allowed()) return;
-            return read(allowed);
+            return recovery ? ordinaryRecoveryScope.run(allowed, () => read(allowed)) : read(allowed);
         });
         const ticket = queues.get(key);
         pathReaders.add(reader);
@@ -611,18 +615,24 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         let completed=false, retained=false, callbackResult, noDispatchProof, terminalProof, unreachableRecord, releaseNodeQueues;
         const retain=()=>{retained=true;};
         if(onlineDelete===true&&!row.allowStaleUnlock&&!health)deleteOwners.set(retain,async(db,input)=>{
-            const writer=processPin();
-            if(!sameDb(db)||!live||lost||retained||openingDelete||!validIntent(input)||!sameProcess(input.writer,writer)||
+            if(!sameDb(db)||!live||lost||retained||openingDelete||releaseNodeQueues||!validIntent(input)||!sameProcess(input.writer,processPin())||
                 input.drained||input.db!=='open'||input.recoverer||input.nodes.some(node=>node.phase!=='ready'))throw unproved();
             const owns=input.nodes.map(node=>nodeLockVerifier(node.nodeId));
+            const leases=input.nodes.map(node=>held.getStore()?.get(node.nodeId));
             const assert=()=>{if(!live||lost||retained||!owns.every(check=>check()))throw unproved();};
             assert();
+            if(leases.some(lease=>lease.handback))throw unproved();
             openingDelete=true;
             clearInterval(timer);
+            // End the local leases with their callbacks, but keep the queues
+            // closed until this owner receives the exact singleton delete ACK.
+            const handback=new Promise(resolve=>{releaseNodeQueues=resolve;});
+            for(const lease of leases)lease.handback=handback;
             try{
+                await waitForPanelLifetime();
                 await heartbeat;
                 assert();
-                deletePin=await writeDelete({...row,heartbeat:lastBeat},{...input,writer});
+                deletePin=await writeDelete({...row,heartbeat:lastBeat},{...input,writer:processPin()});
                 assert();
             }catch(error){retain();throw error;}
             const change=async(next,session)=>{
@@ -1059,8 +1069,8 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
     // and DIRECT rechecks the same stage under its exclusive host flock.
     async function withOrdinaryRecoveryNode(ids, work){
         const [id]=writerRoster(ids);
-        if(ids.length!==1||healthAdmissions)throw error('REBUILD_BUSY');
-        const reader=withIdlePathSource(id,allowed=>work(()=>healthAdmissions===0&&allowed()));
+        if(ids.length!==1)throw error('REBUILD_BUSY');
+        const reader=withPathSource(id,work,true);
         ordinaryRecoveryReaders.add(reader);
         try {
             const result=await reader;
@@ -1078,7 +1088,10 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
         } finally { healthAdmissions--; }
     },
         async ordinaryRecoveryIdle(nodeId){
-            return recoveryLocallyIdle(nodeId)&&await store.findOne({_id:rowId},{...lockRead,projection:{_id:1}})===null&&recoveryLocallyIdle(nodeId);
+            // The unscoped checks in the active recovery round-trip still
+            // require exact Mongo absence and the original live node lease.
+            const allowed = (nodeId === undefined && ordinaryRecoveryScope.getStore()) || (() => recoveryLocallyIdle(nodeId));
+            return allowed()&&await store.findOne({_id:rowId},{...lockRead,projection:{_id:1}})===null&&allowed();
         },
         withOrdinaryRecoveryNode,
         async ordinaryRecoveryBlock(){
@@ -1092,7 +1105,7 @@ function makeLocks(store=mongoStore(), clock=Date.now, {cutoverJournalDirectory=
                 return {reason:'STALE_UNLOCK_REQUIRED',unlockAt:+row.heartbeat+staleMs};
             return {reason:'RETAINED_LOCK'};
         },
-        runRestore:fn=>afterPathReaders(()=>runRestore(fn)),withIdlePathSource,status,unlock,releaseCutover,readInstallRecovery,assertAgentWriterAllowed,
+        runRestore:fn=>afterPathReaders(()=>runRestore(fn)),withIdlePathSource:(id,read)=>withPathSource(id,read),status,unlock,releaseCutover,readInstallRecovery,assertAgentWriterAllowed,
         withMainCutoverRecovery,withMembershipRecovery,withOnlineDeleteRecovery,membershipActive:id=>activeMembership.has(id), resolveMongoOnly:mongoOnlyLocks.resolve};
 }
 const assertAgentWriterAllowed = async nodeId => makeLocks().assertAgentWriterAllowed(nodeId);

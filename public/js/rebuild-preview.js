@@ -912,9 +912,18 @@
         if (status === 409 && report?.error?.code === refusal?.code && removalRefusalCodes.has(refusal?.code)) return refusal;
     }
 
+    function deleteRecoveryRefusal(status, data) {
+        const code = data?.error?.code;
+        if (status === 409 && data?.kind === 'delete' && isOperationId(data.operationId) && data.deleteOutcome === 'not-dispatched' &&
+            data.error?.outcome === 'not-dispatched' &&
+            ['REBUILD_ORDINARY_RECOVERY_BINDING_UNSAVED', 'REBUILD_DELETE_RECOVERY_UNPROVED'].includes(code)) return code;
+    }
+
     function describeRemovalFailure(status, report, lookupNode = () => null) {
         const labels = window._networkRebuildPreviewI18n;
         const copy = labels?.linkRemoval;
+        const recovery = fixedLabel(copy?.recoveryRefusals, deleteRecoveryRefusal(status, report));
+        if (recovery) return { message: recovery, title: labels.refused };
         const refusal = typedRemovalRefusal(status, report);
         if (!refusal) {
             if (status === 409 && (report?.error?.code === 'REBUILD_PREVIEW_CHANGED' || report?.error?.code === 'REBUILD_CLIENT_CHANGE')) {
@@ -1607,7 +1616,7 @@
         const knownConflict = data.error && !Object.hasOwn(data.error, 'removalRefusal') &&
             ['REBUILD_PREVIEW_CHANGED', 'REBUILD_LINK_CHANGED', 'REBUILD_EXIT_IN_USE', 'REBUILD_CLIENT_CHANGE',
                 'REBUILD_CONFLICTING_LINK_LIFECYCLE'].includes(code);
-        if (status === 409 && (typedRemovalRefusal(status, data) || knownConflict) || status === 400 && code === 'REBUILD_INVALID_REQUEST' ||
+        if (status === 409 && (typedRemovalRefusal(status, data) || knownConflict || deleteRecoveryRefusal(status, data)) || status === 400 && code === 'REBUILD_INVALID_REQUEST' ||
             status === 404 && code === 'REBUILD_LINK_NOT_FOUND' || status === 428 && code === 'REBUILD_PREVIEW_REQUIRED') return 'failed';
     }
 
