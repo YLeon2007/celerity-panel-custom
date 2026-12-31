@@ -326,6 +326,13 @@ class Scenario:
         need(remain>0,'BUDGET')
         return remain
 
+    def wait_for_traffic(self):
+        # Wait before reading the Xray generation that the probes must match.
+        pause=scaled(8)
+        need(self.gate()>=pause,'BUDGET')
+        time.sleep(pause)
+        self.gate()
+
     def point(self,label,kind,op,effect,*,state=None):
         self.gate(); start=time.monotonic_ns() if state is None else int(state['readNs'][0])
         need(len(self.pins)<len(self.steps) and self.steps[len(self.pins)]==label, 'STEP_ORDER')
@@ -337,7 +344,7 @@ class Scenario:
         for lane in LANES if form(label) in PROBE_STEPS else ():
             before=time.monotonic_ns()
             try:
-                datum=self.sample(roster,lane,uuid4().hex,min(self.end,time.monotonic()+min(scaled(12),self.gate())))
+                datum=self.sample(roster,lane,uuid4().hex,min(self.end,time.monotonic()+min(scaled(9),self.gate())))
             except RuntimeError as exc:
                 if str(exc) in ('SIMPLE_FORK_TRAFFIC_SUBSCRIBER_ROUTE','SIMPLE_FORK_TRAFFIC_FLOW_TAG_PEER',
                                 'SIMPLE_FORK_TRAFFIC_INSERT_PPP_CARRIER'):
@@ -410,6 +417,7 @@ class Scenario:
             raise
         finally:
             cancel_dispatch(send,thread,min(self.end,cut_end),primary)
+        self.wait_for_traffic()
         after=wire.observe(kind,op)
         require_retained(after)
         wire.confirm_cut(kind,op,kill=cut,journal=j,after=after)
@@ -441,6 +449,7 @@ class Scenario:
             if action['action']!='restart':
                 break
         need(actions[-1]['action']!='restart','NODE_ACTION_UNSETTLED')
+        self.wait_for_traffic()
         self.point(kind+'-action',kind,op,dict(actions=actions,seen=seen,unlock=unlock))
         receipt=wire.release(kind,op,report)
         self.point(kind+'-released',kind,op,{'release':receipt})
@@ -452,6 +461,7 @@ class Scenario:
         except RuntimeError:
             raise RuntimeError('FIVE_RECOVERY_RECEIPT_LOST') from None
         ack(reply,kind,second.operation_id,'succeeded')
+        self.wait_for_traffic()
         post=wire.settle(kind,second.operation_id)
         self.point(kind+'-settled',kind,second.operation_id,{'ack':reply},state=post)
         return second.operation_id

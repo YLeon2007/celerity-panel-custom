@@ -606,9 +606,26 @@ class JoinedRecovery(unittest.TestCase):
                 self.check_host(dict(case, bookSha256=book_pin), root, bad_evidence, kind)
             with self.assertRaisesRegex(RuntimeError, 'FIVE_RECOVERY_CASE'):
                 self.check_host(case, root, evidence, 'delete' if kind == 'apply' else 'apply')
+            return scenario
 
     def test_apply_cut_unlock_return_and_fresh_apply(self):
-        self.prove_case('apply', ['draft', 'dispatch', 'unlock', 'return', 'dispatch'])
+        waits = []
+
+        def sleep(seconds):
+            if seconds < 1:  # Keep the existing short polling sleeps real.
+                time.sleep(seconds)
+            else:
+                waits.append((seconds, time.monotonic_ns()))
+
+        clock = SimpleNamespace(monotonic=time.monotonic, monotonic_ns=time.monotonic_ns, sleep=sleep)
+        with patch.object(recovery, 'time', clock):
+            scenario = self.prove_case('apply', ['draft', 'dispatch', 'unlock', 'return', 'dispatch'])
+        self.assertEqual([seconds for seconds, _ in waits], [recovery.scaled(8)] * 3)
+        for label, (_, waited) in zip(('apply-down', 'apply-action', 'apply-settled'), waits):
+            i = scenario.steps.index(label)
+            previous, sampled = (scenario.local[pin] for pin in scenario.pins[i-1:i+1])
+            self.assertLessEqual(previous['atNs'][1], waited, label)
+            self.assertLessEqual(waited, int(sampled['state']['readNs'][0]), label)
 
     def test_delete_cut_restart_complete_release_and_fresh_delete(self):
         self.prove_case('delete', ['dispatch', 'restart', 'complete', 'release', 'dispatch'])
