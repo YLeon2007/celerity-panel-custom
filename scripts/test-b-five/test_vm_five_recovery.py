@@ -122,7 +122,7 @@ def modeled_book(kind='apply'):
             effect={'ack':dict(operationId=op,kind=label.split('-')[0],status='succeeded')}
         traffic=[]
         for j,lane in enumerate(recovery.LANES if phase in recovery.PROBE_STEPS else ()):
-            path=['R1','B'] if lane=='ppp' else ['P','R1','A' if lane=='geo' and not is_final_delete else 'B']
+            path=['R1','B'] if lane=='ppp' else ['P','R1','A' if lane=='geo' and not label.startswith('delete-') else 'B']
             nonce=f'{i*3+j:032x}'
             proof=dict(path=path, origin=dict(nonce=nonce,gateway=path[-1]), tlsSha256=h,
                        access={r:[['event']] if r in path else [] for r in ('P','R1','R2','A','B')},

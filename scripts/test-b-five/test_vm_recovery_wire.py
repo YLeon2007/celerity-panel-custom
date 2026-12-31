@@ -30,7 +30,7 @@ const id = n => String(n).padStart(24,'0');
 const uuid = n => `00000000-0000-4000-8000-${String(n).padStart(12,'0')}`;
 const [p,r,a,b] = ['portal','relay','bridge','bridge'].map((cascadeRole,i)=>({_id:id(i+1),cascadeRole,
     name:`synthetic-${i}`,type:'xray',active:true,ip:`192.0.2.${i+1}`,port:24443,
-    xray:{inboundTag:`client-${i}`,transport:'tcp',security:'none',apiPort:23000+i}}));
+    xray:{inboundTag:`client-${i}`,transport:'tcp',security:'none',apiPort:23000+i,accessLogs:{enabled:true}}}));
 const edge = (n,source,target,geoRouting) => ({_id:id(20+n),portalNode:source._id,bridgeNode:target._id,
     tunnelPort:25100+n,tunnelUuid:uuid(n),_rebuildVless:syntheticTunnelSettings(n),mode:'reverse',
     priority:geoRouting?100:50,active:true,...(geoRouting&&{geoRouting})});

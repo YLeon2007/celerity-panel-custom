@@ -293,7 +293,9 @@ class Model:
         assert time.monotonic() < deadline
         expected = [[listen, dial, port, lid[-8:]] for dial, listen, port, lid in EDGES if self.geo or lid != TARGET]
         assert roster == expected
-        path = ['R1', 'B'] if lane == 'ppp' else ['P', 'R1', 'A' if self.geo and lane == 'geo' else 'B']
+        # P is published before R1, so an interrupted DELETE already sends Geo to B.
+        via_a = lane == 'geo' and self.geo and not (self.kind == 'delete' and self.original)
+        path = ['R1', 'B'] if lane == 'ppp' else ['P', 'R1', 'A' if via_a else 'B']
         if self.fault == 'direct-path' and self.signals and lane == 'geo':
             path = ['P', 'B']
         self.probes.append((lane, nonce, tuple(path), self.panel_alive))

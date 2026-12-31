@@ -38,8 +38,9 @@ class RecoveryAdmissionTests(unittest.TestCase):
             self.assertEqual(admission._slot(source), MODE)
         self.assertNotIn(MODE, admission.RETRY_SCHEMAS)
         self.assertEqual(admission.RECOVERY_SLOTS,launcher.VM_FIVE_RECOVERY)
-        self.assertEqual(admission._slot(admission._source('a'*40,'b'*40,'vm','five-recovery-delete')),
-                         'five-recovery-delete')
+        for pair, slot in ((('a'*40,'b'*40),'five-recovery-delete-retry'),
+                           ((admission.RECOVERY_DELETE,admission.RECOVERY_DELETE_TREE),'five-recovery-delete')):
+            self.assertEqual(admission._slot(admission._source(*pair,'vm','five-recovery-delete')),slot)
         with self.assertRaisesRegex(admission.Refusal,'FIVE_SOURCE'):
             admission._source('a'*40,'b'*40,'vm','five-recovery')
 
@@ -158,6 +159,27 @@ class RecoveryAdmissionTests(unittest.TestCase):
         self.assertNotIn('fiveRecovery', guest.activation_args(old, manifest))
         with self.assertRaisesRegex(RuntimeError, 'FIVE_RECOVERY_SCOPE'):
             guest.activation_args(new, manifest)
+
+    def test_interrupted_delete_reads_each_side_of_the_geo_link_from_its_own_profile(self):
+        import vm_fork_traffic as traffic
+        wires = [['P','R1',25101,'1'*8],['R1','B',25102,'2'*8],['R1','A',25103,'3'*8]]
+        def conn(port, short):
+            return dict(protocol='vless',port=port,tag='rebuild-rp-conn-'+short,
+                        settings=dict(clients=[dict(reverse=dict(tag='rebuild-rp-egress-'+short))]))
+        def dial(role, port, short):
+            return dict(protocol='vless',tag='rebuild-rp-dial-'+short,settings=dict(address=traffic.ADDRESSES[role],port=port,
+                        reverse=dict(tag='rebuild-rp-ingress-'+short)))
+        def ports(role, inbounds, outbounds):
+            config = dict(inbounds=inbounds,outbounds=outbounds)
+            rows = traffic.project_profile(config,role,traffic.recovery_profile_wires(config,role,wires))
+            return [row[0] for row in rows[0]],[row[1] for row in rows[1]]
+        up = dial('P',25101,'1'*8)
+        self.assertEqual(ports('R1',[conn(25102,'2'*8),conn(25103,'3'*8)],[up]),([25102,25103],[25101]))
+        self.assertEqual(ports('R1',[conn(25102,'2'*8)],[up]),([25102],[25101]))
+        self.assertEqual(ports('A',[],[dial('R1',25103,'3'*8)]),([],[25103]))
+        self.assertEqual(ports('A',[],[]),([],[]))
+        with self.assertRaises(traffic.Refused):
+            ports('R1',[conn(25102,'2'*8),conn(25109,'9'*8)],[up])
 
     def test_guest_enables_real_recovery_probe_without_exercise_traces(self):
         with tempfile.TemporaryDirectory(prefix='five-recovery-probe-model-') as directory, ExitStack() as stack:

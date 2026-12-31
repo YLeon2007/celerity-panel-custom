@@ -155,7 +155,7 @@ def check_state(row):
          literal('[1-9][0-9]{0,20}',r.get('startTicks')) and literal(SHA,r.get('profileSha256')),'XRAY_SHAPE')
 
 
-def check_traffic(rows, xray, read_end):
+def check_traffic(rows, xray, read_end, geo):
     need(type(rows) is list and len(rows)==3,'TRAFFIC_ROSTER')
     last = read_end
     nonces = set()
@@ -165,7 +165,7 @@ def check_traffic(rows, xray, read_end):
              timed(row['atNs']) and last<=row['atNs'][0] and type(row['proof']) is dict,'TRAFFIC_SHAPE')
         nonces.add(row['nonce'])
         last = row['atNs'][1]
-        path_guard(lane,row['proof'].get('path'),xray['geoListener'])
+        path_guard(lane,row['proof'].get('path'),geo)
         orig = row['proof'].get('origin',{})
         need(orig.get('nonce')==row['nonce'] and orig.get('gateway')==row['proof']['path'][-1] and
              literal(SHA,row['proof'].get('tlsSha256')) and
@@ -194,7 +194,9 @@ def validate_proof(row):
     times = wire_ns(row['state']['readNs'])
     last = times[1]
     if form(row['label']) in PROBE_STEPS:
-        last = check_traffic(row['traffic'],row['state']['xray'],last)
+        # DELETE publishes P first, so Geo already uses the default exit before R1 restarts.
+        geo = 'absent' if row['label'].startswith('delete-') else row['state']['xray']['geoListener']
+        last = check_traffic(row['traffic'],row['state']['xray'],last,geo)
     else:
         need(row['traffic']==[], 'TRAFFIC_ROSTER')
     need(row['atNs'][0]<=times[0] and last<=row['atNs'][1],'STEP_ORDER')
@@ -339,7 +341,8 @@ class Scenario:
         status=self.wire.observe(kind,op) if state is None else state
         if form(label) in ('down','restarted') or label=='delete-action':
             require_retained(status)
-        roster=self.wires if status['xray']['geoListener']=='main' else [r for r in self.wires if r[:2]!=['R1','A']]
+        # Until the final DELETE, A must still run with its own Geo link.
+        roster=self.wires if label!='delete-settled' else [r for r in self.wires if r[:2]!=['R1','A']]
         samples=[]
         for lane in LANES if form(label) in PROBE_STEPS else ():
             before=time.monotonic_ns()

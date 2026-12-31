@@ -1106,7 +1106,8 @@ class Wire:
                 # sniffing hint on P. Default exit and protected inputs stay.
                 require(deltas({'main':(('inbounds',),)}), 'PREVIEW_DELETE_PORTAL_DELTA')
             elif n['nodeId']==self.geo_id:
-                require(deltas({'bridge':(('outbounds','routing'),)}), 'PREVIEW_DELETE_GEO_DELTA')
+                # With access logs on, the idle BRIDGE also drops its log target.
+                require(deltas({'bridge':(('outbounds','routing'),('log','outbounds','routing'))}), 'PREVIEW_DELETE_GEO_DELTA')
             else:
                 require(deltas({}), 'PREVIEW_DELETE_PEER_CHANGE')
             require(n['nodeId']==self.node_id or 'transitListeners' not in n, 'PREVIEW_PEER_LISTENER')

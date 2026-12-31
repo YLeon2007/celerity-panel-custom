@@ -761,6 +761,15 @@ def recovery_wires(wires):
         {('P','R1'),('R1','B'),('R1','A')}, {('P','R1'),('R1','B')})
 
 
+def recovery_profile_wires(config, role, wires):
+    # A cut DELETE can leave the Geo link on one side only.
+    geo = [r for r in wires if r[:2]==['R1','A']]
+    if role not in ('R1','A') or not geo:
+        return wires
+    rows, kind = (config['inbounds'],'conn') if role=='R1' else (config['outbounds'],'dial')
+    return wires if any(r.get('tag')==f'rebuild-rp-{kind}-{geo[0][3]}' for r in rows) else [r for r in wires if r not in geo]
+
+
 def insert_refs(config, role, wires):
     permitted = {f'rebuild-rp-{kind}-{suffix}' for a,b,_,suffix in wires
                  for kind in (('conn','egress') if a==role else ('dial','ingress') if b==role else ())}
@@ -1120,7 +1129,7 @@ def snapshot(role, end, offset=None, login=None, *, wires, phase=None, insert_pp
     raw, meta = readfile(profile, 4*1024*1024); config = decode(raw)
     runtime = r2_runtime(pid,profile,meta,end) if role == 'R2' and phase is not None else None
     need(config['log'].get('access') == LOG and config['log'].get('loglevel') != 'none', 'STOCK_ACCESS_UNAVAILABLE')
-    inbound,outbound = project_profile(config,role,wires)
+    inbound,outbound = project_profile(config,role,recovery_profile_wires(config,role,wires) if recovery else wires)
     if role == 'R2' and phase == 'baseline':
         # Stock relay Setup starts MAIN even though no reserve links exist.
         need(not inbound and not outbound, 'RESERVE_XRAY_PHASE')

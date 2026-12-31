@@ -52,6 +52,10 @@ ORIGINAL_INSERT_SPEND_SHA256 = '1f456112b54a6ea1c9b9b42d23ecbd3b50fa078997424907
 RETRY_INSERT = '16e3d10d25e95341ef727f23ed78ac2c0fb017d0'
 RETRY_INSERT_TREE = 'fde963370076c672f432d6ff9dc027444d6cf3c7'
 RETRY_INSERT_SPEND_SHA256 = '398885bedf42c4d3dfbc27988f81871f2d11b46a5785c092ddbb3c5a037b75f7'
+RECOVERY_DELETE_RETRY_SLOT = 'five-recovery-delete-retry'
+RECOVERY_DELETE = 'c7ca3bead4ebe30ba92699e45666511644cc1e64'
+RECOVERY_DELETE_TREE = '7aab3dc304642ed21ec4fb25cd09f7795739893c'
+RECOVERY_DELETE_SPEND_SHA256 = 'ec7dcbd5c70fbfd308d4c5ccc882ad07cca445cc9be52f31c86aa204e00859ab'
 PREVIOUS_PIN = 'previousSpendSha256'
 PREVIOUS_RETRY_PIN = 'previousRetrySpendSha256'
 RETRY_SCHEMAS = {
@@ -59,6 +63,7 @@ RETRY_SCHEMAS = {
     CENSUS_RETRY_SLOT: (3, (PREVIOUS_PIN, PREVIOUS_RETRY_PIN)),
     INSERT_RETRY_SLOT: (2, (PREVIOUS_PIN,)),
     INSERT_FINAL_SLOT: (3, (PREVIOUS_PIN, PREVIOUS_RETRY_PIN)),
+    RECOVERY_DELETE_RETRY_SLOT: (2, (PREVIOUS_PIN,)),
 }
 RECEIPT_FIELDS = {'version', *SOURCE_FIELDS, 'approvalSha256', 'inputsSha256', 'pid', 'start', 'boot', 'nonce'}
 
@@ -174,6 +179,8 @@ def _source(commit, tree, backend, exercise):
 
 def _slot(source):
     exercise = source['exercise']
+    if exercise == 'five-recovery-delete' and source['commit'] != RECOVERY_DELETE:
+        return RECOVERY_DELETE_RETRY_SLOT
     if exercise in RECOVERY_SLOTS:
         return exercise
     if exercise == INSERT_SLOT:
@@ -223,6 +230,11 @@ def _previous(directory, approval):
     if slot not in RETRY_SCHEMAS:
         return
     original = approval.document[PREVIOUS_PIN]
+    if slot == RECOVERY_DELETE_RETRY_SLOT:
+        _need(original == RECOVERY_DELETE_SPEND_SHA256, 'FIVE_PREVIOUS_SPEND_MISMATCH')
+        _check_predecessor(directory, 'five-recovery-delete', 1, RECOVERY_DELETE, RECOVERY_DELETE_TREE,
+                           RECOVERY_DELETE_SPEND_SHA256, {}, exercise='five-recovery-delete')
+        return
     if slot in (INSERT_RETRY_SLOT, INSERT_FINAL_SLOT):
         # MAIN cannot authorize another original receipt, even with a matching digest.
         _need(original == ORIGINAL_INSERT_SPEND_SHA256, 'FIVE_PREVIOUS_SPEND_MISMATCH')
