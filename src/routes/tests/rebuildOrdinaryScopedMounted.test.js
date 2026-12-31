@@ -160,7 +160,9 @@ for (const scenario of ['unique', 'unique non-anchor', 'ambiguous', 'drifted']) 
         assert.equal(next.status, 200);
         assert.equal(next.body.previewId, undefined, 'advisory Preview cannot issue a confirmation ticket');
         assert.equal(next.body.acceptClientChanges, undefined);
-        const foreign = await app.send(`${base}/rebuild/preview`, { method: 'POST', body: observation, session: 'other' }).result;
+        const { body: { csrfToken } } = await app.send(`${base}/rebuild/csrf-token`).result;
+        assert.equal(typeof csrfToken, 'string');
+        const foreign = await app.send(`${base}/rebuild/preview`, { method: 'POST', body: observation, session: 'other', csrf: csrfToken }).result;
         assert.equal(foreign.status, 403, 'the current session cannot reuse a former session’s CSRF');
         const changed = await app.send(`${base}/rebuild/preview`, { method: 'POST', body: { ...observation, linkId: GEO_EDGE } }).result;
         assert.deepEqual([changed.status, changed.body.error.code], [409, 'REBUILD_LINK_CHANGED']);

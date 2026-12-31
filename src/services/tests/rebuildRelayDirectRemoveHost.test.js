@@ -278,6 +278,8 @@ if scenario.startswith('xtls-'):
     xtls_inode = xtls.stat().st_ino
     units[X].update(DropInPaths=str(xtls), ExecStart=f"{{ path={h['XRAY']} ; argv[]={start} ; ignore_errors=no ; "
                                                    'start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }')
+    if scenario == 'xtls-apply-remove':
+        units[B] = dict(units[NET])  # No BRIDGE unit exists before the first Apply.
     def proc_cmdline(path, mode):
         if path in ('/etc/machine-id', '/proc/net/udp', '/proc/net/udp6'):
             return open_fixture(path, mode)
@@ -286,7 +288,20 @@ if scenario.startswith('xtls-'):
     def realpath(path):
         assert path == '/proc/' + units[X]['MainPID'] + '/exe'
         return h['XRAY']
+    owners = {}  # Group of a profile created by Apply; the fixture itself is unprivileged.
     class XtlsOS(FixtureOS):
+        def fchown(self, fd, uid, gid):
+            if gid == 0: return super().fchown(fd, uid, gid)
+            assert (uid, gid) == (0, h['pwd'].getpwnam('nobody').pw_gid)
+            assert os.readlink('/proc/self/fd/' + str(fd)).startswith(str(Path(h['BRIDGE']).parent) + '/')
+            owners[os.fstat(fd).st_ino] = gid
+        def owned(self, value):
+            if getattr(value, 'st_ino', None) in owners: value.st_gid = owners[value.st_ino]
+            return value
+        def fstat(self, fd): return self.owned(super().fstat(fd))
+        def stat(self, path, *args, **kw):
+            value = super().stat(path, *args, **kw)
+            return self.owned(value) if kw.get('dir_fd') is not None else value
         path = types.SimpleNamespace(realpath=realpath, **{k: getattr(os.path, k) for k in
                                      ('split', 'basename', 'lexists', 'join', 'dirname')})
     h.update(xray_argv=lambda info, path=h['MAIN']: original_xray_argv(info, path), os=XtlsOS(), open=proc_cmdline)
@@ -1255,14 +1270,43 @@ if scenario.startswith('xtls-'):
     apply_proof = json.loads(a[1])['proof']
     assert xtls_wire('prepare-apply-network') == a
     assert xtls_wire('verify-apply-network', proof=apply_proof) == a
+    # The panel always publishes the staged pair before the restart. Without a
+    # publication the same proof is not restart authority.
+    unpublished = snapshot()
+    refused = xtls_wire('restart-apply-network', proof=apply_proof)
+    assert refused[:2] == (70, '') and refused[2].strip() == 'DIRECT_ROLLBACK_DRIFT', refused
+    assert not changes and snapshot() == unpublished
+    stage = '11111111-1111-4111-8111-111111111111'
+    staged = dict(main=Path(P['main']).read_bytes(), bridge=h['encode'](dict(inbounds=[], outbounds=[], routing=dict(rules=[]))))
+    for key, data in staged.items():
+        leaf = Path(h[key.upper()] + '.rebuild-' + stage + '.json')
+        leaf.write_bytes(data)
+        leaf.chmod(0o600)
+    published = xtls_wire('publish-apply-profiles', proof=apply_proof, nodeId=req['nodeId'], stageId=stage, bridgeUnit='unused',
+                          profiles={key: h['digest'](data) for key, data in staged.items()})
+    assert published[0] == 0 and not published[2] and not changes, published
+    apply_proof = json.loads(published[1])['proof']
+    for key in staged:
+        Path(h[key.upper()] + '.rebuild-' + stage + '.json').unlink()
     xtls.write_bytes(xtls_bytes + b'Environment=FOREIGN=1\n')
     drifted = snapshot()
     assert xtls_wire('restart-apply-network', proof=apply_proof) == (70, '', 'DIRECT_XRAY_DROPIN_UNSUPPORTED\n')
     assert not changes and snapshot() == drifted
     xtls.write_bytes(xtls_bytes)
-    assert xtls_wire('restart-apply-network', proof=apply_proof) == a
-    assert xtls_wire('verify-apply-network', proof=apply_proof) == a
+    restarted = xtls_wire('restart-apply-network', proof=apply_proof)
+    assert restarted[0] == 0 and json.loads(restarted[1])['proof'] == apply_proof, restarted
+    finished = xtls_wire('finalize-apply-profiles', proof=apply_proof)
+    assert finished[0] == 0 and json.loads(finished[1])['proof'] == apply_proof, finished
     assert changes == [('restart', X)]
+    # Apply published the first BRIDGE profile without a unit. Remove below must
+    # leave exactly this profile and the absent unit untouched.
+    assert side is None and units[B] == side_unit
+    side = R(h['BRIDGE'])
+    assert h['raw'](side) == staged['bridge'] and not Path(h['SYSTEM'], B).exists()
+    # Only the settled Apply receipt was added to the Install manifest.
+    receipt = json.loads(manifest.read_bytes())
+    assert receipt.pop('currentApply')['bridgeActive'] is False and receipt == json.loads(manifest_saved[0])
+    manifest_saved = manifest.read_bytes(), manifest.stat().st_ino
     changes.clear()
 initial = snapshot()
 if scenario == 'chap-epoch':
