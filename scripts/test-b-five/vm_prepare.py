@@ -180,6 +180,8 @@ def exercise_sources(harness, directory, exercise=l.VM_EXERCISE):
     # The host's staged, verified harness is the sole source of executable
     # exercise bytes. Put this closed projection on P's existing seed disk.
     result = {}
+    # Insertion uses the boot worker's role table and the embedded timing
+    # module, not the launcher or the switch, to stay within the 15 members.
     helpers = ('launcher.py', 'vm_fabric.py') if exercise in (*l.VM_SIMPLE_FORKS, l.VM_MANAGED_FORK, l.VM_FIVE_ORDINARY) else ()
     for name in (*helpers, *l.exercise_modules(harness, exercise)):
         file = directory/name

@@ -1,5 +1,5 @@
 """Five independent Debian TEST B kernels with a private stock SSH and P app probe."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import base64
 import binascii
 import hashlib
@@ -22,9 +22,14 @@ import uuid
 
 import launcher as l
 from vm_timing import KVM, environment as timing_env, kvm_rw, scaled
-from vm_fabric import Fabric, MAX_CUT_SECONDS, TEST_TUNNEL_PORTS, mac
-from vm_guest import (EVIDENCE_COUNT, LOG_CHUNK, MAX_ACTIVATION_SECONDS, MAX_PANEL_SECONDS, SERIAL_LIMIT, SEED_SERVICE,
-                       check_evidence, evidence_bytes, five_case, r1_baseline_fields, serial_frame, timing_fields)
+from vm_fabric import (Fabric, INSERT_MIDDLE_CARRIER, INSERT_OLD_CARRIER, INSERT_POST_DELETE_CARRIERS,
+                       MAX_CUT_SECONDS, TEST_TUNNEL_PORTS, mac)
+from vm_guest import (ACTIVATION_EVENT_LIMIT, EVIDENCE_COUNT, INSERT_CARD_EVENTS, INSERT_DELETE_CONFIRMED, INSERT_EVIDENCE_KINDS,
+                       INSERT_TIMING_KINDS, LOG_CHUNK, EVIDENCE_MAX, RECOVERY_KINDS,
+                       MAX_ACTIVATION_SECONDS, MAX_PANEL_SECONDS, SERIAL_LIMIT, SEED_SERVICE, check_evidence,
+                       check_insert_timing, evidence_bytes, five_case, r1_baseline_fields, recovery_case,
+                       recovery_object, recovery_reason, serial_frame, timing_fields,
+                       valid_insert_card_event, valid_insert_delete)
 import vm_panel as panel_runtime
 import vm_panel_seed as panel_seed
 import vm_prepare as prep
@@ -347,6 +352,77 @@ def vm_exec_argv(role, args):
     return [sys.executable, '-IB', '-c', code, str(l.HERE), role, *args]
 
 
+def recovery_sandbox(work, output, owner, args, groups, deadline, stopped):
+    from vm_recovery_panel import Cleanup
+
+    # Anchor the creator's reap reserve before birth; it does not renew the
+    # original inner deadline or the cancellation window.
+    cleanup = Cleanup(deadline+scaled(5))
+    listener = log = child = rc = cancel = primary = None
+    bound = False
+    try:
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        old_dir = os.open('.', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            os.chdir(output)
+            listener.bind(PID_SOCKET)
+            bound = True
+        finally:
+            cleanup.attempt('restore-cwd', os.fchdir, old_dir)
+            cleanup.attempt('cwd-close', os.close, old_dir)
+        cleanup.finish()
+        listener.listen(len(l.ROLES))
+        listener.setblocking(False)
+        log = (work/'vm-sandbox.log').open('xb')
+        child = sp.Popen(args, stdin=sp.DEVNULL, stdout=log, stderr=sp.STDOUT)
+        while child.poll() is None:
+            try:
+                problem = stopped()
+                l.need(problem is None and time.monotonic() < deadline, problem or 'VM_CONTROLLER_DEADLINE')
+                fence(work, owner)
+                before = len(groups.joined)
+                groups.handle(listener, child.pid)
+                if len(groups.joined) != before:
+                    live = work/'vm-pids-live.next'
+                    l.save(live, groups.readback())
+                    live.replace(work/'vm-pids-live.json')
+            except (l.Hold, OSError) as exc:
+                primary = exc
+                cancel = str(exc) if isinstance(exc, l.Hold) else f'{type(exc).__name__}:{exc.errno}'
+                cutoff = min(time.monotonic()+scaled(9), cleanup.end-scaled(2))
+                cleanup.attempt('cancel-save', l.save, output/'cancel', {'reason': cancel})
+                while cleanup.left(cutoff-time.monotonic()) and cleanup.attempt(
+                        'sandbox-cancel-poll', lambda: child.poll() is None) is True:
+                    time.sleep(min(.15, cleanup.left(cutoff-time.monotonic())))
+                break
+            time.sleep(min(.15, max(0, deadline-time.monotonic())))
+    except BaseException as exc:
+        if primary is None:
+            primary = exc
+    finally:
+        if child is not None:
+            if cleanup.attempt('sandbox-poll', lambda: child.poll() is None) is not False:
+                cleanup.attempt('sandbox-kill', child.kill)
+            rc = cleanup.attempt('sandbox-wait', child.wait, timeout=cleanup.left(scaled(5)))
+        if log is not None:
+            cleanup.attempt('sandbox-log-close', log.close)
+        if listener is not None:
+            cleanup.attempt('controller-listener-close', listener.close)
+        if bound:
+            cleanup.attempt('controller-socket-unlink', (output/PID_SOCKET).unlink)
+        if child is not None and type(rc) is int:
+            cleanup.attempt('sandbox-wait-save', l.save, work/'vm-sandbox-wait.json', {'code': rc, 'cancel': cancel, 'pid': child.pid})
+        if child is not None and type(rc) is not int:
+            cleanup.attempt('sandbox-wait-unproved', l.need, False, 'FIVE_RECOVERY_CLEANUP_UNKNOWN')
+    signalled = stopped()
+    if primary is None and signalled is not None:
+        primary = l.Hold(signalled)
+    cleanup.finish(primary)
+    if primary is not None:
+        raise primary
+    return rc
+
+
 def scope_run(work, owner, cg, source, five_pin):
     exercise = source.get('exercise')
     accel = owner['accel']
@@ -379,44 +455,49 @@ def scope_run(work, owner, cg, source, five_pin):
     groups = VmCgroups(cg, five_pin)
     with (work/'vm-passwd').open('xb') as passwd:
         passwd.write(SANDBOX_PASSWD)  # only for ssh-keygen getpwuid; never expose host NSS or credentials
-    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener, ExitStack() as stack:
-        # Avoid sockaddr_un's path bound: the new owned output dir and cwd are
-        # fixed, and the same socket inode is visible inside bwrap at /work.
-        old_dir = os.open('.', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        try:
-            os.chdir(output)
-            listener.bind(PID_SOCKET)
-        finally:
-            os.fchdir(old_dir)
-            os.close(old_dir)
-        listener.listen(len(l.ROLES))
-        listener.setblocking(False)
-        log = stack.enter_context((work/'vm-sandbox.log').open('xb'))
-        child = stack.enter_context(sp.Popen(args, stdin=sp.DEVNULL, stdout=log, stderr=sp.STDOUT))
-        while child.poll() is None:
-            if cancel is None:
-                try:
-                    l.need(stopped is None and time.monotonic() < deadline, stopped or 'VM_CONTROLLER_DEADLINE')
-                    fence(work, owner)
-                    before = len(groups.joined)
-                    groups.handle(listener, child.pid)
-                    if len(groups.joined) != before:
-                        live = work/'vm-pids-live.next'
-                        l.save(live, groups.readback())
-                        live.replace(work/'vm-pids-live.json')
-                except (l.Hold, OSError) as exc:
-                    cancel = str(exc) if isinstance(exc, l.Hold) else f'{type(exc).__name__}:{exc.errno}'
-                    l.save(output/'cancel', {'reason': cancel})
-                    deadline = time.monotonic() + scaled(9)
-            elif time.monotonic() >= deadline:
-                child.kill()
-                break
-            time.sleep(.15)
-        rc = child.wait(timeout=scaled(5))
-    (output/PID_SOCKET).unlink()
-    pids = groups.readback()
-    l.save(work/'vm-pids.json', pids)
-    l.save(work/'vm-sandbox-wait.json', {'code': rc, 'cancel': cancel, 'pid': child.pid})
+    if exercise in l.VM_FIVE_RECOVERY:
+        rc = recovery_sandbox(work, output, owner, args, groups, deadline, lambda: stopped)
+        pids = groups.readback()
+        l.save(work/'vm-pids.json', pids)
+    else:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener, ExitStack() as stack:
+            # Avoid sockaddr_un's path bound: the new owned output dir and cwd are
+            # fixed, and the same socket inode is visible inside bwrap at /work.
+            old_dir = os.open('.', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                os.chdir(output)
+                listener.bind(PID_SOCKET)
+            finally:
+                os.fchdir(old_dir)
+                os.close(old_dir)
+            listener.listen(len(l.ROLES))
+            listener.setblocking(False)
+            log = stack.enter_context((work/'vm-sandbox.log').open('xb'))
+            child = stack.enter_context(sp.Popen(args, stdin=sp.DEVNULL, stdout=log, stderr=sp.STDOUT))
+            while child.poll() is None:
+                if cancel is None:
+                    try:
+                        l.need(stopped is None and time.monotonic() < deadline, stopped or 'VM_CONTROLLER_DEADLINE')
+                        fence(work, owner)
+                        before = len(groups.joined)
+                        groups.handle(listener, child.pid)
+                        if len(groups.joined) != before:
+                            live = work/'vm-pids-live.next'
+                            l.save(live, groups.readback())
+                            live.replace(work/'vm-pids-live.json')
+                    except (l.Hold, OSError) as exc:
+                        cancel = str(exc) if isinstance(exc, l.Hold) else f'{type(exc).__name__}:{exc.errno}'
+                        l.save(output/'cancel', {'reason': cancel})
+                        deadline = time.monotonic() + scaled(9)
+                elif time.monotonic() >= deadline:
+                    child.kill()
+                    break
+                time.sleep(.15)
+            rc = child.wait(timeout=scaled(5))
+        (output/PID_SOCKET).unlink()
+        pids = groups.readback()
+        l.save(work/'vm-pids.json', pids)
+        l.save(work/'vm-sandbox-wait.json', {'code': rc, 'cancel': cancel, 'pid': child.pid})
     counters = {k: (cg/k).read_text().strip() for k in ('cpu.stat', 'memory.events', 'pids.events', 'memory.peak')}
     l.save(work/'vm-scope-counters.json', counters)
     l.need(cancel is None and stopped is None, cancel or stopped)
@@ -510,9 +591,17 @@ def scope_run(work, owner, cg, source, five_pin):
             progress = [json.loads(line) for line in progress_path.read_text().splitlines()]
             errors = [json.loads(line) for line in (output/'panel-http-errors.jsonl').read_text().splitlines()]
             managed = 'vm_fork_managed.py' in source['harness']
-            if exercise == l.VM_FIVE_ORDINARY:
-                check_five_case(joined['case'], ledger, output/'native-evidence', progress, runtime['ssh'])
-                case_path = output/'five-ordinary-case.json'
+            if exercise in l.VM_FIVE_EXERCISES:
+                if exercise == l.VM_FIVE_INSERT:
+                    check_insert_case(joined['case'],ledger,output/'native-evidence',progress,runtime['ssh'],
+                                      source['harness']['r1_ppp.py'])
+                elif exercise in l.VM_FIVE_RECOVERY:
+                    check_recovery_case(joined['case'], ledger, output/'native-evidence', joined['recoveryEvidence'],
+                                        boots=(opening['guests']['P']['boot'], opening['guests']['R1']['boot']),
+                                        ppp_source=source['harness']['r1_ppp.py'], operation=exercise.rsplit('-',1)[-1])
+                else:
+                    check_five_case(joined['case'], ledger, output/'native-evidence', progress, runtime['ssh'])
+                case_path = output/f'{exercise}-case.json'
                 l.save(case_path, joined['case'])
                 result.update(exercise=exercise, caseSha256=l.digest(case_path), progressSha256=l.digest(progress_path))
             else:
@@ -628,7 +717,7 @@ def qemu_file_caps(*, managed):
     return VM_FILE_CAP | ({'R2': 320 << 20} if managed else {})
 
 
-def start_guest(role, overlays, seed, fabric, accel, *, file_cap):
+def start_guest(role, overlays, seed, fabric, accel, *, file_cap, recovery=None):
     overlay = WORK/(role+'.qcow2')
     l.absent(overlay, 'VM_OVERLAY_EXISTS')
     try:
@@ -653,6 +742,28 @@ def start_guest(role, overlays, seed, fabric, accel, *, file_cap):
             '-chardev', f'socket,id=att,path={serial},server=on,wait=off', '-serial', 'stdio', '-serial', 'chardev:att',
             '-qmp', f'unix:{qmp_path},server=on,wait=off', *QEMU_SECCOMP]
     l.verify(seed['disk'], seed['diskSha256'])
+    if recovery is not None:
+        cleanup, guests = recovery
+        guest = dict(role=role, dmi=gid, serial=serial, qmp=qmp_path, buffer=b'', overlay=overlays[overlay])
+        endpoint = fabric.take(role)
+        log = None
+        try:
+            log = (WORK/(role+'.console')).open('xb')
+            args += [*fabric.backend(endpoint), '-device', f'virtio-net-pci,id=fixture-nic,netdev=fixture,addr=0x8,romfile=,mac={mac(role)}']
+            limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+            try:
+                resource.setrlimit(resource.RLIMIT_FSIZE, (file_cap, limits[1]))
+                guest['proc'] = sp.Popen(vm_exec_argv(role, args), stdin=sp.DEVNULL, stdout=log, stderr=log,
+                                         pass_fds=(endpoint.fileno(),))
+                guests.append(guest)
+            finally:
+                cleanup.attempt('restore-file-limit', resource.setrlimit, resource.RLIMIT_FSIZE, limits)
+        finally:
+            if log is not None:
+                cleanup.attempt('close-guest-log', log.close)
+            cleanup.attempt('close-guest-endpoint', endpoint.close)
+        cleanup.finish()  # a cleanup-only failure stops further starts
+        return
     with fabric.take(role) as endpoint, (WORK/(role+'.console')).open('xb') as log:
         args += [*fabric.backend(endpoint), '-device', f'virtio-net-pci,id=fixture-nic,netdev=fixture,addr=0x8,romfile=,mac={mac(role)}']
         limits = resource.getrlimit(resource.RLIMIT_FSIZE)
@@ -763,9 +874,15 @@ def decode_panel(line):
     return reply
 
 
-def decode_frame(line, tag):
+def decode_frame(line, tag, *, unique_keys=False):
+    def unique(pairs):
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            raise ValueError('duplicate frame key')
+        return value
+
     try:
-        row = json.loads(line[len(tag)+1:])
+        row = json.loads(line[len(tag)+1:], object_pairs_hook=unique if unique_keys else None)
     except (ValueError, RecursionError):
         raise l.Hold('VM_ACTIVATION_JSON') from None
     l.need(type(row) is dict, 'VM_ACTIVATION_JSON')
@@ -799,6 +916,35 @@ def receive_panel_log(first, nonce, next_line, *, http_seq=None):
     l.need(len(raw) <= limit and len(raw.splitlines()) <= panel_runtime.LOG_LINES and
            hashlib.sha256(raw).hexdigest() == sha, 'VM_PANEL_LOG_CONTENT')
     return name, bytes(raw)
+
+
+def receive_recovery_evidence(first, nonce, sequence, next_line):
+    tag = 'PANEL_EVIDENCE'
+    pin, kind, count = (first.get(k) for k in ('sha256', 'kind', 'count'))
+    l.need(type(pin) is str and re.fullmatch(r'[a-f0-9]{64}', pin) and
+           type(kind) is str and kind in RECOVERY_KINDS and type(count) is int and
+           1 <= count <= (EVIDENCE_MAX+LOG_CHUNK-1)//LOG_CHUNK, 'FIVE_RECOVERY_EVIDENCE_CHUNK')
+    raw = bytearray()
+    row = first
+    for index in range(count):
+        if index:
+            line = next_line()
+            l.need(line.startswith(tag+' '), 'FIVE_RECOVERY_EVIDENCE_CHUNK')
+            row = decode_frame(line, tag, unique_keys=True)
+        l.need(row.keys() == {'nonce','seq','kind','sha256','count','index','body'} and
+               (row['nonce'], row['seq'], row['kind'], row['sha256'], row['count'], row['index']) ==
+               (nonce, sequence, kind, pin, count, index) and
+               type(row['seq']) is type(row['count']) is type(row['index']) is int and type(row['body']) is str,
+               'FIVE_RECOVERY_EVIDENCE_CHUNK')
+        try:
+            part = base64.b64decode(row['body'], validate=True)
+        except (ValueError, binascii.Error):
+            raise l.Hold('FIVE_RECOVERY_EVIDENCE_CHUNK') from None
+        l.need(0 < len(part) <= LOG_CHUNK and (index == count-1 or len(part) == LOG_CHUNK),
+               'FIVE_RECOVERY_EVIDENCE_CHUNK')
+        raw.extend(part)
+    data = bytes(raw)
+    return data, check_evidence(pin, data, recovery=True)
 
 
 def panel_http_error(raw):
@@ -859,11 +1005,16 @@ class FaultBridge:
 
     def __init__(self, fabric, nonce, deadline, record=lambda _: None, *, allow_cuts=True, exercise=None):
         self.fabric, self.nonce, self.deadline, self.record = fabric, nonce, deadline, record
-        self.roster = carrier_roster()
+        self.insert = exercise == l.VM_FIVE_INSERT
+        self.roster = (INSERT_MIDDLE_CARRIER,) if self.insert else carrier_roster()
         self.current, self.seq, self.snapshots = None, 0, 0
         self.spent, self.receipts, self.unwound = [], [], False
         self.allow_cuts = allow_cuts
         self.exercise = exercise
+        self.insert_inventory = (None,None)
+        self.insert_deleted = None
+        self.insert_no_direct = None
+        self.insert_points, self.insert_observed = {}, []
 
     def __enter__(self):
         return self
@@ -884,7 +1035,13 @@ class FaultBridge:
             self.unwound = True
             self.close_current()
 
-    def handle(self, row):
+    def confirm_insert_delete(self, operation_id):
+        # Called only after qualify_panel accepts and fsyncs the nonce-bound event.
+        l.need(self.insert and self.insert_deleted is None and all(self.insert_inventory),
+               'VM_INSERT_CUT_UNARMED')
+        self.insert_deleted = operation_id, self.insert_inventory
+
+    def handle(self, row, *, evidence_root=None):
         gate()
         l.need(type(row) is dict and row.get('nonce') == self.nonce and type(row.get('seq')) is int and
                row['seq'] == self.seq+1 and row['seq'] <= 24 and time.monotonic() < self.deadline, 'VM_FAULT_FRAME')
@@ -899,9 +1056,12 @@ class FaultBridge:
             l.need(self.allow_cuts and op in ('cut', 'observe', 'restore') and row.keys() == keys | {'carrier'} |
                    ({'seconds'} if op == 'cut' else set()), 'VM_FAULT_COMMAND')
             carrier = row['carrier']
-            l.need(type(carrier) is dict and carrier.keys() == {'dialer','listener','port','linkId','listenerProofSha256'} and
-                   type(carrier['port']) is int and all(type(carrier[k]) is str for k in ('linkId','listenerProofSha256')) and
-                   re.fullmatch(r'[a-f0-9]{24}', carrier['linkId']) and re.fullmatch(r'[a-f0-9]{64}', carrier['listenerProofSha256']),
+            pin_field = 'armEvidenceSha256' if self.insert else 'listenerProofSha256'
+            carrier_keys = {'dialer','listener','port','linkId',pin_field} | ({'operationId'} if self.insert else set())
+            l.need(type(carrier) is dict and carrier.keys() == carrier_keys and
+                   type(carrier['port']) is int and all(type(carrier[k]) is str for k in carrier_keys - {'port'}) and
+                   re.fullmatch(r'[a-f0-9]{24}', carrier['linkId']) and re.fullmatch(r'[a-f0-9]{64}', carrier[pin_field]) and
+                   (not self.insert or re.fullmatch(panel_runtime.OPERATION_ID, carrier['operationId'])),
                    'VM_FAULT_CARRIER')
             if op == 'cut':
                 seconds = row['seconds']
@@ -910,6 +1070,14 @@ class FaultBridge:
                        all(carrier['linkId'] != prior['linkId'] for prior in self.spent), 'VM_FAULT_CARRIER')
                 l.need(type(seconds) in (int, float) and .01 <= seconds <= min(MAX_CUT_SECONDS, self.deadline-time.monotonic()),
                        'VM_FAULT_BOUND')
+                if self.insert:
+                    l.need(evidence_root is not None and self.insert_deleted is not None and
+                           self.insert_deleted == (carrier['operationId'], self.insert_inventory), 'VM_INSERT_CUT_UNARMED')
+                    check_insert_cut_evidence(evidence_root, carrier, self.insert_inventory)
+                    if self.insert_no_direct is not None:
+                        direct = read_evidence(evidence_root,self.insert_no_direct,'five-insert-no-direct-b')
+                        after = read_evidence(evidence_root,self.insert_inventory[-1],'five-insert-inventory')
+                        check_insert_no_direct(direct,after)
                 self.spent.append(carrier)
                 self.record({'kind': 'intent', 'seq': self.seq, 'carrier': carrier, 'seconds': seconds})
                 gate()
@@ -924,16 +1092,20 @@ class FaultBridge:
                 assert self.current is not None
                 result = self.current[2]() if op == 'observe' else self.close_current()
                 l.need(same_carrier(carrier, result), 'VM_FAULT_RECEIPT')
+                if self.insert and op=='observe':
+                    self.insert_observed.append(result)
         return {'nonce': self.nonce, 'seq': self.seq, 'op': op, 'result': result}
 
     def receipt(self):
         return {'nonce': self.nonce, 'carriers': self.spent, 'restores': self.receipts,
-                'snapshots': self.snapshots, 'unwound': self.unwound, 'atNs': time.monotonic_ns()}
+                'snapshots': self.snapshots, 'unwound': self.unwound, 'atNs': time.monotonic_ns()} | (
+                {'cutPoints':self.insert_points,'cutObserved':self.insert_observed,'noDirectBSha256':self.insert_no_direct}
+                if self.insert else {})
 
 
 def activation_fault_bridge(fabric, nonce, deadline, exercise, *, record):
     return FaultBridge(fabric, nonce, deadline, record=record,
-                       allow_cuts=exercise != l.VM_FIVE_ORDINARY, exercise=exercise)
+                       allow_cuts=exercise not in (l.VM_FIVE_ORDINARY, *l.VM_FIVE_RECOVERY), exercise=exercise)
 
 
 def read_evidence(root, pin, kind):
@@ -945,12 +1117,269 @@ def read_evidence(root, pin, kind):
     return row
 
 
+def check_recovery_case(case, ledger, evidence_root, evidence, *, boots=None, ppp_source=None, operation):
+    l.need(ledger['carriers'] == ledger['restores'] == [] and ledger['unwound'] is False, 'FIVE_RECOVERY_FABRIC')
+    l.need(type(evidence) is dict and 1 <= len(evidence) <= EVIDENCE_COUNT and all(
+        type(pin) is str and re.fullmatch(r'[a-f0-9]{64}', pin) and type(kind) is str and kind in RECOVERY_KINDS
+        for pin, kind in evidence.items()),
+        'FIVE_RECOVERY_EVIDENCE_ROSTER')
+    loaded = set()
+
+    def load(pin, kind=None):
+        l.need(type(pin) is str and pin in evidence and (kind is None or evidence[pin] == kind),
+               'FIVE_RECOVERY_EVIDENCE_REFERENCE')
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        path = evidence_root/(pin+'.json')
+        fd = os.open(path, flags)
+        with os.fdopen(fd, 'rb') as stream:
+            before = os.fstat(stream.fileno())
+            l.need(stat.S_ISREG(before.st_mode) and stat.S_IMODE(before.st_mode) == 0o600 and
+                   before.st_uid == os.getuid() and before.st_nlink == 1 and
+                   0 < before.st_size <= EVIDENCE_MAX, 'FIVE_RECOVERY_EVIDENCE_FILE')
+            raw = stream.read(EVIDENCE_MAX+1)
+            l.need(len(raw) == before.st_size and
+                   _five_stamp(os.fstat(stream.fileno())) == _five_stamp(before) == _five_stamp(path.lstat()),
+                   'FIVE_RECOVERY_EVIDENCE_FILE')
+        l.need(check_evidence(pin, raw, recovery=True) == evidence[pin], 'FIVE_RECOVERY_EVIDENCE_KIND')
+        loaded.add(pin)
+        return recovery_object(raw)
+
+    try:
+        from vm_five_recovery import validate_book
+
+        recovery_case(case, evidence, operation=operation)
+        book = load(case['bookSha256'], 'five-recovery-book')
+        if boots is not None or ppp_source is not None:
+            ppp = book['ppp']
+            l.need((ppp['pBoot'], ppp['r1Boot']) == boots and ppp['r1SourceSha256'] == ppp_source,
+                   'FIVE_RECOVERY_GUEST_GENERATION')
+        l.need(validate_book(case, load) is not False, 'FIVE_RECOVERY_CASE')
+        l.need(loaded == evidence.keys(), 'FIVE_RECOVERY_EVIDENCE_ROSTER')
+    except (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, ImportError) as exc:
+        raise l.Hold(str(exc) if recovery_reason(str(exc)) else 'FIVE_RECOVERY_EVIDENCE_READBACK') from None
+
+
+def check_insert_cut_evidence(root, carrier, inventory_pins):
+    """Bind the typed DELETE arm to the old wire and four surviving stock wires."""
+    code = 'VM_INSERT_CUT_EVIDENCE'
+    try:
+        before_pin, after_pin = inventory_pins
+        arm = read_evidence(root, carrier['armEvidenceSha256'], 'five-insert-cut-arm')
+        l.need((arm['operationId'], arm['middleLinkId'], arm['inventorySha256']) ==
+               (carrier['operationId'], carrier['linkId'], after_pin), code)
+        before = read_evidence(root, before_pin, 'five-insert-inventory')
+        inventory = read_evidence(root, after_pin, 'five-insert-inventory')
+        native, links, settings = (inventory[k] for k in ('native','links','cardSettings'))
+        def hex_value(value, width):
+            return type(value) is str and re.fullmatch(r'[a-f0-9]{%d}' % width, value)
+        l.need(type(settings) is dict and len(settings) == 5 and
+               all(hex_value(k,24) and hex_value(v,64) for k,v in settings.items()) and
+               type(native) is dict and native.keys() == l.ROLES.keys() and
+               type(links) is dict and len(links) == 4 and arm['deletedLinkId'] not in links and carrier['linkId'] in links and
+               all(hex_value(k,24) and type(v) is dict and v.keys() == {'sha256','epoch'} and
+                   hex_value(v['sha256'],64) and hex_value(v['epoch'],32) for k,v in links.items()), code)
+        old = arm['deletedLinkId']
+        dialer, listener, port = INSERT_OLD_CARRIER
+        dial, listen = before['native'][dialer]['bridge'], before['native'][listener]['main']
+        bind = l.ROLES[listener]
+        # Only settings commitments are carried by the two inventories. A
+        # telemetry tick cannot move the host's before/after arm or hide drift.
+        l.need(before['cardSettings'] == settings and before['pppIdentity'] == inventory['pppIdentity'] and
+               before['links'].keys() == links.keys() | {old} and hex_value(before['links'][old]['epoch'],32) and
+               [bind,port,'rebuild-rp-ingress-'+old[-8:]] in dial['out'] and
+               any([port,'rebuild-rp-egress-'+old[-8:],addr] in listen['in'] for addr in ('0.0.0.0',bind)) and
+               str(port) in listen['owners'], code)
+        suffixes = {k[-8:] for k in links}
+        l.need(len(suffixes) == 4 and arm['deletedLinkId'][-8:] not in suffixes, code)
+        expected = {r: {'in':set(), 'out':set(), 'refs':set(), 'owners':set()} for r in native}
+        def active_slot(role):
+            return 'bridge' if role in ('A','B') else 'main'
+        seen = set()
+        for dialer,listener,port in INSERT_POST_DELETE_CARRIERS:
+            row, = (r for r in native[listener][active_slot(listener)]['in'] if r[0] == port)
+            suffix = row[1].removeprefix('rebuild-rp-egress-')
+            l.need(suffix in suffixes - seen and (port != INSERT_MIDDLE_CARRIER[2] or suffix == carrier['linkId'][-8:]) and
+                   row[2] in ('0.0.0.0',l.ROLES[listener]), code)
+            seen.add(suffix)
+            rx, tx = expected[listener], expected[dialer]
+            rx['in'].add((port,'rebuild-rp-egress-'+suffix,row[2]))
+            rx['owners'].add(str(port))
+            rx['refs'].update(('rebuild-rp-conn-'+suffix,'rebuild-rp-egress-'+suffix))
+            tx['out'].add((l.ROLES[listener],port,'rebuild-rp-ingress-'+suffix))
+            tx['refs'].update(('rebuild-rp-dial-'+suffix,'rebuild-rp-ingress-'+suffix))
+        for role,slots in native.items():
+            l.need(type(slots) is dict and slots.keys() == {'main','bridge'}, code)
+            for name,slot in slots.items():
+                l.need(type(slot) is dict and slot.keys() == {'profile','epoch','unit','in','out','refs','owners'}, code)
+                wanted = expected[role] if name == active_slot(role) else {k:set() for k in expected[role]}
+                for k in ('in','out','refs'):
+                    rows = slot[k]
+                    l.need(type(rows) is list and len(rows) == len(wanted[k]) and
+                           set(map(tuple, rows) if k != 'refs' else rows) == wanted[k], code)
+                owners = slot['owners']
+                l.need(type(owners) is dict and owners.keys() == wanted['owners'] and
+                       all(type(v) is list and len(v) == 2 and v[0] in ('::','0.0.0.0',l.ROLES[role]) and
+                           type(v[1]) is int and v[1] > 0 for v in owners.values()), code)
+                if name == active_slot(role):
+                    epoch, unit = slot['epoch'], slot['unit']
+                    l.need(hex_value(slot['profile'],64) and type(epoch) is list and len(epoch) == 2 and
+                           type(epoch[0]) is int and epoch[0] > 1 and type(epoch[1]) is str and epoch[1].isdigit() and
+                           unit['ActiveState'] == 'active' and unit['SubState'] == 'running' and
+                           unit['MainPID'] == str(epoch[0]) and hex_value(unit['InvocationID'],32) and
+                           unit['InvocationID'] != '0'*32, code)
+    except (l.Hold, OSError, AttributeError, IndexError, KeyError, TypeError, ValueError):
+        raise l.Hold(code) from None
+
+
+def check_insert_no_direct(direct, inventory):
+    from vm_fork_traffic import insert_wires
+    wires = direct['wires']
+    rows = inventory['native']
+    l.need(direct['r1Main']==rows['R1']['main'] and insert_wires(wires) and
+           {(b,a,p) for a,b,p,_ in wires}==set(INSERT_POST_DELETE_CARRIERS) and
+           {short for *_,short in wires}=={lid[-8:] for lid in inventory['links']} and all(
+               [l.ROLES[a],port,'rebuild-rp-ingress-'+short] in rows[b]['bridge' if b in ('A','B') else 'main']['out']
+               for a,b,port,short in wires), 'VM_INSERT_CUT_EVIDENCE')
+
+
+def check_insert_case(case, ledger, root, progress, roles, observer_pin):
+    """Independently join the retained P observations and host fabric receipt."""
+    import vm_guest as guest
+    import vm_five_insert as ins
+    from vm_fork_ppp import INSERT_PPP_LABELS
+    from r1_ppp_runner import validate_identity
+    from vm_fork_traffic import LANES as targets
+    code = 'VM_INSERT_CASE_PROOF'
+    def read(pin, kind):
+        return read_evidence(root,pin,kind)
+    def need(ok):
+        l.need(ok,code)
+    def ns(n):
+        return type(n) is int and 0 < n < 2**63
+    try:
+        expected_pins = {'armSha256':'five-insert-cut-arm','noDirectBSha256':'five-insert-no-direct-b',
+                         'blockedSha256':'five-insert-point','recoveredSha256':'five-insert-point',
+                         'pppIdentitySha256':'five-insert-ppp-identity'}
+        evidence = {case[k]:read(case[k],kind)['kind'] for k,kind in expected_pins.items()}
+        evidence.update({pin:read(pin,'five-insert-write')['kind'] for pin in case['writes'].values()})
+        guest.insert_case(case,evidence)
+        need(not any(row.get('kind') == 'insert-card-drift' for row in progress))
+        need(ledger['unwound'] is False and len(ledger['carriers'])==len(ledger['restores'])==len(ledger['cutObserved'])==1 and
+             ledger['cutPoints']=={'cut-during':case['blockedSha256'],'cut-restored':case['recoveredSha256']} and
+             ledger['noDirectBSha256']==case['noDirectBSha256'])
+        carrier, = ledger['carriers']
+        restore, = ledger['restores']
+        observed, = ledger['cutObserved']
+        need(carrier['armEvidenceSha256']==case['armSha256'] and ins.cut_row(restore,active=False,require_drops=True) and
+             ins.cut_row(observed,active=True,require_drops=True) and
+             all(observed[k]==restore[k] for k in ('activatedNs','expiresNs')) and
+             all(restore['drops'][k]>=n for k,n in observed['drops'].items()) and
+             ins.traffic.digest(ins.traffic.encode(restore))==case['cutReceiptSha256'])
+        arm = read(case['armSha256'],'five-insert-cut-arm')
+        native = read(arm['inventorySha256'],'five-insert-inventory')
+        direct = read(case['noDirectBSha256'],'five-insert-no-direct-b')
+        check_insert_no_direct(direct,native)
+        need(direct['boot']==roles['R1']['boot'] and
+             (carrier['operationId'],carrier['linkId'])==(arm['operationId'],arm['middleLinkId']))
+        identity = read(case['pppIdentitySha256'],'five-insert-ppp-identity')
+        p, r1, checks = identity['p'], identity['r1'], identity['checkpoints']
+        validate_identity(r1,'ppp0')
+        need((identity['pBoot'],identity['r1Boot'])==(roles['P']['boot'],roles['R1']['boot']) and
+             identity['r1SourceSha256']==observer_pin and type(identity['sshExit']) is int and identity['sshExit']==0 and
+             p==native['pppIdentity'] and set(p)=={'pid','start_ticks','ifindex','socket_inode','ids'} and
+             all(ns(p[k]) for k in ('pid','start_ticks','ifindex','socket_inode')) and
+             p['ids']==r1['l2tp']['ids'][2:]+r1['l2tp']['ids'][:2] and
+             [r['label'] for r in checks]==['opening',*INSERT_PPP_LABELS,'closing'])
+        q = {}
+        previous, guest_ns = identity['callerIntentNs'], 0
+        for row in checks:
+            start, finish, stamp = (row[k] for k in ('callerBeforeNs','callerAfterNs','guestNs'))
+            need(set(row)=={'label','callerBeforeNs','callerAfterNs','guestNs'} and
+                 all(ns(v) for v in (previous,start,finish,stamp)) and previous<=start<=finish and guest_ns<stamp)
+            q[row['label']] = (start,finish)
+            previous, guest_ns = finish, stamp
+        need(previous<=identity['callerJoinedNs']<=identity['callerIntentNs']+600_000_000_000)
+        seen_nonce, seen_pin = set(), set()
+        def point(pin, label, paths, blocked=False):
+            row = read(pin,'five-insert-point')
+            samples = row['samples']
+            need(row['label']==label and set(samples)==set(ins.LANES))
+            last = 0
+            for lane in ins.LANES:
+                entry = samples[lane]
+                n, ep, start, stop = (entry[k] for k in ('nonce','evidenceSha256','startedNs','observedNs'))
+                negative = blocked and lane!='geo'
+                kind = 'five-insert-blocked' if negative else 'five-insert-ppp' if lane=='ppp' else 'five-insert-subscriber'
+                proof = read(ep,kind)
+                need(set(entry)=={'nonce','evidenceSha256','startedNs','observedNs'} and guest.literal(guest.NONCE,n) and
+                     n not in seen_nonce and ep not in seen_pin and ns(start) and ns(stop) and last<=start<=stop and
+                     proof['nonce']==n and proof['lane']==lane and tuple(proof['path'])==paths[lane] and
+                     proof['epoch'].keys()==roles.keys() and all(proof['epoch'][r][0]==roles[r]['boot'] for r in roles))
+                if lane=='ppp':
+                    settings = proof['rpFilter']
+                    need(settings.keys()=={'before','after'} and all(set(v)=={'all','ppp0'} and
+                         all(type(x) is int and x in (0,1,2) for x in v.values()) for v in settings.values()) and
+                         not any(settings['after'].values()))
+                if negative:
+                    attempt = proof['attempt']
+                    finishes = proof['finish']
+                    need(finishes.keys()=={'A','B'} and all(type(f) is dict and
+                         f.keys()=={'accepted','nonceSeen','receipt','error'} and f['accepted'] is False and
+                         f['nonceSeen'] is False and f['receipt'] is f['error'] is None for f in finishes.values()) and
+                         type(attempt['tlsPayloadSent']) is int and attempt['tlsPayloadSent']>0 and
+                         attempt['stage']=='tls' and attempt['refusal'] is not None)
+                else:
+                    origin = proof['origin']
+                    want = 'A' if lane=='geo' else 'B'
+                    host, addr = targets['geo' if lane=='geo' else 'default']
+                    need((origin['gateway'],origin['nonce'],origin['host'],origin['local'][0])==(want,n,host,addr) and
+                         (lane!='ppp' or bool(proof['access']['R1'])))
+                seen_nonce.add(n)
+                seen_pin.add(ep)
+                last = stop
+            return samples
+
+        operations, last = {}, 0
+        paths = dict(default=ins.OLD_DEFAULT,geo=ins.GEO,ppp=ins.OLD_PPP)
+        final = dict(default=ins.NEW_DEFAULT,geo=ins.GEO,ppp=ins.NEW_PPP)
+        for phase in ins.PHASES:
+            row = read(case['writes'][phase],'five-insert-write')
+            op = row['operationId']
+            before = point(row['beforeSha256'],'before-'+phase,paths)
+            if phase=='apply-middle':
+                paths = final
+            after = point(row['afterSha256'],'after-'+phase,paths)
+            sequence = [last,q['before-'+phase][1],before['default']['startedNs'],before['ppp']['observedNs'],
+                        q['dispatch-'+phase][0],q['dispatch-'+phase][1],
+                        *(row[k] for k in ('dispatchNs','sentNs','replyReadNs','settledNs')),
+                        after['default']['startedNs'],after['ppp']['observedNs'],q['after-'+phase][0]]
+            need(row['phase']==phase and guest.literal(guest.INSERT_DELETE_OPERATION,op) and op not in operations and
+                 guest.literal(r'[a-f0-9]{24}',row['linkId']) and sequence==sorted(sequence) and
+                 row['upperBoundNs']=={lane:after[lane]['observedNs']-before[lane]['observedNs'] for lane in ins.LANES})
+            operations[op] = (phase,row['linkId'])
+            last = q['after-'+phase][1]
+        need(operations[arm['operationId']]==('delete-old',arm['deletedLinkId']) and
+             {link for phase,link in operations.values() if phase=='apply-middle'}=={arm['middleLinkId']})
+        reported = [(r.get('kind'),r.get('phase'),r.get('operationId')) for r in progress
+                    if r.get('operationId') in operations and r.get('kind') in ('intent','ack','journal','insert-delete-confirmed')]
+        expected = [(kind,phase if kind!='journal' else None,op) for op,(phase,_) in operations.items()
+                    for kind in ('intent','ack','journal')]+[('insert-delete-confirmed','delete-old',arm['operationId'])]
+        need(reported==expected)
+        cut = point(case['blockedSha256'],'cut-during',dict(default=(),geo=ins.GEO,ppp=()),blocked=True)
+        recovery = point(case['recoveredSha256'],'cut-restored',final)
+        need(last<=q['cut-during'][0]<=q['cut-during'][1]<=cut['default']['startedNs']<=cut['ppp']['observedNs']<=
+             recovery['default']['startedNs']<=recovery['ppp']['observedNs']<=q['cut-restored'][0] and
+             q['cut-restored'][1]<=q['verified'][0])
+    except (RuntimeError, OSError, AttributeError, TypeError, KeyError, ValueError, IndexError):
+        raise l.Hold(code) from None
+
+
 def five_hold_fields(row, exercise):
     """Decode the ordinary worker's closed diagnostic labels, never a panel DTO."""
     kind, phase = row.get('kind'), row.get('phase')
     if kind not in ('five-ppp-count-hold','five-read-hold','five-write-unknown','five-ordinary-flow-hold'):
         return {}
-    l.need(exercise == l.VM_FIVE_ORDINARY and type(phase) is str and
+    l.need(exercise in l.VM_FIVE_EXERCISES and type(phase) is str and
            row.keys() == {'nonce','seq','sha256','kind','phase'}, 'VM_FIVE_HOLD_EVENT')
     if kind == 'five-ordinary-flow-hold':
         l.need(phase in ('main','geo'), 'VM_FIVE_HOLD_EVENT')
@@ -1188,13 +1617,15 @@ def check_l2tp_install_progress(progress, mode):
            'VM_L2TP_INSTALL_PROGRESS')
 
 
-def activation_command(nonce, budget, rows, seeds, runtime, relay, host_boot, *, continuation=False):
+def activation_command(nonce, budget, rows, seeds, runtime, relay, host_boot, *, continuation=False, recovery=None):
+    l.need(recovery is None or recovery in ('apply','delete'), 'FIVE_RECOVERY_SCOPE')
     fields = ('role','nonce','boot','dmi','release','pid1','address','mac','slot','filesSha256')
     return serial_frame('ACTIVATE', {'nonce': nonce, 'budget': budget,
         'roles': {r: {k: row[k] for k in fields} for r,row in rows.items()}, 'seeds': seeds,
         'hostBoot': host_boot, 'sshChallenge': runtime['challenge'],
         'relay': None if relay is None else {k: relay[k] for k in ('role','archiveSha256')},
-        **({'l2tpInstallContinuation': True} if continuation else {})})
+        **({'l2tpInstallContinuation': True} if continuation else {}),
+        **({'fiveRecovery': recovery} if recovery else {})})
 
 
 class SetupIdentityBridge:
@@ -1233,6 +1664,18 @@ class SetupIdentityBridge:
         return {'nonce': self.nonce, 'seq': seq, 'op': row['op'], 'result': reply['snapshot']}
 
 
+def recovery_hold_reason(reason):
+    return recovery_reason(reason) or (type(reason) is str and re.fullmatch(
+        r'(?:SIMPLE_FORK|PANEL|PPP|R1|SUBSCRIBER|FORK_PPP|FORK_TRAFFIC|SETUP_IDENTITY|WIZARD|FIVE_TOPOLOGY|FIVE_CLIENT)_[A-Z0-9_]{1,74}', reason) is not None)
+
+
+def retain_recovery_hold(nonce, reason):
+    try:
+        l.save(WORK/'recovery-hold.json', {'nonce': nonce, 'reason': reason, 'atNs': time.monotonic_ns()})
+    except OSError as exc:
+        raise l.Hold(reason) from exc
+
+
 def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, managed=False, continuation=False):
     portal, = (vm for vm in vms if vm['role'] == 'P')
     l.need((activation is None) == (bridge is None), 'VM_ACTIVATION_BRIDGE')
@@ -1245,6 +1688,11 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
     catalogue = PANEL_PHASES
     joined = {'nonce': nonce, 'case': None, 'reason': None}
     identity = isinstance(bridge, SetupIdentityBridge)
+    insert = getattr(bridge, 'exercise', None) == l.VM_FIVE_INSERT
+    exercise = getattr(bridge, 'exercise', None)
+    recovery = exercise in l.VM_FIVE_RECOVERY
+    recovery_kind = exercise.rsplit('-',1)[-1] if recovery else None
+    l.need(not recovery or (activation is not None and not (identity or managed or continuation)), 'FIVE_RECOVERY_SCOPE')
     l.need(not managed or (activation is not None and not identity), 'VM_MANAGED_MODE')
     l.need(not continuation or (activation is not None and not identity and not managed), 'VM_L2TP_INSTALL_PATH')
     if activation is not None:
@@ -1255,6 +1703,7 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
     phases = []
     events = 0
     proof_count = 0
+    recovery_evidence = {}
     http_seq = 0
     exported_logs = set()
     exercise_log = False
@@ -1271,6 +1720,7 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
         gate()
         portal['socket'].sendall(f'PANEL {nonce} {budget}\n'.encode() if activation is None else
                                  activation_command(nonce, budget, rows, *activation,
+                                                    **({'recovery': recovery_kind} if recovery else {}),
                                                     **({'continuation': True} if continuation else {})))
         while not (line := serial_line(portal, deadline)).startswith('PANEL '):
             if line.startswith('PANEL_PHASE '):
@@ -1311,7 +1761,10 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
                            'VM_IKE_SNAPSHOT_BOOT')
                     if name == 'fork-ppp-ike':
                         l.save(WORK/'fork-ppp-ike-fabric.json', {'nonce':nonce, 'snapshotSha256':hashlib.sha256(raw).hexdigest(),
-                             'atNs':time.monotonic_ns(), 'udp':bridge.fabric.ike_snapshot()})
+                             'atNs':time.monotonic_ns(), **(bridge.fabric.ipsec_snapshot() if insert else
+                                                           {'udp':bridge.fabric.ike_snapshot()})})
+                    elif insert:
+                        bridge.record({'kind':'ipsec-counters','stage':name, **bridge.fabric.ipsec_snapshot()})
                 elif name == 'fork-ppp-fabric':
                     l.need(activation is not None and progress['phase'] == 'EXERCISE' and
                            check_evidence(hashlib.sha256(raw).hexdigest(), raw) == name and
@@ -1341,21 +1794,37 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
             tag = line.partition(' ')[0]
             l.need(not identity or tag in ('FABRIC_REQUEST', 'PANEL_CASE', 'PANEL_CASE_HOLD', 'PANEL_EVENT'),
                    'VM_SETUP_IDENTITY_FRAME')
-            row = decode_frame(line, tag)
+            row = decode_frame(line, tag, unique_keys=insert or recovery)
             if tag == 'FABRIC_REQUEST':
                 assert bridge is not None
-                if not identity and row.get('op') == 'cut':
-                    check_listener_evidence(row.get('carrier'), evidence_root)
-                portal['socket'].sendall(serial_frame('FABRIC_REPLY', bridge.handle(row)))
+                if insert:
+                    l.need(not (identity or managed or continuation), 'VM_ACTIVATION_INSERT_SCOPE')
+                    l.need(row.get('op')!='cut' or bridge.insert_no_direct is not None, 'VM_INSERT_CUT_EVIDENCE')
+                    l.need(row.get('op')!='observe' or 'cut-during' in bridge.insert_points, 'VM_INSERT_CUT_PROOF')
+                    reply = bridge.handle(row, evidence_root=evidence_root)
+                else:
+                    if not (identity or recovery) and row.get('op') == 'cut':
+                        check_listener_evidence(row.get('carrier'), evidence_root)
+                    reply = bridge.handle(row)
+                portal['socket'].sendall(serial_frame('FABRIC_REPLY', reply))
             elif tag == 'PANEL_EVIDENCE':
                 proof_count += 1
-                l.need(row.keys() == {'nonce','seq','kind','sha256','body'} and row['nonce'] == nonce and
+                paged = recovery and type(row.get('kind')) is str and row['kind'] in RECOVERY_KINDS
+                l.need(row.keys() == {'nonce','seq','kind','sha256','body'} | ({'index','count'} if paged else set()) and
+                       row['nonce'] == nonce and
                        type(row['seq']) is int and row['seq'] == proof_count <= EVIDENCE_COUNT, 'VM_NATIVE_EVIDENCE_FRAME')
+                if paged:
+                    l.need('five-recovery-book' not in recovery_evidence.values(), 'FIVE_RECOVERY_EVIDENCE_ORDER')
                 try:
-                    raw, kind = evidence_bytes(row['sha256'], row['body'])
-                except Exception:
-                    raise l.Hold('VM_NATIVE_EVIDENCE_REFUSED') from None
+                    if paged:
+                        raw, kind = receive_recovery_evidence(row, nonce, proof_count, lambda: serial_line(portal, deadline))
+                    else:
+                        raw, kind = evidence_bytes(row['sha256'], row['body'])
+                except Exception as exc:
+                    raise l.Hold(str(exc) if recovery and recovery_reason(str(exc)) else 'VM_NATIVE_EVIDENCE_REFUSED') from None
                 l.need(kind == row['kind'] and kind != 'fork-ppp-lac-stop', 'VM_NATIVE_EVIDENCE_KIND')
+                if kind in INSERT_EVIDENCE_KINDS:
+                    l.need(insert and not (identity or managed or continuation), 'VM_ACTIVATION_INSERT_SCOPE')
                 fixed = {'fork-ppp-unit':'fork-ppp-start-unit.json','fork-ppp-failure':'fork-ppp-failure.json'}.get(kind)
                 target = WORK/fixed if fixed else evidence_root/(row['sha256']+'.json')
                 with open(target, 'xb', opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW, 0o600)) as out:
@@ -1364,27 +1833,63 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
                     os.fsync(out.fileno())
                 with l.directory_fd(target.parent) as fd:
                     os.fsync(fd)
+                if kind in RECOVERY_KINDS:
+                    recovery_evidence[row['sha256']] = kind
+                if kind == 'five-insert-inventory':
+                    bridge.insert_inventory = (bridge.insert_inventory[1], row['sha256'])
+                if kind == 'five-insert-no-direct-b':
+                    l.need(bridge.insert_no_direct is None and not bridge.spent and json.loads(raw)['boot']==rows['R1']['boot'],
+                           'VM_INSERT_CUT_EVIDENCE')
+                    bridge.insert_no_direct = row['sha256']
+                if kind == 'five-insert-point':
+                    label = json.loads(raw)['label']
+                    if label == 'before-apply-priority':
+                        bridge.record({'kind':'ipsec-counters','stage':label,'pointSha256':row['sha256'],
+                                       **bridge.fabric.ipsec_snapshot()})
+                    if label in ('cut-during','cut-restored'):
+                        l.need(label not in bridge.insert_points and len(bridge.spent)==1 and
+                               ((bridge.current is not None and not bridge.receipts) if label=='cut-during' else
+                                (bridge.current is None and len(bridge.receipts)==1)), 'VM_INSERT_CUT_PROOF')
+                        bridge.insert_points[label] = row['sha256']
             elif tag == 'PANEL_EVENT':
                 assert event_log is not None
                 events += 1
-                allowed = {'nonce','seq','sha256','kind','phase','operationId'} | timing_fields(row).keys() | r1_baseline_fields(row).keys()
-                terminal = row.get('kind') == 'managed-terminal'
-                if terminal:
-                    l.need(managed, 'VM_ACTIVATION_MANAGED_EVENT')
-                    from vm_fork_broadcast import Hold as BroadcastHold, terminal_fields
-                    try:
-                        allowed.update(terminal_fields(row))
-                    except BroadcastHold:
-                        raise l.Hold('VM_ACTIVATION_MANAGED_EVENT') from None
-                if row.get('kind') == 'managed-progress' or 'r2Runtime' in row:
-                    l.need(managed, 'VM_ACTIVATION_MANAGED_EVENT')
-                    from vm_fork_managed import r2_runtime_fields
-                    try:
-                        allowed.update(r2_runtime_fields(row))
-                    except RuntimeError:
-                        raise l.Hold('VM_MANAGED_R2_PROGRESS') from None
-                l.need({'nonce','seq','sha256'} <= row.keys() <= allowed and
-                       row['nonce'] == nonce and type(row['seq']) is int and row['seq'] == events <= 384 and
+                envelope = {'nonce','seq','sha256'}
+                insert_delete = row.get('kind') == INSERT_DELETE_CONFIRMED
+                insert_card = type(row.get('kind')) is str and row['kind'] in INSERT_CARD_EVENTS
+                if insert_delete or insert_card or row.get('kind') in INSERT_TIMING_KINDS:
+                    l.need(insert and not (identity or managed or continuation), 'VM_ACTIVATION_INSERT_SCOPE')
+                    body = {k:v for k,v in row.items() if k not in envelope}
+                    if insert_delete:
+                        l.need(valid_insert_delete(body), 'VM_ACTIVATION_INSERT_DELETE')
+                    elif insert_card:
+                        l.need(valid_insert_card_event(body), 'VM_ACTIVATION_INSERT_CARD_EVENT')
+                    else:
+                        try:
+                            check_insert_timing(body, path_type=list)
+                        except RuntimeError:
+                            raise l.Hold('VM_ACTIVATION_INSERT_TIMING') from None
+                    raw = json.dumps(body, sort_keys=True, separators=(',', ':')).encode()
+                    l.need(row.get('sha256') == hashlib.sha256(raw).hexdigest(), 'VM_ACTIVATION_INSERT_DIGEST')
+                    allowed = envelope | body.keys()
+                else:
+                    allowed = envelope | {'kind','phase','operationId'} | timing_fields(row).keys() | r1_baseline_fields(row).keys()
+                    if row.get('kind') == 'managed-terminal':
+                        l.need(managed, 'VM_ACTIVATION_MANAGED_EVENT')
+                        from vm_fork_broadcast import Hold as BroadcastHold, terminal_fields
+                        try:
+                            allowed.update(terminal_fields(row))
+                        except BroadcastHold:
+                            raise l.Hold('VM_ACTIVATION_MANAGED_EVENT') from None
+                    if row.get('kind') == 'managed-progress' or 'r2Runtime' in row:
+                        l.need(managed, 'VM_ACTIVATION_MANAGED_EVENT')
+                        from vm_fork_managed import r2_runtime_fields
+                        try:
+                            allowed.update(r2_runtime_fields(row))
+                        except RuntimeError:
+                            raise l.Hold('VM_MANAGED_R2_PROGRESS') from None
+                l.need(envelope <= row.keys() <= allowed and row['nonce'] == nonce and
+                       type(row['seq']) is int and row['seq'] == events <= ACTIVATION_EVENT_LIMIT and
                        all(type(row[k]) is str and re.fullmatch(pattern, row[k]) for k,pattern in
                            (('sha256', r'[a-f0-9]{64}'), ('kind', r'[a-z][a-z0-9-]{0,62}'),
                             ('phase', r'[a-z][a-z0-9-]{0,62}'), ('operationId', panel_runtime.OPERATION_ID)) if k in row),
@@ -1401,23 +1906,38 @@ def qualify_panel(vms, rows, plan, deadline, *, activation=None, bridge=None, ma
                 event_log.write(json.dumps({**row, **fields, 'atNs': time.monotonic_ns()})+'\n')
                 event_log.flush()
                 os.fsync(event_log.fileno())
+                if insert_delete:
+                    bridge.confirm_insert_delete(row['operationId'])
             elif tag == 'PANEL_CASE':
                 l.need(row.keys() == {'nonce','case'} and row['nonce'] == nonce and type(row['case']) is dict, 'VM_NATIVE_CASE_FRAME')
                 if identity and bridge.exercise == l.VM_ONBOARDING:
                     from vm_onboarding_wizard import check_projection
                     check_projection(row['case'])
+                elif recovery:
+                    try:
+                        recovery_case(row['case'], recovery_evidence, operation=recovery_kind)
+                    except RuntimeError as exc:
+                        raise l.Hold('FIVE_RECOVERY_CASE') from exc
                 joined['case'] = row['case']
             else:
                 l.need(tag == 'PANEL_CASE_HOLD' and row.keys() == {'nonce','reason'} and row['nonce'] == nonce and
                        type(row['reason']) is str and re.fullmatch(r'[A-Z0-9_]{1,80}', row['reason']), 'VM_NATIVE_CASE_FRAME')
                 joined['reason'] = row['reason']
+                if recovery and recovery_hold_reason(row['reason']):
+                    # Preserve the first functional refusal even if the panel
+                    # terminal is lost or a later owner/cleanup check fails.
+                    retain_recovery_hold(nonce, row['reason'])
     l.need(line.startswith('PANEL ') and progress['phase'] is not None, 'VM_PANEL_TERMINAL_FRAME')
     progress['pending'] = False
     reply = decode_panel(line)
     check_panel(reply, plan, rows['P']['boot'], nonce)
+    if recovery and reply['status'] == 'HOLD' and recovery_hold_reason(reply['reason']) and not recovery_hold_reason(joined['reason']):
+        retain_recovery_hold(nonce, reply['reason'])
     l.need(not exported_logs or exercise_log or reply['status'] == 'HOLD', 'VM_PANEL_LOG_WITH_READY')
     l.need(reply['status'] != panel_runtime.READY or tuple(phases) == catalogue, 'VM_PANEL_PHASE_ROSTER')
     if activation is not None:
+        if recovery:
+            joined['recoveryEvidence'] = recovery_evidence
         l.save(WORK/'activation-receipt.json', {**joined, 'atNs': time.monotonic_ns()})
     return {**reply, 'atNs': time.monotonic_ns()}
 
@@ -1577,6 +2097,165 @@ def dispose(vms, overlays, seeds, attested):
     return result
 
 
+class RecoveryFabric(Fabric):
+    def __init__(self, cleanup, *, exercise):
+        super().__init__(exercise=exercise)
+        self._cleanup = cleanup
+
+    def close(self):
+        cleanup = self._cleanup
+        self._stop.set()
+        if self._thread.ident is not None:
+            cleanup.attempt('fabric-join', self._thread.join, cleanup.left(2))
+        cleanup.attempt('fabric-stopped', lambda: l.need(not self._thread.is_alive(), 'FABRIC_SWITCH_DID_NOT_REAP'))
+        ends = (*self._guest.values(), *self._ports.values())
+        self._guest.clear()
+        self._ports.clear()
+        for end in ends:
+            cleanup.attempt('fabric-close', end.close)
+
+
+def dispose_recovery(vms, overlays, seeds, attested, cleanup):
+    from vm_recovery_panel import reap_owned
+
+    started = time.monotonic_ns()
+    sent, acknowledged = [], set()
+    ack_end = time.monotonic()+cleanup.left(scaled(12))
+    io_cap = scaled(.25)
+
+    def poweroff(vm):
+        left = cleanup.left(min(io_cap, ack_end-time.monotonic()))
+        l.need(left > 0, 'FIVE_RECOVERY_POWEROFF_DEADLINE')
+        vm['socket'].settimeout(left)
+        vm['socket'].sendall(b'POWEROFF\n')
+        return True
+
+    if attested:
+        for vm in vms:
+            if cleanup.attempt('poweroff-'+vm['role'], poweroff, vm):
+                sent.append(vm)
+        for vm in sorted(sent, key=lambda vm: vm['role'] == 'P'):
+            # serial_line may already be inside its final recv when its
+            # deadline expires. Reserve the per-socket timeout within ack_end.
+            count = len(cleanup.errors)
+            cleanup.attempt('poweroff-ack-'+vm['role'], powerdown_ack, vm, ack_end-io_cap)
+            if len(cleanup.errors) == count:
+                acknowledged.add(vm['role'])
+        cutoff = min(time.monotonic()+scaled(65), cleanup.end-scaled(5))
+        pending = {vm['role']: vm['proc'] for vm in sent}
+        while pending:
+            left = cleanup.left(cutoff-time.monotonic())
+            if not left:
+                break
+            pending = {role: proc for role, proc in pending.items()
+                       if cleanup.attempt('poweroff-poll-'+role, lambda: proc.poll() is None) is True}
+            if pending:
+                time.sleep(min(.1, cleanup.left(cutoff-time.monotonic())))
+    for vm in vms:
+        if sock := vm.pop('socket', None):
+            cleanup.attempt('serial-close-'+vm['role'], sock.close)
+    procs = {vm['role']: vm['proc'] for vm in vms}
+    forced, reaped = reap_owned(cleanup, procs, min(scaled(3), max(0, cleanup.left()-scaled(2))))
+
+    def console_down(role):
+        with (WORK/(role+'.console')).open('rb') as console:
+            console.seek(max(0, os.fstat(console.fileno()).st_size-262144))
+            return b'reboot: Power down' in console.read(262144)
+
+    waits = {}
+    for vm in vms:
+        role = vm['role']
+        row = waits[role] = {'forcedTeardown': forced[role]}
+        if role in reaped:
+            row['exit'] = reaped[role]
+        row['kernelPoweredDown'] = cleanup.attempt('console-'+role, console_down, role) is True
+        row['qemuSocketsRemoved'] = cleanup.attempt('socket-status-'+role, lambda: not any(
+            os.path.lexists(vm[k]) for k in ('serial', 'qmp'))) is True
+
+    overlay_sizes = {}
+
+    def remove(fd, path, identity, overlay):
+        st = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+        l.need(stat.S_ISREG(st.st_mode) and l.ident(st) == identity, 'VM_MEDIA_REPLACED:' + path.name)
+        if overlay:
+            overlay_sizes[path.stem] = st.st_size
+        os.unlink(path.name, dir_fd=fd)
+
+    unreaped = procs.keys() - reaped.keys()
+    if unreaped:
+        cleanup.attempt('media-retained', l.need, False, 'FIVE_RECOVERY_CLEANUP_UNKNOWN')
+    fd = cleanup.attempt('media-open', os.open, WORK, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    if fd is not None:
+        for path, identity in (*overlays.items(), *seeds.items()):
+            # The constructor owns one role-named overlay and seed per guest.
+            # Leave any still-unproved guest's media, not its reaped siblings'.
+            if path.stem not in unreaped and (not unreaped or path.stem in l.ROLES):
+                cleanup.attempt('media-remove', remove, fd, path, identity, path in overlays)
+        cleanup.attempt('media-sync', os.fsync, fd)
+        cleanup.attempt('media-close', os.close, fd)
+
+    def gone(paths):
+        return not any(os.path.lexists(path) for path in paths)
+
+    overlays_gone = cleanup.attempt('overlays-status', gone, overlays) is True
+    seeds_gone = cleanup.attempt('seeds-status', gone, seeds) is True
+    errors = {step: 'FIVE_RECOVERY_CLEANUP_UNKNOWN' for step, _ in cleanup.errors}
+    result = {'waits': waits, 'overlayBytesBeforeDisposal': overlay_sizes,
+              'powerdownAcknowledgedByAll': acknowledged == set(l.ROLES) and not errors,
+              'powerdownError': next(iter(errors.values()), None), 'powerdownErrors': errors,
+              'allOverlaysRemoved': overlays_gone, 'allSeedsRemoved': seeds_gone,
+              'powerdownStartedNs': started, 'atNs': time.monotonic_ns()}
+    cleanup.attempt('waits-save', l.save, WORK/'waits.json', result)
+    return result
+
+
+@contextmanager
+def recovery_disposal(fabric, vms, overlays, seeds, attested, end, *, cleanup=None, nonce=None):
+    from vm_recovery_panel import Cleanup
+
+    cleanup = Cleanup(end) if cleanup is None else cleanup
+    primary = None
+    try:
+        entered = fabric.__enter__()
+        try:
+            yield entered
+        except BaseException as exc:
+            primary = exc
+        finally:
+            cleanup.limit(scaled(DISPOSAL_SECONDS))
+            receipt = cleanup.attempt('vm-dispose', dispose_recovery, vms, overlays, seeds, attested(), cleanup)
+            if receipt is not None and primary is None and not cleanup.errors:
+                cleanup.attempt('vm-waits-clean', l.need, clean_disposal(receipt), 'VM_ORIGINAL_WAITS_NOT_CLEAN')
+            cleanup.attempt('fabric-exit', fabric.__exit__, type(primary) if primary is not None else None,
+                            primary, primary.__traceback__ if primary is not None else None)
+    except BaseException as exc:
+        if primary is None:
+            primary = exc
+    if nonce is not None and (primary is not None or cleanup.errors):
+        first = primary if primary is not None else cleanup.errors[0][1]
+        cleanup_only = primary is None or any(first is exc for _, exc in cleanup.errors)
+        code = str(first) if isinstance(first, l.Hold) and re.fullmatch(r'[A-Z0-9_:.]{1,120}', str(first)) else (
+            'FIVE_RECOVERY_CLEANUP_UNKNOWN' if cleanup_only else f'FIVE_RECOVERY_SANDBOX_{type(first).__name__.upper()}')
+        cleanup.attempt('failure-save', l.save, WORK/'recovery-disposal.json', {
+            'nonce': nonce, 'reason': code, 'cleanup': bool(cleanup.errors), 'atNs': time.monotonic_ns()})
+    cleanup.finish(primary)
+    if primary is not None:
+        raise primary
+
+
+@contextmanager
+def recovery_context(cleanup, label, context):
+    """Use an existing resource's exit, but never let it replace the body fault."""
+    value = context.__enter__()
+    try:
+        yield value
+    except BaseException as exc:
+        cleanup.attempt(label, context.__exit__, type(exc), exc, exc.__traceback__)
+        raise
+    else:
+        cleanup.attempt(label, context.__exit__, None, None, None)
+
+
 def check_sandbox_routes(links, routes):
     # bwrap may bring up lo. Admit only its intrinsic kernel-local routes,
     # never a gateway or other entry in any routing table.
@@ -1616,7 +2295,10 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel, exer
     # The staged inner CLI cannot self-admit; the host controller issues this
     # once to its own bwrap child after verifying the durable MAIN claim.
     five = exercise in l.VM_FIVE_EXERCISES
-    l.need(exercise != l.VM_FIVE_INSERT, 'FIVE_INSERT_NATIVE_SAMPLER_NOT_QUALIFIED')
+    if exercise in (l.VM_FIVE_INSERT, *l.VM_FIVE_RECOVERY):
+        l.need(nonce is not None and accel == 'kvm',
+               'VM_ACTIVATION_INSERT_SCOPE' if exercise == l.VM_FIVE_INSERT else 'FIVE_RECOVERY_SCOPE')
+        check_harness(harness,True,exercise)
     l.need(five == ('five_admission.py' in harness or 'vm_five_client.py' in harness), 'VM_FIVE_ROSTER')
     five_pin = join_five_cgroup() if five else None
     resource.setrlimit(resource.RLIMIT_FSIZE, (320*1024**2, 1024*1024**2))
@@ -1635,6 +2317,8 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel, exer
     l.need(not identity or activation, 'VM_SETUP_IDENTITY_ACTIVATION')
     seeded_mode = (l.VM_ONBOARDING if l.VM_WIZARD_MODULE in harness else
                    l.VM_SETUP_IDENTITY if identity else l.VM_MANAGED_FORK if managed else
+                   l.VM_FIVE_INSERT if 'vm_five_insert.py' in harness else
+                   exercise if 'vm_five_recovery.py' in harness and exercise in l.VM_FIVE_RECOVERY else
                    l.VM_FIVE_ORDINARY if 'vm_five_client.py' in harness else l.VM_EXERCISE)
     l.need(exercise is None if not activation else (exercise == seeded_mode or
            (exercise == l.VM_FORK_CONTINUATION and seeded_mode == l.VM_EXERCISE)), 'VM_EXERCISE_MODE')
@@ -1672,9 +2356,22 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel, exer
            'VM_INNER_DEADLINE')
     # Reserve time for the original shutdown ACKs/waits, even on a slow probe.
     observation_end = deadline-scaled(DISPOSAL_SECONDS)
-    with Fabric() as fabric:
+    cleanup = None
+    if exercise in l.VM_FIVE_RECOVERY:
+        from vm_recovery_panel import Cleanup
+
+        cleanup = Cleanup(deadline)
+        fabric_scope = recovery_disposal(RecoveryFabric(cleanup, exercise=exercise),
+                                         vms, overlays, media, lambda: attested, deadline, cleanup=cleanup, nonce=nonce)
+    else:
+        fabric_scope = Fabric(exercise=exercise)
+
+    def resource_scope(label, context):
+        return context if cleanup is None else recovery_context(cleanup, label, context)
+
+    with fabric_scope as fabric:
         try:
-            with tempfile.TemporaryDirectory(prefix='p-payload-', dir=WORK) as staging:
+            with resource_scope('seed-stage-close', tempfile.TemporaryDirectory(prefix='p-payload-', dir=WORK)) as staging:
                 payload = Path(staging)/'P.zip'
                 plan = panel_seed.build(payload, Path(prep.ARCHIVE),
                                         {key: Path('/panel-input')/key for key in panel_seed.INPUTS}, l.HERE, gate,
@@ -1689,13 +2386,18 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel, exer
                 selected = prep.exercise_inputs(Path(prep.ARCHIVE), exercise_sources) if exercise_sources is not None else None
                 seeds = prep.prepare(WORK, Path(prep.ARCHIVE), Path(prep.XRAY_ZIP), media, gate, panel=payload, relay=relay,
                                      exercise=selected, **({'managed': True} if managed else {}))
+            if cleanup is not None:
+                cleanup.finish()
             resource.setrlimit(resource.RLIMIT_FSIZE, (96*1024**2, 1024*1024**2))
             seed_pins = {role: {k: seed[k] for k in ('diskSha256', 'slot', 'filesSha256')} for role, seed in seeds.items()}
             l.save(WORK/'seed-plan.json', seed_pins)
             for role in l.ROLES:
                 gate()
                 fabric.snapshot()
-                vms.append(start_guest(role, overlays, seeds[role], fabric, accel, file_cap=file_caps[role]))
+                if cleanup is not None:
+                    start_guest(role, overlays, seeds[role], fabric, accel, file_cap=file_caps[role], recovery=(cleanup, vms))
+                else:
+                    vms.append(start_guest(role, overlays, seeds[role], fabric, accel, file_cap=file_caps[role]))
             rows = attest(vms, seeds, host_boot, started+149)
             l.need(l.independent_boots(rows, host_boot) and all(v['proc'].poll() is None for v in vms), 'VM_BOOT_ROSTER')
             attested = True
@@ -1718,7 +2420,8 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel, exer
                 elif activation:
                     initial = live_admission(vms, rows, host_boot, runtime, deadline=panel_deadline)
                     l.save(WORK/'activation-live.json', {'nonce': nonce, 'guests': rows, 'atNs': initial['atNs']})
-                    with (WORK/'fabric-progress.jsonl').open('x', encoding='ascii') as log, l.directory_fd(WORK) as directory:
+                    with resource_scope('fabric-log-close', (WORK/'fabric-progress.jsonl').open('x', encoding='ascii')) as log, \
+                         resource_scope('fabric-dir-close', l.directory_fd(WORK)) as directory:
                         os.fsync(directory)
                         def record(event):
                             log.write(json.dumps({'nonce': nonce, 'atNs': time.monotonic_ns(), **event})+'\n')
@@ -1726,18 +2429,27 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel, exer
                             os.fsync(log.fileno())
                         bridge = activation_fault_bridge(fabric, nonce, panel_deadline, exercise, record=record)
                         try:
-                            with bridge:
+                            with resource_scope('bridge-close', bridge):
                                 panel = qualify_panel(vms, rows, plan, panel_deadline,
                                                      activation=(seed_pins, runtime, relay_plan, host_boot), bridge=bridge,
                                                      managed=managed, continuation=exercise == l.VM_FORK_CONTINUATION)
                         finally:
-                            l.save(WORK/'fabric-control.json', bridge.receipt())
+                            if cleanup is None:
+                                l.save(WORK/'fabric-control.json', bridge.receipt())
+                            else:
+                                cleanup.attempt('fabric-control-save', lambda: l.save(WORK/'fabric-control.json', bridge.receipt()))
+                    if cleanup is not None:
+                        cleanup.finish()
                 else:
                     panel = qualify_panel(vms, rows, plan, panel_deadline)
             except (l.Hold, OSError, UnicodeError) as exc:
                 portal, = (vm for vm in vms if vm['role'] == 'P')
-                l.save(WORK/'panel-attempt-error.json', {'reason': str(exc) if isinstance(exc, l.Hold) else type(exc).__name__,
-                       'phase': portal.get('panelProgress', {}).get('phase'), 'atNs': time.monotonic_ns()})
+                error = {'reason': str(exc) if isinstance(exc, l.Hold) else type(exc).__name__,
+                         'phase': portal.get('panelProgress', {}).get('phase'), 'atNs': time.monotonic_ns()}
+                if cleanup is not None:
+                    cleanup.attempt('panel-attempt-save', l.save, WORK/'panel-attempt-error.json', error)
+                else:
+                    l.save(WORK/'panel-attempt-error.json', error)
                 raise
             l.need(host_routes(observation_end) == opening, 'VM_NAMESPACE_PANEL_ESCAPE')
             l.save(WORK/'panel-readiness.json', panel)
@@ -1745,13 +2457,43 @@ def inner(host_ns, host_boot, harness, archive_sha, deadline, nonce, accel, exer
             l.save(WORK/'live-admission.json', admission)
             gate()
         finally:
-            receipt = dispose(vms, overlays, media, attested)
-    l.need(clean_disposal(receipt), 'VM_ORIGINAL_WAITS_NOT_CLEAN')
+            if cleanup is None:
+                receipt = dispose(vms, overlays, media, attested)
+    if cleanup is None:
+        l.need(clean_disposal(receipt), 'VM_ORIGINAL_WAITS_NOT_CLEAN')
 
 
-def failure_receipt(work, code, frames):
+def failure_receipt(work, code, frames, *, recovery_nonce=None):
     outer = {'code':code,'frame':frames[-1] if frames else {'file':'vm.py','function':'controller','line':0},
              'unit':None,'state':None}
+    if recovery_nonce is not None:
+        inner = None
+        try:
+            candidate = l.load(work/'vm'/'recovery-disposal.json')
+            l.need(candidate.keys() == {'nonce', 'reason', 'cleanup', 'atNs'} and candidate['nonce'] == recovery_nonce and
+                   type(candidate['reason']) is str and re.fullmatch(r'[A-Z0-9_:.]{1,120}', candidate['reason']) and
+                   type(candidate['cleanup']) is bool and type(candidate['atNs']) is int and
+                   0 < candidate['atNs'] <= time.monotonic_ns(), 'FIVE_RECOVERY_DISPOSAL_RECEIPT')
+            inner = candidate
+        except (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+        try:
+            saved = l.load(work/'vm'/'recovery-hold.json')
+            l.need(saved.keys() == {'nonce', 'reason', 'atNs'} and saved['nonce'] == recovery_nonce and
+                   recovery_hold_reason(saved['reason']) and type(saved['atNs']) is int and
+                   0 < saved['atNs'] <= time.monotonic_ns(), 'FIVE_RECOVERY_HOLD_RECEIPT')
+        except (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError):
+            saved = None
+        if saved is None and inner is None:
+            return {'error':code,'frames':frames,'primary':outer,'cleanup':[]}
+        function = 'qualify_panel' if saved is not None else 'recovery_disposal'
+        primary = {**outer, 'code':(saved or inner)['reason'], 'frame':{'file':'vm.py','function':function,'line':0}}
+        cleanup = [] if code == primary['code'] else [outer]
+        if inner is not None and inner['cleanup'] and primary['code'] != 'FIVE_RECOVERY_CLEANUP_UNKNOWN':
+            cleanup.append({**outer, 'code':'FIVE_RECOVERY_CLEANUP_UNKNOWN',
+                            'frame':{'file':'vm.py','function':'recovery_disposal','line':0}})
+        return {'error':primary['code'],'frames':[primary['frame']],'primary':primary,
+                'cleanup':cleanup}
     path = work/'vm'/'fork-ppp-failure.json'
     if not path.is_file():
         return {'error':code,'frames':frames,'primary':outer,'cleanup':[]}
@@ -1783,7 +2525,8 @@ def controller(work, mode, launch_exercise=None):
                                                     lambda pid: admission.receive_creator(work, pid))
         except admission.Refusal as exc:
             raise l.Hold(str(exc)) from exc
-        l.need(owner['exercise'] != l.VM_FIVE_INSERT, 'FIVE_INSERT_NATIVE_SAMPLER_NOT_QUALIFIED')
+        if owner['exercise'] in (l.VM_FIVE_INSERT, *l.VM_FIVE_RECOVERY):
+            check_harness(source['harness'], True, owner['exercise'])
     cg = fence(work, owner)
     l.save(work/'isolation.json', {'backend': 'vm', 'scope': str(cg), 'limits': l.VM_CAPS,
                                   'lock': l.LOCK_ID, 'lockOwnerPid': owner['pid'], 'hostNamespaces': owner['vmHostNamespaces'],
@@ -1793,7 +2536,8 @@ def controller(work, mode, launch_exercise=None):
     except Exception as exc:
         code = str(exc) if isinstance(exc, l.Hold) else f'{type(exc).__name__}:{getattr(exc, "errno", None)}'
         frames = [{'file': Path(f.filename).name, 'function': f.name, 'line': f.lineno} for f in traceback.extract_tb(exc.__traceback__)]
-        receipt = failure_receipt(work, code, frames)
+        receipt = failure_receipt(work, code, frames, **(
+            {'recovery_nonce': owner['nonce']} if launch_exercise in l.VM_FIVE_RECOVERY else {}))
         l.save(work/'failure.json', receipt)
         print('HOLD', receipt['error'], receipt['frames'], flush=True)
         return 78

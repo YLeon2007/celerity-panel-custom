@@ -13,6 +13,8 @@ const get = id => product('./' + id);
 const node = 'a'.repeat(24), adminId = 'e'.repeat(24), link = '9'.repeat(24);
 const stage = process.env.FIVE_STATE;
 const hostCounts = process.env.FIVE_HOST_COUNTS ? JSON.parse(process.env.FIVE_HOST_COUNTS) : null;
+const insertTrace = process.env.FIVE_INSERT_TRACE === '1';
+assert.ok(!(hostCounts && insertTrace));
 if (hostCounts) {
     assert.deepEqual(Object.keys(hostCounts).sort(),['active','after','before','ipsecBusy','ipsecIdle','unavailable']);
     assert.ok(Object.entries(hostCounts).every(([phase,count])=>phase==='unavailable' ? count===null : Number.isSafeInteger(count) && count>=0));
@@ -32,6 +34,7 @@ assert.match(process.version, /^v(?:20|22)\./);
 Object.assign(process.env, { NODE_ENV: 'production', C3_REBUILD_ENABLED: 'true', C3_REBUILD_RELAY_RESERVE: '1',
     PANEL_DOMAIN: '127.0.0.1', ACME_EMAIL: 'offline@example.invalid', ENCRYPTION_KEY: 'fixture-only-secret-'.repeat(2),
     SESSION_SECRET: 'fixture-only-session-signing', PANEL_IP_WHITELIST: '127.0.0.1' });
+if (insertTrace) process.env.C3_REBUILD_L2TP_RELAYS_JSON='[]';
 // No outbound connect (even to namespace-local port), and no application subprocess.
 const unavailable = (code = 'FIXTURE_BACKEND_UNAVAILABLE') => Object.assign(new Error(code), { code });
 let externalAttempts = 0;
@@ -146,8 +149,9 @@ Link.findOne = f => query(() => find(links,f)[0] ?? null);
 Link.prototype.save = async function () {
     await this.validate();
     if (links.size === 0) this._id=link;
-    links.set(String(this._id),this);
+    links.set(String(this._id),insertTrace ? Link.hydrate(this.toObject({transform:false})) : this);
     hit('link:modeled-save');
+    if (insertTrace) writeInsertModel();
     return this;
 };
 const { BSON }=mongoose.mongo;
@@ -188,12 +192,25 @@ const deleteLocks = { async findOne(filter, options) {
     hit('delete-precheck:modeled-lock-read');
     return null;
 } };
+// Absent optional inventory in this synthetic opening. Unknown collection
+// names still fail closed; the stock dependency scanner decides coverage.
+const emptyInsertCensus = new Set([accountCollectionName,'cascaderoutegroups','relayl2tpstates','l2tpusers',
+    'cascadetopologystates','topologycreateintents','topologyoperations','l2tpoperations','remoteadmissions',
+    'topologyconfigowners','nodeoperationlocks']);
 db.db = { collection(name) {
     if (name==='c3_rebuild_chain_drafts') return batchCollection;
     if (hostCounts && name===accountCollectionName) return noOwner;
-    if (hostCounts && name==='c3_rebuild_locks') return deleteLocks;
-    if (hostCounts && name==='hynodes') return Node.collection;
-    if (hostCounts && name==='cascadelinks') return Link.collection;
+    if (insertTrace && emptyInsertCensus.has(name)) return {
+        ...(name===accountCollectionName&&noOwner),
+        find(_filter,options) {
+            assert.ok(options.raw && options.readPreference==='primary' && options.readConcern.level==='majority');
+            hit('insert:modeled-empty-census-read');
+            return records(new Map(),{},options);
+        },
+    };
+    if ((hostCounts || insertTrace) && name==='c3_rebuild_locks') return deleteLocks;
+    if ((hostCounts || insertTrace) && name==='hynodes') return Node.collection;
+    if ((hostCounts || insertTrace) && name==='cascadelinks') return Link.collection;
     throw unavailable();
 } };
 db.startSession = async () => {
@@ -566,7 +583,251 @@ const service = {
     },
     async prepareAppliedProfileSnapshot(id) { assert.equal(id,link); hit('snapshot:modeled'); return { status:'prepared' }; },
 };
-get('src/services/rebuildService').createRebuildService = () => service;
+// Five-insert begins from a settled synthetic inventory. Store and native
+// effects are modeled; draft, coordinator and response DTO are stock.
+const insertProfiles = new Map();
+const sha = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const cardBson = insertTrace && product('mongodb').BSON;
+const projectCard = insertTrace && new Function('BSON','createHash',
+    process.env.FIVE_INSERT_CARD_SOURCE+'\nreturn insertCardEntry;')(cardBson,require('node:crypto').createHash);
+function checkCardProjection() {
+    const { Int32, Long, Double, BSONRegExp } = cardBson;
+    const base = {_id:new cardBson.ObjectId('1234567890abcdef12345678'),maxOnlineUsers:0,traffic:{tx:new Long(0)},
+        xray:{accessLogs:{enabled:false,appliedFingerprint:'modelled',ingestTokenHash:'fixture-private-token'}},
+        unknown:{amount:new Int32(1)}};
+    const pin = value => {
+        const [id,pins] = projectCard(cardBson.serialize(value));
+        assert.equal(id,String(value._id));
+        return pins;
+    };
+    const before = pin(base);
+    const timed = pin({...base,updatedAt:new Date(1),traffic:{tx:new Long(1)},xray:{accessLogs:{
+        ...base.xray.accessLogs,lastBatchAt:new Date(2),lastReconcileAt:new Date(3),lastError:'fixture-private-error'}}});
+    assert.equal(timed.settingsSha256,before.settingsSha256);
+    assert.notEqual(timed.telemetrySha256,before.telemetrySha256);
+    assert.deepEqual(Object.keys(timed.telemetry).sort(),['traffic.tx','updatedAt','xray.accessLogs.lastBatchAt',
+        'xray.accessLogs.lastError','xray.accessLogs.lastReconcileAt']);
+    assert.doesNotMatch(JSON.stringify(timed),/fixture-private/);
+    for (const [field,value] of [
+        ['maxOnlineUsers',{...base,maxOnlineUsers:200}],
+        ['traffic.futureKey',{...base,traffic:{...base.traffic,futureKey:1}}],
+        ['xray.accessLogs.appliedFingerprint',{...base,xray:{accessLogs:{...base.xray.accessLogs,appliedFingerprint:'changed'}}}],
+        ['unknown',{...base,unknown:{amount:new Double(1)}}],
+        ['unknown',{...base,unknown:{amount:new Long(1)}}],
+        ['xray.accessLogs.$other',{...base,xray:{accessLogs:{...base.xray.accessLogs,'awkward.key':true}}}],
+    ]) {
+        const after = pin(value);
+        assert.notEqual(after.settingsSha256,before.settingsSha256,field);
+        assert.notEqual(after.settings[field],before.settings[field],field);
+    }
+    const minimal = {_id:base._id,xray:{}};
+    assert.notEqual(pin({...minimal,traffic:{}}).settingsSha256,pin(minimal).settingsSha256,'empty traffic');
+    assert.notEqual(pin({...minimal,xray:{accessLogs:{}}}).settingsSha256,pin(minimal).settingsSha256,'empty accessLogs');
+    const regex = (source,flags) => pin({...minimal, unknownRegex:new BSONRegExp(source,flags)}).settings.unknownRegex;
+    assert.notEqual(regex('a b','x'),regex('a b',''),'BSON regex option');
+    assert.ok(regex('(?i:a)',''),'BSON regex syntax outside JS');
+    assert.equal(pin({unknown:base.unknown,xray:base.xray,traffic:base.traffic,maxOnlineUsers:0,_id:base._id})
+        .settingsSha256,before.settingsSha256);
+}
+function writeInsertModel() {
+    const cards=Object.fromEntries(roles);
+    const snapshot={cards, cardEffects, cardPins:Object.fromEntries([...replica].map(([id,card])=>{
+        const entry=projectCard(cardBson.serialize(card.toObject({transform:false})));
+        assert.equal(entry[0],id);
+        return entry;
+    })),
+        links:[...links].map(([id,link])=>({id,source:String(link.portalNode),target:String(link.bridgeNode),
+            port:link.tunnelPort,priority:link.priority,epoch:link.rebuildApplyEpoch??null,
+            businessSha256:sha(link.toObject({transform:false}))})),
+        profiles:Object.fromEntries([...roles].map(([role,id])=>[role,sha(insertProfiles.get(id)??null)]))};
+    const file=path.join(stage,'insert-model.json');
+    fs.writeFileSync(file+'.tmp',JSON.stringify(snapshot),{mode:0o600});
+    fs.renameSync(file+'.tmp',file);
+}
+async function seedInsertModel() {
+    checkCardProjection();
+    const { appliedLink }=get('src/services/rebuildAppliedLink');
+    const { prepareLinks }=get('src/services/rebuildLinkKeys');
+    const { composeRebuildProfiles }=get('src/modules/relay-l2tp/services/rebuildTopologyComposer');
+    const group=await new Group({name:'insert-synthetic'}).save();
+    const user=await new User({userId:'insert-synthetic',password:'fixture-only',groups:[group._id],enabled:true}).save();
+    for (const [i,[name,id]] of [...roles].entries()) {
+        const card=new Node({_id:id,name,type:'xray',active:true,cascadeRole:i===0?'portal':i<3?'relay':'bridge',
+            ip:`192.0.2.${i+2}`,port:443,groups:i===0?[group._id]:[],
+            xray:{transport:'tcp',security:'none',flow:'',inboundTag:'vless-in',apiPort:61000}});
+        const initial = card.toObject({transform:false});
+        assert.ok(Object.hasOwn(initial.traffic,'tx') && Object.hasOwn(initial.xray.accessLogs,'lastBatchAt'));
+        replica.set(id,card);
+    }
+    for (const [i,[a,b,port]] of [['P','R1',25101],['R1','B',25102],['R1','A',25103]].entries()) {
+        const id=String(i+1).repeat(24);
+        const row=new Link({_id:id,name:`${a}-${b}`,portalNode:roles.get(a),bridgeNode:roles.get(b),tunnelPort:port,
+            mode:'reverse',active:true,autoDeploy:false,ipVersion:4,tunnelProtocol:'vless',tunnelTransport:'tcp',
+            tunnelSecurity:'none',tunnelEncryption:'vless-enc',status:'deployed',priority:b==='A'?100:50,
+            tunnelUuid:`12345678-1234-4123-8123-123456789ab${i}`,
+            ...(b==='A'&&{geoRouting:{enabled:true,domains:['full:geo.example.invalid'],geoip:[]}})});
+        row.set('rebuildApplied',appliedLink(row));
+        await row.validate();
+        row.set('rebuildApplyEpoch',String(i+1).repeat(32));
+        links.set(id,Link.hydrate(row.toObject({transform:false})));
+    }
+    const nodes=[...replica.values()].map(row=>row.toObject({transform:false}));
+    const rows=await prepareLinks(Link,[...links.values()].map(row=>row.toObject({transform:false})));
+    const profiles=composeRebuildProfiles({nodes,links:rows,affectedNodeIds:nodes.map(row=>String(row._id)),
+        usersByNode:{[roles.get('P')]:[user.toObject({transform:false})]}});
+    for (const {nodeId,profile,config} of profiles) {
+        if (!insertProfiles.has(nodeId)) insertProfiles.set(nodeId,{});
+        insertProfiles.get(nodeId)[profile]=config;
+    }
+    writeInsertModel();
+    return {token:user.subscriptionToken,uuid:user.xrayUuid};
+}
+const rebuildService = get('src/services/rebuildService');
+if (!insertTrace) rebuildService.createRebuildService = () => service;
+if (insertTrace) {
+    Link.findById = id => query(() => links.get(String(id)) ?? null);
+    let txn;
+    db.startSession = async () => {
+        let before;
+        const session = {
+            startTransaction(options) {
+                assert.equal(txn,undefined);
+                assert.deepEqual(options,{readConcern:{level:'snapshot'},writeConcern:{w:'majority'},readPreference:'primary'});
+                before=new Map(links); txn=session;
+            },
+            inTransaction:()=>txn===session,
+            async abortTransaction() {
+                assert.equal(txn,session);
+                links.clear(); for (const [id,row] of before) links.set(id,row);
+                txn=undefined;
+                hit('insert:modeled-db-abort');
+            },
+            async endSession() { assert.notEqual(txn,session); },
+            transaction:{ transition(next) {
+                assert.equal(next,'TRANSACTION_COMMITTED'); assert.equal(txn,session);
+                txn=undefined; writeInsertModel();
+                hit('insert:modeled-db-exact-commit');
+            } },
+        };
+        return session;
+    };
+    db.transaction = async fn => {
+        assert.equal(txn,undefined);
+        const old=new Map(links);
+        txn=Object.freeze({inTransaction:()=>true});
+        try { await fn(txn); hit('insert:modeled-db-commit'); }
+        catch (error) {
+            links.clear();
+            for (const [id,row] of old) links.set(id,row);
+            throw error;
+        } finally { txn=undefined; }
+        writeInsertModel();
+    };
+    Link.updateOne = async (filter,update,{session}={}) => {
+        assert.ok(session && session===txn);
+        const id=String(filter._id), prev=links.get(id);
+        if (!prev || !matches(prev,filter)) return {acknowledged:true,matchedCount:0,modifiedCount:0};
+        const doc=Link.hydrate(prev.toObject({transform:false}));
+        doc.set(update.$set??{});
+        for (const key of Object.keys(update.$unset??{})) doc.set(key,undefined);
+        await doc.validate();
+        links.set(id,doc);
+        hit('insert:modeled-db-link-update');
+        return {acknowledged:true,matchedCount:1,modifiedCount:1};
+    };
+    Link.deleteMany = async (filter,{session}={}) => {
+        assert.ok(session && session===txn);
+        assert.deepEqual(Object.keys(filter),['_id']);
+        assert.equal(filter._id.$in.length,1);
+        const id=String(filter._id.$in[0]);
+        const deleted = links.delete(id);
+        hit('insert:modeled-db-link-delete');
+        return {acknowledged:true,deletedCount:Number(deleted)};
+    };
+}
+let insertLockRetained = false;
+const insertService = insertTrace && rebuildService.createRebuildService({locks:{ async run(fn) {
+    assert.equal(insertLockRetained,false);
+    return fn(async()=>assert.equal(insertLockRetained,false),()=>{
+        assert.equal(insertLockRetained,false);
+        insertLockRetained=true;
+        hit('insert:modeled-lock-retained');
+    });
+}},
+    grantDb:{collection(name){
+        assert.equal(name,get('src/services/rebuildRelayGrantStore').GRANTS);
+        return {find(filter,options){
+            assert.deepEqual(filter,{});
+            assert.equal(options.readConcern.level,'majority');
+            return records(new Map(),filter,options);
+        }};
+    }},
+    sync:{async _getUsersForNode(card){return card.name==='P' ? find(subscribers,{enabled:true}).map(row=>row.toObject({transform:false})) : [];}},
+    async connect(card) {
+        const id=String(card._id);
+        hit('insert:modeled-native-connect');
+        let staged;
+        return {async requireSupportedCore(){return '26.2.6';},
+            async read(profile){hit('insert:modeled-native-profile-read'); return structuredClone(insertProfiles.get(id)?.[profile]??null);},
+            async stagePair(pair){
+                assert.deepEqual(pair.map(row=>[row.nodeId,row.profile]).sort(),[[id,'bridge'],[id,'main']]);
+                staged=structuredClone(pair); hit('insert:modeled-native-stage');
+            },
+            async putPair(pair){
+                assert.deepEqual(pair,staged); staged=undefined;
+                insertProfiles.set(id,Object.fromEntries(pair.map(row=>[row.profile,structuredClone(row.config)])));
+                writeInsertModel(); hit('insert:modeled-native-publish');
+            },
+            async close(){hit('insert:modeled-native-close');}};
+    },
+});
+let cardWrite = 0;
+const cardEffects = [];
+function backgroundCardWrite(kind, side) {
+    const seq = ++cardWrite;
+    const now = new Date(1700000000000 + seq * 1000);
+    for (const role of ['P','R1']) {
+        const row = replica.get(roles.get(role));
+        // Same persisted fields as accessLogsIngest.touchNode and
+        // syncService.checkXrayAgentHealth / collectXrayTrafficStats; no agent I/O.
+        row.set('xray.accessLogs.lastBatchAt', now);
+        row.set('xray.accessLogs.status', 'active');
+        row.set('agentStatus', 'online');
+        row.set('agentLastSeen', now);
+        row.set('healthFailures', 0);
+        row.set('status', 'online');
+        row.set('lastError', '');
+        row.set('lastSync', now);
+        row.set('xrayVersion', '26.1.'+seq);
+        row.set('agentVersion', '1.6.'+seq);
+        row.set('traffic.tx', (row.get('traffic.tx') ?? 0) + 101);
+        row.set('traffic.rx', (row.get('traffic.rx') ?? 0) + 97);
+        row.set('traffic.lastUpdate', now);
+        row.set('updatedAt', now);
+    }
+    cardEffects.push({seq,kind,side});
+    writeInsertModel();
+}
+const insertRouterService = insertTrace && {...insertService, async execute(input) {
+    const applies = input.preview !== true;
+    const kind = input.remove ? 'delete' : 'apply';
+    try {
+        if (applies) backgroundCardWrite(kind, 'before');
+        const result = await insertService.execute(input);
+        if (applies && result.allowed === true) backgroundCardWrite(kind, 'after');
+        return result;
+    }
+    catch (error) {
+        // Keep the stock reply unchanged; the fixture log contains only the
+        // error class/code and stock source locations, not the error message.
+        const locations=String(error?.stack??'').split('\n').slice(1)
+            .map(line=>line.match(/\/(src|scripts)\/[-a-zA-Z0-9_.\/]+:\d+:\d+/)?.[0]).filter(Boolean).slice(0,6);
+        console.error('insert-service-refusal',JSON.stringify({remove:input.remove===true,
+            class:typeof error?.name==='string'&&/^[A-Za-z]+$/.test(error.name)?error.name:null,
+            code:typeof error?.code==='string'&&/^[A-Z_]{1,80}$/.test(error.code)?error.code:null,locations}));
+        throw error;
+    }
+}};
 const adminAdmission = get('src/services/panelAdminAdmission');
 // Keep request validation, auth, CSRF and responding code; do not open the app's operation/lock backend.
 adminAdmission.runPanelOperation = async (_req, _kind, _target, fn) => { hit('panel-admission:modeled'); return fn(); };
@@ -577,12 +838,22 @@ adminAdmission.startPanelOperation = async (_req,_kind,_target,claim) => {
 // Real journal producer, tracker and DTO projection with a process-local
 // collection double. No Mongo transaction/durability is claimed.
 const journalRows = new Map();
+// One terminal model-store write waits for its first stock journal GET.
+// No sleep/clock override: this forces one repeat at Window's own cadence.
+let firstDraft, releaseFirstJournal;
+const firstJournalRead = insertTrace && new Promise(resolve=>{releaseFirstJournal=resolve;});
 const journal = {
     collectionName:'fixture_journal',
-    async findOne(filter) { return find(journalRows,filter)[0] ?? null; },
+    async findOne(filter) {
+        const row=find(journalRows,filter)[0];
+        const reply=structuredClone(row??null);
+        if (row && row._id===firstDraft) releaseFirstJournal();
+        return reply;
+    },
     find() { const cursor = { sort:()=>cursor, skip:()=>cursor, limit:()=>cursor, toArray:async()=>[] }; return cursor; },
     async updateMany(filter, update) {
         const row=journalRows.get(filter._id);
+        if (row && row._id===firstDraft && update.$set.status==='succeeded') await firstJournalRead;
         if (!row || row.binding!==filter.binding || row.status!==filter.status || row.revision>=filter.revision.$lt) return { acknowledged:true, matchedCount:0 };
         Object.assign(row,structuredClone(update.$set));
         return { acknowledged:true, matchedCount:1 };
@@ -592,6 +863,7 @@ const journalDb = { async command(input) {
     assert.equal(input.insert,journal.collectionName); assert.equal(input.documents.length,1);
     const [item]=input.documents;
     if (journalRows.has(item._id)) return {ok:1,n:0};
+    if (insertTrace && item.kind==='link-draft') firstDraft ??= item._id;
     journalRows.set(item._id,structuredClone(item));
     return {ok:1,n:1};
 } };
@@ -611,7 +883,7 @@ function mountIndex(start, end, vars) {
 app.disable('x-powered-by');
 app.set('view engine','ejs'); app.set('views',path.join(root,'views'));
 const l2tp = get('src/routes/panel/rebuildL2tp');
-if (hostCounts) {
+if (hostCounts || insertTrace) {
     app.set('trust proxy',1);
     mountIndex('app.use(helmet({', '\n\n// Access-logs ingest', { helmet:product('helmet'), compression,
         rebuildEnabled:true, cascadeTopologyClients:get('src/routes/cascadeTopologyClients'), cors:product('cors'),
@@ -629,21 +901,47 @@ store.set('fixture-session', { cookie:{ path:'/', httpOnly:true }, sessionStarte
 const sessions = get('src/services/panelAdminSessions');
 app.use(session({ store, secret, resave:false, saveUninitialized:false }));
 app.use(l2tp.rebuildL2tpSessionCensus, sessions.validatePanelSession, product('cookie-parser')());
-if (hostCounts) get('src/routes/panel/deletePrecheck').mount(app);
+if (hostCounts || insertTrace) get('src/routes/panel/deletePrecheck').mount(app);
 app.use(get('src/middleware/i18n').i18nMiddleware);
 app.use((_req,res,next) => { Object.assign(res.locals,{ c3Rebuild:true, appVersion:get('package.json').version }); next(); });
 mountIndex('app.use((req, res, next) => {\n    const originalJson', '\n\napp.set(\'view engine\'', {});
+// One fixture-only framing negative on a read-only stock journal response.
+// The unmarked positive routes below retain the panel's original framing.
+let chunkedJournal = false, settingsChanged = false;
+if (insertTrace) app.use((req,res,next) => {
+    const journalGet = req.method==='GET' && /^\/api\/cascade\/rebuild\/operations\/[a-f0-9-]{36}\/journal$/.test(req.path);
+    if (journalGet && req.get('X-Fixture-Card')==='settings-drift') {
+        assert.equal(settingsChanged,false);
+        settingsChanged = true;
+        const card = replica.get(roles.get('R1'));
+        card.set('xray.accessLogs.enabled', !card.get('xray.accessLogs.enabled'));
+        writeInsertModel();
+    }
+    if (journalGet && req.get('X-Fixture-Framing')==='chunked-journal') {
+        assert.equal(chunkedJournal,false);
+        chunkedJournal = true;
+        const json = res.json.bind(res);
+        res.json = value => {
+            if (res.statusCode!==200) return json(value);
+            res.type('application/json');
+            res.write(JSON.stringify(value));
+            return res.end();
+        };
+    }
+    next();
+});
 const auth = get('src/middleware/auth');
 const subscriptionRoutes = get('src/routes/subscription');
-if (hostCounts) {
-    const { subscriptionLimiter, applyRateLimits } = get('src/utils/rateLimiters');
-    applyRateLimits({rateLimit:{subscriptionPerMinute:2}}); // bounded fixture setting, real middleware and store
+if (hostCounts || insertTrace) {
+    const { subscriptionLimiter, applyRateLimits, getRateLimitState } = get('src/utils/rateLimiters');
+    if (hostCounts) applyRateLimits({rateLimit:{subscriptionPerMinute:2}}); // existing retained control only
+    if (insertTrace) assert.equal(getRateLimitState().subscriptionPerMinute,100);
     mountIndex("app.use('/api/files', subscriptionLimiter)", '\n\n// Marzban legacy-link compatibility', { subscriptionLimiter, subscriptionRoutes });
 } else app.use('/api', subscriptionRoutes);
 app.use('/api/nodes', auth, get('src/routes/nodes'));
 app.use('/api/groups', auth, get('src/routes/groups'));
 app.use('/api/users', auth, get('src/routes/users'));
-app.use('/api/cascade',auth,get('src/routes/cascadeRebuild').routerForRebuild({service,operations}));
+app.use('/api/cascade',auth,get('src/routes/cascadeRebuild').routerForRebuild({service:insertRouterService || service,operations}));
 const panel = get('src/routes/panel');
 app.use('/panel',panel.createPanelRouter({ rebuildRelayAdmission:admission, rebuildL2tpOverview:{async revealPsk(id){
     assert.equal(id,node); assert.ok(account && installed); hit('psk:modeled'); return 's'.repeat(32);
@@ -652,12 +950,16 @@ app.use((err,_req,res,_next) => {
     if (process.env.FIVE_DIAGNOSTICS === '1') console.error(String(err.stack).split('\n').slice(0,6).join('\n'));
     res.status(500).end();
 });
-const server = app.listen(0,'127.0.0.1',() => {
-    const output = { port:server.address().port, cookie:'connect.sid='+encodeURIComponent('s:'+signed), csrf, node, link,
-        nodeVersion:process.version };
-    process.stdout.write(JSON.stringify(output)+'\n');
-});
-server.on('error', err => { console.error(err.name,err.code); process.exitCode=1; });
+let server;
+async function listen() {
+    const subscriber = insertTrace && await seedInsertModel();
+    server = app.listen(0,'127.0.0.1',() => {
+        const output = { port:server.address().port, cookie:'connect.sid='+encodeURIComponent('s:'+signed), csrf, node, link,
+            nodeVersion:process.version, ...(insertTrace&&{subscriber}) };
+        process.stdout.write(JSON.stringify(output)+'\n');
+    });
+    server.on('error', err => { console.error(err.name,err.code); process.exitCode=1; });
+}
 function close() {
     server.close(() => {
         const requiredEffects={
@@ -676,6 +978,8 @@ function close() {
     });
     server.closeAllConnections();
 }
-process.once('SIGTERM',close);
-process.stdin.once('end',close);
-process.stdin.resume();
+listen().then(() => {
+    process.once('SIGTERM',close);
+    process.stdin.once('end',close);
+    process.stdin.resume();
+}).catch(err => { console.error(err.name,err.code,err.stack?.split('\n').slice(1,4).join('\n')); process.exitCode=1; });

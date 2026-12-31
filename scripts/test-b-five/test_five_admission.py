@@ -94,6 +94,14 @@ class AdmissionTests(unittest.TestCase):
                     l.launch(COMMIT, TREE, 'test-b', 'vm', exercise=exercise)
         self.assertEqual(list(self.spent.iterdir()), [])
 
+    def test_insert_checks_committed_roster_before_claim_even_with_a_matching_main(self):
+        with patch.object(a,'read_main',return_value=object()), patch.object(a,'ensure_unspent'), \
+                patch.object(l,'_five_source_blobs',side_effect=l.Hold('VM_FIVE_ROSTER')), \
+                patch.object(a,'claim',side_effect=AssertionError('entered spend')):
+            with self.assertRaisesRegex(l.Hold, '^VM_FIVE_ROSTER$'):
+                l._five_preflight(COMMIT,TREE,l.VM_FIVE_INSERT,1,a,a.read_main())
+        self.assertEqual(list(self.spent.iterdir()),[])
+
     def test_cli_rejects_overlays_before_reading_caller_paths(self):
         for exercise in a.EXERCISES:
             stderr = io.StringIO()
@@ -243,8 +251,8 @@ class AdmissionTests(unittest.TestCase):
         winner, = (pid for pid in results if type(pid) is int)
         self.assertEqual(json.loads((self.spent/'five-ordinary.used').read_bytes())['pid'], winner)
         # Separate fixed slot, not shared nor keyed by a user token.
-        self.publish('five-insert')
-        a.claim(self.read('five-insert'), OWNER)
+        self.publish('five-insert', commit=a.ORIGINAL_INSERT, tree=a.ORIGINAL_INSERT_TREE)
+        a.claim(self.read('five-insert', commit=a.ORIGINAL_INSERT, tree=a.ORIGINAL_INSERT_TREE), OWNER)
         self.assertEqual({path.name for path in self.spent.iterdir()}, {'five-ordinary.used', 'five-insert.used'})
 
     def test_claim_dir_fsync_unknown_is_fail_stop_and_retains_marker(self):
@@ -540,8 +548,12 @@ class AdmissionTests(unittest.TestCase):
                        {'previousSpendSha256': 'A'*64}, {'previousRetrySpendSha256': ['a'*64]}):
             with self.subTest(change=change), self.assertRaisesRegex(a.Refusal, '^FIVE_MAIN_SCHEMA$'):
                 self.publish_census(predecessors, **change)
-        self.publish('five-insert', raw=json.dumps({**approval.document, 'exercise': 'five-insert'}).encode())
+        self.publish(a.INSERT_RETRY_SLOT, raw=json.dumps({**approval.document, 'exercise': 'five-insert',
+                     'commit': a.RETRY_INSERT, 'tree': a.RETRY_INSERT_TREE}).encode())
         with self.assertRaisesRegex(a.Refusal, '^FIVE_MAIN_SCHEMA$'):
+            self.read('five-insert', commit=a.RETRY_INSERT, tree=a.RETRY_INSERT_TREE)
+        self.publish(a.INSERT_FINAL_SLOT, raw=json.dumps({**approval.document, 'exercise': 'five-insert'}).encode())
+        with self.assertRaisesRegex(a.Refusal, '^FIVE_MAIN_MISMATCH$'):
             self.read('five-insert', commit=REPAIR, tree=REPAIR_TREE)
         self.assertEqual(set(self.spent.iterdir()), set(predecessors))
 

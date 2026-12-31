@@ -1,5 +1,6 @@
 """P-only seed reader, stock panel probe and in-worker TEST B session."""
 from collections.abc import Callable
+from contextlib import contextmanager
 from contextvars import ContextVar
 import hashlib
 import http.client
@@ -358,6 +359,7 @@ def owned(proc, name):
     addresses = {'00000000', '0'*32} if name == 'panel' else {'0100007F'}
     need(len(rows) == 1 and rows[0][0] in addresses and f'socket:[{rows[0][1]}]' in sockets and
          proc.poll() is None, 'PANEL_LISTENER_'+name.upper())
+    return rows[0]
 
 
 def capture_http_error(method, path, headers, status, raw=b'', *, incomplete=False, fixed_code=None):
@@ -547,14 +549,21 @@ class _FixedResponse:
             _fixed_need(self.read(2) == b'\r\n', 'FRAMING')
             overhead += 2
 
-    def response(self, sock, *, wizard):
+    def response(self, sock, *, wizard, identity_json=False, length_only=False):
         self.sock = sock
         status = _FIXED_STATUS.fullmatch(self.line())
         _fixed_need(status, 'STATUS')
         self.status = int(status[2])
         _fixed_need(self.status >= 200, 'STATUS')  # No informational replies in this protocol.
         fields = self.fields()
+        if identity_json:
+            _fixed_need(b'content-encoding' not in fields, 'FRAMING')
+            mime, = fields.get(b'content-type', [b''])
+            _fixed_need(mime.partition(b';')[0].strip().lower() == b'application/json', 'JSON')
         lengths, encodings = fields.get(b'content-length', []), fields.get(b'transfer-encoding', [])
+        if length_only:
+            _fixed_need(not encodings and len(lengths)==1 and re.fullmatch(rb'[1-9][0-9]{0,6}',lengths[0]), 'FRAMING')
+            self.body_read_start = time.monotonic()
         if encodings:
             _fixed_need(not lengths and len(encodings) == 1 and encodings[0].lower() == b'chunked' and
                         status[1] == b'1.1' and self.status not in (204, 304), 'FRAMING')
@@ -583,16 +592,32 @@ class _FixedResponse:
         return self.status, meta, body
 
 
-def _fixed_http_request(method, path, timeout, headers, body, *, wizard):
+def _fixed_http_request(method, path, timeout, headers, body, *, wizard, identity_json=False,
+                        deadline=None, length_only=False, on_dispatch=None, on_reply=None):
     _fixed_need(type(timeout) in (int, float) and 0 < timeout <= scaled(180), 'TIMEOUT')
-    reader = _FixedResponse(time.monotonic() + timeout)
+    end = time.monotonic() + timeout
+    reader = _FixedResponse(end if deadline is None else min(end,deadline))
     conn = http.client.HTTPConnection(LO, PORTS['panel'], timeout=timeout)
     try:
+        if deadline is not None:
+            conn.timeout = reader.remaining()
+            send = conn.send
+            def bounded_send(data):
+                conn.sock.settimeout(reader.remaining())
+                send(data)
+                reader.remaining()
+            conn.send = bounded_send
         if conn.sock is None:
             conn.connect()
         conn.sock.settimeout(reader.remaining())
         conn.request(method, path, body, headers)
-        return reader.response(conn.sock, wizard=wizard)
+        if on_dispatch is not None:
+            on_dispatch()
+        reply = reader.response(conn.sock, wizard=wizard, **({'identity_json': True} if identity_json else {}),
+                                **({'length_only':True} if length_only else {}))
+        if on_reply is not None:
+            on_reply(reader.body_read_start)
+        return reply
     except (_FixedHTTPRefusal, OSError, http.client.HTTPException) as exc:
         code = (str(exc) if isinstance(exc, _FixedHTTPRefusal) else
                 'PANEL_HTTP_TIMEOUT' if isinstance(exc, TimeoutError) else 'PANEL_HTTP_IO')
@@ -673,6 +698,8 @@ class PanelSession:
         self._broadcast_owner = self._broadcast_wire = None
         self._five_owner = None
         self._five_fixed = False
+        self._five_insert_end = None
+        self._five_insert_work_spent = False
 
     def _close(self):
         self._verify = self._cookie = self._csrf = self._observer = None
@@ -691,7 +718,11 @@ class PanelSession:
         verify = self._verify
         if verify is None or self._thread != get_ident():
             raise _ExerciseRefusal('PANEL_EXERCISE_CLOSED')
-        return verify()
+        remaining = verify()
+        if self._five_insert_end is not None:
+            remaining = min(remaining,self._five_insert_end-time.monotonic())
+            exercise_need(remaining>0,'FIVE_BUDGET')
+        return remaining
 
     def start_five(self):
         self.check()
@@ -709,6 +740,22 @@ class PanelSession:
                       all(type(s) is str and re.fullmatch(OPERATION_ID,s) for s in
                           (owner.batch_id,owner.apply_operation_id)), 'FIVE_OWNER')
         self._five_owner = owner
+
+    @contextmanager
+    def five_insert_work(self, owner, deadline):
+        self.check()
+        exercise_need(owner is not None and owner is self._five_owner and self._five_fixed and
+                      not self._unknown and not self._five_insert_work_spent and
+                      type(deadline) in (int,float) and math.isfinite(deadline) and
+                      time.monotonic()<deadline, 'FIVE_BUDGET')
+        self._five_insert_work_spent = True
+        self._five_insert_end = deadline
+        try:
+            yield
+        finally:
+            # Leave the original owner gate available to record LAC cleanup.
+            # The work scope cannot be renewed or entered a second time.
+            self._five_insert_end = None
 
     def five_read(self, owner, kind, *, token=None, timeout=None):
         """Two private GETs and stock read-only census POST; never enter the write ledger."""
@@ -739,7 +786,12 @@ class PanelSession:
         timeout = cap if timeout is None else timeout
         exercise_need(type(timeout) in (int,float) and 0<timeout<=cap, 'FIVE_BUDGET')
         try:
-            status, meta, raw = _http_request(method,path,min(timeout,budget),headers,body,wizard=True,complete=True,fixed=True)
+            if self._five_insert_end is None:
+                status, meta, raw = _http_request(method,path,min(timeout,budget),headers,body,
+                                                  wizard=True,complete=True,fixed=True)
+            else:
+                status, meta, raw = _fixed_http_request(method,path,min(timeout,budget),headers,body,
+                                                        wizard=True,deadline=self._five_insert_end)
             self.check()
             actual=(meta.get('content-type') or '').partition(';')[0].strip().lower()
             directives=(meta.get('cache-control') or '').lower().split(',')
@@ -907,9 +959,39 @@ def health_ps(children):
         return b'guest ps unavailable\n'
 
 
+def recovery_cleanup(cleanup, code, children, owner, paths, waits, progress):
+    from vm_recovery_panel import reap_owned
+
+    cleanup.attempt('progress', progress, 'CLEANUP')
+    if owner is not None:
+        # A partially constructed owner may not yet be in `children`.
+        if code is None and cleanup.attempt('panel-poll', owner.poll) is not None:
+            code = 'FIVE_RECOVERY_PROCESS_GONE'
+        rc = cleanup.attempt('panel-owner-close', owner.close, cleanup=cleanup)
+        if type(rc) is int:
+            waits['panel'] = rc
+    stores = {name: children[name] for name in ('mongo', 'redis') if name in children}
+    forced, reaped = reap_owned(cleanup, stores, min(scaled(5), max(0, cleanup.left()-scaled(2))))
+    waits.update(reaped)
+    for name, was_running in forced.items():
+        if not was_running and code is None:
+            code = 'PANEL_CHILD_EXIT_'+name.upper()
+
+    closed = cleanup.attempt('listeners', lambda: not any(listeners(PORTS.values()).values())) is True
+    for path in paths:
+        cleanup.attempt('remove-directory', shutil.rmtree, path)
+    remaining = [cleanup.attempt('stat-directory', path.exists) for path in paths]
+    removed = all(exists is False for exists in remaining)
+    # Only actual creator waits count. Never replace a missing wait with zero.
+    all_waited = waits.keys() == children.keys()
+    if cleanup.errors or not all_waited:
+        code = code or 'FIVE_RECOVERY_CLEANUP_UNKNOWN'
+    return code, closed and removed and all_waited and not cleanup.errors
+
+
 def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: None, cancelled=lambda: False,
           exercise=None, exercise_environment=None, report_log=None, report_http_error=None, setup_identity=False,
-          onboarding_wizard=False, release_environment=None):
+          onboarding_wizard=False, release_environment=None, recovery=False):
     """After exact opening checks, optionally run a trusted synchronous ``exercise(PanelSession)``.
 
     Only the fenced P worker (or the isolated offline TEST) may opt in. No
@@ -922,6 +1004,10 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
     need(re.fullmatch(r'[0-9a-f]{32}', nonce) and 1 <= timeout <= limit, 'PANEL_CHALLENGE')
     need(exercise is None or callable(exercise), 'PANEL_EXERCISE_CALLBACK')
     need(not onboarding_wizard or setup_identity, 'PANEL_WIZARD_SCOPE')
+    need(type(recovery) is bool and (not recovery or (exercise is not None and not setup_identity and
+         release_environment is None and app == Path('/app') and os.geteuid() == 0)), 'FIVE_RECOVERY_SCOPE')
+    if recovery:
+        from vm_recovery_panel import Cleanup, NamespaceChild, RecoveryPanel, Volume, refresh_auth
     agent_env = {'CC_AGENT_OFFLINE_KIT_DIR': '/var/lib/c3-testb-agent'}
     need((setup_identity and exercise is not None and exercise_environment == agent_env) or
          (not setup_identity and (exercise_environment is None or (exercise is not None and exercise_environment == {
@@ -942,6 +1028,7 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
     state.mkdir(mode=0o700)
     children, waits, writable = {}, {}, []
     end = time.monotonic() + timeout
+    cleanup = Cleanup(end) if recovery else None
     phase_end = end
     stage = 'STATE'
     health_state = 'NO_REPLY'
@@ -978,6 +1065,8 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
             child = sp.Popen([runtime/path, *args], cwd=app, env=env, umask=0o077,
                              user=run_uid, group=run_uid, extra_groups=() if run_uid is not None else None,
                              stdin=sp.PIPE if data is not None else sp.DEVNULL, stdout=out, stderr=out)
+            if recovery:
+                children[name] = child  # register before the log's close
         children[name] = child
         if data is not None:
             assert child.stdin is not None
@@ -1004,7 +1093,7 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
     def call(*args, **kwargs):
         return request(*args, timeout=budget(scaled(8)), **kwargs)
 
-    code, result = None, None
+    code, result, recovery_panel = None, None, None
     http_capture = HTTP_ERRORS.set((report_http_error, private) if report_http_error is not None else None)
     try:
         # The service account may traverse, but cannot replace runtime input or
@@ -1012,8 +1101,14 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
         state.chmod(0o711)
         mongo_dir, redis_dir, home, tmp = [directory(state/key) for key in ('mongo', 'redis', 'home', 'tmp')]
         for path in (app/'data', app/'logs', app/'backups'):
-            directory(path)
-            writable.append(path)
+            if recovery:
+                path.mkdir(mode=0o700)
+                writable.append(path)  # register before chown can fail
+                if run_uid is not None:
+                    os.chown(path, run_uid, run_uid)
+            else:
+                directory(path)
+                writable.append(path)
         env = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'HOME': str(home), 'TMPDIR': str(tmp)}
         member, identity = f"{LO}:{PORTS['mongo']}", secrets.token_hex(12)
         rs, db = 'testb_'+identity, 'c3_testb_'+identity
@@ -1054,15 +1149,27 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
         enter('APP')
         serve = {'encryptionKey': secrets.token_hex(32), 'sessionSecret': secrets.token_hex(32)}
         private.extend(serve.values())
-        start('panel', 'bin/node', [runtime/'bootstrap.cjs', 'serve'],
-              {**env, 'NODE_ENV': 'production', 'PORT': str(PORTS['panel']), 'USE_CADDY': 'true',
+        panel_env = {**env, 'NODE_ENV': 'production', 'PORT': str(PORTS['panel']), 'USE_CADDY': 'true',
                'PANEL_DOMAIN': 'panel.testb.invalid', 'PANEL_IP': LO, 'ACME_EMAIL': 'testb@panel.testb.invalid',
                'SESSION_COOKIE_SECURE': 'false', 'C3_REBUILD_ENABLED': 'true', 'C3_REBUILD_L2TP_RELAYS_JSON': '[]',
                'MONGO_URI': uri, 'REDIS_URL': f"redis://{LO}:{PORTS['redis']}/0", 'LOG_LEVEL': 'info' if report_log is not None else 'warn',
                'AWS_EC2_METADATA_DISABLED': 'true',
                **({'C3_REBUILD_RELAY_RESERVE': '1'} if exercise is not None and not setup_identity else {}),
-               **(exercise_environment or {}), **release_env},
-              serve)
+               **(exercise_environment or {}), **release_env}
+        if recovery:
+            volume = Volume(app/'data', run_uid)
+            def open_panel():
+                return NamespaceChild([runtime/'bin/node', runtime/'bootstrap.cjs', 'serve'], app, run_uid,
+                                      panel_env, json.dumps(serve).encode(), state/'panel.log', volume)
+            def peers():
+                for name in ('mongo', 'redis'):
+                    owned(children[name], name)
+            recovery_panel = RecoveryPanel(open_panel, volume, budget, lambda child: owned(child, 'panel'),
+                                           lambda: not listeners([PORTS['panel']])[PORTS['panel']], peers, cuts=1)
+            recovery_panel.start()
+            children['panel'] = recovery_panel
+        else:
+            start('panel', 'bin/node', [runtime/'bootstrap.cjs', 'serve'], panel_env, serve)
         enter('HEALTH')
         phase_end = health_deadline(time.monotonic(), end)
         def health():
@@ -1145,68 +1252,134 @@ def probe(runtime, plan, nonce, timeout=None, app=None, *, progress=lambda _: No
             session._observer = observer_options
             try:
                 session.check()
+                if recovery_panel is not None:
+                    def restart_health():
+                        nonlocal phase_end
+                        original = phase_end
+                        phase_end = min(original, time.monotonic()+scaled(HEALTH_SECONDS))
+                        listener = None
+                        def owned_health():
+                            nonlocal listener
+                            if not listeners([PORTS['panel']])[PORTS['panel']]:
+                                return False
+                            listener = owned(children['panel'], 'panel')
+                            return health() and owned(children['panel'], 'panel') == listener
+                        try:
+                            await_respond(owned_health)
+                            return listener
+                        except Exception:
+                            raise RuntimeError('FIVE_RECOVERY_NEW_HEALTH') from None
+                        finally:
+                            phase_end = original
+
+                    def current(path, cookie=None):
+                        headers = {'Connection':'close', 'Accept':'application/json'}
+                        if cookie is not None:
+                            headers['Cookie'] = cookie
+                        return _fixed_http_request('GET', path, budget(scaled(8)), headers, None,
+                                                   wizard=False, deadline=phase_end)
+
+                    recovery_panel.admit(restart_health, lambda: refresh_auth(session, current, MODE, private))
+                    session._recovery_panel = recovery_panel
+                    def recovery_lease():
+                        peers()
+                        return budget(float('inf'))
+                    def recovery_observer(factory, **scope):
+                        recovery_lease()
+                        return factory(runtime, app, env, run_uid, uri=uri, db=db, replica=replica,
+                                       verify=recovery_lease, **scope)
+                    session._recovery_remaining = recovery_lease
+                    session._recovery_bind_observer = recovery_observer
                 try:
                     exercise(session)
                 except _ExerciseRefusal:
                     raise
-                except Exception:
+                except Exception as exc:
+                    if recovery and isinstance(exc, RuntimeError) and re.fullmatch(r'FIVE_RECOVERY_[A-Z0-9_]{1,66}', str(exc)):
+                        raise RuntimeError(str(exc)) from None
                     raise _ExerciseRefusal('PANEL_EXERCISE_FAILED') from None
+                if recovery_panel is not None:
+                    recovery_panel.complete()
                 session.check()
-                exercise_need(not session._unknown, 'WRITE_UNKNOWN')
+                exercise_need(not session._unknown or recovery and recovery_panel is not None and
+                              getattr(session, '_recovery_settled', False) is True, 'WRITE_UNKNOWN')
             except _ExerciseRefusal as exc:
                 code = str(exc) if re.fullmatch(r'PANEL_EXERCISE_[A-Z_]+', str(exc)) else 'PANEL_EXERCISE_FAILED'
             finally:
-                session._close()
+                if cleanup is not None:
+                    cleanup.attempt('session-close', session._close)
+                    session._recovery_panel = session._recovery_remaining = session._recovery_bind_observer = None
+                else:
+                    session._close()
     except Exception as exc:
         # No arbitrary exception or process output in the terminal receipt.
-        code = (str(exc) if type(exc) is RuntimeError and re.fullmatch(r'PANEL_[A-Z0-9_]+', str(exc))
+        code = (str(exc) if type(exc) is RuntimeError and (re.fullmatch(r'PANEL_[A-Z0-9_]+', str(exc)) or
+                 recovery and re.fullmatch(r'FIVE_RECOVERY_[A-Z0-9_]{1,66}', str(exc)))
                 else f'PANEL_{stage}_{type(exc).__name__.upper()}')
     finally:
-        HTTP_ERRORS.reset(http_capture)
-        if code and not cancelled() and stage in ('BOOTSTRAP', 'HEALTH') and report_log is not None:
-            if stage == 'HEALTH' and code.startswith('PANEL_TIMEOUT_HEALTH'):
+        if cleanup is not None:
+            cleanup.limit(scaled(EXERCISE_CLEANUP_RESERVE))
+            cleanup.attempt('http-context', HTTP_ERRORS.reset, http_capture)
+            if report_log is not None and cleanup.attempt('cancelled', cancelled) is not True:
+                if code and stage in ('BOOTSTRAP', 'HEALTH'):
+                    if code.startswith('PANEL_TIMEOUT_HEALTH') and cleanup.left() >= scaled(3):
+                        cleanup.attempt('health-log', lambda: report_log('health-ps', health_ps(children)))
+                    for name in ('bootstrap', 'panel'):
+                        cleanup.attempt(name+'-log', lambda: report_log(name, log_tail(state/(name+'.log'), private)))
+                if stage == 'EXERCISE':
+                    cleanup.attempt('exercise-log', lambda: report_log('panel', log_tail(state/'panel.log', private, prefix=TRACE_MARKERS)))
+            code, disposed = recovery_cleanup(cleanup, code, children, recovery_panel, (*writable, state), waits, progress)
+        else:
+            HTTP_ERRORS.reset(http_capture)
+            if code and not cancelled() and stage in ('BOOTSTRAP', 'HEALTH') and report_log is not None:
+                if stage == 'HEALTH' and code.startswith('PANEL_TIMEOUT_HEALTH'):
+                    try:
+                        report_log('health-ps', health_ps(children))
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+                for name in ('bootstrap', 'panel'):
+                    try:
+                        report_log(name, log_tail(state/(name+'.log'), private))
+                    except (OSError, RuntimeError, ValueError):
+                        # Log export must never erase the original refusal or skip reaping.
+                        pass
+            if not cancelled() and stage == 'EXERCISE' and report_log is not None:
                 try:
-                    report_log('health-ps', health_ps(children))
+                    report_log('panel', log_tail(state/'panel.log', private, prefix=TRACE_MARKERS))
                 except (OSError, RuntimeError, ValueError):
                     pass
-            for name in ('bootstrap', 'panel'):
+            progress('CLEANUP')
+            # Stop the app before its stores, but give the stores one shared
+            # grace rather than stacking identical waits against the serial cutoff.
+            for names in (('panel',), ('mongo', 'redis')):
+                batch = {name: children[name] for name in names if name in children}
+                for name, child in batch.items():
+                    if child.poll() is None:
+                        child.terminate()
+                    elif code is None:
+                        code = 'PANEL_CHILD_EXIT_'+name.upper()
+                cutoff = time.monotonic() + scaled(5)
+                while time.monotonic() < cutoff and any(child.poll() is None for child in batch.values()):
+                    time.sleep(.05)
+                for child in batch.values():
+                    if child.poll() is None:
+                        child.kill()
+                cutoff = time.monotonic() + scaled(2)
+                for name, child in batch.items():
+                    waits[name] = child.wait(timeout=max(0, cutoff-time.monotonic()))
+            closed = not any(listeners(PORTS.values()).values())
+            for path in (*writable, state):
                 try:
-                    report_log(name, log_tail(state/(name+'.log'), private))
-                except (OSError, RuntimeError, ValueError):
-                    # Log export must never erase the original refusal or skip reaping.
-                    pass
-        if not cancelled() and stage == 'EXERCISE' and report_log is not None:
-            try:
-                report_log('panel', log_tail(state/'panel.log', private, prefix=TRACE_MARKERS))
-            except (OSError, RuntimeError, ValueError):
-                pass
-        progress('CLEANUP')
-        # Stop the app before its stores, but give the stores one shared
-        # grace rather than stacking identical waits against the serial cutoff.
-        for names in (('panel',), ('mongo', 'redis')):
-            batch = {name: children[name] for name in names if name in children}
-            for name, child in batch.items():
-                if child.poll() is None:
-                    child.terminate()
-                elif code is None:
-                    code = 'PANEL_CHILD_EXIT_'+name.upper()
-            cutoff = time.monotonic() + scaled(5)
-            while time.monotonic() < cutoff and any(child.poll() is None for child in batch.values()):
-                time.sleep(.05)
-            for child in batch.values():
-                if child.poll() is None:
-                    child.kill()
-            cutoff = time.monotonic() + scaled(2)
-            for name, child in batch.items():
-                waits[name] = child.wait(timeout=max(0, cutoff-time.monotonic()))
-        closed = not any(listeners(PORTS.values()).values())
-        for path in (*writable, state):
-            try:
-                shutil.rmtree(path)
-            except OSError:
-                closed = False
-        disposed = closed and not any(path.exists() for path in (*writable, state))
-    if code or not disposed or any(waits.values()):
+                    shutil.rmtree(path)
+                except OSError:
+                    closed = False
+            disposed = closed and not any(path.exists() for path in (*writable, state))
+    if cleanup is not None:
+        if code or not disposed or any(waits.values()):
+            refused = Refusal(code or 'PANEL_DISPOSAL', waits, disposed)
+            cleanup.finish(refused)
+            raise refused
+    elif code or not disposed or any(waits.values()):
         raise Refusal(code or 'PANEL_DISPOSAL', waits, disposed)
     assert result is not None
     return {**result, 'waits': waits, 'disposed': disposed}

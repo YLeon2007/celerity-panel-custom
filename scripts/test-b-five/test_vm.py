@@ -43,10 +43,11 @@ class FiveDraftTests(unittest.TestCase):
             vm.five_hold_fields(row,l.VM_EXERCISE)
         self.assertEqual(vm.five_hold_fields({'kind':'five-ppp-census'},l.VM_EXERCISE),{})
 
-    def test_insert_cannot_spend_even_when_a_modelled_main_matches(self):
+    def test_insert_cannot_start_when_main_is_missing(self):
         import five_admission
-        with patch.object(l, '_launch') as start, patch.object(five_admission, 'read_main'):
-            with self.assertRaisesRegex(l.Hold, '^FIVE_INSERT_NATIVE_SAMPLER_NOT_QUALIFIED$'):
+        with patch.object(l, '_launch') as start, patch.object(five_admission, 'read_main',
+                side_effect=five_admission.Refusal('FIVE_MAIN_MISSING')):
+            with self.assertRaisesRegex(l.Hold, '^FIVE_MAIN_MISSING$'):
                 l.launch('0'*40, '1'*40, 'test-b', 'vm', exercise=l.VM_FIVE_INSERT)
             start.assert_not_called()
 

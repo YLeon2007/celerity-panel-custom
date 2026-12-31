@@ -1,21 +1,29 @@
 """One-shot TEST B insertion on the ordinary, already applied five-role fork."""
-from dataclasses import dataclass, replace
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
-from queue import Empty
 import time
 from uuid import uuid4
 
 import simple_fork_baseline as baseline
 from topology_window import Edge, LINKS, PRECHECK, PREVIEW, TopologyWindow, _StockWire, hexstr
-from vm_fabric import INSERT_TAIL_PORT, INSERT_MIDDLE_PORT
+import vm_fork_ppp as ppp
 import vm_fork_traffic as traffic
-from vm_timing import scaled
+from vm_guest import CARD_FIELD, INSERT_CARD_EVENT_FIELDS, INSERT_CARD_SETTING_FIELDS, five_insert_reason
+from vm_timing import max_cut_seconds, scaled
 
 EXERCISE = 'five-insert'
 STOCK = (('P','R1'), ('R1','B'), ('R1','A'))
 TAIL, MIDDLE = ('R2','B'), ('R1','R2')
+INSERT_TAIL_PORT, INSERT_MIDDLE_PORT = (traffic.INSERT_PORTS[pair] for pair in (TAIL, MIDDLE))
 OLD_DEFAULT, NEW_DEFAULT, GEO = ('P','R1','B'), ('P','R1','R2','B'), ('P','R1','A')
 OLD_PPP, NEW_PPP = ('R1','B'), ('R1','R2','B')
+LANES = ('default','geo','ppp')
+PHASES = ('apply-priority','apply-tail','apply-middle','delete-old')
+SCHEMA = 'c3-test-b-five-insert/v1'
+SCOPE = ('insert','delete-old','cut','restore')
+POINT_SECONDS = 14
+CHECKPOINT_SECONDS = ppp.INSERT_CHECKPOINT_SECONDS
 
 
 class Hold(RuntimeError):
@@ -27,49 +35,187 @@ def need(ok, check):
         raise Hold('FIVE_INSERT_'+check)
 
 
+class CardDrift(Hold):
+    def __init__(self):
+        super().__init__('FIVE_INSERT_CARD_DRIFT')
+
+
+@contextmanager
+def preserve_insert_refusal(context):
+    """Run fixture cleanup, but do not let its exception erase a typed STOP."""
+    primary = None
+    try:
+        with context as owned:
+            try:
+                yield owned
+            except Exception as exc:
+                if five_insert_reason(exc) is not None:
+                    primary = exc
+                raise
+    except Exception:
+        if primary is None:
+            raise
+    if primary is not None:
+        raise primary.with_traceback(primary.__traceback__) from None
+
+
+def card_pin(row):
+    if type(row) is not dict or row.keys() != {'settings','telemetry','settingsSha256','telemetrySha256'}:
+        return False
+    for key, cap in (('settings',INSERT_CARD_SETTING_FIELDS),('telemetry',INSERT_CARD_EVENT_FIELDS)):
+        fields = row[key]
+        if not (type(fields) is dict and len(fields)<=cap and all(
+                type(k) is str and CARD_FIELD.fullmatch(k) and type(v) is str and len(v)==43 and
+                all(c.isascii() and (c.isalnum() or c in '-_') for c in v) for k,v in fields.items()) and
+                row[key+'Sha256']==traffic.digest(traffic.encode(fields)[:-1])):
+            return False
+    return bool(row['settings']) and not row['settings'].keys() & row['telemetry'].keys()
+
+
+def card_changes(before, after, key):
+    return sorted(k for k in before[key].keys() | after[key].keys() if before[key].get(k)!=after[key].get(k))
+
+
+def compare_cards(before, after, record, phase):
+    """Same role order at both ends. Only settings block the next dispatch."""
+    pairs = tuple(zip(baseline.ROLES, before, after, strict=True))
+    drifts = [(role,card_changes(a,b,'settings')) for role,a,b in pairs if a['settingsSha256']!=b['settingsSha256']]
+    def emit(kind, role, fields):
+        for i in range(0,len(fields),INSERT_CARD_EVENT_FIELDS):  # fit the original serial line bound
+            record(dict(kind=kind,phase=phase,role=role,fields=fields[i:i+INSERT_CARD_EVENT_FIELDS]))
+    if drifts:
+        try:
+            for role, fields in drifts:
+                emit('insert-card-drift',role,fields)
+        finally:
+            raise CardDrift() from None
+    for role, a, b in pairs:
+        if a['telemetrySha256']!=b['telemetrySha256']:
+            emit('insert-card-telemetry',role,card_changes(a,b,'telemetry'))
+
+
+def keep(retain, **proof):
+    raw = traffic.encode(proof)
+    pin = traffic.digest(raw)
+    retain(pin, raw)
+    return pin
+
+
+def cut_row(row, *, active, require_drops):
+    return (type(row) is dict and row.keys() == {'dialer','listener','port','activatedNs','expiresNs',
+            'releaseRequestedNs','active','drops','ambiguousTCP'} and
+            (row['dialer'],row['listener'],row['port']) == ('R2','R1',INSERT_MIDDLE_PORT) and
+            row['active'] is active and type(row['ambiguousTCP']) is int and row['ambiguousTCP'] == 0 and
+            all(type(row[k]) is int for k in ('activatedNs','expiresNs')) and
+            0 < row['activatedNs'] < row['expiresNs'] and
+            (row['releaseRequestedNs'] is None if active else type(row['releaseRequestedNs']) is int and
+             row['activatedNs'] <= row['releaseRequestedNs'] < row['expiresNs']) and
+            type(row['drops']) is dict and row['drops'].keys() == {'dialerToListener','listenerToDialer'} and
+            all(type(n) is int and n >= 0 for n in row['drops'].values()) and
+            (not require_drops or sum(row['drops'].values()) > 0))
+
+
+class Points:
+    """Owner-thread observations. There is no miss retry or background reader."""
+    def __init__(self, sample, check, retain, gate):
+        self.sample, self.check, self.retain, self.gate = sample, check, retain, gate
+        self.nonces, self.labels = set(), set()
+
+    def point(self, label, wires, paths, deadline, *, blocked=False):
+        need(label not in self.labels, 'POINT_REPLAY')
+        self.labels.add(label)
+        pre = label.startswith('before-') or label == 'cut-during'
+        if pre:
+            self.check(label, deadline)
+        rows = {}
+        for lane in LANES:
+            nonce = uuid4().hex
+            need(nonce not in self.nonces, 'POINT_REPLAY')
+            self.nonces.add(nonce)
+            self.gate()
+            start = time.monotonic_ns()
+            cap = min(deadline, time.monotonic()+scaled(POINT_SECONDS))
+            path, pin = self.sample(wires,lane,nonce,cap,blocked=blocked and lane!='geo')
+            stop = time.monotonic_ns()
+            need(stop < int(cap*1e9) and hexstr(pin,64), 'FLOW_NOT_RESTORED')
+            need(type(path) is tuple and path == paths[lane], 'FLOW_WRONG_PATH')
+            rows[lane] = dict(nonce=nonce, evidenceSha256=pin, startedNs=start, observedNs=stop)
+        if not pre:
+            self.check(label,deadline)
+        return keep(self.retain,kind='five-insert-point',label=label,samples=rows), rows
+
+    def around(self, phase, before, after, write, deadline):
+        before_pin, opening = self.point('before-'+phase,*before(),deadline)
+        stamps = {}
+        def mark(key):
+            def event(body_read_start=None):
+                need(key not in stamps, 'WRITE_MARK_REPLAY')
+                stamps[key] = time.monotonic_ns() if body_read_start is None else int(body_read_start*1e9)
+            return event
+        write(before_dispatch=mark('dispatchNs'),on_dispatch=mark('sentNs'),on_reply=mark('replyReadNs'))
+        stamps['settledNs'] = time.monotonic_ns()
+        need(tuple(stamps)==('dispatchNs','sentNs','replyReadNs','settledNs') and
+             list(stamps.values())==sorted(stamps.values()), 'WRITE_MARKS')
+        after_pin, closing = self.point('after-'+phase,*after(),deadline)
+        return dict(beforeSha256=before_pin,afterSha256=after_pin, **stamps,
+                    upperBoundNs={lane:closing[lane]['observedNs']-opening[lane]['observedNs'] for lane in LANES})
+
+
 @dataclass(frozen=True)
 class State:
-    cards: tuple           # tuple of complete projected card pins in role order
+    cards: tuple           # separate settings and telemetry commitments in role order
     edges: dict            # id -> (Edge, applied epoch or None, business digest)
     native: dict           # role -> both profile/runtime digests, see Native.read
     digest: str            # separately retained source evidence
 
 
-@dataclass(frozen=True)
-class Sample:
-    nonce: str
-    path: tuple            # actual roles, never the scheduled path
-    status: str            # ok or miss (completed on the owned wire)
-    digest: str
-
-
 class NativeRead:
     """Join the pinned majority view with both native profile slots and listeners."""
 
-    def __init__(self, session, fixture, captured, retain):
+    def __init__(self, session, fixture, captured, retain, *, owner, watch, tproxy, record):
         self.read = session.bind_observer(baseline.majority_reader,insert=True)
         self.fixture, self.retain = fixture, retain
+        self.watch, self.tproxy = watch, tproxy
+        self.record = record
         self.plan = captured.plan
         p = self.plan
         self.cards = dict(zip(baseline.ROLES,(p.portal,p.primary,p.reserve,p.geo,p.default)))
         self.initial = {(a,b):Edge(lid,self.cards[a],self.cards[b],port,100 if b=='A' else 50)
                         for b,a,port,lid,_ in captured.links}
+        original = {row[:4]:row[4] for row in owner.links if row[1]=='R1'}
+        self.install_transition = {row[3]:(original[row[:4]],row[4]) for row in captured.links if row[1]=='R1'}
+        self.install_main, = {after for _,after in self.install_transition.values()}
+        self.r1_advanced = False
         self.retained = set()
 
     def __call__(self, expected, deadline):
         def read():
             return self.read(traffic.left(deadline))
+        self.watch.inventory(deadline)
         data = read()
-        need(data.get('locks')==0 and data.get('insert',{}).get('forbidden')==[0]*4, 'MAJORITY_SCOPE')
+        # These are capped existence bits. The separate owned PPP read checks
+        # the exact Install, grant and both accounts on either side.
+        need(data.get('locks')==0 and data.get('insert',{}).get('forbidden')==[1,1,0,0], 'MAJORITY_SCOPE')
         role_ids = self.cards
         cards = {r['id']:r for r in data['cards']}
-        card_pins = dict(data['insert']['cardPins'])
-        need(len(cards)==len(data['cards'])==len(card_pins)==len(data['insert']['cardPins'])==5 and
-             cards.keys()==card_pins.keys()==set(role_ids.values()), 'CARD_ROSTER')
+        def read_cards(raw):
+            rows = raw['insert']['cardPins']
+            pins = dict(rows)
+            need(len(pins)==len(rows)==5 and pins.keys()==set(role_ids.values()) and all(map(card_pin,pins.values())),
+                 'CARD_ROSTER')
+            return tuple(pins[role_ids[r]] for r in baseline.ROLES)
+        card_pins = read_cards(data)
+        need(len(cards)==len(data['cards'])==5 and cards.keys()==set(role_ids.values()), 'CARD_ROSTER')
         for role, kind in zip(baseline.ROLES,('portal','relay','relay','bridge','bridge')):
             row = cards[role_ids[role]]
-            need((row.get('name'),row.get('address'),row.get('kind'),row.get('active'))==
-                 (role,traffic.ADDRESSES[role],kind,True) and hexstr(card_pins[row['id']],64), 'CARD_IDENTITY')
+            names = sorted(key for key, check in (('name',row.get('name')==role),
+                ('ip',row.get('address')==traffic.ADDRESSES[role]),('cascadeRole',row.get('kind')==kind),
+                ('active',row.get('active') is True)) if not check)
+            if names:
+                try:
+                    self.record(dict(kind='insert-card-drift',phase='bookend',role=role,fields=names))
+                finally:
+                    raise CardDrift() from None
         observed = {r['id']:r for r in data['links']}
         need(len(observed)==len(data['links']) and observed.keys()==expected.keys(), 'LINK_ROSTER')
         roles = {v:k for k,v in role_ids.items()}
@@ -94,104 +240,38 @@ class NativeRead:
             else:
                 need(r.get('status')=='pending' and all(r.get(k) is None for k in ('applied','epoch','mainSha256')), 'LINK_DRAFT')
             rows[lid] = (e,r.get('epoch'),r.get('businessSha256'))
-        native = self.fixture.insertion_inventory(wires,deadline)
-        need(all(native[a]['main']['profile']==observed[lid]['mainSha256']
-                 for lid,(e,applied) in expected.items() if applied for a in (roles[e.source],)), 'LIVE_MAIN_PIN')
+        native = self.fixture.insertion_inventory(wires,deadline,tproxy=self.tproxy,r1_id=role_ids['R1'])
+        self.r1_advanced |= native['R1']['main']['profile'] != self.install_main
+        for lid,(edge,applied) in expected.items():
+            if not applied:
+                continue
+            stored = observed[lid]['mainSha256']
+            live = native[roles[edge.source]]['main']['profile']
+            # Install can change MAIN before any subsequent Apply refreshes
+            # the original links. Only the already verified Capture's exact
+            # pre/post pair for those original R1 links can bridge the gap.
+            need(stored == live or not self.r1_advanced and self.install_transition.get(lid) == (stored,live),
+                 'LIVE_MAIN_PIN')
         follow = read()
+        settled_pins = read_cards(follow)
+        compare_cards(card_pins,settled_pins,self.record,'bookend')
 
         def projection(raw):
-            return (raw['insert'],raw['cards'],raw['locks'],raw['profileSnapshots'],
+            return (raw['insert']['forbidden'],raw['cards'],raw['locks'],raw['profileSnapshots'],
                     {r['id']:{k:v for k,v in r.items() if k!='status'} for r in raw['links']})
         need(projection(data)==projection(follow), 'MAJORITY_DRIFT')
-        proof = dict(kind='five-insert-inventory', cards=card_pins, native=native,
-                     links={lid:{'sha256':r[2],'epoch':r[1]} for lid,r in rows.items()})
+        self.watch.inventory(deadline)
+        self.watch.check(deadline)
+        proof = dict(kind='five-insert-inventory', cardSettings={role_ids[r]:pin['settingsSha256']
+                     for r,pin in zip(baseline.ROLES,settled_pins,strict=True)}, native=native,
+                     links={lid:{'sha256':r[2],'epoch':r[1]} for lid,r in rows.items()},
+                     pppIdentity=asdict(self.watch.epoch))
         raw = traffic.encode(proof)
         pin = traffic.digest(raw)
         if pin not in self.retained:
             self.retain(pin,raw)
             self.retained.add(pin)
-        return State(tuple(card_pins[role_ids[r]] for r in baseline.ROLES),rows,native,pin)
-
-
-class ProbeWindow:
-    """Join subscriber Main/Geo and an independently attributed PPP lane.
-
-    open_samples(phase, deadline) enters a bounded context yielding a queue of
-    (lane, observation_monotonic, Sample) or a producer exception. The producers
-    run while the P owner is in HTTP; they never use the owner's PanelSession.
-    """
-
-    def __init__(self, open_samples, record):
-        self.open_samples, self.record = open_samples, record
-        self.nonces = set()
-
-    def __call__(self, phase, before, after, write, deadline):
-        lanes = ('default','geo','ppp')
-        need(set(before)==set(after)==set(lanes) and all(before[lane] and after[lane] for lane in lanes),
-             'FLOW_SCOPE')
-        last_ok, interruptions, stamps, switched = {}, {}, {}, set()
-        opening = time.monotonic()
-        with self.open_samples(phase,deadline) as receipts:
-            def next_one(writing=None, settled=None):
-                left = deadline-time.monotonic()
-                need(left>0, 'FLOW_NOT_RESTORED')
-                try:
-                    item = receipts.get(timeout=min(.25,left))
-                except Empty:
-                    return
-                if isinstance(item,BaseException):
-                    raise item
-                lane, at, s = item
-                need(lane in lanes and type(at) in (int,float) and opening<=at<=time.monotonic() and
-                     at>stamps.get(lane,0) and type(s) is Sample and hexstr(s.nonce,32) and
-                     s.nonce not in self.nonces and hexstr(s.digest,64), 'FLOW_RECEIPT')
-                self.nonces.add(s.nonce)
-                stamps[lane] = at
-                b,a = before[lane],after[lane]
-                paths = (b,) if writing is None or at<writing else (a,) if at>=settled or lane in switched else (b,a)
-                if s.status=='ok':
-                    need(type(s.path) is tuple and s.path and s.path in paths, 'FLOW_WRONG_PATH')
-                    if a!=b and s.path==a:
-                        switched.add(lane)
-                    if interruptions.get(lane) and interruptions[lane][-1][-1] is None:
-                        interruptions[lane][-1][-1] = at
-                    last_ok[lane] = at
-                else:
-                    need(s.status=='miss' and s.path==(), 'FLOW_UNPROVED')
-                    need(writing is not None and at>=writing, 'FLOW_OPENING')
-                    episodes = interruptions.setdefault(lane,[])
-                    if episodes and episodes[-1][-1] is None:
-                        episodes[-1][2] = at
-                    else:
-                        episodes.append([last_ok.get(lane),at,at,None])
-                self.record(dict(kind='insert-flow',phase=phase,lane=lane,status=s.status,path=s.path,
-                                 evidenceSha256=s.digest,observedNs=round(at*1e9)))
-                target = b if writing is None else a
-                ready = s.status=='ok' and s.path==target and (
-                    settled is None or at>=settled)
-                return lane, ready
-
-            def collect(writing=None, settled=None):
-                ready = set()
-                while len(ready)<len(lanes):
-                    result = next_one(writing,settled)
-                    if result is not None:
-                        lane, valid = result
-                        if valid:
-                            ready.add(lane)
-                        else:
-                            ready.discard(lane)
-
-            collect()
-            writing = time.monotonic()
-            write()
-            settled = time.monotonic()
-            collect(writing,settled)
-            for lane in lanes:
-                # Bounds for each observed interruption, not inferred downtime or SLA.
-                self.record(dict(kind='insert-interruption',phase=phase,lane=lane,
-                                 boundsNs=[[None if t is None else round(t*1e9) for t in row]
-                                           for row in interruptions.get(lane,[])]))
+        return State(settled_pins,rows,native,pin)
 
 
 def choose(report, anchor, edges, *, single=False):
@@ -234,31 +314,62 @@ def choose(report, anchor, edges, *, single=False):
     return steps[0], tuple(steps)
 
 
+def applied_wires(expected, cards):
+    roles = {node:role for role,node in cards.items()}
+    return [[roles[e.source],roles[e.target],e.port,lid[-8:]] for lid,(e,applied) in expected.items() if applied]
+
+
 class Window(TopologyWindow):
     """Stock sequential HTTP wire, with a fork-specific state and sample join."""
-    def __init__(self, session, *, read, probes, retain, timeout):
+    def __init__(self, session, *, read, probes, retain, timeout, ppp_fence=None, deadline=None, keep_proof=None):
         super().__init__(session)
         self.observe, self.probes, self.retain = read, probes, retain
         self.end = time.monotonic()+min(timeout, session.check())
+        if deadline is not None:
+            self.end = min(self.end, deadline)
         self.window, self.ids, self.tickets = str(uuid4()), set(), set()
         self.read_cap, self.change_cap = scaled(18), scaled(120)
-        self.panel = _StockWire(session)
+        self.panel = _StockWire(session, fixed_precheck=True, absolute_budget=ppp_fence is not None)
+        self.ppp_fence = ppp_fence
+        self.keep_proof = keep_proof
         self.current = None
         self.operations = []
+        self.writes = {}
 
     def record(self, **row):
         self.retain(dict(windowId=self.window, **row))
+
+    def dispatch_budget(self, cap, *, following=None):
+        reserve = 2*self.read_cap if following is None else following
+        # self.end is already inside the original dial's cleanup reserve.
+        total = cap + reserve
+        need(min(self.end-time.monotonic(),self.panel.check()) >= total, 'DISPATCH_BUDGET')
+
+    def wire_hooks(self, phase, *, cap, before_dispatch=None, on_dispatch=None, on_reply=None):
+        if self.ppp_fence is None:
+            return None
+
+        following = (2*self.read_cap+scaled(3*POINT_SECONDS+CHECKPOINT_SECONDS)
+                     if phase in PHASES else None)
+        def before_send():
+            self.dispatch_budget(cap,following=following)
+            self.ppp_fence('dispatch-'+phase, self.end)
+            self.dispatch_budget(cap,following=following)
+            if before_dispatch is not None:
+                before_dispatch()
+
+        return before_send, on_dispatch or (lambda:None), on_reply or (lambda _:None)
 
     def state(self, expected, *, unchanged=False, outside=()):
         cap = self.left(self.read_cap)
         state = self.observe(expected.copy(), min(self.end,time.monotonic()+cap))
         self.left(self.read_cap)
-        need(type(state) is State and hexstr(state.digest,64) and len(state.cards)==5 and
+        need(type(state) is State and hexstr(state.digest,64) and len(state.cards)==5 and all(map(card_pin,state.cards)) and
              set(state.native)==set(baseline.ROLES) and state.edges.keys()==expected.keys() and
              all(row[0]==edge and (hexstr(row[1],32) if applied else row[1] is None) and hexstr(row[2],64)
                  for lid,(edge,applied) in expected.items() for row in (state.edges[lid],)), 'STATE_SCOPE')
         if self.current is not None:
-            need(state.cards==self.current.cards, 'CARD_DRIFT')
+            compare_cards(self.current.cards,state.cards,self.retain,'state')
             need(all(state.native[r]==self.current.native[r] for r in outside), 'OUTSIDE_DRIFT')
             if unchanged:
                 need(state.edges==self.current.edges and state.native==self.current.native, 'UNEXPECTED_EFFECT')
@@ -271,7 +382,7 @@ class Window(TopologyWindow):
         op = self.intent(phase, edge.id or None)
         body = {'priority':edge.priority,'autoDeploy':False} if edge.id else edge.save_body()
         ack = self.request('PUT' if edge.id else 'POST', LINKS+('/'+edge.id if edge.id else ''),
-                           body=body, op=op, cap=scaled(20))
+                           body=body, op=op, cap=scaled(20), wire_hooks=self.wire_hooks(phase,cap=scaled(20)))
         lid = ack.get('linkId')
         need(hexstr(lid,24) and (lid==edge.id if edge.id else lid not in expected) and
              ack.get('executionMode')=='rebuild' and ack.get('desiredSaved') is True and ack.get('status')=='saved'
@@ -303,7 +414,7 @@ class Window(TopologyWindow):
                     component.update((other.source,other.target))
         preview = self.intent(phase+'-preview',edge.id)
         report = self.request('POST',PREVIEW,body={'linkId':edge.id,**({'remove':True} if remove else {})},
-                              op=preview,cap=scaled(30))
+                              op=preview,cap=scaled(30),wire_hooks=self.wire_hooks('preview-'+phase,cap=scaled(30)))
         ticket, nodes = report.get('previewId'), report.get('nodes')
         need(report.get('allowed') is True and report.get('noChanges') is not True and
              (hexstr(ticket,64) or hexstr(ticket,128)) and ticket not in self.tickets and
@@ -364,12 +475,15 @@ class Window(TopologyWindow):
         from threading import get_ident
         owner = get_ident()
 
-        def write():
+        def write(*, before_dispatch=None, on_dispatch=None, on_reply=None):
             nonlocal attempted, settled
             need(not attempted and active and get_ident()==owner, 'NO_REPLAY')
+            if self.ppp_fence is not None:
+                need(all(callable(hook) for hook in (before_dispatch,on_dispatch,on_reply)), 'FLOW_WIRE_SCOPE')
             attempted = True
             ack = self.request('DELETE' if remove else 'POST',path,body={'expectedPreview':ticket},
-                               op=operation,cap=self.change_cap)
+                               op=operation,cap=self.change_cap,wire_hooks=self.wire_hooks(
+                                   phase,cap=self.change_cap,before_dispatch=before_dispatch,on_dispatch=on_dispatch,on_reply=on_reply))
             need(ack.get('allowed') is True and ack.get('operationId')==operation and ack.get('previewId')==ticket and
                  ack.get('executionMode')=='rebuild' and not {'error','removalRefusal'}.intersection(ack) and
                  ack.get('noChanges') is not True and ack.get('transitBlocked') is not True and
@@ -390,7 +504,14 @@ class Window(TopologyWindow):
         active = True
         try:
             if sampling:
-                self.probes(phase, before_paths, after_paths, write, self.end)
+                if self.ppp_fence is None:
+                    self.probes(phase, before_paths, after_paths, write, self.end)  # historical offline model only
+                else:
+                    timing = self.probes.around(phase,
+                        lambda:(applied_wires(expected,self.cards),before_paths),
+                        lambda:(applied_wires(expected,self.cards),after_paths),write,self.end)
+                    self.writes[phase] = keep(self.keep_proof,kind='five-insert-write',phase=phase,
+                        operationId=operation,linkId=edge.id, **timing)
             else:
                 # Withdrawal checks the removed wire's projected config and
                 # listener inventory, not whether a Geo hostname can fall
@@ -401,7 +522,7 @@ class Window(TopologyWindow):
         need(settled, 'EFFECT_UNCONFIRMED')
         self.operations.append((phase,edge.id,operation))
 
-    def run(self, cards, edges):
+    def run(self, cards, edges, *, exercise_cut=None):
         s = self.session
         need(not self.spent and not getattr(s,'_topology_window_spent',False) and not s._unknown and
              not s._setup_identity and not s._onboarding_wizard and s._broadcast_wire is None and
@@ -428,6 +549,10 @@ class Window(TopologyWindow):
             self.change(middle,expected,'apply-middle',before_paths=stock,after_paths=inserted)
             self.precheck(old.id,{lid:e for lid,(e,_) in expected.items()},single=True)
             self.change(old,expected,'delete-old',before_paths=inserted,after_paths=inserted,remove=True)
+            if self.ppp_fence is not None:
+                need(callable(exercise_cut), 'CUT_MISSING')
+                _, deleted, operation = self.operations[-1]
+                return exercise_cut(operation,deleted,middle.id,applied_wires(expected,self.cards),self.current,inserted)
             self.precheck(geo.id,{lid:e for lid,(e,_) in expected.items()},single=True)
             self.change(geo,expected,'delete-geo',remove=True)
             remaining = {e.id:e for e in (anchor,middle,tail)}
@@ -445,18 +570,38 @@ class Window(TopologyWindow):
             raise
 
 
-def activate(session, context, *, sampler=None, inventory_sink=None):
-    """Native P activation seam; never fall back to an offline or sequential probe.
+def exercise_cut(context, window, fixture, points, op, deleted, middle, wires, state, paths):
+    end = window.end
+    direct = fixture.insertion_no_direct_b(wires,state.native,min(end,time.monotonic()+window.read_cap))
+    arm = keep(context.retain,kind='five-insert-cut-arm',operationId=op,deletedLinkId=deleted,
+               middleLinkId=middle,inventorySha256=state.digest)
+    context.record(dict(kind='insert-delete-confirmed',phase='delete-old',operationId=op))
+    context.arm_insert(op,deleted,middle,arm)
+    seconds = max_cut_seconds()
+    window.dispatch_budget(seconds,following=scaled(3*POINT_SECONDS+CHECKPOINT_SECONDS+10))
+    with context.cut_carrier('R2','R1',INSERT_MIDDLE_PORT,seconds=seconds) as counter:
+        opening = counter()
+        need(cut_row(opening,active=True,require_drops=False), 'CUT_OPENING')
+        cut_end = min(end,time.monotonic()+seconds-scaled(10))
+        blocked, _ = points.point('cut-during',wires,dict(default=(),geo=GEO,ppp=()),cut_end,blocked=True)
+        observed = counter()
+        need(cut_row(observed,active=True,require_drops=True), 'CUT_PROOF')
+    restored = counter()
+    need(cut_row(restored,active=False,require_drops=True) and
+         all(restored[k]==observed[k]==opening[k] for k in ('activatedNs','expiresNs')) and
+         all(restored['drops'][k]>=observed['drops'][k] for k in observed['drops']), 'CUT_RESTORE')
+    recovered, _ = points.point('cut-restored',wires,paths,end)
+    return dict(armSha256=arm,noDirectBSha256=direct,blockedSha256=blocked,recoveredSha256=recovered,
+                cutReceiptSha256=traffic.digest(traffic.encode(restored)))
 
-    sampler(session, context, fixture, captured, login) must return a qualified
-    open_samples for ProbeWindow. inventory_sink(pin, raw) retains only the new
-    inventory evidence schema (no subscription or credentials).
-    """
-    need(callable(sampler) and callable(inventory_sink), 'NATIVE_SAMPLER_NOT_QUALIFIED')
+
+def activate(session, context):
+    """Native P exercise on the original PPP and existing fabric owner."""
+    need(context is not None and context._insert_scope(), 'ACTIVATION_SCOPE')
     need(set(context.roles)==set(baseline.ROLES) and not context.l2tp_install_continuation, 'ACTIVATION_SCOPE')
     from vm_fork_entry import identify, subscriber, RESERVE_LIMITS
     from vm_five_client import issue
-    from r1_ppp_provision import read_owned
+    from r1_ppp_provision import provision_from_substrate, read_owned
     from vm_guest import RUN
 
     gate, record = context.remaining, context.record
@@ -466,18 +611,30 @@ def activate(session, context, *, sampler=None, inventory_sink=None):
         need(value>=1, 'BUDGET')
         return value
 
+    def deadline(cap):
+        return time.monotonic()+budget(cap)
+
     session.start_five()
     try:
         context.source('vm_five_insert.py')
         context.source('topology_window.py')
         context.source('vm_five_client.py')
+        context.source('vm_five_relay.py')
+        actor, actor_sha = context.source('r1_ppp_provision.py')
+        observer, observer_sha = context.source('r1_ppp.py')
         controller, _ = context.source('vm_fork_controller.py')
         read = session.bind_observer(baseline.majority_reader)
         opening = session.bind_observer(baseline.majority_reader,insert=True)(budget(12))
         need(opening.get('insert')=={'forbidden':[0]*4,'cardPins':[]} and opening.get('locks')==0 and
              not opening.get('links') and not opening.get('cards'), 'ACTIVATION_OPENING')
-        with traffic.provision(context.roles,gate=gate,retain=inventory_sink,controller_source=controller,
-                               timeout=budget(790),exercise=EXERCISE) as fixture:
+        archive = context.relay['archiveSha256']
+        r1 = provision_from_substrate(gate,actor,actor_sha,context.substrate,
+            host_boot=context.host_boot,relay_archive_sha256=archive,deadline=deadline(155),
+            record=record,retain=context.retain)
+        lac = ppp.prepare_lac(context.substrate,host_boot=context.host_boot,archive_sha256=archive,
+                              gate=gate,deadline=deadline(145),record=record)
+        with preserve_insert_refusal(traffic.provision(context.roles,gate=gate,retain=context.retain,controller_source=controller,
+                               timeout=budget(790),exercise=EXERCISE)) as fixture:
             assignments = []
             owner = baseline.prepare(session,lambda nonce,timeout:identify(context,nonce,timeout),
                                      read_owned(RUN/'client',0o600,16384).decode('ascii'),read,
@@ -486,15 +643,33 @@ def activate(session, context, *, sampler=None, inventory_sink=None):
                                      before_setup=lambda portal,timeout:assignments.append(
                                          subscriber(session,portal,timeout,ordinary=True)))
             session.bind_five(owner)
-            captured = baseline.capture_snapshot(session,owner,read,timeout=budget(110),record=record)
-            assignment, = assignments
-            login = issue(session,owner,captured,assignment,context)
-            observe = NativeRead(session,fixture,captured,inventory_sink)
-            open_samples = sampler(session,context,fixture,captured,login)
-            need(callable(open_samples), 'NATIVE_SAMPLER_NOT_QUALIFIED')
-            window = Window(session,read=observe,probes=ProbeWindow(open_samples,record),retain=record,
-                            timeout=min(budget(790),traffic.left(fixture.end)))
-            return window.run(observe.cards,observe.initial)
+            relay_read = session.bind_observer(ppp.majority_reader,node_id=owner.plan.primary,ordinary=True)
+            with ppp.active(session,owner,lac,r1,readback=relay_read,r1_source=observer,
+                            r1_source_sha256=observer_sha,deadline=min(fixture.end,deadline(790)),
+                            record=record,retain=context.retain,ordinary=True,insertion=True) as (watch,tproxy):
+                watch.checkpoint('before-capture',watch.end)
+                def capture_budget():
+                    need(min(traffic.left(watch.end),gate(),session.check()) >=
+                         scaled(90+10+CHECKPOINT_SECONDS), 'DISPATCH_BUDGET')
+                capture_budget()
+                captured = baseline.capture_snapshot(session,owner,read,
+                    timeout=min(scaled(110),gate(),traffic.left(watch.end)-scaled(CHECKPOINT_SECONDS)),
+                    record=record,before_dispatch=capture_budget)
+                watch.checkpoint('after-capture',watch.end)
+                assignment, = assignments
+                login = issue(session,owner,captured,assignment,context)
+                observe = NativeRead(session,fixture,captured,context.retain,owner=owner,watch=watch,tproxy=tproxy,record=record)
+                points = Points(fixture.insertion_probe(captured,login),watch.checkpoint,context.retain,gate)
+                window = Window(session,read=observe,probes=points,keep_proof=context.retain,
+                                retain=record,timeout=min(scaled(790),gate(),traffic.left(watch.end)),
+                                ppp_fence=watch.checkpoint,deadline=watch.end)
+
+                proof = window.run(observe.cards,observe.initial,
+                    exercise_cut=lambda *args:exercise_cut(context,window,fixture,points,*args))
+            need(hexstr(watch.identity_sha256,64) and tuple(window.writes)==PHASES, 'CASE_PROOF')
+            case = dict(schema=SCHEMA,scope=list(SCOPE),teardownVerified=False,writes=window.writes,
+                        pppIdentitySha256=watch.identity_sha256, **proof)
+        return case
     except BaseException:
         session._unknown = True
         raise

@@ -15,12 +15,12 @@ import subprocess
 import time
 from uuid import uuid4
 
-from launcher import ROLES as ADDRESSES
 import simple_fork_scenario as scenario
 import vm_guest
 import vm_panel
 from vm_timing import environment as timing_env, scaled
 
+ADDRESSES = vm_guest.ROLES
 ROLES = ('P', 'R1', 'R2', 'A', 'B')
 KINDS = dict(zip(ROLES, ('portal', 'relay', 'relay', 'bridge', 'bridge')))
 EDGES = (('P', 'R1', 25101), ('R1', 'B', 25102), ('R1', 'A', 25103))
@@ -157,7 +157,8 @@ class _Book:
     def note(self, phase, **public):
         self.record({'phase': phase, **public})
 
-    def _wire(self, phase, method, path, *, expect=200, body=None, operation=None, tag=None, cap=10):
+    def _wire(self, phase, method, path, *, expect=200, body=None, operation=None, tag=None, cap=10,
+              before_dispatch=None):
         """Reuse the original P connector/owner/ledger without widening PanelSession.
 
         Header extension is only If-Match on a previously enrolled card's first
@@ -206,6 +207,10 @@ class _Book:
                 need(not session._unknown, 'WIRE_UNKNOWN')
                 sent = method, path, hashlib.sha256(raw or b'').digest()
                 need(sent not in session._spent and operation not in session._operations, 'WIRE_REPLAY')
+                if before_dispatch is not None:
+                    need(phase == 'profile-snapshot' and path == SNAPSHOT, 'WIRE_SCOPE')
+                    before_dispatch()
+                    budget = self.left(scaled(cap))
                 session._spent.add(sent)
                 if operation is not None:
                     session._operations.add(operation)
@@ -655,8 +660,8 @@ def prepare(session, identify, private_key, readback, *, geo_target, default_tar
         raise Hold('SIMPLE_FORK_BASELINE_LOCAL') from None
 
 
-def capture_snapshot(session, baseline, readback, *, timeout=100, record=lambda _: None):
-    """Stock applied-profile capture after any R1 setup, before the active PPP window.
+def capture_snapshot(session, baseline, readback, *, timeout=100, record=lambda _: None, before_dispatch=None):
+    """Stock applied-profile capture after R1 setup; insertion may fence the send.
 
     The returned Baseline may issue Enrollment. Only the same acknowledged
     session and exact anchor may submit the capture; no repair or retry.
@@ -669,7 +674,8 @@ def capture_snapshot(session, baseline, readback, *, timeout=100, record=lambda 
     book.committed_anchor = p.anchor
     session._simple_fork_profile_capture_spent = True
     try:
-        ack = book._wire('profile-snapshot', 'POST', SNAPSHOT, body={'linkId': p.anchor}, cap=90)
+        hooks = {} if before_dispatch is None else {'before_dispatch':before_dispatch}
+        ack = book._wire('profile-snapshot', 'POST', SNAPSHOT, body={'linkId': p.anchor}, cap=90, **hooks)
         need(ack == {'status': 'prepared'}, 'SNAPSHOT_ACK')
         read = book.snapshot()
         by_id = {r.get('id'): r for r in read['links'] if type(r) is dict}
@@ -716,9 +722,69 @@ def prepare_reserve(session, captured, readback, *, timeout, reserve_observe, pr
     book.prepare_reserve(captured, reserve_observe, primary_observe, retain)
 
 
+_INSERT_CARD_PROJECTOR = r'''
+// Start with rebuildMainPublicationEvidence.nodeTelemetry. This test pins
+// the user-editable maxOnlineUsers capacity and splits traffic by writer.
+const topTelemetry = new Set(['status','lastError','lastSync','xrayVersion','agentVersion','agentStatus',
+    'agentLastSeen','onlineUsers','healthFailures','updatedAt']);
+const nestedTelemetry = new Set([
+    'traffic.tx','traffic.rx','traffic.lastUpdate', // syncService.collectXrayTrafficStats
+    'xray.accessLogs.lastBatchAt','xray.accessLogs.status', // accessLogsIngest.touchNode
+    'xray.accessLogs.lastError','xray.accessLogs.lastReconcileAt', // accessLogs/provisionService
+]);
+const ordered = o => Object.fromEntries(Object.keys(o).sort().map(k => [k,o[k]]));
+const cardHash = (value, encoding='hex') => createHash('sha256').update(JSON.stringify(value)).digest(encoding);
+const keyText = new TextDecoder('utf-8', {fatal:true,ignoreBOM:true});
+function insertCardEntry(raw) {
+    const settings = Object.create(null), telemetry = Object.create(null);
+    const branches = ['xray','xray.accessLogs','ssh','traffic'];
+    let id;
+    function scan(doc, parent='') {
+        const unusual = Object.create(null), seen = new Set();
+        // Use the locked driver's raw BSON; decoding and reserializing can
+        // silently change valid BSON (e.g. regex flags, scalar subtypes).
+        for (const [type,keyAt,keySize,at,size] of BSON.onDemand.parseToElements(doc)) {
+            const key = keyText.decode(doc.subarray(keyAt,keyAt+keySize));
+            if (seen.has(key)) throw Error('INSERT_CARD_DUPLICATE_KEY');
+            seen.add(key);
+            const value = doc.subarray(at,at+size);
+            const pin = () => cardHash([type,value.toString('base64')],'base64url');
+            if (!parent && key === '_id') {
+                if (type !== BSON.BSONType.objectId || size !== 12) throw Error('INSERT_CARD_ID_TYPE');
+                id = value.toString('hex');
+            }
+            if (key.length > 48 || !/^[A-Za-z_]/.test(key) || /[^A-Za-z0-9_-]/.test(key)) {
+                unusual[key] = pin();
+                continue;
+            }
+            const name = parent ? parent+'.'+key : key;
+            if ((!parent && topTelemetry.has(key)) || nestedTelemetry.has(name)) {
+                telemetry[name] = pin();
+            } else if (branches.includes(name) && type === BSON.BSONType.object) {
+                // Fresh fixture cards already carry these containers. Pin
+                // presence/type separately, including explicitly empty BSON.
+                settings[name] = cardHash([type],'base64url');
+                scan(value,name);
+            } else {
+                settings[name] = pin();
+            }
+        }
+        // No unbounded/map keys on the wire. Still bind their names and values.
+        if (Object.keys(unusual).length) settings[parent ? parent+'.$other' : '$other'] = cardHash(ordered(unusual),'base64url');
+    }
+    if (!(raw instanceof Uint8Array)) throw Error('INSERT_CARD_NOT_RAW');
+    scan(Buffer.from(raw.buffer,raw.byteOffset,raw.byteLength));
+    if (!id) throw Error('INSERT_CARD_ID_MISSING');
+    if (Object.keys(settings).length > 160) throw Error('INSERT_CARD_FIELD_BOUND');
+    return [id,{settingsSha256:cardHash(ordered(settings)),telemetrySha256:cardHash(ordered(telemetry)),settings,telemetry}];
+}
+'''
+
 _READ_MAJORITY = r'''
 const { MongoClient } = require('mongodb');
 const { createHash } = require('node:crypto');
+const { BSON } = require('mongodb');
+''' + _INSERT_CARD_PROJECTOR + r'''
 const { uri, name, replica, member, wiresOnly, insert } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 const client = new MongoClient(uri, { retryReads: false, readPreference: 'primary',
     readConcern: { level: 'majority' }, maxPoolSize: 2, serverSelectionTimeoutMS: 2500 * Number(process.env.TCG_SLOWDOWN || 1) });
@@ -741,8 +807,8 @@ const pick = (object, keys) => Object.fromEntries(keys.filter(key => Object.hasO
             session.startTransaction({ readPreference: 'primary', readConcern: { level: 'snapshot' },
                 writeConcern: { w: 'majority' }, maxCommitTimeMS: 2500 });
             const base = { session, maxTimeMS: 2500 };
-            const find = (collection, limit, projection) => db.collection(collection)
-                .find({}, { ...base, limit, projection }).toArray();
+            const find = (collection, limit, projection, opts) => db.collection(collection)
+                .find({}, { ...base, limit, projection, ...opts }).toArray();
             const cols = fields => Object.fromEntries(fields.split(' ').map(k => [k, 1]));
             if (wiresOnly) {
                 const rows = await find('cascadelinks', 7, cols('_id portalNode bridgeNode active mode ipVersion dualStack tunnelProtocol tunnelTransport tunnelPort rebuildApplied.port rebuildApplied.mode rebuildApplied.protocol rebuildApplied.listener rebuildRelayReserveFor rebuildAppliedRelayReserve'));
@@ -783,9 +849,8 @@ const pick = (object, keys) => Object.fromEntries(keys.filter(key => Object.hasO
                 for (const c of forbidden) counts.push((await find(c, 1, {_id: 1})).length);
                 out.insert = {
                     forbidden: counts,
-                    // Do not expose node credentials. Pin all durable card fields, excluding timestamps.
-                    cardPins: (await find('hynodes', 6, {createdAt: 0, updatedAt: 0, __v: 0}))
-                        .map(r => [String(r._id), createHash('sha256').update(linkSnapshotBytes(r)).digest('hex')]),
+                    // Full BSON read. Only commitments leave the Mongo reader.
+                    cardPins: (await find('hynodes', 6, undefined, {raw:true})).map(insertCardEntry),
                 };
             }
             }
@@ -818,7 +883,8 @@ def majority_reader(runtime, app, env, uid, *, uri, db, replica, verify, wires_o
             extra_groups=() if uid is not None else None, input=wire, capture_output=True,
             timeout=timeout, umask=0o077)
         verify()
-        need(proc.returncode == 0 and not proc.stderr and 0 < len(proc.stdout) <= 32768, 'MONGO_READ')
+        cap = 128*1024 if insert else 32768  # insert adds bounded per-field commitments, not documents
+        need(proc.returncode == 0 and not proc.stderr and 0 < len(proc.stdout) <= cap, 'MONGO_READ')
         return json.loads(proc.stdout)
 
     return readback
