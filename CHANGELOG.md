@@ -1,5 +1,28 @@
 # Changelog
 
+## v1.6.109 · Восстановление после сбоя панели / Recovery after a panel failure
+
+### RU
+
+- Если панель остановилась во время применения цепочки или удаления связи на релее с L2TP, незавершённую операцию можно проверить и закончить из журнала применения. Панель предлагает только действие, которое подтвердила проверка узла: вернуть прежнее состояние, завершить восстановление или перезапустить Xray.
+- После прерванного применения общую блокировку снимает прежняя кнопка, когда панель признает блокировку устаревшей. После прерванного удаления блокировка снимается в журнале. Если связь осталась, удалите её заново через новый предпросмотр.
+- Восстановление доступно для операций, начатых в 1.6.109, и не для всех видов применения. Если после сбоя перезагрузился релей или сервер панели, оно может быть недоступно.
+- При откате установки и при удалении L2TP панель убирает пустой каталог `/etc/systemd/networkd.conf.d`, если создала его сама.
+
+### EN
+
+- If the panel stops while applying a chain or deleting a link on a relay with L2TP, the unfinished operation can be checked and completed from the Apply journal. The panel offers only the action proved by the node check: restore the previous state, complete the recovery or restart Xray.
+- After an interrupted Apply, the existing button releases the shared lock once the panel considers it stale. After an interrupted deletion, the lock is released in the journal. If the link remains, delete it again from a new preview.
+- Recovery is available for operations started in 1.6.109 and does not cover every kind of Apply. It may be unavailable if the relay or the panel server was rebooted after the failure.
+- When an L2TP installation is rolled back or L2TP is removed, the panel deletes the empty `/etc/systemd/networkd.conf.d` directory if the panel created it.
+
+### zh-CN
+
+- 如果面板在带有 L2TP 的中继上应用链路或删除连接时停止，可以在应用日志中检查并完成未结束的操作。面板只提供节点检查已确认的操作：恢复之前的状态、完成恢复或重启 Xray。
+- 应用中断后，当面板判定共享锁已过期时，可用原有按钮解除。删除中断后，在日志中解除锁定。如果连接仍然存在，请通过新的预览重新删除。
+- 恢复仅适用于在 1.6.109 中开始的操作，且不涵盖所有类型的应用。如果故障后中继或面板服务器重启过，恢复可能不可用。
+- 回滚 L2TP 安装或移除 L2TP 时，如果 `/etc/systemd/networkd.conf.d` 目录由面板创建且为空，面板会将其删除。
+
 ## v1.6.108 · Подсчёт PPP-сессий / PPP session count
 
 ### RU
