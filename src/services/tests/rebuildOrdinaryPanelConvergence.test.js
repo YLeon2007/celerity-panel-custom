@@ -548,7 +548,7 @@ for (const [cut, peerApplied] of [['complete', false], ['return', true], ['retur
     }
     const superseded = await f.recover(cutNode, 'observe-apply-recovery', oldSelector);
     assert.equal(superseded.code, 0, superseded.stderr);
-    assert.deepEqual(JSON.parse(superseded.stdout), { state: 'stop', reason: 'FOREIGN_TERMINAL_RECEIPT' });
+    assert.deepEqual(JSON.parse(superseded.stdout), { state: 'stop', reason: 'NO_BOUND_OUTCOME' });
     for (const row of f.links) {
         assert.equal(row.status, 'deployed');
         assert.deepEqual(row.rebuildApplied, appliedLink(row));

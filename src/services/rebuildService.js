@@ -401,7 +401,7 @@ function createRebuildService({Link=require('../models/cascadeLinkModel'),Node=r
                         if(['done','sending'].includes(phase)&&view?.state==='completed'&&view.reason==='APPLIED_LOCALLY')terminal='after';
                         if(phase==='sending'&&view?.state==='completed'&&view.reason==='RETURNED_LOCALLY')terminal='before';
                         if(['ready','staged','prepared'].includes(phase)&&view?.state==='stop'&&
-                            ['NO_BOUND_OUTCOME','FOREIGN_TERMINAL_RECEIPT'].includes(view.reason))terminal='before';
+                            view.reason==='NO_BOUND_OUTCOME')terminal='before';
                     }else if(['ready','staged','sending','done'].includes(phase))terminal=phase==='done'?'after':'before';
                     if(terminal){
                         const transports=new Map(), bindings=new Map();

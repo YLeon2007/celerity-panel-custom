@@ -36,7 +36,7 @@ if (showOrdinaryApplyRecovery) {
     const d = key => r('deleteRecovery.' + key);
     const deletion = words.deleteRecovery = Object.fromEntries([
         'operation', 'inspect', 'recordRunning', 'recordUnknown', 'link', 'empty', 'unavailable', 'confirmRelease', 'release',
-        'released', 'syncUsersAfterRelease', 'releaseSent', 'releaseUnknown', 'releaseRefused', 'waitForRelease', 'nextPreview', 'nextNoRepeat', 'nextUnproved',
+        'released', 'syncUsersAfterRelease', 'syncUsersAfterReleaseCascade', 'releaseSent', 'releaseUnknown', 'releaseRefused', 'waitForRelease', 'nextPreview', 'nextNoRepeat', 'nextUnproved',
         'fenceCommit', 'confirmFenceCommit', 'fenceCommitUnknown', 'commitFenced',
     ].map(key => [key, d(key)]));
     for (const [group, keys] of Object.entries({
@@ -115,4 +115,4 @@ if (maintenanceMode) {
     <% } %>
     <form method="dialog"><button class="btn btn-outline" type="submit"><%= t('common.close') %></button></form>
 </dialog>
-<script src="/js/rebuild-operation-progress.js?v=773ba14044dd6553"></script>
+<script src="/js/rebuild-operation-progress.js?v=f1bb7cad06532df6"></script>

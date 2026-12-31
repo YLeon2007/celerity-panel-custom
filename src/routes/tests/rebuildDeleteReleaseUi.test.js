@@ -20,8 +20,13 @@ const expected = {
     ru: `Синхронизируйте пользователей на этих узлах: ${labels}. Изменения пользователей, внесённые во время блокировки, не дошли до этих узлов.`,
     'zh-CN': `请在这些节点上同步用户：${labels}。锁定期间的用户变更未同步到这些节点。`,
 };
+const generic = {
+    en: 'Sync users on the nodes of this cascade. User changes made while the lock was held did not reach them.',
+    ru: 'Синхронизируйте пользователей на узлах этого каскада. Изменения пользователей, внесённые во время блокировки, не дошли до этих узлов.',
+    'zh-CN': '请在此级联的节点上同步用户。锁定期间的用户变更未同步到这些节点。',
+};
 
-async function mount(lang, mode) {
+async function mount(lang, mode, server = { operationId: randomUUID(), confirmation: randomUUID(), released: false }) {
     const html = await ejs.renderFile(join(root, 'views/partials/rebuild-operation-progress.ejs'), {
         t: key => t(key, lang), lang, ordinaryApplyJournal: true,
     });
@@ -54,9 +59,9 @@ async function mount(lang, mode) {
         _networkCsrfToken: 'fixture-csrf', confirm: () => mode !== 'cancelled', sessionStorage: { getItem: () => null } };
     context.window = context;
     runInNewContext(source, context);
-    const operationId = randomUUID(), confirmation = randomUUID(), updatedAt = Date.now();
+    const { operationId, confirmation } = server, updatedAt = Date.now();
     const path = `/rebuild/operations/${operationId}/delete-recovery`, catalog = '/rebuild/ordinary-recovery';
-    const linkState = mode === 'fence-only' ? 'unproved' : mode === 'committed' ? 'committed' : 'not-committed';
+    const linkState = mode === 'fence-only' ? 'unproved' : mode === 'committed' || mode === 'lost-committed' ? 'committed' : 'not-committed';
     const requestLog = [];
     const view = { operationId, kind: 'delete', status: 'unknown', updatedAt, linkState,
         nodes: participants.map(row => ({ ...row, state: 'stop' })), releaseConfirmation: confirmation,
@@ -65,12 +70,14 @@ async function mount(lang, mode) {
         requestLog.push([options.method || 'GET', uri]);
         if (uri === catalog) return { status: 200, data: { next: null, operations: [{ ...view,
             nodes: [{ nodeId: directoryOnly, nodeName: 'Not in the release roster' }] }] } };
-        if (uri === path) return { status: 200, data: mode === 'read-only' || requestLog.some(([method]) => method === 'POST') &&
-            ['committed', 'not-committed'].includes(mode) ? { ...view, released: true, nodes: [] } : view };
+        if (uri === path) return { status: 200, data: server.released
+            ? { operationId, kind: 'delete', status: 'unknown', updatedAt, linkState, released: true, nodes: [] } : view };
         assert.equal(uri, `${path}/release`);
         assert.equal(options.method, 'POST');
         assert.equal(options.csrf, 'fixture-csrf');
         assert.equal(JSON.stringify(options.body), JSON.stringify({ confirmed: true, confirmation }));
+        if (['committed', 'not-committed', 'lost', 'lost-committed'].includes(mode)) server.released = true;
+        if (mode.startsWith('lost')) throw new Error('release reply lost after settlement');
         const data = mode === 'fence-only' ? { state: 'commit-fenced' } : mode === 'unknown'
             ? { state: 'unknown', reason: 'DELETE_RELEASE_UNKNOWN' } : { state: 'released', linkState };
         return { status: 200, data: { operationId, ...data } };
@@ -82,7 +89,7 @@ async function mount(lang, mode) {
     assert.deepEqual(requestLog, [['GET', catalog], ['GET', path]]);
     const next = select('[data-delete-next]'), status = select('[data-delete-status]');
     const read = select('[data-delete-read]'), buttons = select('[data-delete-release]').children;
-    return { next, status, read, requestLog, path, buttons };
+    return { next, status, read, requestLog, path, buttons, server };
 }
 
 for (const [lang, mode] of [['en', 'committed'], ['ru', 'not-committed'], ['zh-CN', 'not-committed']]) {
@@ -103,14 +110,47 @@ for (const [lang, mode] of [['en', 'committed'], ['ru', 'not-committed'], ['zh-C
     });
 }
 
-for (const mode of ['cancelled', 'unknown', 'fence-only', 'read-only']) test(`surface: DELETE recovery ${mode} shows no sync notice`, async () => {
-    const ui = await mount('en', mode);
-    if (mode !== 'read-only') {
+for (const lang of Object.keys(expected)) {
+    const copy = key => t(`network.ordinaryApplyRecovery.deleteRecovery.${key}`, lang);
+    const mode = lang === 'ru' ? 'lost-committed' : 'lost';
+    const beforeRelease = copy(mode === 'lost-committed' ? 'nextNoRepeat' : 'waitForRelease');
+    const disposition = `${copy('released')} ${copy(mode === 'lost-committed' ? 'nextNoRepeat' : 'nextPreview')}`;
+
+    test(`release readback: ${lang} lost POST reply shows named manual sync only after confirmed GET`, async () => {
+        const ui = await mount(lang, mode);
+        assert.equal(ui.next.textContent, beforeRelease);
         assert.equal(ui.buttons.length, 1);
         await ui.buttons[0].onclick({ detail: 1 });
-    } else assert.equal(ui.buttons.length, 0);
+        assert.equal(ui.next.textContent, beforeRelease);
+        assert.equal(ui.status.textContent, copy('releaseUnknown'));
+        assert.deepEqual(ui.requestLog.slice(2), [['POST', `${ui.path}/release`]]);
+        ui.read.events.click();
+        await tick();
+        assert.equal(ui.status.textContent, '');
+        assert.deepEqual(ui.requestLog.slice(2), [['POST', `${ui.path}/release`], ['GET', ui.path]]);
+        assert.equal(ui.next.textContent, `${disposition} ${expected[lang]}`);
+    });
+
+    test(`release readback: ${lang} fresh page without inspected nodes shows generic manual sync`, async () => {
+        const old = await mount(lang, mode);
+        await old.buttons[0].onclick({ detail: 1 });
+        assert.equal(old.status.textContent, copy('releaseUnknown'));
+        assert.deepEqual(old.requestLog.slice(2), [['POST', `${old.path}/release`]]);
+        const ui = await mount(lang, mode, old.server);
+        assert.equal(ui.path, old.path);
+        assert.equal(ui.buttons.length, 0);
+        assert.deepEqual(ui.requestLog, [['GET', '/rebuild/ordinary-recovery'], ['GET', ui.path]]);
+        assert.equal(ui.next.textContent, `${disposition} ${generic[lang]}`);
+    });
+}
+
+for (const mode of ['cancelled', 'unknown', 'fence-only']) test(`surface: DELETE recovery ${mode} shows no sync notice`, async () => {
+    const ui = await mount('en', mode);
+    assert.equal(ui.buttons.length, 1);
+    await ui.buttons[0].onclick({ detail: 1 });
     assert.ok(!ui.next.textContent.includes('Relay North') && !ui.status.textContent.includes('Relay North'));
     const copy = require('../../locales/en.json').network.ordinaryApplyRecovery.deleteRecovery;
+    assert.equal(ui.next.textContent, mode === 'fence-only' ? copy.nextUnproved : copy.waitForRelease);
     if (mode === 'unknown') assert.equal(ui.status.textContent, copy.releaseUnknown);
     if (mode === 'fence-only') assert.equal(ui.status.textContent, copy.commitFenced);
     assert.deepEqual(ui.requestLog.slice(2), ['unknown', 'fence-only'].includes(mode) ? [['POST', `${ui.path}/release`]] : []);

@@ -555,7 +555,7 @@ for (const order of permutations([0, 1, 2])) test(`DELETE read-only evidence ord
                 i===index&&cut==='during'?undefined:'before');
             assert.deepEqual(view.nodes.map(row=>row.profileState),expected,JSON.stringify(view.nodes.map(row=>[row.nodeId,row.reason])));
             for (const [i,row] of view.nodes.entries()) {
-                if(expected[i]==='before'&&row.nodeId!==f.exit)assert.equal(row.reason,'FOREIGN_TERMINAL_RECEIPT');
+                if(expected[i]==='before'&&row.nodeId!==f.exit)assert.equal(row.reason,'NO_BOUND_OUTCOME');
                 if(row.nodeId===f.exit&&expected[i]===undefined)assert.equal(row.reason,'DELETE_PEER_UNPROVED');
             }
             assert.equal(typeof view.releaseConfirmation,cut==='during'?'undefined':'string');
@@ -606,13 +606,13 @@ test('DELETE read-only evidence at real staged/ready boundary rejects foreign pe
     assert.equal(await f.priorOperation(f.second,'intent'),'intent');
     const refused=await inspectWithoutEffects(f,id);
     assert.deepEqual(refused.nodes.map(row=>[row.reason,row.profileState]),[
-        ['BOOT_CHANGED',undefined],['OPERATION_MISMATCH',undefined],['DELETE_PEER_BEFORE','before'],
+        ['NO_BOUND_OUTCOME',undefined],['OPERATION_MISMATCH',undefined],['DELETE_PEER_BEFORE','before'],
     ]);
     assert.equal(refused.releaseConfirmation,undefined);
     await f.host(f.first,'boot');
     const staged=await inspectWithoutEffects(f,id);
     assert.equal(staged.nodes[0].profileState,'before',staged.nodes[0].reason);
-    assert.equal(staged.nodes[0].reason,'FOREIGN_TERMINAL_RECEIPT');
+    assert.equal(staged.nodes[0].reason,'NO_BOUND_OUTCOME');
     assert.equal(staged.releaseConfirmation,undefined);
     await f.host(f.second,'return-prior');
     const clear=await inspectWithoutEffects(f,id);
@@ -622,7 +622,7 @@ test('DELETE read-only evidence at real staged/ready boundary rejects foreign pe
     // pinned before. It must not turn a ready/staged peer into after or before.
     assert.equal(await f.priorOperation(f.first,'applied'),'applied');
     const substituted=await inspectWithoutEffects(f,id);
-    assert.equal(substituted.nodes[0].reason,'FOREIGN_TERMINAL_RECEIPT');
+    assert.equal(substituted.nodes[0].reason,'NO_BOUND_OUTCOME');
     assert.equal(substituted.nodes[0].profileState,undefined);
     assert.equal(substituted.releaseConfirmation,undefined);
 });
@@ -637,11 +637,11 @@ test('DELETE read-only evidence does not credit a foreign receipt on a sending b
     assert.equal((await f.lockRow()).onlineDelete.nodes[0].phase,'sending');
     const view=await inspectWithoutEffects(f,id);
     assert.equal(view.nodes[0].profileState,undefined);
-    assert.ok(['OPERATION_MISMATCH','FOREIGN_TERMINAL_RECEIPT'].includes(view.nodes[0].reason));
+    assert.equal(view.nodes[0].reason,'NO_BOUND_OUTCOME');
     assert.equal(view.releaseConfirmation,undefined);
 });
 
-test('DIRECT strictly projects a foreign-terminal receipt only for observe', async t=>{
+test('DIRECT rejects the retired foreign-terminal response code for every action', async t=>{
     const {ordinaryApplyRecovery}=require('../rebuildRelayDirect');
     const machine='a'.repeat(32), operation=randomUUID(), stage=randomUUID();
     const state={rebuildMachineId:machine,backupId:'b'.repeat(32),rebuildInstallToken:randomUUID(),
@@ -659,7 +659,7 @@ test('DIRECT strictly projects a foreign-terminal receipt only for observe', asy
         ['wrong reason',{...result,reason:'FOREIGN_TERMINAL'}]])
         await t.test(label,()=>assert.rejects(invoke('observe',`${JSON.stringify(reply)}\n`),refused));
     await t.test('no other wire framing',()=>assert.rejects(invoke('observe',frame.trim()),refused));
-    await t.test('observational result only',async()=>assert.deepEqual(await invoke('observe',frame),result));
+    await t.test('retired observational code',()=>assert.rejects(invoke('observe',frame),refused));
 });
 
 async function assertDeleted(f, id, since) {

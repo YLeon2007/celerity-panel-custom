@@ -2306,7 +2306,8 @@
     "ordinaryApplyRecovery": {
       "deleteRecovery": {
         "released": "DELETE 操作的锁定已解除。",
-        "syncUsersAfterRelease": "请在这些节点上同步用户：{nodes}。锁定期间的用户变更未同步到这些节点。"
+        "syncUsersAfterRelease": "请在这些节点上同步用户：{nodes}。锁定期间的用户变更未同步到这些节点。",
+        "syncUsersAfterReleaseCascade": "请在此级联的节点上同步用户。锁定期间的用户变更未同步到这些节点。"
       }
     },
     "rebuildProgress": {

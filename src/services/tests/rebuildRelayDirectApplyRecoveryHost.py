@@ -195,9 +195,9 @@ class OrdinaryApplyRecovery(fixture['RuntimeReattest']):
         for action in (RETURN, COMPLETE, RESTART):
             self.observe('stop', 'OPERATION_MISMATCH', action=action, operationId=NEXT)
         self.observe('stop', 'OPERATION_MISMATCH', stageId=NEXT)
-        self.observe('stop', 'FOREIGN_TERMINAL_RECEIPT', operationId=NEXT, stageId=NEXT)
+        self.observe('stop', 'NO_BOUND_OUTCOME', operationId=NEXT, stageId=NEXT)
 
-    def test_recovery_foreign_returned_receipt_requires_clean_staging_and_live_preimage(self):
+    def test_recovery_foreign_returned_receipt_does_not_attest_the_preimage(self):
         params, _ = self.prepare()
         self.cut(params, 'before-pair')
         self.observe('stop', 'OPERATION_MISMATCH', operationId=NEXT)  # foreign pending
@@ -205,23 +205,22 @@ class OrdinaryApplyRecovery(fixture['RuntimeReattest']):
         h = self.h
         for target in (h['MAIN'], h['BRIDGE']):
             self.physical(target + '.rebuild-' + params['stageId'] + '.json').unlink(missing_ok=True)
-        for residue in (h['MAIN'] + '.rebuild-' + NEXT + '.json', h['SYSTEM'] + '/.direct-' + '7' * 32):
-            with self.subTest(residue=residue):
-                self.put(residue, b'fixture abandoned stage', 0o600)
-                try:
-                    self.observe('stop', 'JOURNAL_RESIDUE', operationId=NEXT)
-                finally:
-                    self.physical(residue).unlink()
+        residue = h['SYSTEM'] + '/.direct-' + '7' * 32
+        self.put(residue, b'fixture abandoned stage', 0o600)
+        self.observe('stop', 'JOURNAL_RESIDUE', operationId=NEXT)
+        self.physical(residue).unlink()
         self.boot = '12345678-1234-1234-1234-123456789abd'
-        self.observe('stop', 'BOOT_CHANGED', operationId=NEXT)
+        self.observe('stop', 'BOOT_CHANGED')
+        self.observe('stop', 'NO_BOUND_OUTCOME', operationId=NEXT)
         self.boot = self.old_boot
         current = self.units[h['X']]['InvocationID']
         self.units[h['X']]['InvocationID'] = 'f' * 32
-        self.observe('stop', 'RUNTIME_CHANGED', operationId=NEXT)
+        self.observe('stop', 'RUNTIME_CHANGED')
+        self.observe('stop', 'NO_BOUND_OUTCOME', operationId=NEXT)
         self.units[h['X']]['InvocationID'] = current
-        self.observe('stop', 'FOREIGN_TERMINAL_RECEIPT', operationId=NEXT)
+        self.observe('stop', 'NO_BOUND_OUTCOME', operationId=NEXT)
 
-    def test_recovery_unrelated_install_or_uncertain_receipt_is_not_absence(self):
+    def test_recovery_settled_receipt_only_checks_the_bound_operation(self):
         params, _ = self.prepare()
         self.observe('stop', 'NO_BOUND_OUTCOME')
         self.cut(params, 'before-pair')
@@ -231,16 +230,35 @@ class OrdinaryApplyRecovery(fixture['RuntimeReattest']):
             self.physical(target + '.rebuild-' + params['stageId'] + '.json').unlink(missing_ok=True)
         path = h['ordinary_recovery_path']()
         _, _, receipt = h['ordinary_boot_receipt']()
-        for overrides, reason in [({'backupId': 'f' * 32}, 'INSTALLATION_MISMATCH'),
-                                   ({'state': 'intent'}, 'JOURNAL_GENERATION'),
-                                   ({'operationId': 'invalid'}, 'OPERATION_MISMATCH'),
+        for overrides, reason in [({'state': 'intent'}, 'JOURNAL_GENERATION'),
                                    ({'stageId': 'invalid'}, 'OPERATION_MISMATCH'),
                                    ({'manifest': []}, 'JOURNAL_GENERATION')]:
             with self.subTest(reason=reason, fields=list(overrides)):
                 self.put(path, h['encode']({**receipt, **overrides}), 0o600)
-                self.observe('stop', reason, operationId=NEXT)
-        self.put(path, h['encode']({}), 0o600)
-        self.observe('stop', 'INSTALLATION_MISMATCH', operationId=NEXT)
+                self.observe('stop', reason)
+
+    def test_recovery_unbound_receipt_after_staging_reinstall_or_manifest_change(self):
+        params, _ = self.prepare()
+        h = self.h
+        self.cut(params, 'before-pair')
+        self.observe('stop', 'OPERATION_MISMATCH', operationId=NEXT, stageId=NEXT)
+        self.assertEqual(json.loads(self.call(RETURN, **self.selector)[1])['reason'], 'RETURNED_LOCALLY')
+        for target in (h['MAIN'], h['BRIDGE']):
+            # Keep the previous operation's stage too.
+            self.put(target + '.rebuild-' + NEXT + '.json', b'{}', 0o600)
+            self.assertTrue(self.physical(target + '.rebuild-' + params['stageId'] + '.json').exists())
+        self.observe('stop', 'NO_BOUND_OUTCOME', operationId=NEXT, stageId=NEXT)
+
+        generation = h['remove_generation'](self.manifest_path)
+        self.put(self.manifest_path, self.physical(self.manifest_path).read_bytes(), 0o600)
+        self.assertNotEqual(h['remove_generation'](self.manifest_path), generation)
+        self.observe('stop', 'JOURNAL_GENERATION')
+        self.observe('stop', 'NO_BOUND_OUTCOME', operationId=NEXT, stageId=NEXT)
+
+        path = h['ordinary_recovery_path']()
+        _, _, receipt = h['ordinary_boot_receipt']()
+        self.put(path, h['encode']({**receipt, 'backupId': 'f' * 32}), 0o600)
+        self.observe('stop', 'NO_BOUND_OUTCOME')
 
     def test_recovery_return_exact_old_bytes_and_only_manifest_and_receipt(self):
         params, _ = self.prepare()

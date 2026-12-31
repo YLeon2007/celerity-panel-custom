@@ -46,7 +46,6 @@ function hostResult(action, value) {
         typeof value.state !== 'string' || typeof value.reason !== 'string') return;
     const { state, reason } = value;
     const key = pair(value), ack = acknowledgements.get(key);
-    if (action === 'observe' && key === 'stop:FOREIGN_TERMINAL_RECEIPT') return {state,reason};
     if (state === 'stop' && hostStops.has(reason) || (action === 'observe'
         ? allowed.has(key) || state === 'completed' && !!ack : ack === action && !!ack)) return {state,reason};
 }

@@ -1422,6 +1422,9 @@ const accountProfileReceivers = new Map([
     // Same-boot foreign-terminal observation for the DELETE peer census.
     ['54a7ad7af87686cbfc5cef52d285ede73b0863a3105530b23a03fdf53452dacb',
         '02a2f008ce079ae48328332cda1612af2d5c188900484a791c1f1939e8c78c53'],
+    // A settled receipt from another operation is not bound to this observation.
+    ['78f1b37008c12b3f7e68d49550182437f382a29176ed65bc59fd15df4062e959',
+        'cd66f2ef5eb0d209d987cc27f5c1959c56585ee91c267ab949c04add73718712'],
 ]);
 function supportsAccountProfileApply() {
     try {
